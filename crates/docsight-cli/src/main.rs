@@ -14,8 +14,7 @@ use docsight_agent::{
 use docsight_core::{
     BlockContent, CoverageStatus, Diagnostic, DiagnosticSeverity, DocsightError, Document,
     DocumentFormat, DocumentSource, EvidenceRecord, ObjectId, PageFidelity, Rect, compute_coverage,
-    compute_evidence, document_capabilities, validate_new_artifact_directory, write_all,
-    write_all_group, write_directory_atomic,
+    compute_evidence, document_capabilities, write_all, write_all_group, write_directory_atomic,
 };
 use docsight_diff::{
     DiffDocumentIdentity, DiffOptions, DiffSummary, VisualDiff, diff_documents_with_passwords,
@@ -782,10 +781,10 @@ pub(crate) struct OutlineResult {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct TextRecord {
-    id: String,
-    kind: &'static str,
-    text: String,
+pub(crate) struct TextRecord {
+    pub(crate) id: String,
+    pub(crate) kind: &'static str,
+    pub(crate) text: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -846,14 +845,14 @@ pub(crate) struct PageResult {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct ImageRecord {
-    id: ObjectId,
-    alt_text: Option<String>,
-    caption: Option<String>,
-    width_pt: Option<f32>,
-    height_pt: Option<f32>,
-    page: Option<u32>,
-    resource: Option<String>,
+pub(crate) struct ImageRecord {
+    pub(crate) id: ObjectId,
+    pub(crate) alt_text: Option<String>,
+    pub(crate) caption: Option<String>,
+    pub(crate) width_pt: Option<f32>,
+    pub(crate) height_pt: Option<f32>,
+    pub(crate) page: Option<u32>,
+    pub(crate) resource: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -862,12 +861,12 @@ struct ImagesResult {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct LinkRecord {
-    id: ObjectId,
-    text: String,
-    target: String,
-    is_external: bool,
-    page: Option<u32>,
+pub(crate) struct LinkRecord {
+    pub(crate) id: ObjectId,
+    pub(crate) text: String,
+    pub(crate) target: String,
+    pub(crate) is_external: bool,
+    pub(crate) page: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1316,7 +1315,9 @@ fn main() -> ExitCode {
     if agent_env && !cli.agent {
         cli.agent = true;
     }
-    if let Err(error) = validate_command_artifacts(&cli.command) {
+    if std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV).is_none()
+        && let Err(error) = validate_command_artifacts(&cli.command)
+    {
         let exit_code = error.exit_code();
         return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
             ExitCode::from(exit_code)
@@ -1398,13 +1399,30 @@ fn main() -> ExitCode {
                 };
             }
         };
+        let artifact_handoff = match prepare_artifact_handoff(&cli.command) {
+            Ok(handoff) => handoff,
+            Err(error) => {
+                let exit_code = error.exit_code();
+                return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                    .is_ok()
+                {
+                    ExitCode::from(exit_code)
+                } else {
+                    ExitCode::from(40)
+                };
+            }
+        };
+        let mut environment = environment;
+        if let Some(handoff) = &artifact_handoff {
+            environment.extend(handoff.environment.iter().cloned());
+        }
         let raw_args = cache::strip_cache_arguments(
             std::env::args()
                 .skip(1)
                 .filter(|arg| arg != "--sandbox")
                 .collect(),
         );
-        if cli.ndjson {
+        if cli.ndjson && artifact_handoff.is_none() {
             match docsight_worker::run_in_sandbox_streaming_with_env(
                 Some(&exe),
                 &docsight_worker::SandboxPolicy::default(),
@@ -1457,6 +1475,21 @@ fn main() -> ExitCode {
                     }
                     return ExitCode::from(exit_code);
                 }
+                if output.exit_code == 0
+                    && let Some(artifact) = &artifact_handoff
+                    && let Err(error) = docsight_core::publish_staged_artifacts(
+                        artifact.directory.path(),
+                        &artifact.allowed,
+                    )
+                {
+                    let exit_code = error.exit_code();
+                    if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                        .is_err()
+                    {
+                        return ExitCode::from(40);
+                    }
+                    return ExitCode::from(exit_code);
+                }
                 if io::stdout().write_all(&output.stdout).is_err()
                     || io::stderr().write_all(&output.stderr).is_err()
                 {
@@ -1483,6 +1516,89 @@ fn main() -> ExitCode {
             }
             ExitCode::from(exit_code)
         }
+    }
+}
+
+struct ArtifactHandoff {
+    directory: tempfile::TempDir,
+    allowed: Vec<String>,
+    environment: Vec<(String, String)>,
+}
+
+fn prepare_artifact_handoff(command: &Command) -> Result<Option<ArtifactHandoff>, DocsightError> {
+    let outputs = artifact_output_paths(command);
+    if outputs.is_empty() {
+        return Ok(None);
+    }
+    let mut allowed = Vec::with_capacity(outputs.len());
+    for path in &outputs {
+        allowed.push(path.to_str().map(str::to_owned).ok_or_else(|| {
+            DocsightError::InvalidArgument {
+                message: format!(
+                    "artifact output path is not valid UTF-8: {}",
+                    path.display()
+                ),
+            }
+        })?);
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("docsight-artifact-handoff-")
+        .tempdir()
+        .map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<artifact-handoff>"),
+            source,
+        })?;
+    let stage_path = directory
+        .path()
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| DocsightError::InvalidArgument {
+            message: format!(
+                "artifact staging path is not valid UTF-8: {}",
+                directory.path().display()
+            ),
+        })?;
+    let grants = serde_json::to_string(std::slice::from_ref(&stage_path)).map_err(|error| {
+        DocsightError::BackendFailure {
+            backend: "docsight-cli".to_owned(),
+            message: error.to_string(),
+        }
+    })?;
+    let environment = vec![
+        (
+            docsight_core::SANDBOX_ARTIFACT_STAGE_ENV.to_owned(),
+            stage_path,
+        ),
+        (
+            docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(),
+            grants.clone(),
+        ),
+        (docsight_worker::SANDBOX_WRITE_PATHS_ENV.to_owned(), grants),
+    ];
+    Ok(Some(ArtifactHandoff {
+        directory,
+        allowed,
+        environment,
+    }))
+}
+
+fn artifact_output_paths(command: &Command) -> Vec<PathBuf> {
+    match command {
+        Command::Render { out, trace, .. } => {
+            let mut paths = vec![out.clone()];
+            if let Some(trace) = trace {
+                paths.push(trace.clone());
+            }
+            paths
+        }
+        Command::ContactSheet { out, .. }
+        | Command::Crop { out, .. }
+        | Command::Bundle { out, .. } => vec![out.clone()],
+        Command::Diff {
+            out_dir: Some(out_dir),
+            ..
+        } => vec![out_dir.clone()],
+        _ => Vec::new(),
     }
 }
 
@@ -2695,15 +2811,35 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
     Ok(())
 }
 
+const COMPLETION_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 fn completions(shell: Shell) -> Result<(), DocsightError> {
-    let mut command = Cli::command();
-    command.set_bin_name("docsight");
-    command.build();
+    let script = std::thread::Builder::new()
+        .name("docsight-completions".to_owned())
+        .stack_size(COMPLETION_STACK_BYTES)
+        .spawn(move || {
+            let mut command = Cli::command();
+            command.set_bin_name("docsight");
+            command.build();
+            let mut buffer = Vec::new();
+            shell
+                .try_generate(&command, &mut buffer)
+                .map_err(stdout_error)?;
+            Ok::<Vec<u8>, DocsightError>(buffer)
+        })
+        .map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<completions>"),
+            source,
+        })?
+        .join()
+        .map_err(|_| DocsightError::BackendFailure {
+            backend: "docsight-cli".to_owned(),
+            message: "completion generation did not complete".to_owned(),
+        })??;
     let stdout = io::stdout();
     let mut writer = stdout.lock();
-    shell
-        .try_generate(&command, &mut writer)
-        .map_err(stdout_error)
+    writer.write_all(&script).map_err(stdout_error)?;
+    writer.flush().map_err(stdout_error)
 }
 
 fn inspect(
@@ -3160,7 +3296,7 @@ fn page_command(args: PageCommandArgs<'_>) -> Result<(), DocsightError> {
     emit_warnings(&document.warnings, args.quiet, args.json_errors)
 }
 
-fn text_records(document: &Document) -> Vec<TextRecord> {
+pub(crate) fn text_records(document: &Document) -> Vec<TextRecord> {
     document
         .blocks
         .iter()
@@ -3275,6 +3411,35 @@ pub(crate) fn document_tables(document: &Document, source: &DocumentSource) -> T
         tables,
         page_fidelity,
     }
+}
+
+pub(crate) fn document_images(document: &Document) -> Vec<ImageRecord> {
+    document
+        .figures()
+        .map(|(block, fig)| ImageRecord {
+            id: block.id.clone(),
+            alt_text: fig.alt_text.clone(),
+            caption: fig.caption.clone(),
+            width_pt: fig.width_pt,
+            height_pt: fig.height_pt,
+            page: block.page,
+            resource: fig.resource_id.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn document_links(document: &Document) -> Vec<LinkRecord> {
+    document
+        .links
+        .iter()
+        .map(|link| LinkRecord {
+            id: link.id.clone(),
+            text: link.text.clone(),
+            target: link.target.clone(),
+            is_external: link.is_external,
+            page: link.page,
+        })
+        .collect()
 }
 
 fn tables(
@@ -3991,18 +4156,7 @@ fn images(
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
     let document = loader.load(&source)?;
-    let images: Vec<ImageRecord> = document
-        .figures()
-        .map(|(block, fig)| ImageRecord {
-            id: block.id.clone(),
-            alt_text: fig.alt_text.clone(),
-            caption: fig.caption.clone(),
-            width_pt: fig.width_pt,
-            height_pt: fig.height_pt,
-            page: block.page,
-            resource: fig.resource_id.clone(),
-        })
-        .collect();
+    let images = document_images(&document);
 
     if ndjson {
         let stdout = io::stdout();
@@ -4074,17 +4228,7 @@ fn links(
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
     let document = loader.load(&source)?;
-    let links: Vec<LinkRecord> = document
-        .links
-        .iter()
-        .map(|link| LinkRecord {
-            id: link.id.clone(),
-            text: link.text.clone(),
-            target: link.target.clone(),
-            is_external: link.is_external,
-            page: link.page,
-        })
-        .collect();
+    let links = document_links(&document);
 
     if ndjson {
         let stdout = io::stdout();
@@ -5823,10 +5967,7 @@ fn publish_visual_diff(
 ) -> Result<(), DocsightError> {
     match (out_dir, files) {
         (Some(out_dir), Some(files)) => write_directory_atomic(out_dir, files),
-        (Some(out_dir), None) => {
-            validate_new_artifact_directory(out_dir)?;
-            write_directory_atomic(out_dir, &BTreeMap::new())
-        }
+        (Some(out_dir), None) => write_directory_atomic(out_dir, &BTreeMap::new()),
         (None, _) => Ok(()),
     }
 }

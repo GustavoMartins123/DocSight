@@ -4,7 +4,8 @@ This guide implements the maintainer side of release candidate tooling and
 distribution operation. Source code, packaging
 unit tests and workflow definitions are not evidence of a published release,
 native behavior, a completed beta or visual fidelity. The current workspace
-remains 0.1.4. No command here promotes a version or publishes a release.
+is 0.0.1. The commands below build and review candidates; publication is a
+separate explicit step.
 
 ## Rust-only maintenance
 
@@ -174,7 +175,7 @@ versions through their PATH entry. The maintainer verifier exercises that
 procedure on the native host for a previous release and a candidate:
 
 ```sh
-cargo xtask release lifecycle --previous docsight-0.1.4-TARGET.zip --candidate docsight-0.1.5-TARGET.zip --out lifecycle-TARGET.json
+cargo xtask release lifecycle --previous docsight-0.0.1-TARGET.zip --candidate docsight-0.0.2-TARGET.zip --out lifecycle-TARGET.json
 ```
 
 Both archives must verify against their sidecars and target the host, and the
@@ -200,7 +201,7 @@ release on.
 
 ## Local native build example
 
-This example is for Linux x64. `VERSION=0.1.4` matches the current Cargo workspace;
+This example is for Linux x64. `VERSION=0.0.1` matches the current Cargo workspace;
 verify the value using `cargo xtask release version` after a version change.
 Use fresh output locations. Other targets must use their actual native host,
 filename suffixes and environment from the workflow.
@@ -208,7 +209,7 @@ filename suffixes and environment from the workflow.
 ```sh
 export TARGET=x86_64-unknown-linux-gnu
 export REVISION="$(git rev-parse HEAD)"
-export VERSION=0.1.4
+export VERSION=0.0.1
 export RUSTFLAGS='-D warnings'
 cargo test --locked -p xtask --all-targets
 cargo xtask rust-only

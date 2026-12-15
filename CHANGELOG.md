@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.1 - 2026-12-15
 
 - Add the bounded `contact-sheet` command for deterministic, labeled PNG indexes over explicitly selected DOCX or PDF pages, with page-count and pixel limits, fail-closed rendering and agent metadata.
 - Make MCP password inspection use the canonical encrypted-PDF path, expose the same evidence record and diagnostics as the CLI, and select document or proof-bundle verification from the named tool instead of a filename extension.
@@ -65,8 +65,8 @@ Signing and notarization need maintainer certificates, and attestations need a p
 - Require both docsight and docsight-worker in every native archive.
 - Version native validation receipts as v2 with explicit pass, fail, unavailable, blocked and not_run states and nullable unavailable exit codes.
 
-These changes implement candidate tooling; they do not claim a completed native
-validation campaign, real beta, signed release or V1 acceptance.
+These changes implement the first public alpha; they do not claim a completed
+native validation campaign, real beta, signed release or V1 acceptance.
 
 - Gate five native targets on locked tests/builds, extracted-binary smoke checks and the synthetic corpus.
 - Generate deterministic Git-range release notes and locked dependency license notices.
@@ -83,9 +83,3 @@ validation campaign, real beta, signed release or V1 acceptance.
 - Add a pinned release benchmark runner and locked dependency enforcement.
 - Add deterministic release packaging, target validation and SHA-256 verification.
 - Add installation instructions and the workspace-declared dual license texts.
-
-## 0.1.4
-
-Existing source version at the start of the interpreter-to-native tooling continuation. This entry does not
-claim that a binary release or stable V1 has been published. The Git history is
-the detailed record of earlier engine and CLI changes.

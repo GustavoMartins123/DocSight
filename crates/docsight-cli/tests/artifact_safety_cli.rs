@@ -440,6 +440,144 @@ fn sandbox_render_can_publish_output_and_trace() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn sandbox_artifact_commands_publish_to_source_drive_output()
+-> Result<(), Box<dyn std::error::Error>> {
+    let outputs = tempfile::Builder::new()
+        .prefix("docsight-f-output-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let source = fixture("sample_render.pdf");
+    let source_text = source.to_str().ok_or("source path")?;
+
+    let png = outputs.path().join("page.png");
+    let trace = outputs.path().join("page.trace");
+    let render = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "render",
+            source_text,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            png.to_str().ok_or("png path")?,
+            "--trace",
+            trace.to_str().ok_or("trace path")?,
+        ])
+        .output()?;
+    assert_eq!(
+        render.status.code(),
+        Some(0),
+        "sandbox render to source drive failed: {}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    assert!(render.stderr.is_empty());
+    assert!(std::fs::read(&png)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(!std::fs::read(&trace)?.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&render.stdout)?;
+    assert_eq!(
+        envelope["result"]["output_sha256"]
+            .as_str()
+            .ok_or("output sha256")?,
+        digest(&png)?
+    );
+    assert_eq!(
+        envelope["result"]["output_path"]
+            .as_str()
+            .ok_or("output path")?,
+        png.to_str().ok_or("png path")?
+    );
+
+    let crop = outputs.path().join("crop.png");
+    let crop_result = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "crop",
+            source_text,
+            "--page",
+            "1",
+            "--bbox",
+            "0,0,100,100",
+            "--out",
+            crop.to_str().ok_or("crop path")?,
+        ])
+        .output()?;
+    assert_eq!(
+        crop_result.status.code(),
+        Some(0),
+        "sandbox crop to source drive failed: {}",
+        String::from_utf8_lossy(&crop_result.stderr)
+    );
+    assert!(std::fs::read(&crop)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let sheet = outputs.path().join("sheet.png");
+    let sheet_result = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "contact-sheet",
+            source_text,
+            "--pages",
+            "1",
+            "--out",
+            sheet.to_str().ok_or("sheet path")?,
+        ])
+        .output()?;
+    assert_eq!(
+        sheet_result.status.code(),
+        Some(0),
+        "sandbox contact-sheet to source drive failed: {}",
+        String::from_utf8_lossy(&sheet_result.stderr)
+    );
+    assert!(std::fs::read(&sheet)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let bundle = outputs.path().join("proof.dse");
+    let bundle_result = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "bundle",
+            source_text,
+            "--out",
+            bundle.to_str().ok_or("bundle path")?,
+        ])
+        .output()?;
+    assert_eq!(
+        bundle_result.status.code(),
+        Some(0),
+        "sandbox bundle to source drive failed: {}",
+        String::from_utf8_lossy(&bundle_result.stderr)
+    );
+    assert!(!std::fs::read(&bundle)?.is_empty());
+
+    let before = fixture("sample_headings.docx");
+    let after = fixture("sample_tables.docx");
+    let visual = outputs.path().join("visual");
+    let diff_result = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "diff",
+            before.to_str().ok_or("before path")?,
+            after.to_str().ok_or("after path")?,
+            "--out-dir",
+            visual.to_str().ok_or("visual path")?,
+        ])
+        .output()?;
+    assert_eq!(
+        diff_result.status.code(),
+        Some(0),
+        "sandbox diff to source drive failed: {}",
+        String::from_utf8_lossy(&diff_result.stderr)
+    );
+    assert!(visual.is_dir());
+    assert!(std::fs::read_dir(&visual)?.count() > 0);
+    Ok(())
+}
+
+#[test]
 fn visual_diff_rejects_existing_output_directory_without_clobber()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;

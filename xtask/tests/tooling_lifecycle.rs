@@ -128,7 +128,7 @@ fn failed_at(receipt: &LifecycleReceipt) -> Option<(&str, Option<&str>)> {
 #[test]
 fn a_compatible_update_installs_side_by_side_and_rolls_back() -> TestResult {
     let fixture = Fixture::new()?;
-    let (previous, candidate) = packages(&fixture, "0.1.5")?;
+    let (previous, candidate) = packages(&fixture, "0.0.2")?;
     let receipt = verify(Engine::compatible(), &previous, &candidate)?;
     assert!(receipt.passed, "{:?}", failed_at(&receipt));
     assert_eq!(
@@ -140,7 +140,7 @@ fn a_compatible_update_installs_side_by_side_and_rolls_back() -> TestResult {
         LIFECYCLE_CHECKS
     );
     assert_eq!(receipt.previous.version, workspace_version());
-    assert_eq!(receipt.candidate.version, "0.1.5");
+    assert_eq!(receipt.candidate.version, "0.0.2");
     let compatibility = receipt.compatibility.ok_or("compatibility")?;
     assert!(!compatibility.breaking);
     assert!(!compatibility.breaking_change_declared);
@@ -150,7 +150,7 @@ fn a_compatible_update_installs_side_by_side_and_rolls_back() -> TestResult {
 #[test]
 fn an_undeclared_breaking_change_fails_the_update() -> TestResult {
     let fixture = Fixture::new()?;
-    let (previous, candidate) = packages(&fixture, "0.1.5")?;
+    let (previous, candidate) = packages(&fixture, "0.0.2")?;
     let mut engine = Engine::compatible();
     engine.candidate = capabilities(&["inspect", "render", "capabilities"], 22);
     let receipt = verify(engine, &previous, &candidate)?;
@@ -183,7 +183,7 @@ fn a_breaking_change_is_accepted_when_the_version_declares_it() -> TestResult {
 #[test]
 fn lifecycle_failures_stop_at_the_step_that_observed_them() -> TestResult {
     let fixture = Fixture::new()?;
-    let (previous, candidate) = packages(&fixture, "0.1.5")?;
+    let (previous, candidate) = packages(&fixture, "0.0.2")?;
     let mut wrong_version = Engine::compatible();
     wrong_version.candidate_version = Some(workspace_version().into());
     let receipt = verify(wrong_version, &previous, &candidate)?;
@@ -214,7 +214,7 @@ fn lifecycle_failures_stop_at_the_step_that_observed_them() -> TestResult {
 #[test]
 fn tampered_or_unverifiable_packages_are_not_installed() -> TestResult {
     let fixture = Fixture::new()?;
-    let (previous, candidate) = packages(&fixture, "0.1.5")?;
+    let (previous, candidate) = packages(&fixture, "0.0.2")?;
     let sidecar = candidate.with_file_name(format!(
         "{}.sha256",
         candidate.file_name().ok_or("name")?.to_string_lossy()
@@ -234,7 +234,7 @@ fn tampered_or_unverifiable_packages_are_not_installed() -> TestResult {
 #[test]
 fn only_newer_packages_for_the_native_host_are_updates() -> TestResult {
     let fixture = Fixture::new()?;
-    let (previous, candidate) = packages(&fixture, "0.1.5")?;
+    let (previous, candidate) = packages(&fixture, "0.0.2")?;
     assert_eq!(
         code(verify(Engine::compatible(), &candidate, &previous)),
         Some("NOT_AN_UPDATE")
@@ -249,7 +249,7 @@ fn only_newer_packages_for_the_native_host_are_updates() -> TestResult {
         .find(|target| *target != native)
         .ok_or("foreign release target")?;
     let foreign = fixture.package(foreign_target, "foreign")?;
-    let foreign_candidate = relabel(&foreign, "0.1.5")?;
+    let foreign_candidate = relabel(&foreign, "0.0.2")?;
     assert_eq!(
         code(verify(Engine::compatible(), &foreign, &foreign_candidate)),
         Some("LIFECYCLE_HOST_MISMATCH")
@@ -260,8 +260,8 @@ fn only_newer_packages_for_the_native_host_are_updates() -> TestResult {
 #[test]
 fn version_order_and_declared_breaking_changes_follow_semantic_versioning() -> TestResult {
     for (previous, candidate, update) in [
-        ("0.1.4", "0.1.5", true),
-        ("0.1.4", "0.2.0", true),
+        ("0.0.1", "0.0.2", true),
+        ("0.0.1", "0.1.0", true),
         ("1.9.9", "2.0.0", true),
         ("1.0.0-beta.1", "1.0.0", true),
         ("1.0.0", "1.0.0-beta.1", false),
@@ -275,8 +275,8 @@ fn version_order_and_declared_breaking_changes_follow_semantic_versioning() -> T
         );
     }
     for (previous, candidate, declared) in [
-        ("0.1.4", "0.1.5", false),
-        ("0.1.4", "0.2.0", true),
+        ("0.0.1", "0.0.2", false),
+        ("0.0.1", "0.1.0", true),
         ("0.9.0", "1.0.0", true),
         ("1.2.0", "1.3.0", false),
         ("1.2.0", "2.0.0", true),
@@ -296,7 +296,7 @@ fn removed_schemas_and_protocol_changes_are_breaking() -> TestResult {
     let archive = fixture.package(native_target()?, "dist")?;
     let previous: Manifest = verify_archive(&archive)?;
     let mut candidate = previous.clone();
-    candidate.version = "0.1.5".into();
+    candidate.version = "0.0.2".into();
     candidate
         .files
         .retain(|record| record.path != "schemas/ir/v1/document-ir.json");

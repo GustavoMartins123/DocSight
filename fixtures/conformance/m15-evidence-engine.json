@@ -331,7 +331,7 @@
       "raster_sha256": "f89fc86a8b099e0c5a4a204ade3017fde90ee3b06586c383b1fb3b83acf37d43",
       "resource_count": 2,
       "table_sizing_decision_count": 0,
-      "trace_sha256": "045fd30898b517087391dc2095d71d48690cab624943de80d55384d0a3dedf90",
+      "trace_sha256": "417d5b89bc2a625d9a5eced2a22b8fbf2b40d8329f131f538808af7e18c80210",
       "warnings": [
         "DOCX_LAYOUT_PAGINATED",
         "DOCX_FONT_NORMALIZED"
@@ -367,7 +367,7 @@
         "document_sha256": "89aa6f7d4892688948d929eef3975729421dbd0cfdf9091e84b08d73bca0b8ff",
         "raster_sha256": "f89fc86a8b099e0c5a4a204ade3017fde90ee3b06586c383b1fb3b83acf37d43",
         "schema": "docsight.trace/v2",
-        "trace_sha256": "045fd30898b517087391dc2095d71d48690cab624943de80d55384d0a3dedf90",
+        "trace_sha256": "417d5b89bc2a625d9a5eced2a22b8fbf2b40d8329f131f538808af7e18c80210",
         "valid": true
       },
       "warnings": [
@@ -613,7 +613,7 @@
       "raster_sha256": "6509c5a51522627a07fb9d80fde5cefbffc453dc7ffffd43e54b2ec79718d1ce",
       "resource_count": 2,
       "table_sizing_decision_count": 0,
-      "trace_sha256": "720a861c6d87280e59ca8a55b1f1e490f65b2dcda14322159714a2caea556933",
+      "trace_sha256": "386369877e2dd28f2f6b227a0c3012951328f66594267a0712d4dfe30d33b967",
       "warnings": [],
       "width_px": 298
     },
@@ -646,7 +646,7 @@
         "document_sha256": "2e7ac59813e515ba7adbdd098fe054d56a42d40238d57e91ca05606e6ee7e9d3",
         "raster_sha256": "6509c5a51522627a07fb9d80fde5cefbffc453dc7ffffd43e54b2ec79718d1ce",
         "schema": "docsight.trace/v2",
-        "trace_sha256": "720a861c6d87280e59ca8a55b1f1e490f65b2dcda14322159714a2caea556933",
+        "trace_sha256": "386369877e2dd28f2f6b227a0c3012951328f66594267a0712d4dfe30d33b967",
         "valid": true
       },
       "warnings": []
@@ -746,7 +746,7 @@
     {
       "file": "mcp-policy.json",
       "id": "https://docsight.dev/schemas/v2/mcp-policy.json",
-      "sha256": "9112826cdf14342eed7756aed70ca921dcba1c29a43835beae08462fdbfebf82"
+      "sha256": "bca3057f051b512fc33c09db94b5c481d65dc5dd9d0bf58da00040e60a3d6341"
     },
     {
       "file": "mcp-tool-error.json",

@@ -228,7 +228,13 @@ pub fn spawn_isolated(
     let mut confinement = Confinement::new(AppContainer::create()?);
     confinement.grant(request.binary, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, 0)?;
     for path in request.read_paths {
-        confinement.grant(Path::new(path), FILE_GENERIC_READ, 0)?;
+        let path = Path::new(path);
+        let inheritance = if path.is_dir() {
+            DIRECTORY_INHERITANCE
+        } else {
+            0
+        };
+        confinement.grant(path, FILE_GENERIC_READ, inheritance)?;
     }
     for path in request.write_paths {
         confinement.grant(

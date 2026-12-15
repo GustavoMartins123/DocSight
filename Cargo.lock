@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-agent"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "serde",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-cache"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-ingest",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-cli"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-core"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "flate2",
  "same-file",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-diff"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-ingest",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-fonts"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "fontdue",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-ingest"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-layout",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-layout"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-fonts",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-ooxml"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "roxmltree",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-pdf"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "aes",
  "cbc",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-render"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-fonts",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-search"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "regex",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-tables"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "docsight-core",
  "serde",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "docsight-worker"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "clap",
  "docsight-core",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.4"
+version = "0.0.1"
 dependencies = [
  "clap",
  "docsight-core",

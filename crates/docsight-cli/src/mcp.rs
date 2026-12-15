@@ -532,6 +532,9 @@ fn execute_tool(
         "replay_bundle" => Ok(ToolOutput::primary(tool_replay_bundle(arguments, loader)?)),
         "get_overview" => Ok(ToolOutput::primary(tool_overview(arguments, loader)?)),
         "get_outline" => Ok(ToolOutput::primary(tool_outline(arguments, loader)?)),
+        "get_text" => tool_text(arguments, loader),
+        "get_images" => tool_images(arguments, loader),
+        "get_links" => tool_links(arguments, loader),
         "list_tables" => Ok(ToolOutput::primary(tool_list_tables(arguments, loader)?)),
         "get_table" => Ok(ToolOutput::primary(tool_get_table(arguments, loader)?)),
         "get_context" => tool_context(arguments, loader),
@@ -885,6 +888,90 @@ fn tool_list_tables(
         "page_fidelity": tables_res.page_fidelity,
         "tables": tables
     }))
+}
+
+fn tool_text(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let max_items = optional_integer::<usize>(arguments, "max_items")?;
+
+    let path = PathBuf::from(path_str);
+    let source = loader.open_source(&path)?;
+    let document = loader.load_semantic(&source)?;
+
+    let mut blocks = crate::text_records(&document);
+    let total_blocks = blocks.len();
+    let mut truncated = false;
+    if let Some(limit) = max_items.filter(|&limit| blocks.len() > limit) {
+        blocks.truncate(limit);
+        truncated = true;
+    }
+    Ok(ToolOutput {
+        value: json!({
+            "total_blocks": total_blocks,
+            "returned_blocks": blocks.len(),
+            "truncated": truncated,
+            "blocks": blocks
+        }),
+        diagnostics: document.warnings,
+        artifact: None,
+    })
+}
+
+fn tool_images(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let max_items = optional_integer::<usize>(arguments, "max_items")?;
+
+    let path = PathBuf::from(path_str);
+    let source = loader.open_source(&path)?;
+    let document = loader.load(&source)?;
+
+    let mut images = crate::document_images(&document);
+    let total_images = images.len();
+    let mut truncated = false;
+    if let Some(limit) = max_items.filter(|&limit| images.len() > limit) {
+        images.truncate(limit);
+        truncated = true;
+    }
+    Ok(ToolOutput {
+        value: json!({
+            "total_images": total_images,
+            "returned_images": images.len(),
+            "truncated": truncated,
+            "images": images
+        }),
+        diagnostics: document.warnings,
+        artifact: None,
+    })
+}
+
+fn tool_links(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let max_items = optional_integer::<usize>(arguments, "max_items")?;
+
+    let path = PathBuf::from(path_str);
+    let source = loader.open_source(&path)?;
+    let document = loader.load(&source)?;
+
+    let mut links = crate::document_links(&document);
+    let total_links = links.len();
+    let mut truncated = false;
+    if let Some(limit) = max_items.filter(|&limit| links.len() > limit) {
+        links.truncate(limit);
+        truncated = true;
+    }
+    Ok(ToolOutput {
+        value: json!({
+            "total_links": total_links,
+            "returned_links": links.len(),
+            "truncated": truncated,
+            "links": links
+        }),
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_get_table(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {

@@ -49,6 +49,7 @@ impl SpawnRequest<'_> {
             "WINDIR",
             "HOME",
             "USERPROFILE",
+            "LOCALAPPDATA",
             "LANG",
             "LC_ALL",
             "TZ",

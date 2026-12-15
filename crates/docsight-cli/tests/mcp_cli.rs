@@ -189,6 +189,9 @@ fn mcp_tools_list_declares_all_tools() -> Result<(), Box<dyn std::error::Error>>
         "replay_bundle",
         "get_overview",
         "get_outline",
+        "get_text",
+        "get_images",
+        "get_links",
         "list_tables",
         "get_table",
         "get_context",
@@ -1160,6 +1163,117 @@ fn mcp_tool_get_overview_and_outline() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(val2["returned_headings"], 3);
     assert_eq!(val2["truncated"], true);
 
+    Ok(())
+}
+
+#[test]
+fn mcp_tool_get_text_images_and_links() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::start()?;
+    let path = sample_fixture();
+    let path_str = path.to_str().ok_or("invalid path")?;
+
+    let bounded = call_tool(
+        &mut client,
+        "get_text",
+        serde_json::json!({"path": path_str, "max_items": 2}),
+    )?;
+    assert_eq!(bounded["result"]["isError"], false, "{bounded}");
+    assert_eq!(
+        bounded["result"]["_meta"]["docsight"]["trust"],
+        "untrusted_document"
+    );
+    let val: serde_json::Value = serde_json::from_str(
+        bounded["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?,
+    )?;
+    assert_eq!(val["returned_blocks"], 2);
+    assert_eq!(val["truncated"], true);
+    assert!(val["total_blocks"].as_u64().unwrap_or(0) > 2);
+    assert!(val["blocks"][0]["id"].as_str().is_some());
+    assert!(val["blocks"][0]["kind"].as_str().is_some());
+    assert!(val["blocks"][0]["text"].as_str().is_some());
+
+    let full = call_tool(
+        &mut client,
+        "get_text",
+        serde_json::json!({"path": path_str}),
+    )?;
+    assert_eq!(full["result"]["isError"], false, "{full}");
+    let val: serde_json::Value = serde_json::from_str(
+        full["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?,
+    )?;
+    assert_eq!(val["truncated"], false);
+    assert_eq!(val["returned_blocks"], val["total_blocks"]);
+
+    let images = call_tool(
+        &mut client,
+        "get_images",
+        serde_json::json!({"path": path_str}),
+    )?;
+    assert_eq!(images["result"]["isError"], false, "{images}");
+    let val: serde_json::Value = serde_json::from_str(
+        images["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?,
+    )?;
+    assert_eq!(val["total_images"], 1);
+    assert_eq!(val["returned_images"], 1);
+    assert_eq!(val["truncated"], false);
+    assert_eq!(val["images"][0]["alt_text"], "System Architecture Diagram");
+    assert_eq!(val["images"][0]["width_pt"], 200.0);
+    assert_eq!(val["images"][0]["height_pt"], 100.0);
+    assert_eq!(val["images"][0]["page"], 1);
+
+    let links = call_tool(
+        &mut client,
+        "get_links",
+        serde_json::json!({"path": path_str}),
+    )?;
+    assert_eq!(links["result"]["isError"], false, "{links}");
+    let val: serde_json::Value = serde_json::from_str(
+        links["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?,
+    )?;
+    assert_eq!(val["total_links"], 2);
+    assert_eq!(val["returned_links"], 2);
+    assert_eq!(val["links"][0]["text"], "Project Homepage");
+    assert_eq!(val["links"][0]["target"], "https://docsight.dev");
+    assert_eq!(val["links"][0]["is_external"], true);
+    assert_eq!(val["links"][1]["target"], "#appendix");
+    assert_eq!(val["links"][1]["is_external"], false);
+
+    let bounded_links = call_tool(
+        &mut client,
+        "get_links",
+        serde_json::json!({"path": path_str, "max_items": 1}),
+    )?;
+    assert_eq!(bounded_links["result"]["isError"], false, "{bounded_links}");
+    let val: serde_json::Value = serde_json::from_str(
+        bounded_links["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?,
+    )?;
+    assert_eq!(val["total_links"], 2);
+    assert_eq!(val["returned_links"], 1);
+    assert_eq!(val["truncated"], true);
+
+    Ok(())
+}
+
+#[test]
+fn mcp_policy_denies_unlisted_collection_tools() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::configured_permissions(&[], &[], None, Some(&["get_overview"]))?;
+    let path = sample_fixture();
+    let path_str = path.to_str().ok_or("invalid path")?;
+    for name in ["get_text", "get_images", "get_links"] {
+        let denied = call_tool(&mut client, name, serde_json::json!({"path": path_str}))?;
+        assert_eq!(denied["result"]["isError"], true, "{name}: {denied}");
+        assert!(!denied.to_string().contains("System Architecture Diagram"));
+    }
     Ok(())
 }
 

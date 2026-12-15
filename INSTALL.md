@@ -122,8 +122,8 @@ switching directories switches versions completely.
 
 ```text
 tools/
-  docsight-0.1.4-x86_64-unknown-linux-gnu/    previous release, left untouched
-  docsight-0.1.5-x86_64-unknown-linux-gnu/    new release, extracted beside it
+  docsight-0.0.1-x86_64-unknown-linux-gnu/    previous release, left untouched
+  docsight-0.0.2-x86_64-unknown-linux-gnu/    new release, extracted beside it
 ```
 
 1. Update: verify and extract the new archive beside the current one, run its
