@@ -161,20 +161,21 @@ fn arguments(name: &str, binary: &Path, package: &Path, work: &Path) -> Result<V
             let (format, operation) = name
                 .split_once('_')
                 .ok_or_else(|| ToolError::new("UNKNOWN_SMOKE_CHECK", "Unknown smoke operation"))?;
-            let file = match format {
-                "docx" => "sample_headings.docx",
-                "pdf" => "sample_semantic.pdf",
+            let operation = if operation == "determinism" {
+                "inspect"
+            } else {
+                operation
+            };
+            let file = match (format, operation) {
+                ("docx", _) => "sample_headings.docx",
+                ("pdf", "render") => "sample_render.pdf",
+                ("pdf", _) => "sample_semantic.pdf",
                 _ => {
                     return Err(ToolError::new(
                         "UNKNOWN_SMOKE_CHECK",
                         "Unknown smoke format",
                     ));
                 }
-            };
-            let operation = if operation == "determinism" {
-                "inspect"
-            } else {
-                operation
             };
             args.extend([
                 "--agent".into(),

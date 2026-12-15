@@ -34,7 +34,11 @@ pub const DOCUMENTS: [&str; 13] = [
     "LICENSE-MIT",
     "LICENSE-APACHE",
 ];
-pub const EXAMPLES: [&str; 2] = ["sample_headings.docx", "sample_semantic.pdf"];
+pub const EXAMPLES: [&str; 3] = [
+    "sample_headings.docx",
+    "sample_render.pdf",
+    "sample_semantic.pdf",
+];
 pub const SMOKE_CHECKS: [&str; 18] = [
     "version",
     "capabilities",

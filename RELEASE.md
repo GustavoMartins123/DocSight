@@ -229,7 +229,7 @@ cargo xtask release signature "dist/docsight-$VERSION-$TARGET.zip" --out "dist/s
 The packager rejects incorrect executable headers, missing workers or resources,
 unsafe or case-colliding member paths, symlinks, encrypted members, excessive
 expanded sizes, corrupt members, unknown members and inconsistent hashes or
-permissions. It retains all schemas, offline guides, two examples, project
+permissions. It retains all schemas, offline guides, three examples, project
 license texts and third-party notices. Order, timestamps and modes are fixed
 for identical inputs. This does not claim reproducible compiler outputs across
 arbitrary hosts. Notices include resolved build/test dependencies as well as

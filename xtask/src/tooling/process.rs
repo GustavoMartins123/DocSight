@@ -59,7 +59,15 @@ impl ProcessLimits {
 
 pub fn isolated_environment() -> Result<BTreeMap<OsString, OsString>> {
     let mut environment = BTreeMap::new();
-    for name in ["SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR"] {
+    for name in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LOCALAPPDATA",
+    ] {
         if let Some(value) = std::env::var_os(name) {
             environment.insert(name.into(), value);
         }
