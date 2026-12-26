@@ -1,11 +1,13 @@
+use crate::cff::CffTable;
 use crate::content::{glyph_name_character, named_encoding_character};
-use crate::font::{FontPoint, GlyphOutline, MAX_FONT_BYTES};
+use crate::font::{FontPoint, GlyphOutline, MAX_FONT_BYTES, glyph_outline_heap_bytes};
 use crate::syntax::Value;
 use docsight_core::DocsightError;
-use hayro_font::{GlyphId, Matrix, OutlineBuilder};
+use hayro_font::{Matrix, OutlineBuilder};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub(crate) const MAX_POINTS: usize = 131_072;
 const MAX_CACHE: usize = 4096;
@@ -13,12 +15,12 @@ const MAX_CACHE: usize = 4096;
 #[derive(Clone, Debug)]
 enum Program {
     Type1(hayro_font::type1::Table),
-    Cff,
+    Cff(Box<CffTable>),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PostScriptProgram {
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     program: Program,
     matrix: Matrix,
     encoding: BTreeMap<u8, String>,
@@ -46,8 +48,9 @@ impl PostScriptProgram {
                 limit: MAX_FONT_BYTES as u64,
             });
         }
+        let data: Arc<[u8]> = Arc::from(data);
         let (program, matrix, mut names) = if cff {
-            let table = hayro_font::cff::Table::parse(&data)
+            let table = CffTable::parse(Arc::clone(&data))
                 .ok_or_else(|| malformed("invalid embedded CFF font"))?;
             let names = (0..=u8::MAX)
                 .filter_map(|code| {
@@ -55,7 +58,8 @@ impl PostScriptProgram {
                     Some((code, table.glyph_name(glyph)?.to_owned()))
                 })
                 .collect();
-            (Program::Cff, table.matrix(), names)
+            let matrix = table.matrix();
+            (Program::Cff(Box::new(table)), matrix, names)
         } else {
             let table = hayro_font::type1::Table::parse(&data)
                 .ok_or_else(|| malformed("invalid embedded Type1 font"))?;
@@ -79,7 +83,7 @@ impl PostScriptProgram {
             return Err(malformed("embedded PostScript font matrix is invalid"));
         }
         apply_encoding(&mut names, encoding)?;
-        let digest = Sha256::digest(&data)
+        let digest = Sha256::digest(data.as_ref())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
@@ -99,10 +103,25 @@ impl PostScriptProgram {
     }
 
     pub(crate) fn cache_size(&self) -> usize {
+        let program_meta = match &self.program {
+            Program::Type1(_) => 0,
+            Program::Cff(table) => table.metadata_cache_size(),
+        };
+        let cached_outlines = self
+            .cache
+            .borrow()
+            .values()
+            .fold(0_usize, |total, outline| {
+                total
+                    .saturating_add(std::mem::size_of::<(u16, GlyphOutline)>())
+                    .saturating_add(glyph_outline_heap_bytes(outline))
+            });
         self.data
             .len()
             .saturating_mul(4)
+            .saturating_add(program_meta)
             .saturating_add(self.encoding.values().map(String::len).sum::<usize>())
+            .saturating_add(cached_outlines)
     }
 
     pub(crate) fn characters(&self) -> [Option<char>; 256] {
@@ -162,9 +181,7 @@ impl PostScriptProgram {
                         feature: "embedded Type1 font without declared PDF Widths".to_owned(),
                     })?[usize::from(code)]
             }
-            Program::Cff => {
-                let table = hayro_font::cff::Table::parse(&self.data)
-                    .ok_or_else(|| malformed("validated CFF font cannot be reopened"))?;
+            Program::Cff(table) => {
                 let glyph = if cid {
                     table.glyph_index_by_cid(code)
                 } else {
@@ -177,20 +194,16 @@ impl PostScriptProgram {
                 .ok_or_else(|| {
                     malformed(format!("embedded CFF font has no glyph for code {code}"))
                 })?;
-                match table.outline(glyph, &mut builder) {
-                    Ok(_) | Err(hayro_font::OutlineError::ZeroBBox) => {}
-                    Err(error) => {
-                        return Err(malformed(format!(
-                            "embedded CFF glyph {} failed: {error:?}",
-                            glyph.0
-                        )));
-                    }
-                }
-                f32::from(
-                    table
-                        .glyph_width(GlyphId(glyph.0))
-                        .ok_or_else(|| malformed("embedded CFF glyph has no advance"))?,
-                )
+                let width = table
+                    .outline_and_width(glyph, &mut builder)
+                    .map_err(|error| {
+                        malformed(format!(
+                            "embedded CFF glyph {glyph} failed: {}",
+                            error.message()
+                        ))
+                    })?
+                    .ok_or_else(|| malformed("embedded CFF glyph has no advance"))?;
+                f32::from(width)
             }
         };
         let outline = GlyphOutline {
@@ -560,6 +573,27 @@ mod outline_boundaries {
         assert!(
             matches!(oversized.finish(),Err(DocsightError::ResourceLimit { resource,limit:10_000_000 }) if resource=="PostScript glyph coordinates")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cff_program_accounts_cached_outline_heap_bytes() -> Result<(), DocsightError> {
+        let charstring = [
+            248, 236, 139, 139, 21, 248, 136, 139, 251, 142, 249, 80, 251, 142, 253, 80, 5, 14,
+        ];
+        let mut data = vec![
+            1, 0, 4, 4, 0, 1, 1, 1, 2, b'X', 0, 1, 1, 1, 5, 162, 15, 165, 17, 0, 0, 0, 0, 0, 0, 34,
+            0, 2, 1, 1, 2, 20, 14,
+        ];
+        data.extend_from_slice(&charstring);
+        let program = PostScriptProgram::parse(data, true, None, None)?;
+        let before = program.cache_size();
+        let outlines = program.simple(&[65])?;
+        let after = program.cache_size();
+        assert_eq!(outlines.len(), 1);
+        assert!(after > before);
+        assert_eq!(program.simple(&[65])?, outlines);
+        assert_eq!(program.cache_size(), after);
         Ok(())
     }
 }

@@ -1,10 +1,11 @@
 use docsight_core::{DocumentSource, Rect};
 use docsight_render::{
-    RenderRequest, RenderTarget,
+    PreparedDocument, RenderRequest, RenderTarget,
     trace::{
-        ProofBundle, TraceArtifact, TraceDecisionStatus, TraceDisplayOperation, TraceResourceKind,
-        TraceTableSizing, create_proof_bundle, record_trace, reproduction_fingerprint,
-        verify_proof_bundle, verify_trace,
+        ArtifactLimits, ProofBundle, TraceArtifact, TraceDecisionStatus, TraceDisplayOperation,
+        TraceResourceKind, TraceTableSizing, create_proof_bundle, create_proof_bundle_prepared,
+        record_trace, reproduction_fingerprint, verify_proof_bundle, verify_proof_bundle_prepared,
+        verify_trace,
     },
 };
 use std::io::{Cursor, Write};
@@ -227,6 +228,69 @@ fn fuzz_proof_bundle_bytes_fail_closed_without_panicking() -> Result<(), Box<dyn
         corrupted[offset] ^= 0x5a;
         assert!(std::panic::catch_unwind(|| ProofBundle::from_bytes(&corrupted)).is_ok());
     }
+    Ok(())
+}
+
+#[test]
+fn proof_bundle_prepared_uses_single_ingest_and_single_raster()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = DocumentSource::open(fixture("sample_headings.docx"))?;
+    let request = RenderRequest {
+        target: RenderTarget::Object {
+            id: "h_11ff36836ef204cec23ee89837654132".to_owned(),
+        },
+        dpi: 72,
+    };
+    let limits = ArtifactLimits::default();
+    let prepared_create = PreparedDocument::open(&source, None)?;
+    let bundle = create_proof_bundle_prepared(&prepared_create, &request, true, limits)?;
+    let create_stats = prepared_create.stats();
+    assert_eq!(create_stats.ingest_count, 1);
+    assert_eq!(create_stats.document_materializations, 1);
+    assert_eq!(create_stats.raster_count, 1);
+    assert_eq!(create_stats.page_png_encode_count, 1);
+    assert_eq!(create_stats.png_encode_count, 1);
+
+    let bundle_bytes = bundle.to_bytes()?;
+    let via_source = create_proof_bundle(&source, &request, true)?.to_bytes()?;
+    assert_eq!(bundle_bytes, via_source);
+
+    let read = ProofBundle::from_bytes(&bundle_bytes)?;
+    let prepared_verify = PreparedDocument::open(&source, None)?;
+    let verification = verify_proof_bundle_prepared(&read, &prepared_verify, limits)?;
+    let verify_stats = prepared_verify.stats();
+    assert_eq!(verify_stats.ingest_count, 1);
+    assert_eq!(verify_stats.document_materializations, 1);
+    assert_eq!(verify_stats.raster_count, 1);
+    assert_eq!(verify_stats.page_png_encode_count, 1);
+    assert_eq!(verify_stats.png_encode_count, 1);
+    assert!(verification.valid);
+    assert!(verification.crop_verified);
+    assert_eq!(verification.bundle_sha256, docsight_sha256(&bundle_bytes));
+    assert_eq!(verification, verify_proof_bundle(&read)?);
+    Ok(())
+}
+
+#[test]
+fn pdf_proof_bundle_prepared_reuses_cached_page_and_document()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = DocumentSource::from_bytes(pdf_fixture::sample_pdf_outlined())?;
+    let request = RenderRequest {
+        target: RenderTarget::Page { page: 1 },
+        dpi: 72,
+    };
+    let prepared = PreparedDocument::open(&source, None)?;
+    let bundle =
+        create_proof_bundle_prepared(&prepared, &request, true, ArtifactLimits::default())?;
+    let stats = prepared.stats();
+    assert_eq!(stats.ingest_count, 1);
+    assert_eq!(stats.document_materializations, 1);
+    assert_eq!(stats.raster_count, 1);
+    assert_eq!(stats.page_png_encode_count, 1);
+    assert_eq!(stats.png_encode_count, 1);
+    assert_eq!(stats.pdf_page_parses, 1);
+    assert!(stats.pdf_page_cache_hits >= 2);
+    assert!(verify_proof_bundle(&bundle)?.valid);
     Ok(())
 }
 

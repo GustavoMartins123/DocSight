@@ -121,6 +121,12 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
         if let Some(hybrid) = section.hybrid
             && visited.insert(hybrid)
         {
+            if visited.len() > MAX_XREF_SECTIONS {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "PDF xref sections".to_owned(),
+                    limit: MAX_XREF_SECTIONS as u64,
+                });
+            }
             let stream = parse_xref_section(bytes, hybrid, &normalizations)?;
             merge_xref_entries(&mut entries, stream.entries)?;
         }

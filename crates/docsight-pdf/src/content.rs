@@ -1,7 +1,8 @@
 use crate::font::{FontProgram, GlyphOutline};
 use crate::syntax::{ObjectRef, Value, malformed};
 use docsight_core::{DocsightError, ErrorLocation, Rect};
-use std::cell::{Cell, RefCell};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -122,12 +123,15 @@ pub(crate) struct TextRun {
 pub(crate) enum DisplayCommand {
     Text(TextRun),
     Image {
-        image: std::sync::Arc<docsight_core::DecodedImage>,
+        image: Option<std::sync::Arc<docsight_core::DecodedImage>>,
+        width: u32,
+        height: u32,
         bbox: Rect,
         resource_name: String,
         matrix: Matrix,
         page_left: f32,
         page_height: f32,
+        fill_alpha: f32,
         clips: Vec<ClipRegion>,
         visual_issues: Vec<VisualIssue>,
     },
@@ -168,58 +172,217 @@ struct CidWidths {
 const MAX_CACHED_FONTS: usize = 256;
 const MAX_CACHED_FONT_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct FontCacheKey {
     reference: ObjectRef,
-    resource_name: String,
+    stream_digest: [u8; 32],
+}
+
+enum RefCacheState {
+    Single([u8; 32]),
+    Multiple,
+}
+
+struct FontCacheEntry {
+    seq: u64,
+    bytes: usize,
+    font: Rc<FontInfo>,
+}
+
+struct FontCacheState {
+    entries: BTreeMap<FontCacheKey, FontCacheEntry>,
+    order: BTreeMap<u64, FontCacheKey>,
+    by_reference: BTreeMap<ObjectRef, RefCacheState>,
+    bytes: usize,
+    next_seq: u64,
+}
+
+impl FontCacheState {
+    fn touch(&mut self, key: &FontCacheKey) -> Option<Rc<FontInfo>> {
+        let (old_seq, old_bytes, new_bytes, font) = {
+            let entry = self.entries.get_mut(key)?;
+            let new_bytes = font_cache_size(&entry.font);
+            let old_bytes = entry.bytes;
+            let old_seq = entry.seq;
+            entry.bytes = new_bytes;
+            let next = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            entry.seq = next;
+            (old_seq, old_bytes, new_bytes, Rc::clone(&entry.font))
+        };
+        self.order.remove(&old_seq);
+        self.order.insert(self.next_seq.wrapping_sub(1), *key);
+        self.bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        Some(font)
+    }
+
+    fn refresh_all_sizes(&mut self) {
+        let mut total = 0_usize;
+        for entry in self.entries.values_mut() {
+            let size = font_cache_size(&entry.font);
+            entry.bytes = size;
+            total = total.saturating_add(size);
+        }
+        self.bytes = total;
+    }
+
+    fn remove_key(&mut self, key: &FontCacheKey) -> Option<FontCacheEntry> {
+        let removed = self.entries.remove(key)?;
+        self.order.remove(&removed.seq);
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        match self.by_reference.get(&key.reference) {
+            Some(RefCacheState::Single(digest)) if *digest == key.stream_digest => {
+                self.by_reference.remove(&key.reference);
+            }
+            Some(RefCacheState::Multiple) => {
+                let remaining: Vec<[u8; 32]> = self
+                    .entries
+                    .keys()
+                    .filter(|candidate| candidate.reference == key.reference)
+                    .map(|candidate| candidate.stream_digest)
+                    .collect();
+                match remaining.as_slice() {
+                    [] => {
+                        self.by_reference.remove(&key.reference);
+                    }
+                    [single] => {
+                        self.by_reference
+                            .insert(key.reference, RefCacheState::Single(*single));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Some(removed)
+    }
 }
 
 pub(crate) struct FontCache {
-    fonts: RefCell<BTreeMap<FontCacheKey, Rc<FontInfo>>>,
-    bytes: Cell<usize>,
+    state: RefCell<FontCacheState>,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl FontCache {
     pub(crate) fn new() -> Self {
+        Self::with_limits(MAX_CACHED_FONTS, MAX_CACHED_FONT_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            fonts: RefCell::new(BTreeMap::new()),
-            bytes: Cell::new(0),
+            state: RefCell::new(FontCacheState {
+                entries: BTreeMap::new(),
+                order: BTreeMap::new(),
+                by_reference: BTreeMap::new(),
+                bytes: 0,
+                next_seq: 0,
+            }),
+            max_entries,
+            max_bytes,
         }
     }
 
-    fn get(&self, reference: ObjectRef, resource_name: &str) -> Option<Rc<FontInfo>> {
-        self.fonts
-            .borrow()
-            .get(&FontCacheKey {
-                reference,
-                resource_name: resource_name.to_owned(),
-            })
-            .cloned()
+    #[cfg(test)]
+    fn get(&self, reference: ObjectRef, stream_digest: [u8; 32]) -> Option<Rc<FontInfo>> {
+        self.state.borrow_mut().touch(&FontCacheKey {
+            reference,
+            stream_digest,
+        })
     }
 
-    fn insert(&self, reference: ObjectRef, resource_name: String, font: Rc<FontInfo>) {
-        let size = font_cache_size(&font);
-        let Some(total) = self.bytes.get().checked_add(size) else {
-            return;
+    fn get_by_reference(&self, reference: ObjectRef) -> Option<Rc<FontInfo>> {
+        let mut state = self.state.borrow_mut();
+        let digest = match state.by_reference.get(&reference)? {
+            RefCacheState::Single(digest) => *digest,
+            RefCacheState::Multiple => return None,
         };
-        let mut fonts = self.fonts.borrow_mut();
-        if fonts.len() < MAX_CACHED_FONTS
-            && total <= MAX_CACHED_FONT_BYTES
-            && !fonts.contains_key(&FontCacheKey {
-                reference,
-                resource_name: resource_name.clone(),
-            })
+        state.touch(&FontCacheKey {
+            reference,
+            stream_digest: digest,
+        })
+    }
+
+    fn insert(&self, reference: ObjectRef, stream_digest: [u8; 32], font: Rc<FontInfo>) {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let key = FontCacheKey {
+            reference,
+            stream_digest,
+        };
+        let size = font_cache_size(&font);
+        let mut state = self.state.borrow_mut();
+        state.remove_key(&key);
+        if size > self.max_bytes {
+            return;
+        }
+        if state.entries.len() >= self.max_entries
+            || state.bytes.saturating_add(size) > self.max_bytes
         {
-            fonts.insert(
-                FontCacheKey {
-                    reference,
-                    resource_name,
-                },
+            state.refresh_all_sizes();
+        }
+        while state.entries.len() >= self.max_entries
+            || state.bytes.saturating_add(size) > self.max_bytes
+        {
+            let Some((_, oldest_key)) = state.order.pop_first() else {
+                break;
+            };
+            state.remove_key(&oldest_key);
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.order.insert(seq, key);
+        state.entries.insert(
+            key,
+            FontCacheEntry {
+                seq,
+                bytes: size,
                 font,
-            );
-            self.bytes.set(total);
+            },
+        );
+        state.bytes = state.bytes.saturating_add(size);
+        match state.by_reference.get(&reference) {
+            None => {
+                state
+                    .by_reference
+                    .insert(reference, RefCacheState::Single(stream_digest));
+            }
+            Some(RefCacheState::Single(existing)) if *existing == stream_digest => {}
+            Some(_) => {
+                state
+                    .by_reference
+                    .insert(reference, RefCacheState::Multiple);
+            }
         }
     }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.borrow().entries.len()
+    }
+
+    #[cfg(test)]
+    fn accounted_bytes(&self) -> usize {
+        self.state.borrow().bytes
+    }
+}
+
+fn font_stream_digest(font: &FontInfo) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"docsight-pdf-font-cache/v1");
+    if let Some(outline) = &font.outline {
+        digest.update(b"stream");
+        digest.update(outline.sha256().as_bytes());
+    } else {
+        digest.update(b"base");
+        digest.update(font.base_font.as_bytes());
+        digest.update([u8::from(font.bold)]);
+    }
+    digest.finalize().into()
 }
 
 fn font_cache_size(font: &FontInfo) -> usize {
@@ -292,6 +455,10 @@ struct ToUnicodeMap {
 #[derive(Clone, Debug)]
 pub(crate) enum XObjectEntry {
     Image(std::sync::Arc<docsight_core::DecodedImage>),
+    ImageMetadata {
+        width: u32,
+        height: u32,
+    },
     Form(Box<FormXObject>),
     /// A form XObject that is already being expanded higher up the resource chain. It is only
     /// an error when content actually invokes it, which would recurse without end.
@@ -302,6 +469,7 @@ pub(crate) enum XObjectEntry {
 pub(crate) struct FormXObject {
     pub content: Vec<u8>,
     pub matrix: [f32; 6],
+    pub bbox: [f32; 4],
     pub resources: ContentResources,
 }
 
@@ -316,7 +484,8 @@ pub(crate) struct ParsedContent {
     pub commands: Vec<DisplayCommand>,
     pub text_runs: Vec<TextRun>,
     pub approximated_font: bool,
-    pub unmapped_text_codes: bool,
+    pub total_text_codes: u64,
+    pub unmapped_text_codes: u64,
     pub operations: usize,
     pub page_visual_issues: Vec<VisualIssue>,
 }
@@ -404,7 +573,8 @@ fn parse_content_inner(
     let mut marked_content_depth = 0usize;
     let mut operations = 0usize;
     let mut approximated_font = false;
-    let mut unmapped_text_codes = false;
+    let mut total_text_codes = 0_u64;
+    let mut unmapped_text_codes = 0_u64;
     let mut page_visual_issues: BTreeSet<VisualIssue> = BTreeSet::new();
     let mut inline_image = false;
     loop {
@@ -837,6 +1007,7 @@ fn parse_content_inner(
                             anchor_length,
                             &mut commands,
                             &mut text_runs,
+                            &mut total_text_codes,
                             &mut unmapped_text_codes,
                         )?;
                     }
@@ -854,6 +1025,7 @@ fn parse_content_inner(
                                     anchor_length,
                                     &mut commands,
                                     &mut text_runs,
+                                    &mut total_text_codes,
                                     &mut unmapped_text_codes,
                                 )?,
                                 ContentValue::Number(adjustment) => {
@@ -862,7 +1034,10 @@ fn parse_content_inner(
                                         .font
                                         .as_ref()
                                         .ok_or_else(|| malformed("TJ used before Tf"))?;
-                                    state.text.matrix.e -= adjustment / 1000.0 * font.size;
+                                    let shift = -adjustment / 1000.0
+                                        * font.size
+                                        * state.text.horizontal_scale;
+                                    state.text.matrix = state.text.matrix.translated(shift, 0.0);
                                 }
                                 _ => {
                                     return Err(malformed("TJ array contains an invalid item"));
@@ -885,6 +1060,7 @@ fn parse_content_inner(
                             anchor_length,
                             &mut commands,
                             &mut text_runs,
+                            &mut total_text_codes,
                             &mut unmapped_text_codes,
                         )?;
                     }
@@ -1025,12 +1201,32 @@ fn parse_content_inner(
                                 let bbox =
                                     transformed_unit_bbox(&state.ctm, page_left, page_height)?;
                                 commands.push(DisplayCommand::Image {
-                                    image: std::sync::Arc::clone(image),
+                                    image: Some(std::sync::Arc::clone(image)),
+                                    width: image.width,
+                                    height: image.height,
                                     bbox,
                                     resource_name,
                                     matrix: state.ctm,
                                     page_left,
                                     page_height,
+                                    fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                                    clips: state.clips.clone(),
+                                    visual_issues: state.visual_issues(PaintScope::Common),
+                                });
+                            }
+                            XObjectEntry::ImageMetadata { width, height } => {
+                                let bbox =
+                                    transformed_unit_bbox(&state.ctm, page_left, page_height)?;
+                                commands.push(DisplayCommand::Image {
+                                    image: None,
+                                    width: *width,
+                                    height: *height,
+                                    bbox,
+                                    resource_name,
+                                    matrix: state.ctm,
+                                    page_left,
+                                    page_height,
+                                    fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
                                     clips: state.clips.clone(),
                                     visual_issues: state.visual_issues(PaintScope::Common),
                                 });
@@ -1057,6 +1253,18 @@ fn parse_content_inner(
                                         "form XObject matrix produced a non-finite transform",
                                     ));
                                 }
+                                if nested_state.clips.len() >= MAX_GRAPHICS_DEPTH {
+                                    return Err(DocsightError::ResourceLimit {
+                                        resource: "PDF clipping path depth".to_owned(),
+                                        limit: MAX_GRAPHICS_DEPTH as u64,
+                                    });
+                                }
+                                nested_state.clips.push(form_bbox_clip(
+                                    form.bbox,
+                                    &nested_state.ctm,
+                                    page_left,
+                                    page_height,
+                                )?);
                                 let mut nested_location = ErrorLocation::default();
                                 let nested = parse_content_inner(
                                     &form.content,
@@ -1080,7 +1288,10 @@ fn parse_content_inner(
                                     text_runs.push(run);
                                 }
                                 approximated_font |= nested.approximated_font;
-                                unmapped_text_codes |= nested.unmapped_text_codes;
+                                total_text_codes =
+                                    total_text_codes.saturating_add(nested.total_text_codes);
+                                unmapped_text_codes =
+                                    unmapped_text_codes.saturating_add(nested.unmapped_text_codes);
                                 page_visual_issues.extend(nested.page_visual_issues);
                             }
                         }
@@ -1150,6 +1361,7 @@ fn parse_content_inner(
         commands,
         text_runs,
         approximated_font,
+        total_text_codes,
         unmapped_text_codes,
         operations,
         page_visual_issues: page_visual_issues.into_iter().collect(),
@@ -1173,15 +1385,18 @@ fn append_text(
     anchor_length: u64,
     commands: &mut Vec<DisplayCommand>,
     text_runs: &mut Vec<TextRun>,
-    unmapped_text_codes: &mut bool,
+    total_text_codes: &mut u64,
+    unmapped_text_codes: &mut u64,
 ) -> Result<(), DocsightError> {
     let font = state
         .text
         .font
         .as_ref()
         .ok_or_else(|| malformed("text showing operator used before Tf"))?;
-    let text = font.decoder.decode(bytes)?;
-    *unmapped_text_codes |= text.contains(char::REPLACEMENT_CHARACTER);
+    let decoded = font.decoder.decode(bytes)?;
+    *total_text_codes = total_text_codes.saturating_add(decoded.total_codes);
+    *unmapped_text_codes = unmapped_text_codes.saturating_add(decoded.unmapped_codes);
+    let text = decoded.text;
     let mut glyphs = match &font.outline {
         Some(program) if font.cid_identity => {
             program.glyphs_for_identity(bytes, font.cid_to_gid.as_deref().map(Vec::as_slice))?
@@ -1390,6 +1605,25 @@ fn transformed_unit_bbox(
         .map(|point| point.y)
         .fold(f32::NEG_INFINITY, f32::max);
     Rect::new(x0, y0, x1, y1).map_err(|_| malformed("XObject transform produced invalid geometry"))
+}
+
+fn form_bbox_clip(
+    bbox: [f32; 4],
+    matrix: &Matrix,
+    page_left: f32,
+    page_height: f32,
+) -> Result<ClipRegion, DocsightError> {
+    let mut polygon = vec![
+        public_point(matrix.transform(bbox[0], bbox[1]), page_left, page_height)?,
+        public_point(matrix.transform(bbox[2], bbox[1]), page_left, page_height)?,
+        public_point(matrix.transform(bbox[2], bbox[3]), page_left, page_height)?,
+        public_point(matrix.transform(bbox[0], bbox[3]), page_left, page_height)?,
+    ];
+    close_polygon(&mut polygon);
+    Ok(ClipRegion {
+        polygons: vec![polygon],
+        even_odd: false,
+    })
 }
 
 fn validate_text_matrix(matrix: &Matrix) -> Result<(), DocsightError> {
@@ -2151,6 +2385,10 @@ impl<'a> ContentLexer<'a> {
         self.cursor += 2;
         let mut depth = 1usize;
         while self.cursor < self.bytes.len() {
+            self.skip_space_and_comments();
+            if self.cursor >= self.bytes.len() {
+                break;
+            }
             if self.bytes.get(self.cursor..self.cursor + 2) == Some(b"<<") {
                 depth = depth
                     .checked_add(1)
@@ -2394,7 +2632,7 @@ pub(crate) fn fonts_from_resources(
             _ => None,
         };
         if let Some(reference) = reference
-            && let Some(font) = font_cache.get(reference, &resource_name)
+            && let Some(font) = font_cache.get_by_reference(reference)
         {
             fonts.insert(resource_name, font);
             continue;
@@ -2629,7 +2867,8 @@ pub(crate) fn fonts_from_resources(
             cid_to_gid,
         });
         if let Some(reference) = reference {
-            font_cache.insert(reference, resource_name.clone(), Rc::clone(&font));
+            let stream_digest = font_stream_digest(&font);
+            font_cache.insert(reference, stream_digest, Rc::clone(&font));
         }
         fonts.insert(resource_name, font);
     }
@@ -2994,6 +3233,102 @@ mod cid_width_tests {
             assert!(CidWidths::parse(&dict, &|value| Ok(value.clone())).is_err());
         }
     }
+
+    #[test]
+    fn font_cache_shares_aliased_objects_and_evicts_lru_entries() -> Result<(), DocsightError> {
+        let font_ref = ObjectRef {
+            number: 4,
+            generation: 0,
+        };
+        let font_dict = Value::Dict(BTreeMap::from([
+            ("Type".to_owned(), Value::Name("Font".to_owned())),
+            ("Subtype".to_owned(), Value::Name("Type1".to_owned())),
+            ("BaseFont".to_owned(), Value::Name("Helvetica".to_owned())),
+        ]));
+        let resources = BTreeMap::from([(
+            "Font".to_owned(),
+            Value::Dict(BTreeMap::from([
+                ("F1".to_owned(), Value::Ref(font_ref)),
+                ("F2".to_owned(), Value::Ref(font_ref)),
+            ])),
+        )]);
+        let cache = FontCache::new();
+        let fonts = fonts_from_resources(
+            &resources,
+            |value| match value {
+                Value::Ref(reference) if *reference == font_ref => Ok(font_dict.clone()),
+                _ => Ok(value.clone()),
+            },
+            |_| Err(malformed("unexpected stream decode")),
+            &cache,
+        )?;
+        assert_eq!(cache.len(), 1);
+        assert!(Rc::ptr_eq(&fonts["F1"], &fonts["F2"]));
+
+        let make_font = |name: &str| {
+            Rc::new(FontInfo {
+                bold: false,
+                base_font: name.to_owned(),
+                decoder: FontDecoder::Ascii,
+                cid_widths: None,
+                simple_widths: None,
+                outline: None,
+                cid_identity: false,
+                cid_to_gid: None,
+            })
+        };
+        let font_a = make_font("Alpha");
+        let font_b = make_font("Beta");
+        let font_c = make_font("Zeta");
+        let size_a = font_cache_size(&font_a);
+        let size_b = font_cache_size(&font_b);
+        let size_c = font_cache_size(&font_c);
+        let budget = size_a.saturating_add(size_b);
+        let tight = FontCache::with_limits(8, budget);
+        let ref_a = ObjectRef {
+            number: 1,
+            generation: 0,
+        };
+        let ref_b = ObjectRef {
+            number: 2,
+            generation: 0,
+        };
+        let ref_c = ObjectRef {
+            number: 3,
+            generation: 0,
+        };
+        let digest_a = font_stream_digest(&font_a);
+        let digest_b = font_stream_digest(&font_b);
+        let digest_c = font_stream_digest(&font_c);
+        tight.insert(ref_a, digest_a, font_a);
+        tight.insert(ref_b, digest_b, font_b);
+        assert!(tight.get(ref_a, digest_a).is_some());
+        tight.insert(ref_c, digest_c, font_c);
+        assert_eq!(tight.len(), 2);
+        assert!(tight.get(ref_b, digest_b).is_none());
+        assert!(tight.get(ref_a, digest_a).is_some());
+        assert!(tight.get(ref_c, digest_c).is_some());
+        assert_eq!(tight.accounted_bytes(), size_a.saturating_add(size_c));
+        assert!(tight.accounted_bytes() <= budget);
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_name_reverse_table_is_sorted_and_matches_linear_lookup() {
+        for pair in GLYPH_NAMES_BY_CHAR.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+        }
+        for &(_, character) in GLYPH_NAMES {
+            let linear = GLYPH_NAMES
+                .iter()
+                .find(|&&(_, candidate)| candidate == character)
+                .map(|&(name, _)| name);
+            assert_eq!(character_glyph_name(character), linear);
+        }
+        assert_eq!(character_glyph_name('\u{2022}'), Some("bullet"));
+        assert_eq!(character_glyph_name('\u{2122}'), Some("trademark"));
+        assert_eq!(character_glyph_name('\u{10ffff}'), None);
+    }
 }
 
 fn cid_code(value: &Value) -> Result<u16, DocsightError> {
@@ -3015,29 +3350,64 @@ fn font_width(value: &Value) -> Result<f32, DocsightError> {
     Ok(width)
 }
 
+struct DecodedText {
+    text: String,
+    total_codes: u64,
+    unmapped_codes: u64,
+}
+
 impl FontDecoder {
-    fn decode(&self, bytes: &[u8]) -> Result<String, DocsightError> {
+    fn decode(&self, bytes: &[u8]) -> Result<DecodedText, DocsightError> {
         match self {
-            Self::Ascii => decode_ascii(bytes),
-            Self::WinAnsi => decode_win_ansi(bytes),
-            Self::Simple(encoding) => Ok(bytes
-                .iter()
-                .map(|byte| {
-                    encoding.characters[usize::from(*byte)].unwrap_or(char::REPLACEMENT_CHARACTER)
+            Self::Ascii => Ok(DecodedText {
+                text: decode_ascii(bytes)?,
+                total_codes: bytes.len() as u64,
+                unmapped_codes: 0,
+            }),
+            Self::WinAnsi => Ok(DecodedText {
+                text: decode_win_ansi(bytes)?,
+                total_codes: bytes.len() as u64,
+                unmapped_codes: 0,
+            }),
+            Self::Simple(encoding) => {
+                let mut unmapped_codes = 0_u64;
+                let text = bytes
+                    .iter()
+                    .map(|byte| match encoding.characters[usize::from(*byte)] {
+                        Some(ch) => ch,
+                        None => {
+                            unmapped_codes = unmapped_codes.saturating_add(1);
+                            char::REPLACEMENT_CHARACTER
+                        }
+                    })
+                    .collect();
+                Ok(DecodedText {
+                    text,
+                    total_codes: bytes.len() as u64,
+                    unmapped_codes,
                 })
-                .collect()),
+            }
             Self::GlyphIdentity(program) => {
                 if !bytes.len().is_multiple_of(2) {
                     return Err(malformed(
                         "Identity-H text requires two-byte character codes",
                     ));
                 }
-                Ok(bytes
-                    .chunks_exact(2)
-                    .filter_map(|code| {
-                        program.unicode_for_glyph(u16::from_be_bytes([code[0], code[1]]))
-                    })
-                    .collect())
+                let mut total_codes = 0_u64;
+                let mut unmapped_codes = 0_u64;
+                let mut text = String::new();
+                for code in bytes.chunks_exact(2) {
+                    total_codes = total_codes.saturating_add(1);
+                    match program.unicode_for_glyph(u16::from_be_bytes([code[0], code[1]])) {
+                        Some(ch) => text.push(ch),
+                        None => unmapped_codes = unmapped_codes.saturating_add(1),
+                    }
+                }
+                Ok(DecodedText {
+                    text,
+                    total_codes,
+                    unmapped_codes,
+                })
             }
             Self::ToUnicode(map) => map.decode(bytes),
         }
@@ -3045,10 +3415,13 @@ impl FontDecoder {
 }
 
 impl ToUnicodeMap {
-    fn decode(&self, bytes: &[u8]) -> Result<String, DocsightError> {
+    fn decode(&self, bytes: &[u8]) -> Result<DecodedText, DocsightError> {
         let mut cursor = 0usize;
         let mut output = String::new();
+        let mut total_codes = 0_u64;
+        let mut unmapped_codes = 0_u64;
         while cursor < bytes.len() {
+            total_codes = total_codes.saturating_add(1);
             let mapping = self.code_lengths.iter().find_map(|length| {
                 let end = cursor.checked_add(*length)?;
                 let code = bytes.get(cursor..end)?;
@@ -3057,13 +3430,18 @@ impl ToUnicodeMap {
             let Some((length, value)) = mapping else {
                 let skip = self.code_lengths.iter().copied().min().unwrap_or(1).max(1);
                 output.push(char::REPLACEMENT_CHARACTER);
+                unmapped_codes = unmapped_codes.saturating_add(1);
                 cursor = cursor.saturating_add(skip);
                 continue;
             };
             output.push_str(value);
             cursor += length;
         }
-        Ok(output)
+        Ok(DecodedText {
+            text: output,
+            total_codes,
+            unmapped_codes,
+        })
     }
 }
 
@@ -3108,11 +3486,263 @@ fn parse_simple_widths(
 }
 
 pub(crate) fn character_glyph_name(character: char) -> Option<&'static str> {
-    GLYPH_NAMES
-        .iter()
-        .find(|(_, value)| *value == character)
-        .map(|(name, _)| *name)
+    GLYPH_NAMES_BY_CHAR
+        .binary_search_by_key(&character, |&(candidate, _)| candidate)
+        .ok()
+        .map(|index| GLYPH_NAMES_BY_CHAR[index].1)
 }
+
+const GLYPH_NAMES_BY_CHAR: &[(char, &str)] = &[
+    ('\u{20}', "space"),
+    ('\u{21}', "exclam"),
+    ('\u{22}', "quotedbl"),
+    ('\u{23}', "numbersign"),
+    ('\u{24}', "dollar"),
+    ('\u{25}', "percent"),
+    ('\u{26}', "ampersand"),
+    ('\u{27}', "quotesingle"),
+    ('\u{28}', "parenleft"),
+    ('\u{29}', "parenright"),
+    ('\u{2a}', "asterisk"),
+    ('\u{2b}', "plus"),
+    ('\u{2c}', "comma"),
+    ('\u{2d}', "hyphen"),
+    ('\u{2e}', "period"),
+    ('\u{2f}', "slash"),
+    ('\u{30}', "zero"),
+    ('\u{31}', "one"),
+    ('\u{32}', "two"),
+    ('\u{33}', "three"),
+    ('\u{34}', "four"),
+    ('\u{35}', "five"),
+    ('\u{36}', "six"),
+    ('\u{37}', "seven"),
+    ('\u{38}', "eight"),
+    ('\u{39}', "nine"),
+    ('\u{3a}', "colon"),
+    ('\u{3b}', "semicolon"),
+    ('\u{3c}', "less"),
+    ('\u{3d}', "equal"),
+    ('\u{3e}', "greater"),
+    ('\u{3f}', "question"),
+    ('\u{40}', "at"),
+    ('\u{41}', "A"),
+    ('\u{42}', "B"),
+    ('\u{43}', "C"),
+    ('\u{44}', "D"),
+    ('\u{45}', "E"),
+    ('\u{46}', "F"),
+    ('\u{47}', "G"),
+    ('\u{48}', "H"),
+    ('\u{49}', "I"),
+    ('\u{4a}', "J"),
+    ('\u{4b}', "K"),
+    ('\u{4c}', "L"),
+    ('\u{4d}', "M"),
+    ('\u{4e}', "N"),
+    ('\u{4f}', "O"),
+    ('\u{50}', "P"),
+    ('\u{51}', "Q"),
+    ('\u{52}', "R"),
+    ('\u{53}', "S"),
+    ('\u{54}', "T"),
+    ('\u{55}', "U"),
+    ('\u{56}', "V"),
+    ('\u{57}', "W"),
+    ('\u{58}', "X"),
+    ('\u{59}', "Y"),
+    ('\u{5a}', "Z"),
+    ('\u{5b}', "bracketleft"),
+    ('\u{5c}', "backslash"),
+    ('\u{5d}', "bracketright"),
+    ('\u{5e}', "asciicircum"),
+    ('\u{5f}', "underscore"),
+    ('\u{60}', "grave"),
+    ('\u{61}', "a"),
+    ('\u{62}', "b"),
+    ('\u{63}', "c"),
+    ('\u{64}', "d"),
+    ('\u{65}', "e"),
+    ('\u{66}', "f"),
+    ('\u{67}', "g"),
+    ('\u{68}', "h"),
+    ('\u{69}', "i"),
+    ('\u{6a}', "j"),
+    ('\u{6b}', "k"),
+    ('\u{6c}', "l"),
+    ('\u{6d}', "m"),
+    ('\u{6e}', "n"),
+    ('\u{6f}', "o"),
+    ('\u{70}', "p"),
+    ('\u{71}', "q"),
+    ('\u{72}', "r"),
+    ('\u{73}', "s"),
+    ('\u{74}', "t"),
+    ('\u{75}', "u"),
+    ('\u{76}', "v"),
+    ('\u{77}', "w"),
+    ('\u{78}', "x"),
+    ('\u{79}', "y"),
+    ('\u{7a}', "z"),
+    ('\u{7b}', "braceleft"),
+    ('\u{7c}', "bar"),
+    ('\u{7d}', "braceright"),
+    ('\u{7e}', "asciitilde"),
+    ('\u{a0}', "nbspace"),
+    ('\u{a1}', "exclamdown"),
+    ('\u{a2}', "cent"),
+    ('\u{a3}', "sterling"),
+    ('\u{a4}', "currency"),
+    ('\u{a5}', "yen"),
+    ('\u{a6}', "brokenbar"),
+    ('\u{a7}', "section"),
+    ('\u{a8}', "dieresis"),
+    ('\u{a9}', "copyright"),
+    ('\u{aa}', "ordfeminine"),
+    ('\u{ab}', "guillemotleft"),
+    ('\u{ac}', "logicalnot"),
+    ('\u{ad}', "hyphensoft"),
+    ('\u{ae}', "registered"),
+    ('\u{af}', "macron"),
+    ('\u{b0}', "degree"),
+    ('\u{b1}', "plusminus"),
+    ('\u{b2}', "twosuperior"),
+    ('\u{b3}', "threesuperior"),
+    ('\u{b4}', "acute"),
+    ('\u{b5}', "mu"),
+    ('\u{b6}', "paragraph"),
+    ('\u{b7}', "periodcentered"),
+    ('\u{b8}', "cedilla"),
+    ('\u{b9}', "onesuperior"),
+    ('\u{ba}', "ordmasculine"),
+    ('\u{bb}', "guillemotright"),
+    ('\u{bc}', "onequarter"),
+    ('\u{bd}', "onehalf"),
+    ('\u{be}', "threequarters"),
+    ('\u{bf}', "questiondown"),
+    ('\u{c0}', "Agrave"),
+    ('\u{c1}', "Aacute"),
+    ('\u{c2}', "Acircumflex"),
+    ('\u{c3}', "Atilde"),
+    ('\u{c4}', "Adieresis"),
+    ('\u{c5}', "Aring"),
+    ('\u{c6}', "AE"),
+    ('\u{c7}', "Ccedilla"),
+    ('\u{c8}', "Egrave"),
+    ('\u{c9}', "Eacute"),
+    ('\u{ca}', "Ecircumflex"),
+    ('\u{cb}', "Edieresis"),
+    ('\u{cc}', "Igrave"),
+    ('\u{cd}', "Iacute"),
+    ('\u{ce}', "Icircumflex"),
+    ('\u{cf}', "Idieresis"),
+    ('\u{d0}', "Eth"),
+    ('\u{d1}', "Ntilde"),
+    ('\u{d2}', "Ograve"),
+    ('\u{d3}', "Oacute"),
+    ('\u{d4}', "Ocircumflex"),
+    ('\u{d5}', "Otilde"),
+    ('\u{d6}', "Odieresis"),
+    ('\u{d7}', "multiply"),
+    ('\u{d8}', "Oslash"),
+    ('\u{d9}', "Ugrave"),
+    ('\u{da}', "Uacute"),
+    ('\u{db}', "Ucircumflex"),
+    ('\u{dc}', "Udieresis"),
+    ('\u{dd}', "Yacute"),
+    ('\u{de}', "Thorn"),
+    ('\u{df}', "germandbls"),
+    ('\u{e0}', "agrave"),
+    ('\u{e1}', "aacute"),
+    ('\u{e2}', "acircumflex"),
+    ('\u{e3}', "atilde"),
+    ('\u{e4}', "adieresis"),
+    ('\u{e5}', "aring"),
+    ('\u{e6}', "ae"),
+    ('\u{e7}', "ccedilla"),
+    ('\u{e8}', "egrave"),
+    ('\u{e9}', "eacute"),
+    ('\u{ea}', "ecircumflex"),
+    ('\u{eb}', "edieresis"),
+    ('\u{ec}', "igrave"),
+    ('\u{ed}', "iacute"),
+    ('\u{ee}', "icircumflex"),
+    ('\u{ef}', "idieresis"),
+    ('\u{f0}', "eth"),
+    ('\u{f1}', "ntilde"),
+    ('\u{f2}', "ograve"),
+    ('\u{f3}', "oacute"),
+    ('\u{f4}', "ocircumflex"),
+    ('\u{f5}', "otilde"),
+    ('\u{f6}', "odieresis"),
+    ('\u{f7}', "divide"),
+    ('\u{f8}', "oslash"),
+    ('\u{f9}', "ugrave"),
+    ('\u{fa}', "uacute"),
+    ('\u{fb}', "ucircumflex"),
+    ('\u{fc}', "udieresis"),
+    ('\u{fd}', "yacute"),
+    ('\u{fe}', "thorn"),
+    ('\u{ff}', "ydieresis"),
+    ('\u{131}', "dotlessi"),
+    ('\u{141}', "Lslash"),
+    ('\u{142}', "lslash"),
+    ('\u{152}', "OE"),
+    ('\u{153}', "oe"),
+    ('\u{160}', "Scaron"),
+    ('\u{161}', "scaron"),
+    ('\u{178}', "Ydieresis"),
+    ('\u{17d}', "Zcaron"),
+    ('\u{17e}', "zcaron"),
+    ('\u{192}', "florin"),
+    ('\u{2c6}', "circumflex"),
+    ('\u{2c7}', "caron"),
+    ('\u{2d8}', "breve"),
+    ('\u{2d9}', "dotaccent"),
+    ('\u{2da}', "ring"),
+    ('\u{2db}', "ogonek"),
+    ('\u{2dc}', "tilde"),
+    ('\u{2dd}', "hungarumlaut"),
+    ('\u{3a9}', "Omega"),
+    ('\u{3c0}', "pi"),
+    ('\u{2013}', "endash"),
+    ('\u{2014}', "emdash"),
+    ('\u{2018}', "quoteleft"),
+    ('\u{2019}', "quoteright"),
+    ('\u{201a}', "quotesinglbase"),
+    ('\u{201c}', "quotedblleft"),
+    ('\u{201d}', "quotedblright"),
+    ('\u{201e}', "quotedblbase"),
+    ('\u{2020}', "dagger"),
+    ('\u{2021}', "daggerdbl"),
+    ('\u{2022}', "bullet"),
+    ('\u{2026}', "ellipsis"),
+    ('\u{2030}', "perthousand"),
+    ('\u{2039}', "guilsinglleft"),
+    ('\u{203a}', "guilsinglright"),
+    ('\u{2044}', "fraction"),
+    ('\u{207f}', "nsuperior"),
+    ('\u{20ac}', "Euro"),
+    ('\u{2122}', "trademark"),
+    ('\u{2190}', "arrowleft"),
+    ('\u{2192}', "arrowright"),
+    ('\u{2202}', "partialdiff"),
+    ('\u{2206}', "Delta"),
+    ('\u{220f}', "product"),
+    ('\u{2211}', "summation"),
+    ('\u{2212}', "minus"),
+    ('\u{221a}', "radical"),
+    ('\u{221e}', "infinity"),
+    ('\u{222b}', "integral"),
+    ('\u{2248}', "approxequal"),
+    ('\u{2260}', "notequal"),
+    ('\u{2264}', "lessequal"),
+    ('\u{2265}', "greaterequal"),
+    ('\u{25ca}', "lozenge"),
+    ('\u{f8ff}', "apple"),
+    ('\u{fb01}', "fi"),
+    ('\u{fb02}', "fl"),
+];
 
 pub(crate) fn named_encoding_character(
     name: &str,

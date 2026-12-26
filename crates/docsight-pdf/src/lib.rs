@@ -1,3 +1,4 @@
+mod cff;
 mod content;
 mod crypt;
 mod filters;
@@ -24,7 +25,7 @@ use filters::{decode_stream, decode_stream_without_final_filter};
 use images::ImageColorSpace;
 use raster::{MAX_DPI, MIN_DPI};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use syntax::{ObjectRef, StreamValue, Value, Xref, XrefEntry, malformed, parse_object, parse_xref};
@@ -218,11 +219,103 @@ pub struct PdfTracePage {
     pub warnings: Vec<Diagnostic>,
 }
 
+pub const DEFAULT_PARSED_PAGE_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PageParseMode {
+    MetadataOnly,
+    GeometryAndText,
+    FullRender,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PdfDocumentStats {
+    pub page_parses: u64,
+    pub page_cache_hits: u64,
+    pub image_decodes: u64,
+    pub cached_pages: usize,
+}
+
+struct CachedPage {
+    mode: PageParseMode,
+    last_used: u64,
+    page: Rc<ParsedPage>,
+}
+
+struct ParsedPageCache {
+    max_entries: usize,
+    next_stamp: u64,
+    entries: BTreeMap<u32, CachedPage>,
+}
+
+impl ParsedPageCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            next_stamp: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn get_if_satisfies(&mut self, number: u32, required: PageParseMode) -> Option<Rc<ParsedPage>> {
+        let entry = self.entries.get_mut(&number)?;
+        if entry.mode < required {
+            return None;
+        }
+        self.next_stamp = self.next_stamp.saturating_add(1);
+        entry.last_used = self.next_stamp;
+        Some(Rc::clone(&entry.page))
+    }
+
+    fn insert(&mut self, number: u32, mode: PageParseMode, page: Rc<ParsedPage>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&number) {
+            if existing.mode > mode {
+                return;
+            }
+            self.next_stamp = self.next_stamp.saturating_add(1);
+            existing.mode = mode;
+            existing.last_used = self.next_stamp;
+            existing.page = page;
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let evict_key = self
+                .entries
+                .iter()
+                .min_by_key(|(page_number, entry)| (entry.last_used, **page_number))
+                .map(|(page_number, _)| *page_number);
+            let Some(key) = evict_key else {
+                break;
+            };
+            self.entries.remove(&key);
+        }
+        self.next_stamp = self.next_stamp.saturating_add(1);
+        self.entries.insert(
+            number,
+            CachedPage {
+                mode,
+                last_used: self.next_stamp,
+                page,
+            },
+        );
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub struct PdfDocument<'a> {
     source: &'a DocumentSource,
     store: ObjectStore<'a>,
     pages: Vec<PageRecord>,
-    parsed_page: RefCell<Option<(u32, Rc<ParsedPage>)>>,
+    parsed_pages: RefCell<ParsedPageCache>,
+    page_parses: Cell<u64>,
+    page_cache_hits: Cell<u64>,
+    image_decodes: Cell<u64>,
     font_cache: FontCache,
     image_cache: RefCell<BTreeMap<ObjectRef, XObjectEntry>>,
     header_offset: usize,
@@ -300,11 +393,28 @@ impl<'a> PdfDocument<'a> {
             source,
             store,
             pages,
-            parsed_page: RefCell::new(None),
+            parsed_pages: RefCell::new(ParsedPageCache::new(DEFAULT_PARSED_PAGE_CACHE_ENTRIES)),
+            page_parses: Cell::new(0),
+            page_cache_hits: Cell::new(0),
+            image_decodes: Cell::new(0),
             font_cache: FontCache::new(),
             image_cache: RefCell::new(BTreeMap::new()),
             header_offset,
         })
+    }
+
+    pub fn with_page_cache_limit(self, max_entries: usize) -> Self {
+        self.parsed_pages.borrow_mut().max_entries = max_entries;
+        self
+    }
+
+    pub fn stats(&self) -> PdfDocumentStats {
+        PdfDocumentStats {
+            page_parses: self.page_parses.get(),
+            page_cache_hits: self.page_cache_hits.get(),
+            image_decodes: self.image_decodes.get(),
+            cached_pages: self.parsed_pages.borrow().len(),
+        }
     }
 
     fn syntax_warnings(&self) -> Vec<Diagnostic> {
@@ -350,7 +460,7 @@ impl<'a> PdfDocument<'a> {
     }
 
     pub fn page(&self, number: u32) -> Result<PdfPage, DocsightError> {
-        let parsed = self.parse_page(number)?;
+        let parsed = self.parse_page(number, PageParseMode::GeometryAndText)?;
         let projection = self.page_projection(number, &parsed)?;
         Ok(PdfPage {
             number: projection.number,
@@ -362,7 +472,7 @@ impl<'a> PdfDocument<'a> {
     }
 
     pub fn trace_page(&self, number: u32) -> Result<PdfTracePage, DocsightError> {
-        let parsed = self.parse_page(number)?;
+        let parsed = self.parse_page(number, PageParseMode::GeometryAndText)?;
         let projection = self.page_projection(number, &parsed)?;
         Ok(PdfTracePage {
             number: projection.number,
@@ -394,7 +504,7 @@ impl<'a> PdfDocument<'a> {
         if parsed.approximated_font {
             warnings.push(font_outline_warning(number));
         }
-        if parsed.unmapped_text_codes {
+        if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
         }
         let warning_objects = spans
@@ -540,12 +650,18 @@ impl<'a> PdfDocument<'a> {
         &self,
         reference: Option<ObjectRef>,
         stream: &StreamValue,
+        mode: PageParseMode,
     ) -> Result<XObjectEntry, DocsightError> {
+        if mode != PageParseMode::FullRender {
+            return self.inspect_image_xobject_metadata(stream);
+        }
         if let Some(reference) = reference
             && let Some(cached) = self.image_cache.borrow().get(&reference).cloned()
         {
             return Ok(cached);
         }
+        self.image_decodes
+            .set(self.image_decodes.get().saturating_add(1));
         let entry = self.decode_image_xobject(stream)?;
         if let Some(reference) = reference {
             self.image_cache
@@ -553,6 +669,41 @@ impl<'a> PdfDocument<'a> {
                 .insert(reference, entry.clone());
         }
         Ok(entry)
+    }
+
+    fn inspect_image_xobject_metadata(
+        &self,
+        stream: &StreamValue,
+    ) -> Result<XObjectEntry, DocsightError> {
+        let dict = &stream.dict;
+        match self.resolve_optional_field(dict, "Subtype")? {
+            Some(Value::Name(name)) if name == "Image" => {}
+            Some(_) => {
+                return Err(malformed("XObject resource is neither Form nor Image"));
+            }
+            None => return Err(malformed("image XObject has no Subtype")),
+        }
+        let width = self
+            .resolve_int_field(dict, "Width")?
+            .ok_or_else(|| malformed("image XObject has no Width"))?;
+        let height = self
+            .resolve_int_field(dict, "Height")?
+            .ok_or_else(|| malformed("image XObject has no Height"))?;
+        let (width, height) = images::check_dimensions(width, height)?;
+        let (filter, parms) = self.parse_final_filter(dict)?;
+        match filter.as_str() {
+            "JBIG2Decode" => {
+                let data = decode_stream_without_final_filter(stream)?;
+                let globals = self.jbig2_globals(&parms)?;
+                images::check_jbig2_header(&data, globals.as_deref(), width, height)?;
+            }
+            "CCITTFaxDecode" | "CCF" => {
+                let settings = self.ccitt_settings(&parms, width, height)?;
+                images::check_dimensions(i64::from(settings.columns), i64::from(settings.rows))?;
+            }
+            _ => {}
+        }
+        Ok(XObjectEntry::ImageMetadata { width, height })
     }
 
     fn resolve_optional_field(
@@ -587,6 +738,7 @@ impl<'a> PdfDocument<'a> {
         content_bytes: &[u8],
         depth: usize,
         visited: &mut BTreeSet<ObjectRef>,
+        mode: PageParseMode,
     ) -> Result<BTreeMap<String, XObjectEntry>, DocsightError> {
         let uses = content::xobject_uses(content_bytes)?;
         if uses.is_empty() {
@@ -623,7 +775,7 @@ impl<'a> PdfDocument<'a> {
                 _ => "",
             };
             if subtype != "Form" {
-                let entry = self.image_xobject_entry(reference, &stream)?;
+                let entry = self.image_xobject_entry(reference, &stream, mode)?;
                 entries.insert(name, entry);
                 continue;
             }
@@ -634,6 +786,10 @@ impl<'a> PdfDocument<'a> {
                 continue;
             }
             let content = decode_stream(&stream)?;
+            let bbox = match stream.dict.get("BBox") {
+                Some(value) => parse_box(&self.store, value)?,
+                None => return Err(malformed("form XObject has no valid BBox")),
+            };
             let matrix = match stream.dict.get("Matrix") {
                 Some(value) => match self.store.resolve(value)? {
                     Value::Array(values) if values.len() == 6 => {
@@ -672,7 +828,8 @@ impl<'a> PdfDocument<'a> {
                 },
                 &self.font_cache,
             )?;
-            let xobjects = self.xobject_entries(&nested_resources, &content, depth + 1, visited)?;
+            let xobjects =
+                self.xobject_entries(&nested_resources, &content, depth + 1, visited, mode)?;
             if let Some(reference) = reference {
                 visited.remove(&reference);
             }
@@ -681,6 +838,7 @@ impl<'a> PdfDocument<'a> {
                 XObjectEntry::Form(Box::new(FormXObject {
                     content,
                     matrix,
+                    bbox: [bbox.x0, bbox.y0, bbox.x1, bbox.y1],
                     resources: ContentResources {
                         fonts,
                         xobjects,
@@ -1428,11 +1586,11 @@ impl<'a> PdfDocument<'a> {
 
         for page_num in 1..=self.page_count() {
             let page_record = self.page_record(page_num)?;
-            let parsed = self.parse_page(page_num)?;
+            let parsed = self.parse_page(page_num, PageParseMode::GeometryAndText)?;
             if parsed.approximated_font {
                 all_warnings.push(font_outline_warning(page_num));
             }
-            if parsed.unmapped_text_codes {
+            if parsed.unmapped_text_codes > 0 {
                 all_warnings.push(unmapped_text_warning(page_num));
             }
             let has_images = parsed
@@ -1506,11 +1664,35 @@ impl<'a> PdfDocument<'a> {
         Ok(document)
     }
 
+    pub fn glyph_coverage(&self) -> Result<f32, DocsightError> {
+        let mut total = 0_u64;
+        let mut unmapped = 0_u64;
+        for number in 1..=self.page_count() {
+            let parsed = self.parse_page(number, PageParseMode::GeometryAndText)?;
+            total = total.saturating_add(parsed.total_text_codes);
+            unmapped = unmapped.saturating_add(parsed.unmapped_text_codes);
+        }
+        if total == 0 || unmapped == 0 {
+            return Ok(1.0);
+        }
+        Ok(total.saturating_sub(unmapped) as f32 / total as f32)
+    }
+
     pub fn rasterize(
         &self,
         number: u32,
         dpi: u16,
         bbox: Option<Rect>,
+    ) -> Result<RasterizedPage, DocsightError> {
+        self.rasterize_with_output(number, dpi, bbox, true)
+    }
+
+    pub fn rasterize_with_output(
+        &self,
+        number: u32,
+        dpi: u16,
+        bbox: Option<Rect>,
+        emit_png: bool,
     ) -> Result<RasterizedPage, DocsightError> {
         if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
             return Err(DocsightError::InvalidArgument {
@@ -1523,16 +1705,16 @@ impl<'a> PdfDocument<'a> {
             Some(bbox) => bbox,
             None => public_page,
         };
-        let parsed = self.parse_page(number)?;
+        let parsed = self.parse_page(number, PageParseMode::FullRender)?;
         let mut warnings = self.syntax_warnings();
         if parsed.approximated_font {
             warnings.push(font_outline_warning(number));
         }
-        if parsed.unmapped_text_codes {
+        if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
         }
         warnings.extend(graphics_state_visual_warnings(number, &parsed, &[]));
-        let raster = raster::rasterize(&parsed.commands, public_page, target, dpi)?;
+        let raster = raster::rasterize(&parsed.commands, public_page, target, dpi, emit_png)?;
         Ok(RasterizedPage {
             page: number,
             dpi,
@@ -1545,18 +1727,40 @@ impl<'a> PdfDocument<'a> {
         })
     }
 
-    fn parse_page(&self, number: u32) -> Result<Rc<ParsedPage>, DocsightError> {
+    fn parse_page(
+        &self,
+        number: u32,
+        mode: PageParseMode,
+    ) -> Result<Rc<ParsedPage>, DocsightError> {
         let page = self.page_record(number)?;
-        let cached = self
-            .parsed_page
-            .borrow()
-            .as_ref()
-            .and_then(|(cached_number, cached)| {
-                (*cached_number == number).then(|| Rc::clone(cached))
-            });
-        if let Some(cached) = cached {
+        if let Some(cached) = self
+            .parsed_pages
+            .borrow_mut()
+            .get_if_satisfies(number, mode)
+        {
+            self.page_cache_hits
+                .set(self.page_cache_hits.get().saturating_add(1));
             return Ok(cached);
         }
+        if mode == PageParseMode::MetadataOnly {
+            self.page_parses
+                .set(self.page_parses.get().saturating_add(1));
+            let parsed = Rc::new(ParsedPage {
+                commands: Vec::new(),
+                text_runs: Vec::new(),
+                approximated_font: false,
+                total_text_codes: 0,
+                unmapped_text_codes: 0,
+                page_visual_issues: Vec::new(),
+                trace_resources: Vec::new(),
+            });
+            self.parsed_pages
+                .borrow_mut()
+                .insert(number, mode, Rc::clone(&parsed));
+            return Ok(parsed);
+        }
+        self.page_parses
+            .set(self.page_parses.get().saturating_add(1));
         let resources = match page.resources.as_ref() {
             Some(value) => self.store.resolve_dict(value)?,
             None if page.contents.is_empty() => BTreeMap::new(),
@@ -1592,7 +1796,8 @@ impl<'a> PdfDocument<'a> {
         )?;
         let content = self.read_content_streams(&page.contents)?;
         let mut visited = BTreeSet::new();
-        let xobject_entries = self.xobject_entries(&resources, &content.bytes, 0, &mut visited)?;
+        let xobject_entries =
+            self.xobject_entries(&resources, &content.bytes, 0, &mut visited, mode)?;
         let xobjects: BTreeSet<String> = xobject_entries.keys().cloned().collect();
         let trace_resources = trace_resources(&fonts, &xobjects, &graphics_states.states);
         let content_resources = ContentResources {
@@ -1625,10 +1830,13 @@ impl<'a> PdfDocument<'a> {
             text_runs: parsed.text_runs,
             approximated_font: parsed.approximated_font,
             page_visual_issues: parsed.page_visual_issues,
+            total_text_codes: parsed.total_text_codes,
             unmapped_text_codes: parsed.unmapped_text_codes,
             trace_resources,
         });
-        *self.parsed_page.borrow_mut() = Some((number, Rc::clone(&parsed)));
+        self.parsed_pages
+            .borrow_mut()
+            .insert(number, mode, Rc::clone(&parsed));
         Ok(parsed)
     }
 
@@ -1729,7 +1937,8 @@ struct ParsedPage {
     commands: Vec<DisplayCommand>,
     text_runs: Vec<TextRun>,
     approximated_font: bool,
-    unmapped_text_codes: bool,
+    total_text_codes: u64,
+    unmapped_text_codes: u64,
     page_visual_issues: Vec<VisualIssue>,
     trace_resources: Vec<PdfTraceResource>,
 }
@@ -2188,7 +2397,21 @@ fn collect_pages(
                 .media_box
                 .ok_or_else(|| malformed("Page has no inherited MediaBox"))?;
             let effective_box = match dict.get("CropBox") {
-                Some(value) => parse_box(store, value)?,
+                Some(value) => {
+                    let crop = parse_box(store, value)?;
+                    let intersection = NativeBox {
+                        x0: media_box.x0.max(crop.x0),
+                        y0: media_box.y0.max(crop.y0),
+                        x1: media_box.x1.min(crop.x1),
+                        y1: media_box.y1.min(crop.y1),
+                    };
+                    if intersection.width() <= 0.0 || intersection.height() <= 0.0 {
+                        return Err(malformed(
+                            "CropBox does not intersect MediaBox with positive area",
+                        ));
+                    }
+                    intersection
+                }
                 None => media_box,
             };
             let contents = match dict.get("Contents") {
@@ -2620,6 +2843,173 @@ fn destination_name(value: &Value) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod page_cache_tests {
+    use super::{PageParseMode, PdfDocument};
+    use docsight_core::{DocsightError, DocumentSource, Rect};
+
+    fn build_pdf(objects: &[(String, Option<Vec<u8>>)]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, (header, stream_data)) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            match stream_data {
+                Some(data) => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nstream\n", index + 1).as_bytes(),
+                    );
+                    pdf.extend_from_slice(data);
+                    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+                None => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nendobj\n", index + 1).as_bytes(),
+                    );
+                }
+            }
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn single_page_image_pdf() -> Vec<u8> {
+        let raw_rgb = vec![200, 30, 40, 20, 180, 40, 20, 40, 200, 250, 250, 10];
+        let content = b"q 60 0 0 40 20 30 cm /Im0 Do Q".to_vec();
+        build_pdf(&[
+            ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+            ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), None),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+                None,
+            ),
+            (
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>",
+                    raw_rgb.len()
+                ),
+                Some(raw_rgb),
+            ),
+            (format!("<< /Length {} >>", content.len()), Some(content)),
+        ])
+    }
+
+    fn three_page_blank_pdf() -> Vec<u8> {
+        let content = b"q 10 10 20 20 re f Q".to_vec();
+        build_pdf(&[
+            ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+            (
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (format!("<< /Length {} >>", content.len()), Some(content)),
+        ])
+    }
+
+    #[test]
+    fn to_document_skips_image_pixel_decoding_and_preserves_figure_geometry()
+    -> Result<(), DocsightError> {
+        let source = DocumentSource::from_bytes(single_page_image_pdf())?;
+        let pdf = PdfDocument::open(&source)?;
+
+        let doc = pdf.to_document()?;
+        let stats_after_doc = pdf.stats();
+        assert_eq!(stats_after_doc.image_decodes, 0);
+        assert_eq!(stats_after_doc.page_parses, 1);
+
+        let figures = doc.figures().collect::<Vec<_>>();
+        assert_eq!(figures.len(), 1);
+        assert_eq!(figures[0].0.bbox, Some(Rect::new(20.0, 30.0, 80.0, 70.0)?));
+        assert!(
+            doc.warnings
+                .iter()
+                .any(|warning| warning.code == "PDF_PAGE_HAS_NO_TEXT_LAYER")
+        );
+
+        let pixels_only = pdf.rasterize_with_output(1, 72, None, false)?;
+        assert!(pixels_only.png.is_empty());
+        assert_eq!(pixels_only.width_px, 100);
+        assert_eq!(pixels_only.height_px, 100);
+        let stats_after_raster = pdf.stats();
+        assert_eq!(stats_after_raster.image_decodes, 1);
+        assert_eq!(stats_after_raster.page_parses, 2);
+
+        let _ = pdf.trace_page(1)?;
+        let _ = pdf.page(1)?;
+        let stats_after_reuse = pdf.stats();
+        assert_eq!(stats_after_reuse.image_decodes, 1);
+        assert_eq!(stats_after_reuse.page_parses, 2);
+        assert_eq!(stats_after_reuse.page_cache_hits, 2);
+
+        let full_png = pdf.rasterize(1, 72, None)?;
+        assert_eq!(full_png.pixels, pixels_only.pixels);
+        assert!(full_png.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(pdf.stats().page_parses, 2);
+        assert_eq!(pdf.stats().page_cache_hits, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn parsed_page_cache_respects_parse_modes_and_lru_order() -> Result<(), DocsightError> {
+        let source = DocumentSource::from_bytes(three_page_blank_pdf())?;
+        let pdf = PdfDocument::open(&source)?.with_page_cache_limit(2);
+
+        let metadata = pdf.parse_page(1, PageParseMode::MetadataOnly)?;
+        assert!(metadata.commands.is_empty());
+        assert_eq!(pdf.stats().cached_pages, 1);
+        assert_eq!(pdf.stats().page_parses, 1);
+
+        let geometry = pdf.parse_page(1, PageParseMode::GeometryAndText)?;
+        assert!(!geometry.commands.is_empty());
+        assert_eq!(pdf.stats().page_parses, 2);
+
+        let _ = pdf.parse_page(1, PageParseMode::MetadataOnly)?;
+        assert_eq!(pdf.stats().page_parses, 2);
+        assert_eq!(pdf.stats().page_cache_hits, 1);
+
+        let _ = pdf.parse_page(2, PageParseMode::GeometryAndText)?;
+        assert_eq!(pdf.stats().cached_pages, 2);
+        assert_eq!(pdf.stats().page_parses, 3);
+
+        let _ = pdf.parse_page(1, PageParseMode::GeometryAndText)?;
+        assert_eq!(pdf.stats().page_cache_hits, 2);
+
+        let _ = pdf.parse_page(3, PageParseMode::GeometryAndText)?;
+        assert_eq!(pdf.stats().cached_pages, 2);
+        assert_eq!(pdf.stats().page_parses, 4);
+
+        let _ = pdf.parse_page(1, PageParseMode::GeometryAndText)?;
+        assert_eq!(pdf.stats().page_cache_hits, 3);
+
+        let _ = pdf.parse_page(2, PageParseMode::GeometryAndText)?;
+        assert_eq!(pdf.stats().page_parses, 5);
+        Ok(())
     }
 }
 

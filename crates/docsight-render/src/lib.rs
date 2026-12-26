@@ -7,12 +7,235 @@ pub use contact_sheet::*;
 use docsight_core::{
     Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect, write_all,
 };
-use docsight_ingest::ingest_docx;
+use docsight_ingest::ingest_docx_with_archive;
 use docsight_pdf::{PdfDocument, RasterizedPage};
 use docx_raster::rasterize_docx_page;
 pub use hit::*;
 use serde::Serialize;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RenderOutputMode {
+    PixelsOnly,
+    #[default]
+    PngAndPixels,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PreparedSessionStats {
+    pub ingest_count: u64,
+    pub document_materializations: u64,
+    pub raster_count: u64,
+    pub page_png_encode_count: u64,
+    pub png_encode_count: u64,
+    pub pdf_page_parses: u64,
+    pub pdf_page_cache_hits: u64,
+    pub pdf_image_decodes: u64,
+}
+
+#[derive(Default)]
+struct PreparedSessionMetrics {
+    ingest_count: Cell<u64>,
+    document_materializations: Cell<u64>,
+    raster_count: Cell<u64>,
+    page_png_encode_count: Cell<u64>,
+    png_encode_count: Cell<u64>,
+}
+
+pub(crate) struct PreparedDocx<'a> {
+    laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
+    archive: RefCell<Option<docsight_ooxml::DocxArchive<'a>>>,
+    image_cache: RefCell<BTreeMap<String, docsight_core::DecodedImage>>,
+}
+
+pub(crate) struct PreparedPdf<'a> {
+    pdf: PdfDocument<'a>,
+    document: OnceCell<Document>,
+}
+
+enum PreparedInner<'a> {
+    Docx(Box<PreparedDocx<'a>>),
+    Pdf(Box<PreparedPdf<'a>>),
+}
+
+pub struct PreparedDocument<'a> {
+    source: &'a DocumentSource,
+    inner: PreparedInner<'a>,
+    metrics: PreparedSessionMetrics,
+}
+
+impl<'a> PreparedDocument<'a> {
+    pub fn open(source: &'a DocumentSource, password: Option<&str>) -> Result<Self, DocsightError> {
+        Self::open_with_password(source, password.map_or(b"".as_slice(), str::as_bytes))
+    }
+
+    pub fn open_with_password(
+        source: &'a DocumentSource,
+        password: &[u8],
+    ) -> Result<Self, DocsightError> {
+        match source.format() {
+            DocumentFormat::Docx if !password.is_empty() => Err(DocsightError::InvalidArgument {
+                message: "a PDF password cannot be applied to a DOCX document".to_owned(),
+            }),
+            DocumentFormat::Docx => {
+                let (laid_out, archive) = ingest_docx_with_archive(source)?;
+                let laid_out = std::sync::Arc::new(laid_out);
+                Ok(Self {
+                    source,
+                    inner: PreparedInner::Docx(Box::new(PreparedDocx {
+                        laid_out,
+                        archive: RefCell::new(Some(archive)),
+                        image_cache: RefCell::new(BTreeMap::new()),
+                    })),
+                    metrics: PreparedSessionMetrics {
+                        ingest_count: Cell::new(1),
+                        document_materializations: Cell::new(1),
+                        raster_count: Cell::new(0),
+                        page_png_encode_count: Cell::new(0),
+                        png_encode_count: Cell::new(0),
+                    },
+                })
+            }
+            DocumentFormat::Pdf => {
+                let pdf = PdfDocument::open_with_password(source, password)?;
+                Ok(Self {
+                    source,
+                    inner: PreparedInner::Pdf(Box::new(PreparedPdf {
+                        pdf,
+                        document: OnceCell::new(),
+                    })),
+                    metrics: PreparedSessionMetrics {
+                        ingest_count: Cell::new(1),
+                        document_materializations: Cell::new(0),
+                        raster_count: Cell::new(0),
+                        page_png_encode_count: Cell::new(0),
+                        png_encode_count: Cell::new(0),
+                    },
+                })
+            }
+        }
+    }
+
+    pub fn from_laid_out_docx(
+        source: &'a DocumentSource,
+        laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
+    ) -> Result<Self, DocsightError> {
+        if source.format() != DocumentFormat::Docx {
+            return Err(DocsightError::InvalidArgument {
+                message: "cached DOCX layout requires a DOCX source".to_owned(),
+            });
+        }
+        Ok(Self {
+            source,
+            inner: PreparedInner::Docx(Box::new(PreparedDocx {
+                laid_out,
+                archive: RefCell::new(None),
+                image_cache: RefCell::new(BTreeMap::new()),
+            })),
+            metrics: PreparedSessionMetrics::default(),
+        })
+    }
+
+    pub fn source(&self) -> &'a DocumentSource {
+        self.source
+    }
+
+    pub fn document(&self) -> Result<&Document, DocsightError> {
+        match &self.inner {
+            PreparedInner::Docx(docx) => Ok(&docx.laid_out.document),
+            PreparedInner::Pdf(pdf) => {
+                if let Some(document) = pdf.document.get() {
+                    return Ok(document);
+                }
+                let document = pdf.pdf.to_document()?;
+                self.metrics.document_materializations.set(
+                    self.metrics
+                        .document_materializations
+                        .get()
+                        .saturating_add(1),
+                );
+                let _ = pdf.document.set(document);
+                pdf.document
+                    .get()
+                    .ok_or_else(|| DocsightError::BackendFailure {
+                        backend: "docsight-render".to_owned(),
+                        message: "prepared PDF document cache failed to initialize".to_owned(),
+                    })
+            }
+        }
+    }
+
+    pub fn stats(&self) -> PreparedSessionStats {
+        let (pdf_page_parses, pdf_page_cache_hits, pdf_image_decodes) = match &self.inner {
+            PreparedInner::Docx(_) => (0, 0, 0),
+            PreparedInner::Pdf(pdf) => {
+                let stats = pdf.pdf.stats();
+                (
+                    stats.page_parses,
+                    stats.page_cache_hits,
+                    stats.image_decodes,
+                )
+            }
+        };
+        PreparedSessionStats {
+            ingest_count: self.metrics.ingest_count.get(),
+            document_materializations: self.metrics.document_materializations.get(),
+            raster_count: self.metrics.raster_count.get(),
+            page_png_encode_count: self.metrics.page_png_encode_count.get(),
+            png_encode_count: self.metrics.png_encode_count.get(),
+            pdf_page_parses,
+            pdf_page_cache_hits,
+            pdf_image_decodes,
+        }
+    }
+
+    pub fn docx_archive_stats(&self) -> Option<docsight_ooxml::ArchiveStats> {
+        match &self.inner {
+            PreparedInner::Docx(docx) => docx.archive.borrow().as_ref().map(|a| a.stats()),
+            PreparedInner::Pdf(_) => None,
+        }
+    }
+
+    pub(crate) fn docx(&self) -> Option<&PreparedDocx<'a>> {
+        match &self.inner {
+            PreparedInner::Docx(docx) => Some(docx),
+            PreparedInner::Pdf(_) => None,
+        }
+    }
+
+    pub(crate) fn pdf(&self) -> Option<&PdfDocument<'a>> {
+        match &self.inner {
+            PreparedInner::Docx(_) => None,
+            PreparedInner::Pdf(pdf) => Some(&pdf.pdf),
+        }
+    }
+
+    pub(crate) fn record_raster(&self, output_mode: RenderOutputMode) {
+        self.metrics
+            .raster_count
+            .set(self.metrics.raster_count.get().saturating_add(1));
+        if output_mode == RenderOutputMode::PngAndPixels {
+            self.metrics
+                .page_png_encode_count
+                .set(self.metrics.page_png_encode_count.get().saturating_add(1));
+            self.record_png_encode();
+        }
+    }
+
+    pub(crate) fn record_png_encode(&self) {
+        self.metrics
+            .png_encode_count
+            .set(self.metrics.png_encode_count.get().saturating_add(1));
+    }
+}
+
+impl PreparedDocx<'_> {
+    pub(crate) fn laid_out(&self) -> &docsight_layout::LaidOutDocument {
+        &self.laid_out
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderTarget {
@@ -40,18 +263,17 @@ pub struct RenderMetadata {
 pub use docsight_core::encode_png;
 pub use docx_raster::{glyph_coverage, raster_font_fingerprint};
 
-pub fn document_glyph_coverage(
-    _document: &Document,
-    source: &DocumentSource,
-) -> Result<f32, DocsightError> {
-    match source.format() {
-        DocumentFormat::Docx => {
-            let laid = ingest_docx(source)?;
+pub fn glyph_coverage_prepared(prepared: &PreparedDocument<'_>) -> Result<f32, DocsightError> {
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => {
             let mut total = 0_u64;
             let mut covered = 0_u64;
-            for page in &laid.pages {
+            for page in &docx.laid_out.pages {
                 for run in &page.runs {
-                    let face = laid.fonts.resolve(&run.font_family, run.bold, run.italic)?;
+                    let face =
+                        docx.laid_out
+                            .fonts
+                            .resolve(&run.font_family, run.bold, run.italic)?;
                     let (run_covered, run_total) = face.glyph_coverage(&run.text)?;
                     total += run_total;
                     covered += run_covered;
@@ -63,8 +285,12 @@ pub fn document_glyph_coverage(
                 covered as f32 / total as f32
             })
         }
-        DocumentFormat::Pdf => Ok(1.0),
+        PreparedInner::Pdf(pdf) => pdf.pdf.glyph_coverage(),
     }
+}
+
+pub fn document_glyph_coverage(prepared: &PreparedDocument<'_>) -> Result<f32, DocsightError> {
+    glyph_coverage_prepared(prepared)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,8 +302,16 @@ pub struct RenderedImage {
 }
 
 impl RenderedImage {
+    pub fn has_png(&self) -> bool {
+        !self.png.is_empty()
+    }
+
     pub fn png(&self) -> &[u8] {
         &self.png
+    }
+
+    pub(crate) fn into_png(self) -> Vec<u8> {
+        self.png
     }
 
     pub fn pixels(&self) -> &[u8] {
@@ -85,7 +319,23 @@ impl RenderedImage {
     }
 
     pub fn write(&self, path: &Path) -> Result<(), DocsightError> {
+        if self.png.is_empty() {
+            return Err(DocsightError::InvalidArgument {
+                message: "rendered image was produced without PNG encoding".to_owned(),
+            });
+        }
         write_all(path, &self.png)
+    }
+}
+
+pub fn render_prepared(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    output_mode: RenderOutputMode,
+) -> Result<RenderedImage, DocsightError> {
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => render_docx_prepared(prepared, docx, request, output_mode),
+        PreparedInner::Pdf(pdf) => render_pdf_prepared(prepared, pdf, request, output_mode),
     }
 }
 
@@ -101,20 +351,31 @@ pub fn render_document_with_password(
     request: &RenderRequest,
     password: &[u8],
 ) -> Result<RenderedImage, DocsightError> {
-    match source.format() {
-        DocumentFormat::Pdf => render_pdf_with_password(source, request, password),
-        DocumentFormat::Docx if !password.is_empty() => Err(DocsightError::InvalidArgument {
-            message: "a PDF password cannot be applied to a DOCX document".to_owned(),
-        }),
-        DocumentFormat::Docx => render_docx(source, request),
-    }
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    render_prepared(&prepared, request, RenderOutputMode::PngAndPixels)
 }
 
 pub fn render_docx(
     source: &DocumentSource,
     request: &RenderRequest,
 ) -> Result<RenderedImage, DocsightError> {
-    let laid_out = ingest_docx(source)?;
+    if source.format() != DocumentFormat::Docx {
+        return Err(DocsightError::UnsupportedOperation {
+            operation: "DOCX rendering".to_owned(),
+            format: source.format(),
+        });
+    }
+    let prepared = PreparedDocument::open_with_password(source, b"")?;
+    render_prepared(&prepared, request, RenderOutputMode::PngAndPixels)
+}
+
+fn render_docx_prepared<'a>(
+    prepared: &PreparedDocument<'a>,
+    docx: &PreparedDocx<'a>,
+    request: &RenderRequest,
+    output_mode: RenderOutputMode,
+) -> Result<RenderedImage, DocsightError> {
+    let laid_out = &docx.laid_out;
     let (page_num, crop_box, crop_object) = match &request.target {
         RenderTarget::Page { page } => (*page, None, None),
         RenderTarget::Region { page, bbox } => (*page, Some(*bbox), None),
@@ -128,12 +389,12 @@ pub fn render_docx(
         .and_then(|id| continued_crop_warning(&laid_out.document, id, page_num));
     let page = laid_out
         .pages
-        .into_iter()
+        .iter()
         .find(|p| p.number == page_num)
         .ok_or_else(|| DocsightError::ObjectNotFound {
             object: format!("page {page_num}"),
         })?;
-    let mut warnings = laid_out.document.warnings;
+    let mut warnings = laid_out.document.warnings.clone();
     warnings.extend(continuation_warning);
     let crop_box = match (crop_box, crop_object) {
         (Some(bbox), Some(object)) => {
@@ -151,34 +412,46 @@ pub fn render_docx(
             });
         }
     };
-    let images = decode_page_images(source, &page)?;
-    rasterize_docx_page(
-        &page,
+    {
+        let mut archive = docx.archive.borrow_mut();
+        let mut cache = docx.image_cache.borrow_mut();
+        ensure_page_images_decoded(prepared.source, &mut archive, page, &mut cache)?;
+    }
+    let images = docx.image_cache.borrow();
+    let rendered = rasterize_docx_page(
+        page,
         request.dpi,
         crop_box,
         warnings,
         &images,
         &laid_out.fonts,
-    )
+        output_mode,
+    )?;
+    prepared.record_raster(output_mode);
+    Ok(rendered)
 }
 
-fn decode_page_images(
-    source: &DocumentSource,
+fn ensure_page_images_decoded<'a>(
+    source: &'a DocumentSource,
+    archive: &mut Option<docsight_ooxml::DocxArchive<'a>>,
     page: &docsight_layout::LaidOutPage,
-) -> Result<std::collections::BTreeMap<String, docsight_core::DecodedImage>, DocsightError> {
-    let mut decoded = std::collections::BTreeMap::new();
+    decoded: &mut BTreeMap<String, docsight_core::DecodedImage>,
+) -> Result<(), DocsightError> {
     for image in &page.images {
         if decoded.contains_key(&image.target) {
             continue;
         }
-        let bytes =
-            docsight_ooxml::read_media_part(source.bytes(), &image.target)?.ok_or_else(|| {
-                DocsightError::MalformedDocument {
-                    message: format!(
-                        "image resource {} for object {} is absent",
-                        image.target, image.object_id
-                    ),
-                }
+        let open_archive = match archive.as_mut() {
+            Some(existing) => existing,
+            None => archive.insert(docsight_ooxml::DocxArchive::open(source.bytes())?),
+        };
+        let bytes = open_archive
+            .read_media_part(&image.target)?
+            .ok_or_else(|| DocsightError::MalformedDocument {
+                message: format!(
+                    "image resource {} for object {} is absent",
+                    image.target, image.object_id
+                ),
             })?;
         let data = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
             docsight_core::decode_png(&bytes)?
@@ -194,7 +467,7 @@ fn decode_page_images(
         };
         decoded.insert(image.target.clone(), data);
     }
-    Ok(decoded)
+    Ok(())
 }
 
 fn clip_object_crop(
@@ -223,19 +496,38 @@ pub fn render_pdf_with_password(
     request: &RenderRequest,
     password: &[u8],
 ) -> Result<RenderedImage, DocsightError> {
-    let document = PdfDocument::open_with_password(source, password)?;
+    if source.format() != DocumentFormat::Pdf {
+        return Err(DocsightError::UnsupportedOperation {
+            operation: "PDF rendering".to_owned(),
+            format: source.format(),
+        });
+    }
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    render_prepared(&prepared, request, RenderOutputMode::PngAndPixels)
+}
+
+fn render_pdf_prepared(
+    prepared: &PreparedDocument<'_>,
+    pdf: &PreparedPdf<'_>,
+    request: &RenderRequest,
+    output_mode: RenderOutputMode,
+) -> Result<RenderedImage, DocsightError> {
+    let emit_png = output_mode == RenderOutputMode::PngAndPixels;
+    let document = &pdf.pdf;
     let raster = match &request.target {
-        RenderTarget::Page { page } => document.rasterize(*page, request.dpi, None)?,
+        RenderTarget::Page { page } => {
+            document.rasterize_with_output(*page, request.dpi, None, emit_png)?
+        }
         RenderTarget::Region { page, bbox } => {
-            document.rasterize(*page, request.dpi, Some(*bbox))?
+            document.rasterize_with_output(*page, request.dpi, Some(*bbox), emit_png)?
         }
         RenderTarget::Object { id } => {
             if id.starts_with("span_") {
                 let (page, bbox) = document.locate_span(id)?;
-                document.rasterize(page, request.dpi, Some(bbox))?
+                document.rasterize_with_output(page, request.dpi, Some(bbox), emit_png)?
             } else {
-                let doc = document.to_document()?;
-                let (page, bbox) = object_crop_target(&doc, id)?;
+                let doc = prepared.document()?;
+                let (page, bbox) = object_crop_target(doc, id)?;
                 let page_record = doc
                     .page(page)
                     .ok_or_else(|| DocsightError::ObjectNotFound {
@@ -243,7 +535,8 @@ pub fn render_pdf_with_password(
                     })?;
                 let page_bbox = Rect::new(0.0, 0.0, page_record.width_pt, page_record.height_pt)?;
                 let (clipped, was_clipped) = clip_object_crop(page_bbox, bbox, id)?;
-                let mut raster = document.rasterize(page, request.dpi, Some(clipped))?;
+                let mut raster =
+                    document.rasterize_with_output(page, request.dpi, Some(clipped), emit_png)?;
                 if was_clipped {
                     raster.warnings.push(clipped_crop_warning(id, page));
                 }
@@ -251,7 +544,9 @@ pub fn render_pdf_with_password(
             }
         }
     };
-    from_raster(raster)
+    let rendered = from_raster(raster)?;
+    prepared.record_raster(output_mode);
+    Ok(rendered)
 }
 
 fn object_crop_target(document: &Document, id: &str) -> Result<(u32, Rect), DocsightError> {

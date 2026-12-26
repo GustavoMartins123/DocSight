@@ -1950,3 +1950,229 @@ fn identical_catalog_entries_are_normalized_but_transparency_group_conflicts_are
     );
     Ok(())
 }
+
+#[test]
+fn pdf_glyph_coverage_reports_real_unmapped_fraction() -> Result<(), Box<dyn std::error::Error>> {
+    let cmap = "begincmap\n1 beginbfchar\n<01> <0041>\nendbfchar\nendcmap";
+    let partial_content = "BT /F1 12 Tf 20 70 Td (\\001\\002) Tj ET";
+    let partial_objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Example /ToUnicode 6 0 R >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{partial_content}\nendstream",
+            partial_content.len()
+        ),
+        format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+    ];
+    let partial_source = DocumentSource::from_bytes(build_pdf_with_objects(&partial_objects))?;
+    let partial_coverage = PdfDocument::open(&partial_source)?.glyph_coverage()?;
+    assert!((partial_coverage - 0.5).abs() < 1e-5, "{partial_coverage}");
+
+    let mapped_content = "BT /F1 12 Tf 20 70 Td (\\001\\001) Tj ET";
+    let mut mapped_objects = partial_objects;
+    mapped_objects[4] = format!(
+        "<< /Length {} >>\nstream\n{mapped_content}\nendstream",
+        mapped_content.len()
+    );
+    let mapped_source = DocumentSource::from_bytes(build_pdf_with_objects(&mapped_objects))?;
+    assert_eq!(PdfDocument::open(&mapped_source)?.glyph_coverage()?, 1.0);
+
+    let empty_objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << >> >>".to_owned(),
+    ];
+    let empty_source = DocumentSource::from_bytes(build_pdf_with_objects(&empty_objects))?;
+    assert_eq!(PdfDocument::open(&empty_source)?.glyph_coverage()?, 1.0);
+    Ok(())
+}
+
+#[test]
+fn form_xobject_bbox_clips_drawing_commands() -> Result<(), Box<dyn std::error::Error>> {
+    let page_content = "q /Fm0 Do Q";
+    let form_content = "0 0 0 rg 0 0 80 80 re f";
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Fm0 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{page_content}\nendstream",
+            page_content.len()
+        ),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Matrix [1 0 0 1 10 10] /Resources << >> /Length {} >>\nstream\n{form_content}\nendstream",
+            form_content.len()
+        ),
+    ];
+    let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
+    let raster = PdfDocument::open(&source)?.rasterize(1, 72, None)?;
+    let inside = (85 * raster.width_px as usize + 15) * 3;
+    let outside = (85 * raster.width_px as usize + 50) * 3;
+    assert_eq!(raster.pixels[inside], 0);
+    assert_eq!(raster.pixels[outside], 255);
+
+    let mut missing_bbox = objects;
+    missing_bbox[4] = format!(
+        "<< /Type /XObject /Subtype /Form /Matrix [1 0 0 1 10 10] /Resources << >> /Length {} >>\nstream\n{form_content}\nendstream",
+        form_content.len()
+    );
+    let bad_source = DocumentSource::from_bytes(build_pdf_with_objects(&missing_bbox))?;
+    assert!(matches!(
+        PdfDocument::open(&bad_source)?.page(1),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn tj_adjustment_respects_horizontal_scale_and_rotation() -> Result<(), Box<dyn std::error::Error>>
+{
+    let scaled_content = "BT /F1 10 Tf 200 Tz 10 50 Td [(A) -1000 (B)] TJ ET";
+    let base_content = "BT /F1 10 Tf 200 Tz 10 50 Td (A) Tj ET";
+    let make_doc = |content: &str| {
+        build_pdf_with_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ])
+    };
+    let scaled_page =
+        PdfDocument::open(&DocumentSource::from_bytes(make_doc(scaled_content))?)?.page(1)?;
+    let base_page =
+        PdfDocument::open(&DocumentSource::from_bytes(make_doc(base_content))?)?.page(1)?;
+    let a_span = &base_page.spans[0];
+    let b_span = &scaled_page.spans[1];
+    assert!(
+        (b_span.bbox.x0 - a_span.bbox.x1 - 20.0).abs() < 0.05,
+        "expected 20pt TJ gap under 200 Tz: a={:?} b={:?}",
+        a_span.bbox,
+        b_span.bbox
+    );
+
+    let rotated_content = "BT /F1 10 Tf 0 1 -1 0 50 20 Tm [(A) -1000 (B)] TJ ET";
+    let rotated_page =
+        PdfDocument::open(&DocumentSource::from_bytes(make_doc(rotated_content))?)?.page(1)?;
+    let ra = &rotated_page.spans[0];
+    let rb = &rotated_page.spans[1];
+    assert!(
+        (rb.bbox.x0 - ra.bbox.x0).abs() < 0.05,
+        "rotated TJ must not drift along x: a={:?} b={:?}",
+        ra.bbox,
+        rb.bbox
+    );
+    assert!(
+        rb.bbox.y1 < ra.bbox.y0,
+        "rotated TJ must advance along rotated text axis: a={:?} b={:?}",
+        ra.bbox,
+        rb.bbox
+    );
+    Ok(())
+}
+
+#[test]
+fn crop_box_intersects_media_box_and_rejects_disjoint() -> Result<(), Box<dyn std::error::Error>> {
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /CropBox [50 20 250 120] /Resources << >> >>".to_owned(),
+    ];
+    let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
+    let info = PdfDocument::open(&source)?.info()?;
+    assert!((info.pages[0].width_pt - 150.0).abs() < 0.001);
+    assert!((info.pages[0].height_pt - 80.0).abs() < 0.001);
+
+    let mut disjoint = objects;
+    disjoint[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [150 150 200 200] /Resources << >> >>".to_owned();
+    let bad_source = DocumentSource::from_bytes(build_pdf_with_objects(&disjoint))?;
+    assert!(matches!(
+        PdfDocument::open(&bad_source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn inline_dictionary_skips_percent_comments_with_closing_brackets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let content = "/Tag << % ignored >>\n /Key 1 >> BDC BT /F1 12 Tf 10 20 Td (Ok) Tj ET EMC";
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ];
+    let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
+    let page = PdfDocument::open(&source)?.page(1)?;
+    assert_eq!(page.spans[0].text, "Ok");
+    Ok(())
+}
+
+#[test]
+fn hybrid_xref_stm_sections_count_against_section_limit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut bytes = b"%PDF-1.5\n".to_vec();
+    let catalog_offset = bytes.len();
+    bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let pages_offset = bytes.len();
+    bytes.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let page_offset = bytes.len();
+    bytes.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>\nendobj\n",
+    );
+    let mut prev_offset: Option<usize> = None;
+    for index in 0..33_u32 {
+        let stm_number = 4 + index;
+        let stm_offset = bytes.len();
+        let entry_bytes = [0_u8, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(
+            format!(
+                "{stm_number} 0 obj\n<< /Type /XRef /Size {} /W [1 4 1] /Index [0 1] /Length {} >>\nstream\n",
+                stm_number + 1,
+                entry_bytes.len()
+            )
+            .as_bytes(),
+        );
+        bytes.extend_from_slice(&entry_bytes);
+        bytes.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let table_offset = bytes.len();
+        if index == 0 {
+            bytes.extend_from_slice(
+                format!(
+                    "xref\n0 4\n0000000000 65535 f \n{catalog_offset:010} 00000 n \n{pages_offset:010} 00000 n \n{page_offset:010} 00000 n \n"
+                )
+                .as_bytes(),
+            );
+        } else {
+            bytes.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
+        }
+        let prev_entry = prev_offset
+            .map(|offset| format!(" /Prev {offset}"))
+            .unwrap_or_default();
+        bytes.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /XRefStm {stm_offset}{prev_entry} >>\n",
+                stm_number + 1
+            )
+            .as_bytes(),
+        );
+        prev_offset = Some(table_offset);
+    }
+    let last_offset = prev_offset.ok_or("missing xref offset")?;
+    bytes.extend_from_slice(format!("startxref\n{last_offset}\n%%EOF\n").as_bytes());
+    let source = DocumentSource::from_bytes(bytes)?;
+    assert!(matches!(
+        PdfDocument::open(&source),
+        Err(DocsightError::ResourceLimit { resource, limit })
+            if resource == "PDF xref sections" && limit == 64
+    ));
+    Ok(())
+}

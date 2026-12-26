@@ -656,12 +656,12 @@ impl hayro_jbig2::Decoder for GrayCollector {
     fn next_line(&mut self) {}
 }
 
-pub(crate) fn decode_jbig2(
-    data: &[u8],
-    globals: Option<&[u8]>,
+fn parse_jbig2_header<'a>(
+    data: &'a [u8],
+    globals: Option<&'a [u8]>,
     declared_width: u32,
     declared_height: u32,
-) -> Result<CodecImage, DocsightError> {
+) -> Result<(hayro_jbig2::Image<'a>, u32, u32), DocsightError> {
     let image = hayro_jbig2::Image::new_embedded(data, globals)
         .map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
     let width = image.width();
@@ -672,6 +672,27 @@ pub(crate) fn decode_jbig2(
             "JBIG2Decode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
         )));
     }
+    Ok((image, width, height))
+}
+
+pub(crate) fn check_jbig2_header(
+    data: &[u8],
+    globals: Option<&[u8]>,
+    declared_width: u32,
+    declared_height: u32,
+) -> Result<(), DocsightError> {
+    let _ = parse_jbig2_header(data, globals, declared_width, declared_height)?;
+    Ok(())
+}
+
+pub(crate) fn decode_jbig2(
+    data: &[u8],
+    globals: Option<&[u8]>,
+    declared_width: u32,
+    declared_height: u32,
+) -> Result<CodecImage, DocsightError> {
+    let (image, width, height) =
+        parse_jbig2_header(data, globals, declared_width, declared_height)?;
     let limit = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(image_limit)?;

@@ -1,4 +1,4 @@
-use crate::{RenderMetadata, RenderedImage};
+use crate::{RenderMetadata, RenderOutputMode, RenderedImage};
 use docsight_core::{DecodedImage, Diagnostic, DocsightError, Rect};
 use docsight_layout::LaidOutPage;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ pub(crate) fn rasterize_docx_page(
     warnings: Vec<Diagnostic>,
     images: &BTreeMap<String, DecodedImage>,
     fonts: &docsight_fonts::FontBook,
+    output_mode: RenderOutputMode,
 ) -> Result<RenderedImage, DocsightError> {
     if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
         return Err(DocsightError::InvalidArgument {
@@ -122,10 +123,10 @@ pub(crate) fn rasterize_docx_page(
                 backend: "docsight-fonts".to_owned(),
                 message: "resolved font has no rasterizer".to_owned(),
             })?;
-        let shaped = face.shape(&run.text, run.font_size)?;
+        let shaped = face.shape_cached(&run.text, run.font_size)?;
         let baseline = run.baseline;
-        for glyph in shaped.glyphs {
-            let bitmap = raster.rasterize(glyph.id, run.font_size * scale)?;
+        for glyph in shaped.glyphs.iter() {
+            let bitmap = raster.rasterize_cached(glyph.id, run.font_size * scale)?;
             let left = ((run.bbox.x0 + glyph.x - target.x0) * scale).round() as i32 + bitmap.left;
             let top = ((baseline - glyph.y - target.y0) * scale).round() as i32
                 - bitmap.bottom
@@ -140,17 +141,23 @@ pub(crate) fn rasterize_docx_page(
         }
     }
 
-    let png = docsight_core::encode_png(width_px, height_px, &canvas.pixels)?;
-    let png_bytes = u64::try_from(png.len()).map_err(|_| DocsightError::ResourceLimit {
-        resource: "raster PNG bytes".to_owned(),
-        limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
-    })?;
-    if png_bytes > docsight_core::MAX_RASTER_OUTPUT_BYTES {
-        return Err(DocsightError::ResourceLimit {
-            resource: "raster PNG bytes".to_owned(),
-            limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
-        });
-    }
+    let png = match output_mode {
+        RenderOutputMode::PixelsOnly => Vec::new(),
+        RenderOutputMode::PngAndPixels => {
+            let png = docsight_core::encode_png(width_px, height_px, &canvas.pixels)?;
+            let png_bytes = u64::try_from(png.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "raster PNG bytes".to_owned(),
+                limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
+            })?;
+            if png_bytes > docsight_core::MAX_RASTER_OUTPUT_BYTES {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "raster PNG bytes".to_owned(),
+                    limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
+                });
+            }
+            png
+        }
+    };
 
     Ok(RenderedImage {
         metadata: RenderMetadata {
@@ -331,6 +338,7 @@ mod tests {
             Vec::new(),
             &BTreeMap::new(),
             &docsight_fonts::FontBook::bundled()?,
+            RenderOutputMode::PngAndPixels,
         )?;
         assert!(image.pixels.iter().any(|value| *value > 0 && *value < 255));
         assert_eq!(glyph_coverage("Café")?, 1.0);

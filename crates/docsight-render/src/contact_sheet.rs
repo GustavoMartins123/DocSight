@@ -1,6 +1,5 @@
+use crate::{PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget, render_prepared};
 use docsight_core::{Diagnostic, DocsightError, write_all};
-use docsight_ingest::ingest_docx;
-use docsight_pdf::PdfDocument;
 use serde::Serialize;
 use std::path::Path;
 
@@ -122,48 +121,33 @@ pub fn render_contact_sheet(
     render_contact_sheet_with_password(source, request, b"")
 }
 
+pub fn contact_sheet_prepared(
+    prepared: &PreparedDocument<'_>,
+    request: &ContactSheetRequest,
+) -> Result<ContactSheet, DocsightError> {
+    let pages = normalize_pages(&request.pages)?;
+    let sheet = build_contact_sheet(pages, request.dpi, |page| {
+        render_prepared(
+            prepared,
+            &RenderRequest {
+                target: RenderTarget::Page { page },
+                dpi: request.dpi,
+            },
+            RenderOutputMode::PixelsOnly,
+        )
+    })?;
+    prepared.record_png_encode();
+    Ok(sheet)
+}
+
 pub fn render_contact_sheet_with_password(
     source: &docsight_core::DocumentSource,
     request: &ContactSheetRequest,
     password: &[u8],
 ) -> Result<ContactSheet, DocsightError> {
-    let pages = normalize_pages(&request.pages)?;
-    match source.format() {
-        docsight_core::DocumentFormat::Pdf => {
-            let document = PdfDocument::open_with_password(source, password)?;
-            build_contact_sheet(pages, request.dpi, |page| {
-                let raster = document.rasterize(page, request.dpi, None)?;
-                crate::from_raster(raster)
-            })
-        }
-        docsight_core::DocumentFormat::Docx if !password.is_empty() => {
-            Err(DocsightError::InvalidArgument {
-                message: "a PDF password cannot be applied to a DOCX document".to_owned(),
-            })
-        }
-        docsight_core::DocumentFormat::Docx => {
-            let laid_out = ingest_docx(source)?;
-            build_contact_sheet(pages, request.dpi, |page| {
-                let page_record = laid_out
-                    .pages
-                    .iter()
-                    .find(|candidate| candidate.number == page)
-                    .ok_or_else(|| DocsightError::ObjectNotFound {
-                        object: format!("page {page}"),
-                    })?;
-                let warnings = laid_out.document.warnings.clone();
-                let images = crate::decode_page_images(source, page_record)?;
-                crate::docx_raster::rasterize_docx_page(
-                    page_record,
-                    request.dpi,
-                    None,
-                    warnings,
-                    &images,
-                    &laid_out.fonts,
-                )
-            })
-        }
-    }
+    let _ = normalize_pages(&request.pages)?;
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    contact_sheet_prepared(&prepared, request)
 }
 
 fn build_contact_sheet<F>(

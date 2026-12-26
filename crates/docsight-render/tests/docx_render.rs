@@ -1,8 +1,8 @@
 use docsight_core::{DocsightError, DocumentSource};
 use docsight_ingest::ingest_docx;
 use docsight_render::{
-    CONTACT_SHEET_MAX_PAGES, ContactSheetRequest, RenderRequest, RenderTarget,
-    render_contact_sheet, render_document,
+    CONTACT_SHEET_MAX_PAGES, ContactSheetRequest, PreparedDocument, RenderRequest, RenderTarget,
+    contact_sheet_prepared, render_contact_sheet, render_document,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -129,5 +129,83 @@ fn renders_bounded_contact_sheet_deterministically() -> Result<(), Box<dyn std::
         ),
         Err(DocsightError::ResourceLimit { .. })
     ));
+    Ok(())
+}
+
+fn build_three_page_pdf() -> Vec<u8> {
+    let content = b"q 0 0 0 rg 10 10 20 20 re f Q".to_vec();
+    let objects = [
+        ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+        (
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+            None,
+        ),
+        (format!("<< /Length {} >>", content.len()), Some(content)),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, (header, stream)) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        match stream {
+            Some(bytes) => {
+                pdf.extend_from_slice(
+                    format!("{} 0 obj\n{header}\nstream\n", index + 1).as_bytes(),
+                );
+                pdf.extend_from_slice(bytes);
+                pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+            None => {
+                pdf.extend_from_slice(
+                    format!("{} 0 obj\n{header}\nendobj\n", index + 1).as_bytes(),
+                );
+            }
+        }
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn multipage_contact_sheet_encodes_only_final_sheet_png() -> Result<(), Box<dyn std::error::Error>>
+{
+    let source = DocumentSource::from_bytes(build_three_page_pdf())?;
+    let request = ContactSheetRequest {
+        pages: vec![1, 2, 3],
+        dpi: 72,
+    };
+    let prepared = PreparedDocument::open(&source, None)?;
+    let sheet = contact_sheet_prepared(&prepared, &request)?;
+    let stats = prepared.stats();
+    assert_eq!(stats.ingest_count, 1);
+    assert_eq!(stats.raster_count, 3);
+    assert_eq!(stats.page_png_encode_count, 0);
+    assert_eq!(stats.png_encode_count, 1);
+
+    let via_source = render_contact_sheet(&source, &request)?;
+    assert_eq!(sheet.png(), via_source.png());
     Ok(())
 }

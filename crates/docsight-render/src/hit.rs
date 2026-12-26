@@ -1,8 +1,8 @@
+use crate::PreparedDocument;
 use docsight_core::{
     Block, BlockContent, BlockKind, DocsightError, Document, DocumentSource, ObjectId, OverlayKind,
     Rect,
 };
-use docsight_ingest::ingest_with_password;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,15 +129,23 @@ impl<'a> HitPageIndex<'a> {
     }
 }
 
+pub fn hit_test_prepared(
+    prepared: &PreparedDocument<'_>,
+    page_number: u32,
+    query: &HitQuery,
+) -> Result<HitResult, DocsightError> {
+    let document = prepared.document()?;
+    hit_test(document, page_number, query)
+}
+
 pub fn hit_test_document(
     source: &DocumentSource,
     page_number: u32,
     query: &HitQuery,
     password: &[u8],
 ) -> Result<HitResult, DocsightError> {
-    let document = ingest_with_password(source, password)?;
-
-    hit_test(&document, page_number, query)
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    hit_test_prepared(&prepared, page_number, query)
 }
 
 pub fn hit_test(

@@ -40,6 +40,7 @@ pub(crate) fn rasterize(
     page: Rect,
     target: Rect,
     dpi: u16,
+    emit_png: bool,
 ) -> Result<Raster, DocsightError> {
     if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
         return Err(DocsightError::InvalidArgument {
@@ -80,10 +81,25 @@ pub(crate) fn rasterize(
                 matrix,
                 page_left,
                 page_height,
+                fill_alpha,
                 clips,
                 ..
             } => {
-                canvas.draw_image(image, *bbox, *matrix, *page_left, *page_height, clips)?;
+                let image = image
+                    .as_ref()
+                    .ok_or_else(|| DocsightError::BackendFailure {
+                        backend: "docsight-pdf".to_owned(),
+                        message: "image XObject was not decoded for rasterization".to_owned(),
+                    })?;
+                canvas.draw_image(
+                    image,
+                    *bbox,
+                    *matrix,
+                    *page_left,
+                    *page_height,
+                    *fill_alpha,
+                    clips,
+                )?;
             }
             DisplayCommand::Fill {
                 path,
@@ -106,7 +122,11 @@ pub(crate) fn rasterize(
     Ok(Raster {
         width,
         height,
-        png: docsight_core::encode_png(width, height, &canvas.pixels)?,
+        png: if emit_png {
+            docsight_core::encode_png(width, height, &canvas.pixels)?
+        } else {
+            Vec::new()
+        },
         pixels: canvas.pixels,
     })
 }
@@ -173,6 +193,7 @@ struct Canvas {
 }
 
 impl Canvas {
+    #[allow(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
         image: &docsight_core::DecodedImage,
@@ -180,8 +201,13 @@ impl Canvas {
         matrix: Matrix,
         page_left: f32,
         page_height: f32,
+        fill_alpha: f32,
         clips: &[ClipRegion],
     ) -> Result<(), DocsightError> {
+        if !fill_alpha.is_finite() || fill_alpha <= 0.0 {
+            return Ok(());
+        }
+        let clamped_fill_alpha = fill_alpha.clamp(0.0, 1.0);
         let det = matrix.a * matrix.d - matrix.b * matrix.c;
         if det.abs() <= 1e-6 || !det.is_finite() {
             return Ok(());
@@ -215,7 +241,7 @@ impl Canvas {
                 let Some(sample) = image.pixel(img_x, img_y) else {
                     continue;
                 };
-                let alpha = u32::from(sample[3]);
+                let alpha = (f32::from(sample[3]) * clamped_fill_alpha).round() as u32;
                 if alpha == 0 {
                     continue;
                 }
@@ -1501,6 +1527,46 @@ mod tests {
         assert!(canvas.pixels.chunks_exact(3).any(|pixel| {
             pixel[0] > 0 && pixel[0] < 255 && pixel[0] == pixel[1] && pixel[1] == pixel[2]
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn draw_image_applies_fill_alpha() -> Result<(), DocsightError> {
+        let image = docsight_core::decode_png(&docsight_core::encode_png(1, 1, &[0, 0, 0])?)?;
+        let bbox = Rect::new(0.0, 0.0, 4.0, 4.0)?;
+        let matrix = Matrix {
+            a: 4.0,
+            b: 0.0,
+            c: 0.0,
+            d: 4.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let mut half = Canvas {
+            width: 4,
+            height: 4,
+            pixels: vec![255; 4 * 4 * 3],
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            fill_scratch: FillScratch::default(),
+        };
+        half.draw_image(&image, bbox, matrix, 0.0, 4.0, 0.5, &[])?;
+        assert!((126..=129).contains(&half.pixels[0]));
+        assert_eq!(half.pixels[0], half.pixels[1]);
+        assert_eq!(half.pixels[1], half.pixels[2]);
+
+        let mut transparent = Canvas {
+            width: 4,
+            height: 4,
+            pixels: vec![255; 4 * 4 * 3],
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            fill_scratch: FillScratch::default(),
+        };
+        transparent.draw_image(&image, bbox, matrix, 0.0, 4.0, 0.0, &[])?;
+        assert!(transparent.pixels.iter().all(|channel| *channel == 255));
         Ok(())
     }
 }

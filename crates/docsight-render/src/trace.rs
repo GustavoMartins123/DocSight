@@ -1,13 +1,15 @@
-use crate::{RenderRequest, RenderTarget, document_glyph_coverage, render_document_with_password};
+use crate::{
+    PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget, RenderedImage,
+    glyph_coverage_prepared, render_prepared,
+};
 use docsight_core::{
     BlockKind, Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat,
     DocumentSource, EvidenceRecord, ObjectId, Rect, ResourceKind, compute_evidence, write_all,
 };
-use docsight_ingest::{ingest_docx, ingest_with_password as load_document};
 use docsight_layout::LaidOutPage;
 use docsight_pdf::{
-    PdfDocument, PdfTraceClip, PdfTraceDisplayOperation, PdfTraceFillRule, PdfTraceLineCap,
-    PdfTraceLineJoin, PdfTracePage, PdfTracePathSegment, PdfTraceResourceKind,
+    PdfTraceClip, PdfTraceDisplayOperation, PdfTraceFillRule, PdfTraceLineCap, PdfTraceLineJoin,
+    PdfTracePage, PdfTracePathSegment, PdfTraceResourceKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -397,6 +399,18 @@ pub fn record_trace(
     record_trace_with_password(source, request, b"", ArtifactLimits::default())
 }
 
+pub fn record_trace_prepared(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    limits: ArtifactLimits,
+) -> Result<TraceArtifact, DocsightError> {
+    let (manifest, _) = record_trace_prepared_manifest(prepared, request, limits)?;
+    Ok(TraceArtifact {
+        manifest,
+        source_bytes: prepared.source().bytes().to_vec(),
+    })
+}
+
 pub fn record_trace_with_password(
     source: &DocumentSource,
     request: &RenderRequest,
@@ -404,7 +418,18 @@ pub fn record_trace_with_password(
     limits: ArtifactLimits,
 ) -> Result<TraceArtifact, DocsightError> {
     validate_document_size(source.size_bytes(), limits, "trace source bytes")?;
-    let rendered = render_document_with_password(source, request, password)?;
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    record_trace_prepared(&prepared, request, limits)
+}
+
+fn record_trace_prepared_manifest(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    limits: ArtifactLimits,
+) -> Result<(TraceManifest, RenderedImage), DocsightError> {
+    let source = prepared.source();
+    validate_document_size(source.size_bytes(), limits, "trace source bytes")?;
+    let rendered = render_prepared(prepared, request, RenderOutputMode::PngAndPixels)?;
     let selector = TraceSelector::from_render_target(&request.target);
     let target = TraceTarget {
         selector,
@@ -412,7 +437,7 @@ pub fn record_trace_with_password(
         bbox: rendered.metadata.bbox,
         dpi: rendered.metadata.dpi,
     };
-    let material = trace_material(source, rendered.metadata.page, password)?;
+    let material = trace_material_prepared(prepared, rendered.metadata.page)?;
     let mut warnings = material.document().warnings.clone();
     for warning in &rendered.warnings {
         if !warnings.contains(warning) {
@@ -422,13 +447,12 @@ pub fn record_trace_with_password(
     let (glyph_runs, operations, decision_coverage) =
         material.trace_operations(rendered.metadata.page);
     let page_bbox = material.page_bbox(rendered.metadata.page)?;
-    let display_list = TraceDisplayList {
+    let mut display_list = TraceDisplayList {
         page: rendered.metadata.page,
         page_bbox,
         operations,
         sha256: String::new(),
     };
-    let mut display_list = display_list;
     display_list.sha256 = canonical_sha256(&display_list)?;
     let unavailable = decision_coverage.unavailable_names();
     if !unavailable.is_empty() {
@@ -456,7 +480,7 @@ pub fn record_trace_with_password(
             format: source.format(),
             bytes: source.size_bytes(),
         },
-        fingerprint: reproduction_fingerprint(source)?,
+        fingerprint: reproduction_fingerprint_prepared(prepared)?,
         target,
         decision_coverage,
         resources: trace_resources(&material, source),
@@ -476,10 +500,7 @@ pub fn record_trace_with_password(
         },
         warnings,
     };
-    Ok(TraceArtifact {
-        manifest,
-        source_bytes: source.bytes().to_vec(),
-    })
+    Ok((manifest, rendered))
 }
 
 pub fn create_proof_bundle(
@@ -496,6 +517,21 @@ pub fn create_proof_bundle(
     )
 }
 
+pub fn create_proof_bundle_prepared(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    include_crop: bool,
+    limits: ArtifactLimits,
+) -> Result<ProofBundle, DocsightError> {
+    let (manifest, crop_png) =
+        build_proof_bundle_prepared_parts(prepared, request, include_crop, limits)?;
+    Ok(ProofBundle {
+        manifest,
+        source_bytes: prepared.source().bytes().to_vec(),
+        crop_png,
+    })
+}
+
 pub fn create_proof_bundle_with_password(
     source: &DocumentSource,
     request: &RenderRequest,
@@ -503,48 +539,49 @@ pub fn create_proof_bundle_with_password(
     password: &[u8],
     limits: ArtifactLimits,
 ) -> Result<ProofBundle, DocsightError> {
-    let trace = record_trace_with_password(source, request, password, limits)?;
-    let document = load_document(source, password)?;
-    let glyph_coverage = document_glyph_coverage(&document, source)?;
+    validate_document_size(source.size_bytes(), limits, "trace source bytes")?;
+    let prepared = PreparedDocument::open_with_password(source, password)?;
+    create_proof_bundle_prepared(&prepared, request, include_crop, limits)
+}
+
+fn build_proof_bundle_prepared_parts(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    include_crop: bool,
+    limits: ArtifactLimits,
+) -> Result<(ProofBundleManifest, Option<Vec<u8>>), DocsightError> {
+    let (trace_manifest, rendered) = record_trace_prepared_manifest(prepared, request, limits)?;
+    let document = prepared.document()?;
+    let glyph_coverage = glyph_coverage_prepared(prepared)?;
     let evidence = selected_evidence(
-        &document,
-        source,
-        &trace.manifest.target,
-        trace.manifest.raster.sha256.clone(),
+        document,
+        prepared.source(),
+        &trace_manifest.target,
+        trace_manifest.raster.sha256.clone(),
         glyph_coverage,
     )?;
-    let crop_png = if include_crop {
-        let rendered = render_document_with_password(source, request, password)?;
-        let actual = sha256_hex(rendered.png());
-        if actual != trace.manifest.raster.sha256 {
-            return Err(DocsightError::VerificationFailed {
-                message: "proof crop did not match its trace raster fingerprint".to_owned(),
-            });
-        }
-        Some(rendered.png().to_vec())
+    let (crop_png, crop) = if include_crop {
+        let crop_sha = trace_manifest.raster.sha256.clone();
+        let crop_bytes = trace_manifest.raster.bytes;
+        let png = rendered.into_png();
+        let crop = ProofCrop {
+            sha256: crop_sha,
+            bytes: crop_bytes,
+            media_type: "image/png".to_owned(),
+        };
+        (Some(png), Some(crop))
     } else {
-        None
+        (None, None)
     };
-    let crop = crop_png
-        .as_ref()
-        .map(|bytes| {
-            Ok(ProofCrop {
-                sha256: sha256_hex(bytes),
-                bytes: checked_len(bytes.len(), "proof crop bytes")?,
-                media_type: "image/png".to_owned(),
-            })
-        })
-        .transpose()?;
-    Ok(ProofBundle {
-        manifest: ProofBundleManifest {
+    Ok((
+        ProofBundleManifest {
             schema: PROOF_BUNDLE_SCHEMA.to_owned(),
-            trace: trace.manifest,
+            trace: trace_manifest,
             evidence,
             crop,
         },
-        source_bytes: trace.source_bytes,
         crop_png,
-    })
+    ))
 }
 
 pub fn read_trace(path: &Path) -> Result<TraceArtifact, DocsightError> {
@@ -577,20 +614,20 @@ pub fn verify_trace(trace: &TraceArtifact) -> Result<ReplayVerification, Docsigh
     verify_trace_with_password(trace, b"", ArtifactLimits::default())
 }
 
-pub fn verify_trace_with_password(
+pub fn verify_trace_prepared(
     trace: &TraceArtifact,
-    password: &[u8],
+    prepared: &PreparedDocument<'_>,
     limits: ArtifactLimits,
 ) -> Result<ReplayVerification, DocsightError> {
     validate_trace_manifest(&trace.manifest)?;
-    let source = DocumentSource::from_bytes(trace.source_bytes.clone())?;
-    let reproduced = record_trace_with_password(
-        &source,
-        &trace.manifest.target.to_request(),
-        password,
-        limits,
-    )?;
-    if trace.manifest != reproduced.manifest {
+    if prepared.source().sha256() != trace.manifest.source.document_sha256 {
+        return Err(DocsightError::VerificationFailed {
+            message: "prepared document does not match trace source digest".to_owned(),
+        });
+    }
+    let (reproduced_manifest, _) =
+        record_trace_prepared_manifest(prepared, &trace.manifest.target.to_request(), limits)?;
+    if trace.manifest != reproduced_manifest {
         return Err(DocsightError::VerificationFailed {
             message: "trace manifest differs from deterministic replay".to_owned(),
         });
@@ -606,30 +643,44 @@ pub fn verify_trace_with_password(
     })
 }
 
+pub fn verify_trace_with_password(
+    trace: &TraceArtifact,
+    password: &[u8],
+    limits: ArtifactLimits,
+) -> Result<ReplayVerification, DocsightError> {
+    validate_trace_manifest(&trace.manifest)?;
+    let source = DocumentSource::from_bytes(trace.source_bytes.clone())?;
+    let prepared = PreparedDocument::open_with_password(&source, password)?;
+    verify_trace_prepared(trace, &prepared, limits)
+}
+
 pub fn verify_proof_bundle(bundle: &ProofBundle) -> Result<ProofVerification, DocsightError> {
     verify_proof_bundle_with_password(bundle, b"", ArtifactLimits::default())
 }
 
-pub fn verify_proof_bundle_with_password(
+pub fn verify_proof_bundle_prepared(
     bundle: &ProofBundle,
-    password: &[u8],
+    prepared: &PreparedDocument<'_>,
     limits: ArtifactLimits,
 ) -> Result<ProofVerification, DocsightError> {
     validate_proof_manifest(&bundle.manifest)?;
-    let source = DocumentSource::from_bytes(bundle.source_bytes.clone())?;
-    let reproduced = create_proof_bundle_with_password(
-        &source,
+    if prepared.source().sha256() != bundle.manifest.trace.source.document_sha256 {
+        return Err(DocsightError::VerificationFailed {
+            message: "prepared document does not match proof bundle source digest".to_owned(),
+        });
+    }
+    let (reproduced_manifest, reproduced_crop) = build_proof_bundle_prepared_parts(
+        prepared,
         &bundle.manifest.trace.target.to_request(),
         bundle.crop_png.is_some(),
-        password,
         limits,
     )?;
-    if bundle.manifest != reproduced.manifest {
+    if bundle.manifest != reproduced_manifest {
         return Err(DocsightError::VerificationFailed {
             message: "proof bundle manifest differs from deterministic verification".to_owned(),
         });
     }
-    if bundle.crop_png != reproduced.crop_png {
+    if bundle.crop_png != reproduced_crop {
         return Err(DocsightError::VerificationFailed {
             message: "proof bundle crop differs from deterministic verification".to_owned(),
         });
@@ -644,6 +695,17 @@ pub fn verify_proof_bundle_with_password(
         trace_verified: true,
         crop_verified: bundle.crop_png.is_some(),
     })
+}
+
+pub fn verify_proof_bundle_with_password(
+    bundle: &ProofBundle,
+    password: &[u8],
+    limits: ArtifactLimits,
+) -> Result<ProofVerification, DocsightError> {
+    validate_proof_manifest(&bundle.manifest)?;
+    let source = DocumentSource::from_bytes(bundle.source_bytes.clone())?;
+    let prepared = PreparedDocument::open_with_password(&source, password)?;
+    verify_proof_bundle_prepared(bundle, &prepared, limits)
 }
 
 impl TraceArtifact {
@@ -668,8 +730,8 @@ impl TraceArtifact {
             });
         }
         let bytes = encode_archive(&[
-            ("manifest.json", manifest),
-            ("source.bin", self.source_bytes.clone()),
+            ("manifest.json", manifest.as_slice()),
+            ("source.bin", self.source_bytes.as_slice()),
         ])?;
         let archive_bytes = checked_len(bytes.len(), "trace artifact bytes")?;
         let maximum = trace_archive_limit(limits)?;
@@ -753,8 +815,8 @@ impl ProofBundle {
             });
         }
         let mut entries = vec![
-            ("manifest.json", manifest),
-            ("source.bin", self.source_bytes.clone()),
+            ("manifest.json", manifest.as_slice()),
+            ("source.bin", self.source_bytes.as_slice()),
         ];
         if let Some(crop) = &self.crop_png {
             let crop_bytes = checked_len(crop.len(), "proof crop bytes")?;
@@ -764,7 +826,7 @@ impl ProofBundle {
                     limit: MAX_ARTIFACT_CROP_BYTES,
                 });
             }
-            entries.push(("crop.png", crop.clone()));
+            entries.push(("crop.png", crop.as_slice()));
         }
         let bytes = encode_archive(&entries)?;
         let archive_bytes = checked_len(bytes.len(), "proof bundle bytes")?;
@@ -857,18 +919,18 @@ impl ProofBundle {
     }
 }
 
-enum TraceMaterial {
+enum TraceMaterial<'a> {
     Docx {
-        document: Document,
-        pages: Vec<LaidOutPage>,
+        document: &'a Document,
+        pages: &'a [LaidOutPage],
     },
     Pdf {
-        document: Document,
+        document: &'a Document,
         page: PdfTracePage,
     },
 }
 
-impl TraceMaterial {
+impl<'a> TraceMaterial<'a> {
     fn document(&self) -> &Document {
         match self {
             Self::Docx { document, .. } | Self::Pdf { document, .. } => document,
@@ -1096,29 +1158,29 @@ fn trace_pdf_operation(operation: &PdfTraceDisplayOperation) -> TraceDisplayOper
     }
 }
 
-fn trace_material(
-    source: &DocumentSource,
+fn trace_material_prepared<'a>(
+    prepared: &'a PreparedDocument<'_>,
     page: u32,
-    password: &[u8],
-) -> Result<TraceMaterial, DocsightError> {
-    match source.format() {
-        DocumentFormat::Docx => {
-            let laid_out = ingest_docx(source)?;
-            Ok(TraceMaterial::Docx {
-                document: laid_out.document,
-                pages: laid_out.pages,
-            })
-        }
-        DocumentFormat::Pdf => {
-            let pdf = PdfDocument::open_with_password(source, password)?;
-            let document = pdf.to_document()?;
-            let page = pdf.trace_page(page)?;
-            Ok(TraceMaterial::Pdf { document, page })
-        }
+) -> Result<TraceMaterial<'a>, DocsightError> {
+    if let Some(docx) = prepared.docx() {
+        let laid_out = docx.laid_out();
+        return Ok(TraceMaterial::Docx {
+            document: &laid_out.document,
+            pages: &laid_out.pages,
+        });
     }
+    let pdf = prepared
+        .pdf()
+        .ok_or_else(|| DocsightError::BackendFailure {
+            backend: "docsight-render".to_owned(),
+            message: "prepared document has neither DOCX nor PDF backing".to_owned(),
+        })?;
+    let document = prepared.document()?;
+    let page = pdf.trace_page(page)?;
+    Ok(TraceMaterial::Pdf { document, page })
 }
 
-fn trace_resources(material: &TraceMaterial, source: &DocumentSource) -> Vec<TraceResource> {
+fn trace_resources(material: &TraceMaterial<'_>, source: &DocumentSource) -> Vec<TraceResource> {
     match material {
         TraceMaterial::Docx { document, .. } => document
             .resources
@@ -1245,8 +1307,36 @@ fn selected_evidence(
         .collect()
 }
 
+pub fn reproduction_fingerprint_prepared(
+    prepared: &PreparedDocument<'_>,
+) -> Result<ReproductionFingerprint, DocsightError> {
+    if let Some(docx) = prepared.docx() {
+        let laid_out = docx.laid_out();
+        return reproduction_fingerprint_from_parts(
+            prepared.source(),
+            Some(&laid_out.document),
+            Some(&laid_out.fonts),
+        );
+    }
+    reproduction_fingerprint_from_parts(prepared.source(), None, None)
+}
+
 pub fn reproduction_fingerprint(
     source: &DocumentSource,
+) -> Result<ReproductionFingerprint, DocsightError> {
+    match source.format() {
+        DocumentFormat::Docx => {
+            let prepared = PreparedDocument::open(source, None)?;
+            reproduction_fingerprint_prepared(&prepared)
+        }
+        DocumentFormat::Pdf => reproduction_fingerprint_from_parts(source, None, None),
+    }
+}
+
+fn reproduction_fingerprint_from_parts(
+    source: &DocumentSource,
+    docx_document: Option<&Document>,
+    docx_fonts: Option<&docsight_fonts::FontBook>,
 ) -> Result<ReproductionFingerprint, DocsightError> {
     let engine = format!("docsight {}", env!("CARGO_PKG_VERSION"));
     let ooxml_engine = format!("docsight-ooxml {}", env!("CARGO_PKG_VERSION"));
@@ -1258,7 +1348,10 @@ pub fn reproduction_fingerprint(
     );
     let raster_engine = format!("docsight-render {}", env!("CARGO_PKG_VERSION"));
     let fonts = if source.format() == docsight_core::DocumentFormat::Docx {
-        let document = docsight_ingest::ingest_docx(source)?.document;
+        let document = docx_document.ok_or_else(|| DocsightError::BackendFailure {
+            backend: "docsight-render".to_owned(),
+            message: "DOCX reproduction fingerprint requires a prepared document".to_owned(),
+        })?;
         let mut digests = document
             .resources
             .iter()
@@ -1273,11 +1366,28 @@ pub fn reproduction_fingerprint(
             })
             .collect::<Result<Vec<_>, _>>()?;
         digests.sort_unstable();
-        format!(
-            "layout:{}|raster:{}",
-            sha256_hex(digests.join("|").as_bytes()),
-            crate::raster_font_fingerprint()
-        )
+        let owned_fonts;
+        let font_book = match docx_fonts {
+            Some(book) => book,
+            None => {
+                owned_fonts = docsight_fonts::FontBook::normalized()?;
+                &owned_fonts
+            }
+        };
+        if font_book.has_external_fonts() {
+            format!(
+                "layout:{}|raster:{}|external_fonts:{}",
+                sha256_hex(digests.join("|").as_bytes()),
+                crate::raster_font_fingerprint(),
+                font_book.fingerprint()
+            )
+        } else {
+            format!(
+                "layout:{}|raster:{}",
+                sha256_hex(digests.join("|").as_bytes()),
+                crate::raster_font_fingerprint()
+            )
+        }
     } else {
         format!(
             "pdf-embedded-font-programs-v2/{}",
@@ -1346,10 +1456,13 @@ fn validate_trace_manifest(manifest: &TraceManifest) -> Result<(), DocsightError
             message: "trace contains pagination decisions marked not applicable".to_owned(),
         });
     }
-    let mut display_list = manifest.display_list.clone();
-    let expected_display_hash = display_list.sha256.clone();
-    display_list.sha256.clear();
-    if expected_display_hash != canonical_sha256(&display_list)? {
+    let unhashed = UnhashedDisplayList {
+        page: manifest.display_list.page,
+        page_bbox: manifest.display_list.page_bbox,
+        operations: &manifest.display_list.operations,
+        sha256: "",
+    };
+    if manifest.display_list.sha256 != canonical_sha256(&unhashed)? {
         return Err(DocsightError::VerificationFailed {
             message: "trace display list fingerprint is invalid".to_owned(),
         });
@@ -1398,6 +1511,41 @@ fn selected_ids_from_manifest(
     }
 }
 
+#[derive(Serialize)]
+struct UnhashedDisplayList<'a> {
+    page: u32,
+    page_bbox: Rect,
+    operations: &'a [TraceDisplayOperation],
+    sha256: &'static str,
+}
+
+struct HashingWriter {
+    hasher: Sha256,
+}
+
+impl HashingWriter {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        format_sha256_hex(self.hasher.finalize().into())
+    }
+}
+
+impl std::io::Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, DocsightError> {
     serde_json::to_vec(value).map_err(|error| DocsightError::BackendFailure {
         backend: "artifact serializer".to_owned(),
@@ -1406,7 +1554,12 @@ fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, DocsightError> {
 }
 
 fn canonical_sha256<T: Serialize>(value: &T) -> Result<String, DocsightError> {
-    Ok(sha256_hex(&canonical_json(value)?))
+    let mut writer = HashingWriter::new();
+    serde_json::to_writer(&mut writer, value).map_err(|error| DocsightError::BackendFailure {
+        backend: "artifact serializer".to_owned(),
+        message: error.to_string(),
+    })?;
+    Ok(writer.finalize_hex())
 }
 
 fn deserialize_manifest<T: for<'de> Deserialize<'de>>(
@@ -1424,7 +1577,7 @@ fn deserialize_manifest<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn encode_archive(entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, DocsightError> {
+fn encode_archive(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, DocsightError> {
     let cursor = Cursor::new(Vec::new());
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default()
@@ -1557,9 +1710,16 @@ fn checked_len(length: usize, resource: &str) -> Result<u64, DocsightError> {
     })
 }
 
+fn format_sha256_hex(digest: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format_sha256_hex(Sha256::digest(bytes).into())
 }

@@ -21,6 +21,20 @@ pub(crate) struct GlyphOutline {
     pub units_per_em: f32,
 }
 
+pub(crate) fn glyph_outline_heap_bytes(outline: &GlyphOutline) -> usize {
+    outline
+        .contours
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<FontPoint>>())
+        .saturating_add(outline.contours.iter().fold(0_usize, |total, contour| {
+            total.saturating_add(
+                contour
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FontPoint>()),
+            )
+        }))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum FontProgram {
     TrueType(TrueTypeProgram),
@@ -237,11 +251,21 @@ impl TrueTypeProgram {
             .saturating_add(self.code_cmap.len())
             .saturating_add(self.glyph_to_unicode.len())
             .saturating_mul(std::mem::size_of::<(u32, u16)>() + std::mem::size_of::<(u16, char)>());
+        let cached_outlines = self
+            .glyph_cache
+            .borrow()
+            .values()
+            .fold(0_usize, |total, outline| {
+                total
+                    .saturating_add(std::mem::size_of::<(u16, GlyphOutline)>())
+                    .saturating_add(glyph_outline_heap_bytes(outline))
+            });
         self.data
             .len()
             .saturating_add(self.sha256.len())
             .saturating_add(self.loca.len().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(map_bytes)
+            .saturating_add(cached_outlines)
     }
 
     pub(crate) fn glyph_for_char(&self, character: char) -> Result<u16, DocsightError> {
