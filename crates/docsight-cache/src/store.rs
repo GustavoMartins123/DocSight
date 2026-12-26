@@ -1,9 +1,12 @@
 use crate::entry::{
     EntryProducer, EntryRejection, decode_entry, decode_untrusted_entry, encode_entry,
-    probe_header, verify_and_decode_untrusted_entry, verify_entry, verify_entry_integrity,
+    inspect_untrusted_entry, probe_header, verify_and_decode_untrusted_entry, verify_entry,
 };
-use crate::key::{CacheKey, EngineIdentity};
-use docsight_core::{DocsightError, Document, DocumentSource};
+use crate::key::{CacheKey, EngineIdentity, decode_sha256, hex, is_sha256};
+use crate::manifest::CacheManifest;
+use docsight_core::{
+    DocsightError, Document, DocumentSource, SearchSidecarIndex, SpatialSidecarIndex,
+};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,19 +15,32 @@ use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_CACHE_MAX_ENTRIES: u64 = 4_096;
+pub const ENTRY_EXTENSION: &str = "dscz";
+pub const LEGACY_ENTRY_EXTENSION: &str = "dsc";
+pub const SEARCH_SIDECAR_EXTENSION: &str = "search.bin";
+pub const SPATIAL_SIDECAR_EXTENSION: &str = "spatial.bin";
 
 const LAYOUT_DIRECTORY: &str = "v1";
 const ENTRIES_DIRECTORY: &str = "entries";
+const INDEXES_DIRECTORY: &str = "indexes";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
 const TEMPORARY_DIRECTORY: &str = "tmp";
-const ENTRY_EXTENSION: &str = "dsc";
+const MANIFEST_FILE: &str = "index.bin";
+const MANIFEST_STAGING_FILE: &str = "index.bin.tmp";
+const MANIFEST_LOCK_FILE: &str = "index.lock";
+const STAGING_SEARCH_FILE: &str = ".staging-search";
+const STAGING_SPATIAL_FILE: &str = ".staging-spatial";
+const STAGING_ENTRY_FILE: &str = ".staging-entry";
 const CACHEDIR_TAG_NAME: &str = "CACHEDIR.TAG";
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This directory holds DocSight document IR cache entries.\n";
 const MAX_QUARANTINE_FILES: usize = 64;
 const MAX_SCANNED_FILES: usize = 100_000;
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SIDECAR_BYTES: u64 = 256 * 1024 * 1024;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(600);
-const HEADER_PROBE_BYTES: u64 = 16 * 1024;
+const HEADER_PROBE_BYTES: u64 = 16 * 1024 + 12;
 const MAX_LOOKUP_ATTEMPTS: usize = 3;
+const COMPARE_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
@@ -43,6 +59,13 @@ pub enum Lookup {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EntryLookup {
     Hit(Vec<u8>),
+    Miss,
+    Quarantined(QuarantineRecord),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SidecarLookup<T> {
+    Hit(T),
     Miss,
     Quarantined(QuarantineRecord),
 }
@@ -129,8 +152,11 @@ pub struct CacheClearReport {
 #[derive(Debug)]
 pub struct DocumentCache {
     entries: PathBuf,
+    indexes: PathBuf,
     quarantine: PathBuf,
     temporary: PathBuf,
+    manifest_path: PathBuf,
+    manifest_lock_path: PathBuf,
     max_bytes: u64,
     max_entries: u64,
     engine: EngineIdentity,
@@ -155,8 +181,8 @@ enum Quarantine {
 }
 
 enum Inspection {
-    Current,
-    OtherEngine,
+    Current(String),
+    OtherEngine(String),
     Quarantined(QuarantineRecord),
     Skipped,
 }
@@ -180,16 +206,20 @@ impl DocumentCache {
         let root = config.directory.join(LAYOUT_DIRECTORY);
         ensure_directory(&root)?;
         let entries = root.join(ENTRIES_DIRECTORY);
+        let indexes = root.join(INDEXES_DIRECTORY);
         let quarantine = root.join(QUARANTINE_DIRECTORY);
         let temporary = root.join(TEMPORARY_DIRECTORY);
-        for directory in [&entries, &quarantine, &temporary] {
+        for directory in [&entries, &indexes, &quarantine, &temporary] {
             ensure_directory(directory)?;
         }
         write_tag(&root, &temporary)?;
         Ok(Self {
             entries,
+            indexes,
             quarantine,
             temporary,
+            manifest_path: root.join(MANIFEST_FILE),
+            manifest_lock_path: root.join(MANIFEST_LOCK_FILE),
             max_bytes: config.max_bytes,
             max_entries: config.max_entries,
             engine,
@@ -226,6 +256,34 @@ impl DocumentCache {
         })
     }
 
+    pub fn get_search_index(
+        &self,
+        key: &CacheKey,
+    ) -> Result<SidecarLookup<SearchSidecarIndex>, DocsightError> {
+        self.require_engine(key)?;
+        let digest = key.digest()?;
+        let path = self.search_sidecar_path(&digest);
+        self.load_sidecar(&path, &digest, "search", |bytes| {
+            let index = SearchSidecarIndex::from_bytes(bytes)?;
+            index.verify_document_sha256(&key.document_sha256)?;
+            Ok(index)
+        })
+    }
+
+    pub fn get_spatial_index(
+        &self,
+        key: &CacheKey,
+    ) -> Result<SidecarLookup<SpatialSidecarIndex>, DocsightError> {
+        self.require_engine(key)?;
+        let digest = key.digest()?;
+        let path = self.spatial_sidecar_path(&digest);
+        self.load_sidecar(&path, &digest, "spatial", |bytes| {
+            let index = SpatialSidecarIndex::from_bytes(bytes)?;
+            index.verify_document_sha256(&key.document_sha256)?;
+            Ok(index)
+        })
+    }
+
     pub fn revalidate(&self, key: &CacheKey) -> Result<Option<QuarantineRecord>, DocsightError> {
         Ok(
             match self.lookup(key, &|bytes| decode_untrusted_entry(bytes, key).map(|_| ()))? {
@@ -246,11 +304,9 @@ impl DocumentCache {
         if bytes.len() as u64 > self.max_bytes {
             return Ok(StoreOutcome::ExceedsLimit);
         }
-        let digest = key.digest()?;
-        let outcome = self.publish(&self.entry_path(&digest), &bytes)?;
-        self.remove_stale_temporary_files(false)?;
-        self.enforce_limits()?;
-        Ok(outcome)
+        let digest_bytes = key.digest_bytes();
+        let digest = hex(&digest_bytes);
+        self.store_validated_entry(digest_bytes, &digest, document, &bytes)
     }
 
     pub fn accept_entry_bytes(
@@ -259,10 +315,17 @@ impl DocumentCache {
         bytes: &[u8],
     ) -> Result<Result<StoreOutcome, QuarantineRecord>, DocsightError> {
         self.require_engine(key)?;
-        match decode_untrusted_entry(bytes, key) {
-            Ok(document) => self
-                .put(key, &document, EntryProducer::SandboxWorker)
-                .map(Ok),
+        if bytes.len() as u64 > self.max_bytes {
+            return Ok(Ok(StoreOutcome::ExceedsLimit));
+        }
+        match verify_and_decode_untrusted_entry(bytes, key) {
+            Ok(document) => {
+                let digest_bytes = key.digest_bytes();
+                let digest = hex(&digest_bytes);
+                let outcome =
+                    self.store_validated_entry(digest_bytes, &digest, &document, bytes)?;
+                Ok(Ok(outcome))
+            }
             Err(rejection) => {
                 let digest = key.digest()?;
                 let reason = QuarantineReason::Entry(rejection);
@@ -323,17 +386,49 @@ impl DocumentCache {
             other_engine: 0,
             quarantined: Vec::new(),
         };
-        for file in scan(&self.entries)?
-            .into_iter()
-            .filter(|file| is_entry_name(&file.name))
-        {
+        let _lock = self.lock_manifest()?;
+        let mut manifest = self.load_manifest_locked()?;
+        let mut manifest_dirty = false;
+        let mut valid_digests = std::collections::BTreeMap::new();
+        for file in scan(&self.entries)? {
+            if is_legacy_entry_name(&file.name) {
+                if let Some(record) = self.quarantine_legacy_file(&file)? {
+                    report.quarantined.push(record);
+                    report.checked += 1;
+                }
+                continue;
+            }
+            if !is_entry_name(&file.name) {
+                continue;
+            }
             match self.inspect_file(&file)? {
-                Inspection::Current => report.valid += 1,
-                Inspection::OtherEngine => report.other_engine += 1,
-                Inspection::Quarantined(record) => report.quarantined.push(record),
+                Inspection::Current(document_sha256) => {
+                    report.valid += 1;
+                    if let Some(digest) = entry_digest(&file.name) {
+                        valid_digests.insert(digest, document_sha256);
+                    }
+                }
+                Inspection::OtherEngine(document_sha256) => {
+                    report.other_engine += 1;
+                    if let Some(digest) = entry_digest(&file.name) {
+                        valid_digests.insert(digest, document_sha256);
+                    }
+                }
+                Inspection::Quarantined(record) => {
+                    if let Some(bytes) = decode_sha256(&record.key_sha256) {
+                        manifest.remove(&bytes);
+                        manifest_dirty = true;
+                        self.remove_sidecars(&record.key_sha256)?;
+                    }
+                    report.quarantined.push(record);
+                }
                 Inspection::Skipped => continue,
             }
             report.checked += 1;
+        }
+        self.verify_sidecars(&valid_digests)?;
+        if manifest_dirty {
+            self.save_manifest_locked(&manifest)?;
         }
         Ok(report)
     }
@@ -343,21 +438,33 @@ impl DocumentCache {
         let removed_temporary_files = self.remove_stale_temporary_files(false)?;
         let mut removed_other_engine_entries = 0;
         let mut quarantined = Vec::new();
-        for file in scan(&self.entries)?
-            .into_iter()
-            .filter(|file| is_entry_name(&file.name))
-        {
+        for file in scan(&self.entries)? {
+            if is_legacy_entry_name(&file.name) {
+                if let Some(record) = self.quarantine_legacy_file(&file)? {
+                    quarantined.push(record);
+                }
+                continue;
+            }
+            if !is_entry_name(&file.name) {
+                continue;
+            }
             match self.inspect_file(&file)? {
-                Inspection::Current | Inspection::Skipped => {}
-                Inspection::OtherEngine => {
+                Inspection::Current(_) | Inspection::Skipped => {}
+                Inspection::OtherEngine(_) => {
                     if remove_if_present(&file.path)? {
                         removed_other_engine_entries += 1;
                     }
+                    if let Some(digest) = entry_digest(&file.name) {
+                        self.remove_sidecars(&digest)?;
+                    }
                 }
-                Inspection::Quarantined(record) => quarantined.push(record),
+                Inspection::Quarantined(record) => {
+                    self.remove_sidecars(&record.key_sha256)?;
+                    quarantined.push(record);
+                }
             }
         }
-        let evicted_entries = self.enforce_limits()?;
+        let evicted_entries = self.reconcile_and_enforce_limits()?;
         Ok(CachePruneReport {
             removed_quarantined_files,
             removed_temporary_files,
@@ -368,11 +475,213 @@ impl DocumentCache {
     }
 
     pub fn clear(&self) -> Result<CacheClearReport, DocsightError> {
+        let _lock = self.lock_manifest()?;
+        let removed_entries = remove_files(&self.entries)?;
+        let _ = remove_files(&self.indexes)?;
+        let removed_quarantined_files = remove_files(&self.quarantine)?;
+        let removed_temporary_files = self.remove_stale_temporary_files(true)?;
+        remove_if_present(&self.manifest_path)?;
         Ok(CacheClearReport {
-            removed_entries: remove_files(&self.entries)?,
-            removed_quarantined_files: remove_files(&self.quarantine)?,
-            removed_temporary_files: self.remove_stale_temporary_files(true)?,
+            removed_entries,
+            removed_quarantined_files,
+            removed_temporary_files,
         })
+    }
+
+    fn store_validated_entry(
+        &self,
+        digest_bytes: [u8; 32],
+        digest: &str,
+        document: &Document,
+        bytes: &[u8],
+    ) -> Result<StoreOutcome, DocsightError> {
+        let entry_path = self.entry_path(digest);
+        let search_path = self.search_sidecar_path(digest);
+        let spatial_path = self.spatial_sidecar_path(digest);
+        let search_bytes = if search_path.exists() {
+            None
+        } else {
+            Some(SearchSidecarIndex::build(document)?.to_bytes()?)
+        };
+        let spatial_bytes = if spatial_path.exists() {
+            None
+        } else {
+            Some(SpatialSidecarIndex::build(document)?.to_bytes()?)
+        };
+        let _lock = self.lock_manifest()?;
+        if let Some(search_bytes) = &search_bytes {
+            let _ = self.publish_staged_locked(STAGING_SEARCH_FILE, &search_path, search_bytes)?;
+        }
+        if let Some(spatial_bytes) = &spatial_bytes {
+            let _ =
+                self.publish_staged_locked(STAGING_SPATIAL_FILE, &spatial_path, spatial_bytes)?;
+        }
+        let outcome = self.publish_staged_locked(STAGING_ENTRY_FILE, &entry_path, bytes)?;
+        let mut manifest = self.load_manifest_locked()?;
+        let (existed, changed) = manifest.touch(digest_bytes);
+        let mut dirty = changed;
+        if !existed {
+            manifest.upsert(digest_bytes, bytes.len() as u64);
+            dirty = true;
+        }
+        let evicted = self.apply_evictions(&mut manifest)?;
+        if dirty || evicted > 0 {
+            self.save_manifest_locked(&manifest)?;
+        }
+        drop(_lock);
+        self.remove_stale_temporary_files(false)?;
+        Ok(outcome)
+    }
+
+    fn load_sidecar<T>(
+        &self,
+        path: &Path,
+        digest: &str,
+        label: &str,
+        decode: impl Fn(&[u8]) -> Result<T, DocsightError>,
+    ) -> Result<SidecarLookup<T>, DocsightError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SidecarLookup::Miss);
+            }
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if !metadata.file_type().is_file() {
+            let record =
+                self.quarantine_sidecar(path, digest, label, QuarantineReason::NotRegularFile)?;
+            return Ok(SidecarLookup::Quarantined(record));
+        }
+        if metadata.len() > MAX_SIDECAR_BYTES {
+            let record =
+                self.quarantine_sidecar(path, digest, label, QuarantineReason::Oversized)?;
+            return Ok(SidecarLookup::Quarantined(record));
+        }
+        let Some(bytes) = read_bounded(path, MAX_SIDECAR_BYTES)? else {
+            return Ok(SidecarLookup::Miss);
+        };
+        match decode(&bytes) {
+            Ok(index) => Ok(SidecarLookup::Hit(index)),
+            Err(_) => {
+                let record = self.quarantine_sidecar(
+                    path,
+                    digest,
+                    label,
+                    QuarantineReason::Entry(EntryRejection::InvalidPayload),
+                )?;
+                Ok(SidecarLookup::Quarantined(record))
+            }
+        }
+    }
+
+    fn quarantine_sidecar(
+        &self,
+        path: &Path,
+        digest: &str,
+        label: &str,
+        reason: QuarantineReason,
+    ) -> Result<QuarantineRecord, DocsightError> {
+        let target = self
+            .quarantine
+            .join(format!("{digest}.{label}.{}.bin", reason.code()));
+        match fs::rename(path, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        self.trim_quarantine()?;
+        Ok(QuarantineRecord {
+            key_sha256: digest.to_owned(),
+            reason,
+        })
+    }
+
+    fn verify_sidecars(
+        &self,
+        valid_entries: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), DocsightError> {
+        for file in scan(&self.indexes)? {
+            if let Some(digest) = file
+                .name
+                .strip_suffix(&format!(".{SEARCH_SIDECAR_EXTENSION}"))
+            {
+                if !is_sha256(digest) {
+                    continue;
+                }
+                let Some(expected_doc) = valid_entries.get(digest) else {
+                    remove_if_present(&file.path)?;
+                    continue;
+                };
+                if !file.regular {
+                    self.quarantine_sidecar(
+                        &file.path,
+                        digest,
+                        "search",
+                        QuarantineReason::NotRegularFile,
+                    )?;
+                    continue;
+                }
+                let Some(bytes) = read_bounded(&file.path, MAX_SIDECAR_BYTES)? else {
+                    continue;
+                };
+                let valid = SearchSidecarIndex::from_bytes(&bytes)
+                    .and_then(|index| index.verify_document_sha256(expected_doc))
+                    .is_ok();
+                if !valid {
+                    self.quarantine_sidecar(
+                        &file.path,
+                        digest,
+                        "search",
+                        QuarantineReason::Entry(EntryRejection::InvalidPayload),
+                    )?;
+                }
+            } else if let Some(digest) = file
+                .name
+                .strip_suffix(&format!(".{SPATIAL_SIDECAR_EXTENSION}"))
+            {
+                if !is_sha256(digest) {
+                    continue;
+                }
+                let Some(expected_doc) = valid_entries.get(digest) else {
+                    remove_if_present(&file.path)?;
+                    continue;
+                };
+                if !file.regular {
+                    self.quarantine_sidecar(
+                        &file.path,
+                        digest,
+                        "spatial",
+                        QuarantineReason::NotRegularFile,
+                    )?;
+                    continue;
+                }
+                let Some(bytes) = read_bounded(&file.path, MAX_SIDECAR_BYTES)? else {
+                    continue;
+                };
+                let valid = SpatialSidecarIndex::from_bytes(&bytes)
+                    .and_then(|index| index.verify_document_sha256(expected_doc))
+                    .is_ok();
+                if !valid {
+                    self.quarantine_sidecar(
+                        &file.path,
+                        digest,
+                        "spatial",
+                        QuarantineReason::Entry(EntryRejection::InvalidPayload),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lookup<T>(
@@ -381,12 +690,15 @@ impl DocumentCache {
         accept: &dyn Fn(&[u8]) -> Result<T, EntryRejection>,
     ) -> Result<Found<T>, DocsightError> {
         self.require_engine(key)?;
-        let digest = key.digest()?;
+        let digest_bytes = key.digest_bytes();
+        let digest = hex(&digest_bytes);
         let path = self.entry_path(&digest);
         for _ in 0..MAX_LOOKUP_ATTEMPTS {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Miss),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return self.check_legacy_entry(&digest);
+                }
                 Err(source) => return Err(DocsightError::Io { path, source }),
             };
             let outcome = if !metadata.file_type().is_file() {
@@ -399,7 +711,7 @@ impl DocumentCache {
                 };
                 match accept(&bytes) {
                     Ok(value) => {
-                        touch(&path)?;
+                        self.record_access(digest_bytes, bytes.len() as u64)?;
                         return Ok(Found::Hit(value));
                     }
                     Err(rejection) => {
@@ -408,6 +720,8 @@ impl DocumentCache {
                 }
             };
             if let Quarantine::Moved(record) = outcome {
+                self.remove_from_manifest(&digest_bytes)?;
+                self.remove_sidecars(&digest)?;
                 return Ok(Found::Quarantined(record));
             }
         }
@@ -421,13 +735,14 @@ impl DocumentCache {
 
     fn lookup_entry(&self, key: &CacheKey) -> Result<Found<Vec<u8>>, DocsightError> {
         self.require_engine(key)?;
-        let digest = key.digest()?;
+        let digest_bytes = key.digest_bytes();
+        let digest = hex(&digest_bytes);
         let path = self.entry_path(&digest);
         for _ in 0..MAX_LOOKUP_ATTEMPTS {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Found::Miss);
+                    return self.check_legacy_entry(&digest);
                 }
                 Err(source) => return Err(DocsightError::Io { path, source }),
             };
@@ -441,7 +756,7 @@ impl DocumentCache {
                 };
                 match verify_entry(&bytes, key) {
                     Ok(_) => {
-                        touch(&path)?;
+                        self.record_access(digest_bytes, bytes.len() as u64)?;
                         return Ok(Found::Hit(bytes));
                     }
                     Err(rejection) => {
@@ -450,6 +765,8 @@ impl DocumentCache {
                 }
             };
             if let Quarantine::Moved(record) = outcome {
+                self.remove_from_manifest(&digest_bytes)?;
+                self.remove_sidecars(&digest)?;
                 return Ok(Found::Quarantined(record));
             }
         }
@@ -459,6 +776,70 @@ impl DocumentCache {
                 "cache entry {digest} changed {MAX_LOOKUP_ATTEMPTS} times while it was being validated"
             ),
         })
+    }
+
+    fn check_legacy_entry<T>(&self, digest: &str) -> Result<Found<T>, DocsightError> {
+        let legacy_path = self
+            .entries
+            .join(format!("{digest}.{LEGACY_ENTRY_EXTENSION}"));
+        match fs::symlink_metadata(&legacy_path) {
+            Ok(_) => {
+                let reason = QuarantineReason::Entry(EntryRejection::InvalidHeader);
+                let target = self.quarantine.join(format!(
+                    "{digest}.{}.{LEGACY_ENTRY_EXTENSION}",
+                    reason.code()
+                ));
+                match fs::rename(&legacy_path, &target) {
+                    Ok(()) => {
+                        self.trim_quarantine()?;
+                        Ok(Found::Quarantined(QuarantineRecord {
+                            key_sha256: digest.to_owned(),
+                            reason,
+                        }))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Found::Miss),
+                    Err(source) => Err(DocsightError::Io {
+                        path: legacy_path,
+                        source,
+                    }),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Found::Miss),
+            Err(source) => Err(DocsightError::Io {
+                path: legacy_path,
+                source,
+            }),
+        }
+    }
+
+    fn quarantine_legacy_file(
+        &self,
+        file: &ScannedFile,
+    ) -> Result<Option<QuarantineRecord>, DocsightError> {
+        let digest = file
+            .name
+            .strip_suffix(&format!(".{LEGACY_ENTRY_EXTENSION}"))
+            .unwrap_or(&file.name)
+            .to_owned();
+        let reason = QuarantineReason::Entry(EntryRejection::InvalidHeader);
+        let target = self.quarantine.join(format!(
+            "{digest}.{}.{LEGACY_ENTRY_EXTENSION}",
+            reason.code()
+        ));
+        match fs::rename(&file.path, &target) {
+            Ok(()) => {
+                self.trim_quarantine()?;
+                Ok(Some(QuarantineRecord {
+                    key_sha256: digest,
+                    reason,
+                }))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(DocsightError::Io {
+                path: file.path.clone(),
+                source,
+            }),
+        }
     }
 
     fn require_engine(&self, key: &CacheKey) -> Result<(), DocsightError> {
@@ -474,12 +855,24 @@ impl DocumentCache {
         self.entries.join(format!("{digest}.{ENTRY_EXTENSION}"))
     }
 
+    fn search_sidecar_path(&self, digest: &str) -> PathBuf {
+        self.indexes
+            .join(format!("{digest}.{SEARCH_SIDECAR_EXTENSION}"))
+    }
+
+    fn spatial_sidecar_path(&self, digest: &str) -> PathBuf {
+        self.indexes
+            .join(format!("{digest}.{SPATIAL_SIDECAR_EXTENSION}"))
+    }
+
+    fn remove_sidecars(&self, digest: &str) -> Result<(), DocsightError> {
+        remove_if_present(&self.search_sidecar_path(digest))?;
+        remove_if_present(&self.spatial_sidecar_path(digest))?;
+        Ok(())
+    }
+
     fn inspect_file(&self, file: &ScannedFile) -> Result<Inspection, DocsightError> {
-        let digest = file
-            .name
-            .strip_suffix(&format!(".{ENTRY_EXTENSION}"))
-            .unwrap_or(&file.name)
-            .to_owned();
+        let digest = entry_digest(&file.name).unwrap_or_else(|| file.name.clone());
         let outcome = if !file.regular {
             self.quarantine_file(&file.path, &digest, Evidence::NotRegularFile)?
         } else if file.bytes > self.max_bytes {
@@ -488,14 +881,19 @@ impl DocumentCache {
             let Some(bytes) = read_bounded(&file.path, self.max_bytes)? else {
                 return Ok(Inspection::Skipped);
             };
-            let rejection = match verify_entry_integrity(&bytes) {
+            let rejection = match inspect_untrusted_entry(&bytes) {
                 Ok((key, _)) if key.digest()? != digest => Evidence::Mismatched(&bytes),
-                Ok((key, _)) if key.engine != self.engine => return Ok(Inspection::OtherEngine),
-                Ok((key, _)) => match verify_and_decode_untrusted_entry(&bytes, &key) {
-                    Ok(_) => return Ok(Inspection::Current),
-                    Err(rejection) => Evidence::Bytes(&bytes, rejection),
+                Ok((key, _)) if key.engine != self.engine => {
+                    return Ok(Inspection::OtherEngine(key.document_sha256));
+                }
+                Ok((key, _)) => return Ok(Inspection::Current(key.document_sha256)),
+                Err(error) => match (error.key, error.rejection) {
+                    (Some(key), _) if key.digest()? != digest => Evidence::Mismatched(&bytes),
+                    (Some(key), _) if key.engine != self.engine => {
+                        return Ok(Inspection::OtherEngine(key.document_sha256));
+                    }
+                    (_, rejection) => Evidence::Bytes(&bytes, rejection),
                 },
-                Err(rejection) => Evidence::Bytes(&bytes, rejection),
             };
             self.quarantine_file(&file.path, &digest, rejection)?
         };
@@ -524,11 +922,11 @@ impl DocumentCache {
             ),
             Evidence::Mismatched(bytes) => (
                 QuarantineReason::FileNameMismatch,
-                read_bounded(path, self.max_bytes)?.is_some_and(|current| current == bytes),
+                file_matches_bytes(path, bytes)?,
             ),
             Evidence::Bytes(bytes, rejection) => (
                 QuarantineReason::Entry(rejection),
-                read_bounded(path, self.max_bytes)?.is_some_and(|current| current == bytes),
+                file_matches_bytes(path, bytes)?,
             ),
         };
         if !unchanged {
@@ -567,17 +965,45 @@ impl DocumentCache {
         Ok(())
     }
 
-    fn publish(&self, target: &Path, bytes: &[u8]) -> Result<StoreOutcome, DocsightError> {
-        let temporary = self.write_temporary(bytes)?;
-        match temporary.persist_noclobber(target) {
-            Ok(_) => Ok(StoreOutcome::Stored),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+    fn publish_staged_locked(
+        &self,
+        staging_name: &str,
+        target: &Path,
+        bytes: &[u8],
+    ) -> Result<StoreOutcome, DocsightError> {
+        let staging_path = self.temporary.join(staging_name);
+        let io_error = |path: &Path, source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        remove_if_present(&staging_path)?;
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&staging_path)
+            .map_err(|source| io_error(&staging_path, source))?;
+        file.write_all(bytes)
+            .map_err(|source| io_error(&staging_path, source))?;
+        file.sync_all()
+            .map_err(|source| io_error(&staging_path, source))?;
+        drop(file);
+        let outcome = match fs::hard_link(&staging_path, target) {
+            Ok(()) => Ok(StoreOutcome::Stored),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Ok(StoreOutcome::AlreadyPresent)
             }
-            Err(error) => Err(DocsightError::Io {
-                path: target.to_path_buf(),
-                source: error.error,
-            }),
+            Err(source) => Err(io_error(target, source)),
+        };
+        let cleanup = remove_if_present(&staging_path);
+        match (outcome, cleanup) {
+            (Ok(value), Ok(_)) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
         }
     }
 
@@ -617,27 +1043,177 @@ impl DocumentCache {
         Ok(removed)
     }
 
-    fn enforce_limits(&self) -> Result<u64, DocsightError> {
+    fn lock_manifest(&self) -> Result<File, DocsightError> {
+        let io_error = |source| DocsightError::Io {
+            path: self.manifest_lock_path.clone(),
+            source,
+        };
+        let file = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.manifest_lock_path)
+            .map_err(io_error)?;
+        file.lock().map_err(io_error)?;
+        self.cleanup_staging_locked()?;
+        Ok(file)
+    }
+
+    fn cleanup_staging_locked(&self) -> Result<(), DocsightError> {
+        if let Some(root) = self.manifest_path.parent() {
+            remove_if_present(&root.join(MANIFEST_STAGING_FILE))?;
+        }
+        for name in [
+            STAGING_SEARCH_FILE,
+            STAGING_SPATIAL_FILE,
+            STAGING_ENTRY_FILE,
+        ] {
+            remove_if_present(&self.temporary.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn load_manifest_locked(&self) -> Result<CacheManifest, DocsightError> {
+        let metadata = match fs::symlink_metadata(&self.manifest_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let rebuilt = self.rebuild_manifest_from_disk()?;
+                self.save_manifest_locked(&rebuilt)?;
+                return Ok(rebuilt);
+            }
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: self.manifest_path.clone(),
+                    source,
+                });
+            }
+        };
+        if metadata.file_type().is_dir() {
+            return Err(DocsightError::InvalidArgument {
+                message: format!(
+                    "cache manifest path {} must not be a directory",
+                    self.manifest_path.display()
+                ),
+            });
+        }
+        if metadata.file_type().is_file()
+            && metadata.len() <= MAX_MANIFEST_BYTES
+            && let Some(bytes) = read_bounded(&self.manifest_path, MAX_MANIFEST_BYTES)?
+            && bytes.len() as u64 <= MAX_MANIFEST_BYTES
+            && let Some(manifest) = CacheManifest::decode(&bytes)
+        {
+            return Ok(manifest);
+        }
+        let corrupt_target = self.quarantine.join("index.bin.corrupt");
+        match fs::rename(&self.manifest_path, &corrupt_target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: self.manifest_path.clone(),
+                    source,
+                });
+            }
+        }
+        self.trim_quarantine()?;
+        let rebuilt = self.rebuild_manifest_from_disk()?;
+        self.save_manifest_locked(&rebuilt)?;
+        Ok(rebuilt)
+    }
+
+    fn rebuild_manifest_from_disk(&self) -> Result<CacheManifest, DocsightError> {
         let mut files: Vec<ScannedFile> = scan(&self.entries)?
             .into_iter()
-            .filter(|file| is_entry_name(&file.name))
+            .filter(|file| is_entry_name(&file.name) && file.regular)
             .collect();
-        let mut total_bytes: u64 = files.iter().map(|file| file.bytes).sum();
-        let mut total_entries = files.len() as u64;
-        if total_bytes <= self.max_bytes && total_entries <= self.max_entries {
+        sort_oldest_first(&mut files);
+        let mut records = Vec::with_capacity(files.len());
+        for file in files {
+            if let Some(digest_hex) = entry_digest(&file.name)
+                && let Some(digest_bytes) = decode_sha256(&digest_hex)
+            {
+                records.push((digest_bytes, file.bytes));
+            }
+        }
+        Ok(CacheManifest::from_records(records))
+    }
+
+    fn save_manifest_locked(&self, manifest: &CacheManifest) -> Result<(), DocsightError> {
+        let bytes = manifest.encode();
+        let staging_path = self
+            .manifest_path
+            .parent()
+            .map(|root| root.join(MANIFEST_STAGING_FILE))
+            .ok_or_else(|| DocsightError::InvalidArgument {
+                message: "cache manifest path has no parent directory".to_owned(),
+            })?;
+        let io_error = |path: &Path, source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut options = File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&staging_path)
+            .map_err(|source| io_error(&staging_path, source))?;
+        file.write_all(&bytes)
+            .map_err(|source| io_error(&staging_path, source))?;
+        file.sync_all()
+            .map_err(|source| io_error(&staging_path, source))?;
+        drop(file);
+        fs::rename(&staging_path, &self.manifest_path)
+            .map_err(|source| io_error(&self.manifest_path, source))
+    }
+
+    fn record_access(&self, digest: [u8; 32], size_bytes: u64) -> Result<(), DocsightError> {
+        let _lock = self.lock_manifest()?;
+        let mut manifest = self.load_manifest_locked()?;
+        let (existed, changed) = manifest.touch(digest);
+        if !existed {
+            manifest.upsert(digest, size_bytes);
+            self.save_manifest_locked(&manifest)?;
+        } else if changed {
+            self.save_manifest_locked(&manifest)?;
+        }
+        Ok(())
+    }
+
+    fn remove_from_manifest(&self, digest: &[u8; 32]) -> Result<(), DocsightError> {
+        let _lock = self.lock_manifest()?;
+        let mut manifest = self.load_manifest_locked()?;
+        if manifest.remove(digest).is_some() {
+            self.save_manifest_locked(&manifest)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_and_enforce_limits(&self) -> Result<u64, DocsightError> {
+        let _lock = self.lock_manifest()?;
+        let mut manifest = self.rebuild_manifest_from_disk()?;
+        let evicted = self.apply_evictions(&mut manifest)?;
+        self.save_manifest_locked(&manifest)?;
+        Ok(evicted)
+    }
+
+    fn apply_evictions(&self, manifest: &mut CacheManifest) -> Result<u64, DocsightError> {
+        if manifest.total_bytes() <= self.max_bytes
+            && manifest.entry_count() as u64 <= self.max_entries
+        {
             return Ok(0);
         }
-        sort_oldest_first(&mut files);
-        let mut evicted = 0;
-        for file in files {
-            if total_bytes <= self.max_bytes && total_entries <= self.max_entries {
-                break;
-            }
-            if remove_if_present(&file.path)? {
+        let mut evicted = 0_u64;
+        for digest_bytes in manifest.drain_over_limit(self.max_bytes, self.max_entries) {
+            let digest = hex(&digest_bytes);
+            if remove_if_present(&self.entry_path(&digest))? {
                 evicted += 1;
             }
-            total_bytes = total_bytes.saturating_sub(file.bytes);
-            total_entries = total_entries.saturating_sub(1);
+            self.remove_sidecars(&digest)?;
         }
         Ok(evicted)
     }
@@ -689,6 +1265,53 @@ fn write_tag(root: &Path, temporary: &Path) -> Result<(), DocsightError> {
     }
 }
 
+fn file_matches_bytes(path: &Path, expected: &[u8]) -> Result<bool, DocsightError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(DocsightError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !metadata.file_type().is_file() || metadata.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(DocsightError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut buffer = [0_u8; 8 * 1024];
+    let mut remaining = expected;
+    while !remaining.is_empty() {
+        let to_read = remaining.len().min(COMPARE_CHUNK_BYTES.min(buffer.len()));
+        let read = file
+            .read(&mut buffer[..to_read])
+            .map_err(|source| DocsightError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 || buffer[..read] != remaining[..read] {
+            return Ok(false);
+        }
+        remaining = &remaining[read..];
+    }
+    let mut extra = [0_u8; 1];
+    let trailing = file.read(&mut extra).map_err(|source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(trailing == 0)
+}
+
 fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, DocsightError> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -700,7 +1323,23 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, Docsight
             });
         }
     };
+    let metadata = file.metadata().map_err(|source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let mut bytes = Vec::new();
+    if metadata.is_file()
+        && metadata.len() > 0
+        && metadata.len() <= max_bytes
+        && let Ok(expected) = usize::try_from(metadata.len())
+    {
+        bytes
+            .try_reserve_exact(expected)
+            .map_err(|_| DocsightError::ResourceLimit {
+                resource: "cache file bytes".to_owned(),
+                limit: max_bytes,
+            })?;
+    }
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| DocsightError::Io {
@@ -718,18 +1357,6 @@ fn probe_file(path: &Path) -> Option<(CacheKey, EntryProducer)> {
         .read_to_end(&mut bytes)
         .ok()?;
     probe_header(&bytes)
-}
-
-fn touch(path: &Path) -> Result<(), DocsightError> {
-    let io_error = |source| DocsightError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    match File::options().write(true).open(path) {
-        Ok(file) => file.set_modified(SystemTime::now()).map_err(io_error),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(io_error(source)),
-    }
 }
 
 fn scan(directory: &Path) -> Result<Vec<ScannedFile>, DocsightError> {
@@ -794,8 +1421,18 @@ fn remove_if_present(path: &Path) -> Result<bool, DocsightError> {
 }
 
 fn is_entry_name(name: &str) -> bool {
+    entry_digest(name).is_some()
+}
+
+fn entry_digest(name: &str) -> Option<String> {
     name.strip_suffix(&format!(".{ENTRY_EXTENSION}"))
-        .is_some_and(crate::key::is_sha256)
+        .filter(|stem| is_sha256(stem))
+        .map(str::to_owned)
+}
+
+fn is_legacy_entry_name(name: &str) -> bool {
+    name.strip_suffix(&format!(".{LEGACY_ENTRY_EXTENSION}"))
+        .is_some_and(is_sha256)
 }
 
 fn quarantine_name(digest: &str, reason: QuarantineReason) -> String {
@@ -864,6 +1501,60 @@ mod tests {
         assert!(matches!(outcome, Quarantine::Moved(_)));
         assert!(!path.exists());
         assert_eq!(scan(&cache.quarantine)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn accept_entry_bytes_rejects_oversized_before_decoding() -> Result<(), DocsightError> {
+        let directory = tempfile::tempdir().map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<temporary>"),
+            source,
+        })?;
+        let cache = DocumentCache::open(
+            &CacheConfig {
+                directory: directory.path().to_path_buf(),
+                max_bytes: 64,
+                max_entries: 4,
+            },
+            EngineIdentity {
+                executable_sha256: "a".repeat(64),
+                engine_version: "0.0.0-test".to_owned(),
+                ir_schema_version: docsight_core::IR_SCHEMA_VERSION.to_owned(),
+                layout_profile: "agent-fidelity-v1".to_owned(),
+                layout_font_fingerprint: "fonts-test".to_owned(),
+            },
+        )?;
+        let key = CacheKey {
+            schema: "docsight.cache-key/v1".to_owned(),
+            artifact: "document-ir".to_owned(),
+            document_sha256: "b".repeat(64),
+            document_format: docsight_core::DocumentFormat::Pdf,
+            engine: cache.engine().clone(),
+        };
+        let oversized = vec![0xFF_u8; 128];
+        assert_eq!(
+            cache.accept_entry_bytes(&key, &oversized)?,
+            Ok(StoreOutcome::ExceedsLimit)
+        );
+        assert_eq!(scan(&cache.quarantine)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_manifest_fails_closed() -> Result<(), DocsightError> {
+        let directory = tempfile::tempdir().map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<temporary>"),
+            source,
+        })?;
+        let cache = cache(directory.path())?;
+        fs::create_dir(&cache.manifest_path).map_err(|source| DocsightError::Io {
+            path: cache.manifest_path.clone(),
+            source,
+        })?;
+        assert!(matches!(
+            cache.verify(),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
         Ok(())
     }
 }

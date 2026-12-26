@@ -1,8 +1,10 @@
 use docsight_cache::{
-    CacheConfig, CacheKey, DocumentCache, EngineIdentity, EntryLookup, EntryProducer,
-    EntryRejection, Lookup, QuarantineReason, StoreOutcome, decode_entry, encode_entry,
+    CacheConfig, CacheKey, DocumentCache, ENTRY_EXTENSION, ENTRY_FORMAT_VERSION, ENTRY_MAGIC,
+    EngineIdentity, EntryLookup, EntryProducer, EntryRejection, LEGACY_ENTRY_EXTENSION, Lookup,
+    QuarantineReason, SidecarLookup, StoreOutcome, cached_executable_sha256, decode_entry,
+    encode_entry,
 };
-use docsight_core::{Document, DocumentSource};
+use docsight_core::{Document, DocumentFormat, DocumentSource};
 use docsight_ingest::ingest;
 use std::error::Error;
 use std::fs;
@@ -49,7 +51,28 @@ fn entry_path(root: &Path, key: &CacheKey) -> Result<PathBuf, Box<dyn Error>> {
     Ok(root
         .join("v1")
         .join("entries")
-        .join(format!("{}.dsc", key.digest()?)))
+        .join(format!("{}.{ENTRY_EXTENSION}", key.digest()?)))
+}
+
+fn legacy_entry_path(root: &Path, key: &CacheKey) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(root
+        .join("v1")
+        .join("entries")
+        .join(format!("{}.{LEGACY_ENTRY_EXTENSION}", key.digest()?)))
+}
+
+fn search_index_path(root: &Path, key: &CacheKey) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(root
+        .join("v1")
+        .join("indexes")
+        .join(format!("{}.search.bin", key.digest()?)))
+}
+
+fn spatial_index_path(root: &Path, key: &CacheKey) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(root
+        .join("v1")
+        .join("indexes")
+        .join(format!("{}.spatial.bin", key.digest()?)))
 }
 
 fn file_names(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
@@ -79,22 +102,61 @@ fn encode(key: &CacheKey, document: &Document) -> Result<Vec<u8>, Box<dyn Error>
     Ok(encode_entry(key, document, EntryProducer::InProcess)?)
 }
 
-fn raw_entry(key: &CacheKey, payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+fn decode_hex_32(value: &str) -> Result<[u8; 32], Box<dyn Error>> {
+    if value.len() != 64 {
+        return Err("expected 64-char sha256".into());
+    }
+    let mut out = [0_u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&value[idx * 2..idx * 2 + 2], 16)?;
+    }
+    Ok(out)
+}
+
+fn raw_entry(key: &CacheKey, raw_payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
     use sha2::{Digest, Sha256};
-    let digest: String = Sha256::digest(payload)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let header = serde_json::json!({
-        "schema": "docsight.cache-entry/v1",
-        "key": key,
-        "producer": "in_process",
-        "payload_sha256": digest,
-        "payload_bytes": payload.len(),
+    use std::io::Write;
+
+    let raw_sha: [u8; 32] = Sha256::digest(raw_payload).into();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(3));
+    encoder.write_all(raw_payload)?;
+    let compressed = encoder.finish()?;
+    let compressed_sha: [u8; 32] = Sha256::digest(&compressed).into();
+
+    let mut header = Vec::new();
+    header.push(0);
+    for text in [&key.schema, &key.artifact] {
+        header.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        header.extend_from_slice(text.as_bytes());
+    }
+    header.extend_from_slice(&decode_hex_32(&key.document_sha256)?);
+    header.push(match key.document_format {
+        DocumentFormat::Docx => 0,
+        DocumentFormat::Pdf => 1,
     });
-    let mut bytes = serde_json::to_vec(&header)?;
-    bytes.push(b'\n');
-    bytes.extend_from_slice(payload);
+    header.extend_from_slice(&decode_hex_32(&key.engine.executable_sha256)?);
+    for text in [
+        &key.engine.engine_version,
+        &key.engine.ir_schema_version,
+        &key.engine.layout_profile,
+        &key.engine.layout_font_fingerprint,
+    ] {
+        header.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        header.extend_from_slice(text.as_bytes());
+    }
+    header.extend_from_slice(&(raw_payload.len() as u64).to_be_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_be_bytes());
+    header.extend_from_slice(&raw_sha);
+    header.extend_from_slice(&compressed_sha);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&ENTRY_MAGIC);
+    bytes.extend_from_slice(&ENTRY_FORMAT_VERSION.to_be_bytes());
+    bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&compressed);
     Ok(bytes)
 }
 
@@ -212,10 +274,6 @@ fn corrupted_entries_are_quarantined_and_never_returned() -> TestResult {
     let key = CacheKey::document_ir(&source, &engine('a'));
     let other_key = CacheKey::document_ir(&other_source, &engine('a'));
     let valid = encode(&key, &document)?;
-    let newline = valid
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .ok_or("entry header terminator")?;
 
     let mut flipped = valid.clone();
     let last = flipped.len() - 1;
@@ -223,13 +281,13 @@ fn corrupted_entries_are_quarantined_and_never_returned() -> TestResult {
     let mut truncated = valid.clone();
     truncated.truncate(valid.len() - 7);
     let mut bad_header = valid.clone();
-    bad_header[1] = b'#';
+    bad_header[0] = b'#';
     let mut wrong_identity = document.clone();
     wrong_identity.sha256 = other_document.sha256.clone();
 
     let cases: Vec<(Vec<u8>, EntryRejection)> = vec![
         (Vec::new(), EntryRejection::MissingHeader),
-        (valid[..newline].to_vec(), EntryRejection::MissingHeader),
+        (valid[..8].to_vec(), EntryRejection::MissingHeader),
         (bad_header, EntryRejection::InvalidHeader),
         (
             encode(&other_key, &other_document)?,
@@ -257,7 +315,11 @@ fn corrupted_entries_are_quarantined_and_never_returned() -> TestResult {
         let quarantined = file_names(&directory.path().join("v1").join("quarantine"))?;
         assert_eq!(
             quarantined,
-            vec![format!("{}.{}.dsc", key.digest()?, rejection.code())]
+            vec![format!(
+                "{}.{}.{ENTRY_EXTENSION}",
+                key.digest()?,
+                rejection.code()
+            )]
         );
         assert_eq!(cache.get(&key)?, Lookup::Miss);
         assert_eq!(store(&cache, &key, &document)?, StoreOutcome::Stored);
@@ -412,7 +474,10 @@ fn verify_prune_and_clear_report_the_cache_state() -> TestResult {
         encode(&renamed_key, &second)?,
     )?;
     let corrupt_key = CacheKey::document_ir(&third_source, &engine('c'));
-    fs::write(entry_path(directory.path(), &corrupt_key)?, b"not an entry")?;
+    fs::write(
+        entry_path(directory.path(), &corrupt_key)?,
+        b"not an entry header",
+    )?;
     fs::write(
         directory.path().join("v1").join("entries").join("README"),
         b"ignored",
@@ -441,7 +506,7 @@ fn verify_prune_and_clear_report_the_cache_state() -> TestResult {
     assert_eq!(
         reasons,
         vec![
-            QuarantineReason::Entry(EntryRejection::MissingHeader),
+            QuarantineReason::Entry(EntryRejection::InvalidHeader),
             QuarantineReason::FileNameMismatch,
         ]
     );
@@ -600,7 +665,7 @@ fn cache_layout_is_private_and_rejects_symbolic_links() -> TestResult {
     let tag = fs::read_to_string(root.join("v1").join("CACHEDIR.TAG"))?;
     assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
 
-    let target = directory.path().join("target.dsc");
+    let target = directory.path().join("target.dscz");
     fs::rename(entry_path(&root, &key)?, &target)?;
     symlink(&target, entry_path(&root, &key)?)?;
     expect_quarantine(cache.get(&key)?, QuarantineReason::NotRegularFile)?;
@@ -706,5 +771,164 @@ fn verified_entry_bytes_are_returned_without_decoding() -> TestResult {
         ),
         other => return Err(format!("expected quarantine, got {other:?}").into()),
     }
+    Ok(())
+}
+
+#[test]
+fn compressed_binary_entries_shrink_dramatically_over_json() -> TestResult {
+    let (source, document) = load("sample_report.docx")?;
+    let key = CacheKey::document_ir(&source, &engine('a'));
+    let raw_json_bytes = serde_json::to_vec(&document)?;
+    let encoded = encode(&key, &document)?;
+    assert_eq!(&encoded[..4], &ENTRY_MAGIC);
+    assert!(
+        raw_json_bytes.len() > encoded.len() * 3,
+        "expected >3x compression: json={} compressed={}",
+        raw_json_bytes.len(),
+        encoded.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_uncompressed_entries_are_quarantined_explicitly() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(directory.path()), engine('a'))?;
+    let (source, _) = load("sample_headings.docx")?;
+    let key = cache.key_for(&source);
+    let legacy = legacy_entry_path(directory.path(), &key)?;
+    fs::write(&legacy, b"{}\n{}")?;
+
+    expect_quarantine(
+        cache.get(&key)?,
+        QuarantineReason::Entry(EntryRejection::InvalidHeader),
+    )?;
+    assert!(!legacy.exists());
+    assert_eq!(
+        file_names(&directory.path().join("v1").join("quarantine"))?,
+        vec![format!(
+            "{}.invalid_header.{LEGACY_ENTRY_EXTENSION}",
+            key.digest()?
+        )]
+    );
+
+    fs::write(&legacy, b"{}\n{}")?;
+    let verify = cache.verify()?;
+    assert_eq!(verify.valid, 0);
+    assert_eq!(verify.quarantined.len(), 1);
+    assert!(!legacy.exists());
+    Ok(())
+}
+
+#[test]
+fn sidecar_indexes_are_persisted_verified_and_quarantined_on_corruption() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(directory.path()), engine('a'))?;
+    let (source, document) = load("sample_table_ruled.pdf")?;
+    let key = cache.key_for(&source);
+    store(&cache, &key, &document)?;
+
+    let search_path = search_index_path(directory.path(), &key)?;
+    let spatial_path = spatial_index_path(directory.path(), &key)?;
+    assert!(search_path.is_file());
+    assert!(spatial_path.is_file());
+
+    let SidecarLookup::Hit(search) = cache.get_search_index(&key)? else {
+        return Err("expected search sidecar hit".into());
+    };
+    search.verify_document_sha256(&document.sha256)?;
+    let SidecarLookup::Hit(spatial) = cache.get_spatial_index(&key)? else {
+        return Err("expected spatial sidecar hit".into());
+    };
+    spatial.verify_document_sha256(&document.sha256)?;
+
+    let mut tampered = fs::read(&search_path)?;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(&search_path, tampered)?;
+    match cache.get_search_index(&key)? {
+        SidecarLookup::Quarantined(record) => assert_eq!(
+            record.reason,
+            QuarantineReason::Entry(EntryRejection::InvalidPayload)
+        ),
+        other => return Err(format!("expected search quarantine, got {other:?}").into()),
+    }
+    assert!(!search_path.exists());
+
+    fs::write(&spatial_path, b"corrupt spatial bytes")?;
+    let _ = cache.verify()?;
+    assert!(!spatial_path.exists());
+
+    cache.clear()?;
+    assert!(file_names(&directory.path().join("v1").join("indexes"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn corrupt_manifest_is_quarantined_and_rebuilt_from_entries() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(directory.path()), engine('a'))?;
+    let (first_source, first) = load("sample_headings.docx")?;
+    let (second_source, second) = load("sample_tables.docx")?;
+    let first_key = cache.key_for(&first_source);
+    let second_key = cache.key_for(&second_source);
+    store(&cache, &first_key, &first)?;
+    store(&cache, &second_key, &second)?;
+
+    let manifest = directory.path().join("v1").join("index.bin");
+    assert!(manifest.is_file());
+    fs::write(&manifest, b"corrupt-manifest")?;
+
+    let verify = cache.verify()?;
+    assert_eq!(verify.valid, 2);
+    assert!(
+        directory
+            .path()
+            .join("v1")
+            .join("quarantine")
+            .join("index.bin.corrupt")
+            .is_file()
+    );
+    expect_hit(cache.get(&first_key)?)?;
+    expect_hit(cache.get(&second_key)?)?;
+    Ok(())
+}
+
+#[test]
+fn cached_executable_digest_updates_when_size_changes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let executable = directory.path().join("binary");
+    fs::write(&executable, b"abc")?;
+    let first = cached_executable_sha256(&executable)?;
+    let second = cached_executable_sha256(&executable)?;
+    assert_eq!(first, second);
+    fs::write(&executable, b"abcd")?;
+    let updated = cached_executable_sha256(&executable)?;
+    assert_ne!(first, updated);
+    Ok(())
+}
+
+#[test]
+fn tampered_other_engine_entry_is_quarantined_by_verify() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let current = DocumentCache::open(&config(directory.path()), engine('a'))?;
+    let other = DocumentCache::open(&config(directory.path()), engine('b'))?;
+    let (source, document) = load("sample_headings.docx")?;
+    let other_key = other.key_for(&source);
+    let path = entry_path(directory.path(), &other_key)?;
+    let mut bytes = encode(&other_key, &document)?;
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(&path, bytes)?;
+
+    let verify = current.verify()?;
+    assert_eq!(verify.other_engine, 0);
+    assert_eq!(verify.valid, 0);
+    assert_eq!(verify.quarantined.len(), 1);
+    assert_eq!(
+        verify.quarantined[0].reason,
+        QuarantineReason::Entry(EntryRejection::PayloadDigest)
+    );
+    assert!(!path.exists());
     Ok(())
 }
