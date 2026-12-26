@@ -1,6 +1,8 @@
 use crate::cff::CffTable;
-use crate::content::{glyph_name_character, named_encoding_character};
-use crate::font::{FontPoint, GlyphOutline, MAX_FONT_BYTES, glyph_outline_heap_bytes};
+use crate::content::{OutlineArena, glyph_name_character, named_encoding_character};
+#[cfg(test)]
+use crate::font::MAX_FONT_BYTES;
+use crate::font::{FontPoint, GlyphOutline, GlyphRef, glyph_outline_heap_bytes};
 use crate::syntax::Value;
 use docsight_core::DocsightError;
 use hayro_font::{Matrix, OutlineBuilder};
@@ -36,16 +38,27 @@ fn malformed(message: impl Into<String>) -> DocsightError {
 }
 
 impl PostScriptProgram {
+    #[cfg(test)]
     pub(crate) fn parse(
         data: Vec<u8>,
         cff: bool,
         encoding: Option<&Value>,
         widths: Option<[f32; 256]>,
     ) -> Result<Self, DocsightError> {
-        if data.len() > MAX_FONT_BYTES {
+        Self::parse_with_limit(data, cff, encoding, widths, MAX_FONT_BYTES)
+    }
+
+    pub(crate) fn parse_with_limit(
+        data: Vec<u8>,
+        cff: bool,
+        encoding: Option<&Value>,
+        widths: Option<[f32; 256]>,
+        max_font_bytes: usize,
+    ) -> Result<Self, DocsightError> {
+        if data.len() > max_font_bytes {
             return Err(DocsightError::ResourceLimit {
                 resource: "embedded PostScript font bytes".to_owned(),
-                limit: MAX_FONT_BYTES as u64,
+                limit: max_font_bytes as u64,
             });
         }
         let data: Arc<[u8]> = Arc::from(data);
@@ -132,27 +145,43 @@ impl PostScriptProgram {
         characters
     }
 
-    pub(crate) fn simple(&self, bytes: &[u8]) -> Result<Vec<GlyphOutline>, DocsightError> {
-        bytes
-            .iter()
-            .map(|code| self.glyph(u16::from(*code), false))
-            .collect()
+    pub(crate) fn simple_into(
+        &self,
+        bytes: &[u8],
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        out.reserve(bytes.len());
+        for code in bytes {
+            let key = u32::from(*code);
+            out.push(
+                arena.intern_font_glyph(font_id, key, || self.glyph(u16::from(*code), false))?,
+            );
+        }
+        Ok(())
     }
 
-    pub(crate) fn identity(
+    pub(crate) fn identity_into(
         &self,
         bytes: &[u8],
         table: Option<&[u16]>,
-    ) -> Result<Vec<GlyphOutline>, DocsightError> {
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
         if !bytes.len().is_multiple_of(2) || table.is_some() {
             return Err(malformed(
                 "CFF CID text requires two-byte codes without a TrueType CIDToGIDMap",
             ));
         }
-        bytes
-            .chunks_exact(2)
-            .map(|code| self.glyph(u16::from_be_bytes([code[0], code[1]]), true))
-            .collect()
+        out.reserve(bytes.len() / 2);
+        for code in bytes.chunks_exact(2) {
+            let cid = u16::from_be_bytes([code[0], code[1]]);
+            let key = u32::from(cid) | (1_u32 << 16);
+            out.push(arena.intern_font_glyph(font_id, key, || self.glyph(cid, true))?);
+        }
+        Ok(())
     }
 
     fn glyph(&self, code: u16, cid: bool) -> Result<GlyphOutline, DocsightError> {
@@ -520,8 +549,26 @@ mod tests {
         let program =
             PostScriptProgram::parse(type1_program(), false, Some(&encoding), Some([600.0; 256]))?;
         assert_eq!(program.characters()[66], Some('A'));
-        assert_eq!(program.simple(&[65])?, program.simple(&[66])?);
-        assert!(program.simple(&[67]).is_err());
+        let mut arena = OutlineArena::default();
+        let font_id = arena.font_id(program.sha256())?;
+        let mut glyphs_a = Vec::new();
+        let mut glyphs_b = Vec::new();
+        program.simple_into(&[65], font_id, &mut arena, &mut glyphs_a)?;
+        program.simple_into(&[66], font_id, &mut arena, &mut glyphs_b)?;
+        assert_eq!(glyphs_a.len(), 1);
+        assert_eq!(glyphs_b.len(), 1);
+        assert_eq!(glyphs_a[0].advance, glyphs_b[0].advance);
+        assert_eq!(glyphs_a[0].units_per_em, glyphs_b[0].units_per_em);
+        assert_eq!(
+            arena.get(glyphs_a[0].outline),
+            arena.get(glyphs_b[0].outline)
+        );
+        let mut glyphs_c = Vec::new();
+        assert!(
+            program
+                .simple_into(&[67], font_id, &mut arena, &mut glyphs_c)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -588,11 +635,16 @@ mod outline_boundaries {
         data.extend_from_slice(&charstring);
         let program = PostScriptProgram::parse(data, true, None, None)?;
         let before = program.cache_size();
-        let outlines = program.simple(&[65])?;
+        let mut arena = OutlineArena::default();
+        let font_id = arena.font_id(program.sha256())?;
+        let mut outlines = Vec::new();
+        program.simple_into(&[65], font_id, &mut arena, &mut outlines)?;
         let after = program.cache_size();
         assert_eq!(outlines.len(), 1);
         assert!(after > before);
-        assert_eq!(program.simple(&[65])?, outlines);
+        let mut repeated = Vec::new();
+        program.simple_into(&[65], font_id, &mut arena, &mut repeated)?;
+        assert_eq!(repeated, outlines);
         assert_eq!(program.cache_size(), after);
         Ok(())
     }

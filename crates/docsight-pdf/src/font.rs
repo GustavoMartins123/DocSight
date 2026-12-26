@@ -1,4 +1,5 @@
-use docsight_core::DocsightError;
+use crate::content::OutlineArena;
+use docsight_core::{DocsightError, FxHashMap};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -35,6 +36,130 @@ pub(crate) fn glyph_outline_heap_bytes(outline: &GlyphOutline) -> usize {
         }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GlyphRef {
+    pub outline: crate::content::OutlineId,
+    pub advance: f32,
+    pub units_per_em: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CmapRange {
+    pub start_code: u32,
+    pub end_code: u32,
+    pub start_glyph: u16,
+}
+
+impl CmapRange {
+    fn len(self) -> usize {
+        self.end_code.saturating_sub(self.start_code) as usize + 1
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CmapTable {
+    ranges: Vec<CmapRange>,
+}
+
+impl CmapTable {
+    pub(crate) fn get(&self, code: u32) -> Option<u16> {
+        let index = self.ranges.partition_point(|range| range.end_code < code);
+        let range = self.ranges.get(index)?;
+        if code < range.start_code {
+            return None;
+        }
+        let offset = code - range.start_code;
+        u16::try_from(u32::from(range.start_glyph).checked_add(offset)?).ok()
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        self.ranges
+            .len()
+            .saturating_mul(std::mem::size_of::<CmapRange>())
+    }
+
+    fn from_normalized_ranges(raw: Vec<CmapRange>) -> Self {
+        let mut ranges: Vec<CmapRange> = Vec::with_capacity(raw.len());
+        for range in raw {
+            insert_cmap_range(&mut ranges, range);
+        }
+        Self { ranges }
+    }
+
+    fn iter_ranges(&self) -> &[CmapRange] {
+        &self.ranges
+    }
+}
+
+fn push_range_coalesced(
+    ranges: &mut Vec<CmapRange>,
+    start_code: u32,
+    end_code: u32,
+    start_glyph: u16,
+) {
+    if start_code > end_code || start_glyph == 0 {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && last.end_code.checked_add(1) == Some(start_code)
+    {
+        let last_len = last.end_code - last.start_code + 1;
+        if u32::from(last.start_glyph).checked_add(last_len) == Some(u32::from(start_glyph)) {
+            last.end_code = end_code;
+            return;
+        }
+    }
+    ranges.push(CmapRange {
+        start_code,
+        end_code,
+        start_glyph,
+    });
+}
+
+fn insert_cmap_range(ranges: &mut Vec<CmapRange>, incoming: CmapRange) {
+    if incoming.start_code > incoming.end_code || incoming.start_glyph == 0 {
+        return;
+    }
+    if ranges
+        .last()
+        .is_none_or(|last| last.end_code < incoming.start_code)
+    {
+        push_range_coalesced(
+            ranges,
+            incoming.start_code,
+            incoming.end_code,
+            incoming.start_glyph,
+        );
+        return;
+    }
+    let start_idx = ranges.partition_point(|range| range.end_code < incoming.start_code);
+    let end_idx = ranges.partition_point(|range| range.start_code <= incoming.end_code);
+    let mut replacement: Vec<CmapRange> = Vec::with_capacity(end_idx - start_idx + 3);
+    if let Some(first) = ranges.get(start_idx)
+        && first.start_code < incoming.start_code
+    {
+        replacement.push(CmapRange {
+            start_code: first.start_code,
+            end_code: incoming.start_code - 1,
+            start_glyph: first.start_glyph,
+        });
+    }
+    replacement.push(incoming);
+    if let Some(last) = end_idx.checked_sub(1).and_then(|idx| ranges.get(idx))
+        && last.end_code > incoming.end_code
+    {
+        let skip = incoming.end_code - last.start_code + 1;
+        if let Ok(shifted) = u16::try_from(u32::from(last.start_glyph) + skip) {
+            replacement.push(CmapRange {
+                start_code: incoming.end_code + 1,
+                end_code: last.end_code,
+                start_glyph: shifted,
+            });
+        }
+    }
+    ranges.splice(start_idx..end_idx, replacement);
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum FontProgram {
     TrueType(TrueTypeProgram),
@@ -42,18 +167,28 @@ pub(crate) enum FontProgram {
 }
 
 impl FontProgram {
-    pub(crate) fn parse(data: Vec<u8>) -> Result<Self, DocsightError> {
-        TrueTypeProgram::parse(data).map(Self::TrueType)
+    pub(crate) fn parse_with_limit(
+        data: Vec<u8>,
+        max_font_bytes: usize,
+    ) -> Result<Self, DocsightError> {
+        TrueTypeProgram::parse_with_limit(data, max_font_bytes).map(Self::TrueType)
     }
 
-    pub(crate) fn postscript(
+    pub(crate) fn postscript_with_limit(
         data: Vec<u8>,
         cff: bool,
         encoding: Option<&crate::syntax::Value>,
         widths: Option<[f32; 256]>,
+        max_font_bytes: usize,
     ) -> Result<Self, DocsightError> {
-        crate::postscript::PostScriptProgram::parse(data, cff, encoding, widths)
-            .map(|program| Self::PostScript(Box::new(program)))
+        crate::postscript::PostScriptProgram::parse_with_limit(
+            data,
+            cff,
+            encoding,
+            widths,
+            max_font_bytes,
+        )
+        .map(|program| Self::PostScript(Box::new(program)))
     }
 
     pub(crate) fn unicode_for_glyph(&self, glyph: u16) -> Option<char> {
@@ -84,25 +219,35 @@ impl FontProgram {
         }
     }
 
-    pub(crate) fn glyphs_for_identity(
+    pub(crate) fn glyphs_for_identity_into(
         &self,
         bytes: &[u8],
         table: Option<&[u16]>,
-    ) -> Result<Vec<GlyphOutline>, DocsightError> {
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        let font_id = arena.font_id(self.sha256())?;
         match self {
-            Self::TrueType(program) => program.glyphs_for_identity(bytes, table),
-            Self::PostScript(program) => program.identity(bytes, table),
+            Self::TrueType(program) => {
+                program.glyphs_for_identity_into(bytes, table, font_id, arena, out)
+            }
+            Self::PostScript(program) => program.identity_into(bytes, table, font_id, arena, out),
         }
     }
 
-    pub(crate) fn glyphs_for_simple_text(
+    pub(crate) fn glyphs_for_simple_text_into(
         &self,
         bytes: &[u8],
         text: &str,
-    ) -> Result<Vec<GlyphOutline>, DocsightError> {
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        let font_id = arena.font_id(self.sha256())?;
         match self {
-            Self::TrueType(program) => program.glyphs_for_simple_text(bytes, text),
-            Self::PostScript(program) => program.simple(bytes),
+            Self::TrueType(program) => {
+                program.glyphs_for_simple_text_into(bytes, text, font_id, arena, out)
+            }
+            Self::PostScript(program) => program.simple_into(bytes, font_id, arena, out),
         }
     }
 
@@ -124,19 +269,27 @@ pub(crate) struct TrueTypeProgram {
     loca: Vec<u32>,
     glyf_offset: usize,
     hmtx_offset: usize,
-    cmap: BTreeMap<u32, u16>,
-    code_cmap: BTreeMap<u32, u16>,
+    cmap: CmapTable,
+    code_cmap: CmapTable,
     code_first: bool,
-    glyph_to_unicode: BTreeMap<u16, char>,
-    glyph_cache: RefCell<BTreeMap<u16, GlyphOutline>>,
+    glyph_to_unicode: Vec<(u16, char)>,
+    glyph_cache: RefCell<FxHashMap<u16, GlyphOutline>>,
 }
 
 impl TrueTypeProgram {
+    #[cfg(test)]
     pub(crate) fn parse(data: Vec<u8>) -> Result<Self, DocsightError> {
-        if data.len() > MAX_FONT_BYTES {
+        Self::parse_with_limit(data, MAX_FONT_BYTES)
+    }
+
+    pub(crate) fn parse_with_limit(
+        data: Vec<u8>,
+        max_font_bytes: usize,
+    ) -> Result<Self, DocsightError> {
+        if data.len() > max_font_bytes {
             return Err(DocsightError::ResourceLimit {
                 resource: "embedded TrueType font bytes".to_owned(),
-                limit: MAX_FONT_BYTES as u64,
+                limit: max_font_bytes as u64,
             });
         }
         let tables = tables(&data)?;
@@ -225,7 +378,7 @@ impl TrueTypeProgram {
             glyf_offset: glyf,
             hmtx_offset: hmtx,
             glyph_to_unicode: invert_cmap(&cmap),
-            glyph_cache: RefCell::new(BTreeMap::new()),
+            glyph_cache: RefCell::new(FxHashMap::default()),
             cmap,
             code_cmap,
             code_first,
@@ -233,7 +386,10 @@ impl TrueTypeProgram {
     }
 
     pub(crate) fn unicode_for_glyph(&self, glyph: u16) -> Option<char> {
-        self.glyph_to_unicode.get(&glyph).copied()
+        self.glyph_to_unicode
+            .binary_search_by_key(&glyph, |&(id, _)| id)
+            .ok()
+            .map(|index| self.glyph_to_unicode[index].1)
     }
 
     pub(crate) fn has_glyph_unicode(&self) -> bool {
@@ -247,10 +403,13 @@ impl TrueTypeProgram {
     pub(crate) fn cache_size(&self) -> usize {
         let map_bytes = self
             .cmap
-            .len()
-            .saturating_add(self.code_cmap.len())
-            .saturating_add(self.glyph_to_unicode.len())
-            .saturating_mul(std::mem::size_of::<(u32, u16)>() + std::mem::size_of::<(u16, char)>());
+            .byte_size()
+            .saturating_add(self.code_cmap.byte_size())
+            .saturating_add(
+                self.glyph_to_unicode
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u16, char)>()),
+            );
         let cached_outlines = self
             .glyph_cache
             .borrow()
@@ -269,7 +428,7 @@ impl TrueTypeProgram {
     }
 
     pub(crate) fn glyph_for_char(&self, character: char) -> Result<u16, DocsightError> {
-        self.cmap.get(&(character as u32)).copied().ok_or_else(|| {
+        self.cmap.get(character as u32).ok_or_else(|| {
             DocsightError::UnsupportedFeature {
                 feature: format!(
                     "embedded TrueType cmap has no character {character:?} and the text does not align with its byte codes"
@@ -308,67 +467,74 @@ impl TrueTypeProgram {
         Ok(outline)
     }
 
-    pub(crate) fn glyphs_for_identity(
+    pub(crate) fn glyphs_for_identity_into(
         &self,
         bytes: &[u8],
         cid_to_gid: Option<&[u16]>,
-    ) -> Result<Vec<GlyphOutline>, DocsightError> {
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
         if !bytes.len().is_multiple_of(2) {
             return Err(malformed(
                 "Identity-H text requires two-byte character codes",
             ));
         }
-        bytes
-            .chunks_exact(2)
-            .map(|code| {
-                let cid = u16::from_be_bytes([code[0], code[1]]);
-                let glyph = match cid_to_gid {
-                    Some(table) => table.get(usize::from(cid)).copied().ok_or_else(|| {
-                        malformed(format!("CIDToGIDMap has no entry for CID {cid}"))
-                    })?,
-                    None => cid,
-                };
-                self.glyph(glyph)
-            })
-            .collect()
+        out.reserve(bytes.len() / 2);
+        for code in bytes.chunks_exact(2) {
+            let cid = u16::from_be_bytes([code[0], code[1]]);
+            let glyph = match cid_to_gid {
+                Some(table) => table
+                    .get(usize::from(cid))
+                    .copied()
+                    .ok_or_else(|| malformed(format!("CIDToGIDMap has no entry for CID {cid}")))?,
+                None => cid,
+            };
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
     }
 
-    pub(crate) fn glyphs_for_simple_text(
+    pub(crate) fn glyphs_for_simple_text_into(
         &self,
         bytes: &[u8],
         text: &str,
-    ) -> Result<Vec<GlyphOutline>, DocsightError> {
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
         let characters: Vec<char> = text.chars().collect();
         let aligned = characters.len() == bytes.len();
         if !aligned && !self.code_first {
-            return characters
-                .into_iter()
-                .map(|character| self.glyph(self.glyph_for_char(character)?))
-                .collect();
+            out.reserve(characters.len());
+            for character in characters {
+                let glyph = self.glyph_for_char(character)?;
+                out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+            }
+            return Ok(());
         }
-        bytes
-            .iter()
-            .enumerate()
-            .map(|(index, code)| {
-                let character = aligned.then(|| characters[index]);
-                self.glyph(self.glyph_id(u32::from(*code), character)?)
-            })
-            .collect()
+        out.reserve(bytes.len());
+        for (index, code) in bytes.iter().enumerate() {
+            let character = aligned.then(|| characters[index]);
+            let glyph = self.glyph_id(u32::from(*code), character)?;
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
     }
 
     fn glyph_id(&self, code: u32, character: Option<char>) -> Result<u16, DocsightError> {
         if self.code_first
             && let Some(glyph) = self
                 .code_cmap
-                .get(&(0xf000 | code))
-                .or_else(|| self.code_cmap.get(&code))
+                .get(0xf000 | code)
+                .or_else(|| self.code_cmap.get(code))
         {
-            return Ok(*glyph);
+            return Ok(glyph);
         }
         if let Some(character) = character
-            && let Some(glyph) = self.cmap.get(&(character as u32))
+            && let Some(glyph) = self.cmap.get(character as u32)
         {
-            return Ok(*glyph);
+            return Ok(glyph);
         }
         Err(DocsightError::UnsupportedFeature {
             feature: match character {
@@ -518,8 +684,8 @@ fn required_table(
 
 #[derive(Default)]
 struct CharacterMap {
-    unicode: BTreeMap<u32, u16>,
-    codes: BTreeMap<u32, u16>,
+    unicode: CmapTable,
+    codes: CmapTable,
     code_first: bool,
 }
 
@@ -608,68 +774,109 @@ pub(crate) fn mac_roman_high(byte: u8) -> Option<char> {
     (byte >= 0x80).then(|| MAC_ROMAN_HIGH[usize::from(byte - 0x80)])
 }
 
-fn invert_cmap(cmap: &BTreeMap<u32, u16>) -> BTreeMap<u16, char> {
-    let mut inverted: BTreeMap<u16, char> = BTreeMap::new();
-    for (code, glyph) in cmap {
-        let Some(character) = char::from_u32(*code) else {
-            continue;
-        };
-        inverted
-            .entry(*glyph)
-            .and_modify(|existing| {
-                if character < *existing {
-                    *existing = character;
-                }
-            })
-            .or_insert(character);
+fn invert_cmap(cmap: &CmapTable) -> Vec<(u16, char)> {
+    let mut inverted: FxHashMap<u16, char> = FxHashMap::default();
+    for range in cmap.iter_ranges() {
+        for offset in 0..range.len() {
+            let code = range.start_code + offset as u32;
+            let Some(character) = char::from_u32(code) else {
+                continue;
+            };
+            let Ok(glyph) = u16::try_from(u32::from(range.start_glyph) + offset as u32) else {
+                continue;
+            };
+            inverted
+                .entry(glyph)
+                .and_modify(|existing| {
+                    if character < *existing {
+                        *existing = character;
+                    }
+                })
+                .or_insert(character);
+        }
     }
-    inverted
+    let mut entries: Vec<(u16, char)> = inverted.into_iter().collect();
+    entries.sort_unstable_by_key(|&(glyph, _)| glyph);
+    entries
 }
 
-fn recode_cmap(raw: BTreeMap<u32, u16>, platform: u16, encoding: u16) -> BTreeMap<u32, u16> {
+fn recode_cmap(raw: CmapTable, platform: u16, encoding: u16) -> CmapTable {
     match (platform, encoding) {
-        (1, _) => raw
-            .into_iter()
-            .map(|(code, glyph)| {
-                let code = match u8::try_from(code) {
-                    Ok(byte) if byte >= 0x80 => MAC_ROMAN_HIGH[usize::from(byte - 0x80)] as u32,
-                    _ => code,
-                };
-                (code, glyph)
-            })
-            .collect(),
-        (3, 0) => {
-            let mut mapped = BTreeMap::new();
-            for (code, glyph) in raw {
-                mapped.insert(code, glyph);
-                if (0xf000..=0xf0ff).contains(&code) {
-                    mapped.entry(code - 0xf000).or_insert(glyph);
+        (1, _) => {
+            let mut ranges = Vec::new();
+            for range in raw.iter_ranges() {
+                for offset in 0..range.len() {
+                    let raw_code = range.start_code + offset as u32;
+                    let Ok(glyph) = u16::try_from(u32::from(range.start_glyph) + offset as u32)
+                    else {
+                        continue;
+                    };
+                    let mapped_code = match u8::try_from(raw_code) {
+                        Ok(byte) if byte >= 0x80 => MAC_ROMAN_HIGH[usize::from(byte - 0x80)] as u32,
+                        _ => raw_code,
+                    };
+                    insert_cmap_range(
+                        &mut ranges,
+                        CmapRange {
+                            start_code: mapped_code,
+                            end_code: mapped_code,
+                            start_glyph: glyph,
+                        },
+                    );
                 }
             }
-            mapped
+            CmapTable { ranges }
+        }
+        (3, 0) => {
+            let mut ranges = raw.ranges.clone();
+            for range in raw.iter_ranges() {
+                let low = range.start_code.max(0xf000);
+                let high = range.end_code.min(0xf0ff);
+                if low > high {
+                    continue;
+                }
+                for code in low..=high {
+                    let shifted = code - 0xf000;
+                    if raw.get(shifted).is_some() {
+                        continue;
+                    }
+                    let offset = code - range.start_code;
+                    if let Ok(glyph) = u16::try_from(u32::from(range.start_glyph) + offset) {
+                        insert_cmap_range(
+                            &mut ranges,
+                            CmapRange {
+                                start_code: shifted,
+                                end_code: shifted,
+                                start_glyph: glyph,
+                            },
+                        );
+                    }
+                }
+            }
+            CmapTable { ranges }
         }
         _ => raw,
     }
 }
 
-fn parse_cmap0(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, DocsightError> {
+fn parse_cmap0(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
     let end = offset
         .checked_add(262)
         .ok_or_else(|| malformed("TrueType cmap format 0 overflow"))?;
     if end > data.len() {
         return Err(malformed("TrueType cmap format 0 table is truncated"));
     }
-    let mut map = BTreeMap::new();
+    let mut ranges = Vec::new();
     for code in 0_u32..256 {
         let glyph = u16::from(data[offset + 6 + code as usize]);
         if glyph != 0 {
-            map.insert(code, glyph);
+            push_range_coalesced(&mut ranges, code, code, glyph);
         }
     }
-    Ok(map)
+    Ok(CmapTable { ranges })
 }
 
-fn parse_cmap6(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, DocsightError> {
+fn parse_cmap6(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
     let first = u32::from(u16_at(data, offset + 6)?);
     let count = usize::from(u16_at(data, offset + 8)?);
     if count > MAX_CMAP_ENTRIES {
@@ -689,7 +896,7 @@ fn parse_cmap6(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsigh
     if end > data.len() {
         return Err(malformed("TrueType cmap format 6 table is truncated"));
     }
-    let mut map = BTreeMap::new();
+    let mut ranges = Vec::new();
     for index in 0..count {
         let glyph = u16_at(data, offset + 10 + index * 2)?;
         if glyph == 0 {
@@ -698,12 +905,12 @@ fn parse_cmap6(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsigh
         let code = first
             .checked_add(index as u32)
             .ok_or_else(|| malformed("TrueType cmap format 6 code overflow"))?;
-        map.insert(code, glyph);
+        push_range_coalesced(&mut ranges, code, code, glyph);
     }
-    Ok(map)
+    Ok(CmapTable { ranges })
 }
 
-fn parse_cmap4(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, DocsightError> {
+fn parse_cmap4(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
     let length = usize::from(u16_at(data, offset + 2)?);
     let end = offset
         .checked_add(length)
@@ -715,11 +922,12 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsigh
     let end_codes = offset + 14;
     let start_codes = end_codes + segment_count * 2 + 2;
     let deltas = start_codes + segment_count * 2;
-    let ranges = deltas + segment_count * 2;
-    if ranges + segment_count * 2 > end {
+    let ranges_offset = deltas + segment_count * 2;
+    if ranges_offset + segment_count * 2 > end {
         return Err(malformed("TrueType cmap format 4 arrays are truncated"));
     }
-    let mut map = BTreeMap::new();
+    let mut raw_ranges = Vec::new();
+    let mut entry_count = 0_usize;
     for index in 0..segment_count {
         let start = u32::from(u16_at(data, start_codes + index * 2)?);
         let finish = u32::from(u16_at(data, end_codes + index * 2)?);
@@ -730,12 +938,37 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsigh
             continue;
         }
         let delta = i32::from(i16_at(data, deltas + index * 2)?);
-        let range_offset = u32::from(u16_at(data, ranges + index * 2)?);
-        for code in start..=finish {
-            let glyph = if range_offset == 0 {
-                ((code as i32 + delta) & 0xffff) as u16
+        let range_offset = u32::from(u16_at(data, ranges_offset + index * 2)?);
+        if range_offset == 0 {
+            let first_glyph = ((start as i32 + delta) & 0xffff) as u32;
+            let span = finish - start + 1;
+            let before_wrap = (0x1_0000_u32 - first_glyph).min(span);
+            if first_glyph == 0 {
+                if before_wrap > 1 {
+                    let count = (before_wrap - 1) as usize;
+                    entry_count = check_cmap_entry_count(entry_count, count)?;
+                    push_range_coalesced(&mut raw_ranges, start + 1, start + before_wrap - 1, 1);
+                }
             } else {
-                let location = ranges
+                entry_count = check_cmap_entry_count(entry_count, before_wrap as usize)?;
+                push_range_coalesced(
+                    &mut raw_ranges,
+                    start,
+                    start + before_wrap - 1,
+                    first_glyph as u16,
+                );
+            }
+            if before_wrap < span {
+                let remaining = span - before_wrap;
+                if remaining > 1 {
+                    let count = (remaining - 1) as usize;
+                    entry_count = check_cmap_entry_count(entry_count, count)?;
+                    push_range_coalesced(&mut raw_ranges, start + before_wrap + 1, finish, 1);
+                }
+            }
+        } else {
+            for code in start..=finish {
+                let location = ranges_offset
                     .checked_add(index * 2)
                     .and_then(|value| value.checked_add(range_offset as usize))
                     .and_then(|value| value.checked_add((code - start) as usize * 2))
@@ -744,27 +977,22 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsigh
                     return Err(malformed("TrueType cmap glyph offset exceeds table"));
                 }
                 let glyph = u16_at(data, location)?;
-                if glyph == 0 {
+                let mapped = if glyph == 0 {
                     0
                 } else {
                     ((i32::from(glyph) + delta) & 0xffff) as u16
+                };
+                if mapped != 0 {
+                    entry_count = check_cmap_entry_count(entry_count, 1)?;
+                    push_range_coalesced(&mut raw_ranges, code, code, mapped);
                 }
-            };
-            if glyph != 0 {
-                if map.len() >= MAX_CMAP_ENTRIES {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "TrueType cmap entries".to_owned(),
-                        limit: MAX_CMAP_ENTRIES as u64,
-                    });
-                }
-                map.insert(code, glyph);
             }
         }
     }
-    Ok(map)
+    Ok(CmapTable::from_normalized_ranges(raw_ranges))
 }
 
-fn parse_cmap12(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, DocsightError> {
+fn parse_cmap12(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
     let length = usize::try_from(u32_at(data, offset + 4)?)
         .map_err(|_| malformed("TrueType cmap format 12 length overflow"))?;
     let end = offset
@@ -784,7 +1012,8 @@ fn parse_cmap12(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsig
     {
         return Err(malformed("TrueType cmap format 12 is truncated"));
     }
-    let mut map = BTreeMap::new();
+    let mut raw_ranges = Vec::with_capacity(groups);
+    let mut entry_count = 0_usize;
     for index in 0..groups {
         let item = offset + 16 + index * 12;
         let start = u32_at(data, item)?;
@@ -793,22 +1022,45 @@ fn parse_cmap12(data: &[u8], offset: usize) -> Result<BTreeMap<u32, u16>, Docsig
             return Err(malformed("TrueType cmap format 12 range is invalid"));
         }
         let glyph_start = u32_at(data, item + 8)?;
-        for code in start..=finish {
-            if map.len() >= MAX_CMAP_ENTRIES {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "TrueType cmap entries".to_owned(),
-                    limit: MAX_CMAP_ENTRIES as u64,
-                });
+        let max_offset = finish - start;
+        let _ = glyph_start
+            .checked_add(max_offset)
+            .ok_or_else(|| malformed("TrueType cmap glyph id overflow"))?;
+        let mut range_start = start;
+        let mut mapped_start = glyph_start;
+        if mapped_start == 0 {
+            if range_start == finish {
+                continue;
             }
-            let glyph = glyph_start
-                .checked_add(code - start)
-                .ok_or_else(|| malformed("TrueType cmap glyph id overflow"))?;
-            if glyph <= u32::from(u16::MAX) && glyph != 0 {
-                map.insert(code, glyph as u16);
-            }
+            range_start += 1;
+            mapped_start = 1;
         }
+        if mapped_start > u32::from(u16::MAX) {
+            continue;
+        }
+        let max_allowed = u32::from(u16::MAX) - mapped_start;
+        let effective_end = range_start + (finish - range_start).min(max_allowed);
+        let count = (effective_end - range_start + 1) as usize;
+        entry_count = check_cmap_entry_count(entry_count, count)?;
+        push_range_coalesced(
+            &mut raw_ranges,
+            range_start,
+            effective_end,
+            mapped_start as u16,
+        );
     }
-    Ok(map)
+    Ok(CmapTable::from_normalized_ranges(raw_ranges))
+}
+
+fn check_cmap_entry_count(current: usize, added: usize) -> Result<usize, DocsightError> {
+    let next = current.saturating_add(added);
+    if next > MAX_CMAP_ENTRIES {
+        return Err(DocsightError::ResourceLimit {
+            resource: "TrueType cmap entries".to_owned(),
+            limit: MAX_CMAP_ENTRIES as u64,
+        });
+    }
+    Ok(next)
 }
 
 fn simple_contours(
@@ -1146,5 +1398,82 @@ mod tests {
             TrueTypeProgram::parse(bytes),
             Err(DocsightError::MalformedDocument { .. })
         ));
+    }
+
+    #[test]
+    fn cmap_ranges_match_format_0_4_6_12_and_overlap_lookups() -> Result<(), DocsightError> {
+        use super::{CmapRange, CmapTable, parse_cmap0, parse_cmap4, parse_cmap6, parse_cmap12};
+
+        let mut f0 = vec![0_u8; 262];
+        f0[6 + 0x41] = 3;
+        f0[6 + 0x42] = 4;
+        f0[6 + 0x43] = 5;
+        f0[6 + 0x50] = 10;
+        let t0 = parse_cmap0(&f0, 0)?;
+        assert_eq!(t0.ranges.len(), 2);
+        assert_eq!(t0.get(0x41), Some(3));
+        assert_eq!(t0.get(0x42), Some(4));
+        assert_eq!(t0.get(0x43), Some(5));
+        assert_eq!(t0.get(0x44), None);
+        assert_eq!(t0.get(0x50), Some(10));
+
+        let mut f4 = vec![0_u8; 16 + 2 * 8];
+        let f4_len = f4.len() as u16;
+        f4[2..4].copy_from_slice(&f4_len.to_be_bytes());
+        f4[6..8].copy_from_slice(&4_u16.to_be_bytes());
+        f4[14..16].copy_from_slice(&0x0043_u16.to_be_bytes());
+        f4[16..18].copy_from_slice(&0xffff_u16.to_be_bytes());
+        f4[20..22].copy_from_slice(&0x0041_u16.to_be_bytes());
+        f4[22..24].copy_from_slice(&0xffff_u16.to_be_bytes());
+        f4[24..26].copy_from_slice(&(-0x0040_i16).to_be_bytes());
+        f4[26..28].copy_from_slice(&1_i16.to_be_bytes());
+        let t4 = parse_cmap4(&f4, 0)?;
+        assert_eq!(t4.get(0x40), None);
+        assert_eq!(t4.get(0x41), Some(1));
+        assert_eq!(t4.get(0x43), Some(3));
+        assert_eq!(t4.get(0xffff), None);
+
+        let mut f6 = vec![0_u8; 10 + 6];
+        f6[6..8].copy_from_slice(&0x20_u16.to_be_bytes());
+        f6[8..10].copy_from_slice(&3_u16.to_be_bytes());
+        f6[10..12].copy_from_slice(&7_u16.to_be_bytes());
+        f6[12..14].copy_from_slice(&0_u16.to_be_bytes());
+        f6[14..16].copy_from_slice(&9_u16.to_be_bytes());
+        let t6 = parse_cmap6(&f6, 0)?;
+        assert_eq!(t6.get(0x20), Some(7));
+        assert_eq!(t6.get(0x21), None);
+        assert_eq!(t6.get(0x22), Some(9));
+
+        let mut f12 = vec![0_u8; 16 + 12];
+        let f12_len = f12.len() as u32;
+        f12[4..8].copy_from_slice(&f12_len.to_be_bytes());
+        f12[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        f12[16..20].copy_from_slice(&0x1_0000_u32.to_be_bytes());
+        f12[20..24].copy_from_slice(&0x1_0fff_u32.to_be_bytes());
+        f12[24..28].copy_from_slice(&100_u32.to_be_bytes());
+        let t12 = parse_cmap12(&f12, 0)?;
+        assert_eq!(t12.ranges.len(), 1);
+        assert_eq!(t12.get(0x0_ffff), None);
+        assert_eq!(t12.get(0x1_0000), Some(100));
+        assert_eq!(t12.get(0x1_0fff), Some(100 + 0x0fff));
+        assert_eq!(t12.get(0x1_1000), None);
+
+        let overlapped = CmapTable::from_normalized_ranges(vec![
+            CmapRange {
+                start_code: 10,
+                end_code: 20,
+                start_glyph: 1,
+            },
+            CmapRange {
+                start_code: 15,
+                end_code: 16,
+                start_glyph: 50,
+            },
+        ]);
+        assert_eq!(overlapped.get(14), Some(5));
+        assert_eq!(overlapped.get(15), Some(50));
+        assert_eq!(overlapped.get(16), Some(51));
+        assert_eq!(overlapped.get(17), Some(8));
+        Ok(())
     }
 }

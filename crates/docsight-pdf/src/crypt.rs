@@ -24,9 +24,33 @@ enum Cipher {
     None,
 }
 
+struct ObjectKey {
+    bytes: [u8; MAX_KEY_BYTES],
+    len: usize,
+}
+
+impl ObjectKey {
+    fn from_slice(slice: &[u8]) -> Result<Self, DocsightError> {
+        if slice.len() > MAX_KEY_BYTES {
+            return Err(malformed("encryption key exceeds maximum length"));
+        }
+        let mut bytes = [0_u8; MAX_KEY_BYTES];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Ok(Self {
+            bytes,
+            len: slice.len(),
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Decryptor {
-    key: Vec<u8>,
+    key: [u8; MAX_KEY_BYTES],
+    key_len: usize,
     stream_cipher: Cipher,
     string_cipher: Cipher,
     revision: u8,
@@ -74,8 +98,10 @@ impl Decryptor {
                 encrypt_metadata,
                 revision,
             )?;
+            let key = ObjectKey::from_slice(&key)?;
             return Ok(Self {
-                key,
+                key: key.bytes,
+                key_len: key.len,
                 stream_cipher: Cipher::Aes,
                 string_cipher: Cipher::Aes,
                 revision,
@@ -117,8 +143,10 @@ impl Decryptor {
             return Err(DocsightError::EncryptedDocument);
         }
 
+        let key = ObjectKey::from_slice(&key)?;
         Ok(Self {
-            key,
+            key: key.bytes,
+            key_len: key.len,
             stream_cipher,
             string_cipher,
             revision,
@@ -152,32 +180,33 @@ impl Decryptor {
             Cipher::Rc4 => {
                 let key = self.object_key(cipher, reference)?;
                 let mut output = data.to_vec();
-                let mut rc4 = Rc4::new_from_slice(&key)
+                let mut rc4 = Rc4::new_from_slice(key.as_slice())
                     .map_err(|_| malformed("RC4 key length is not supported"))?;
                 rc4.apply_keystream(&mut output);
                 Ok(output)
             }
             Cipher::Aes => {
                 let key = self.object_key(cipher, reference)?;
-                decrypt_aes_cbc(&key, data)
+                decrypt_aes_cbc(key.as_slice(), data)
             }
         }
     }
 
-    fn object_key(&self, cipher: Cipher, reference: ObjectRef) -> Result<Vec<u8>, DocsightError> {
+    fn object_key(&self, cipher: Cipher, reference: ObjectRef) -> Result<ObjectKey, DocsightError> {
+        let base_key = &self.key[..self.key_len];
         if self.revision >= 5 {
-            return Ok(self.key.clone());
+            return ObjectKey::from_slice(base_key);
         }
         let mut hasher = Md5::new();
-        hasher.update(&self.key);
+        hasher.update(base_key);
         hasher.update(&reference.number.to_le_bytes()[..3]);
         hasher.update(&reference.generation.to_le_bytes()[..2]);
         if cipher == Cipher::Aes {
             hasher.update([0x73, 0x41, 0x6C, 0x54]);
         }
         let digest = hasher.finalize();
-        let length = (self.key.len() + 5).min(16);
-        Ok(digest[..length].to_vec())
+        let length = (base_key.len() + 5).min(16);
+        ObjectKey::from_slice(&digest[..length])
     }
 }
 
@@ -395,16 +424,32 @@ fn owner_file_key(
 }
 
 fn run_hardened_rounds(
-    mut digest: Vec<u8>,
-    mut step: impl FnMut(&[u8]) -> Result<(Vec<u8>, u8), DocsightError>,
-) -> Result<Vec<u8>, DocsightError> {
+    initial: &[u8],
+    mut step: impl FnMut(&[u8], &mut [u8; 64]) -> Result<(usize, u8), DocsightError>,
+) -> Result<[u8; 32], DocsightError> {
+    if initial.len() > 64 {
+        return Err(malformed(
+            "AES-256 hardened hash input exceeded digest buffer",
+        ));
+    }
+    let mut digest = [0_u8; 64];
+    let mut next_digest = [0_u8; 64];
+    digest[..initial.len()].copy_from_slice(initial);
+    let mut digest_len = initial.len();
     for round in 0..MAX_HARDENED_ROUNDS {
-        let (next_digest, last_byte) = step(&digest)?;
-        digest = next_digest;
+        let (next_len, last_byte) = step(&digest[..digest_len], &mut next_digest)?;
+        if next_len > 64 {
+            return Err(malformed(
+                "AES-256 hardened hash produced an oversized digest",
+            ));
+        }
+        digest[..next_len].copy_from_slice(&next_digest[..next_len]);
+        digest_len = next_len;
         let rounds = round + 1;
         if rounds >= 64 && usize::from(last_byte) <= rounds - 32 {
-            digest.truncate(32);
-            return Ok(digest);
+            let mut result = [0_u8; 32];
+            result.copy_from_slice(&digest[..32]);
+            return Ok(result);
         }
     }
     Err(malformed("AES-256 hardened hash exceeded maximum rounds"))
@@ -420,36 +465,50 @@ fn hardened_hash(
     hasher.update(password);
     hasher.update(salt);
     hasher.update(extra);
-    let digest = hasher.finalize().to_vec();
+    let initial = hasher.finalize();
     if revision < 6 {
-        return Ok(digest);
+        return Ok(initial.to_vec());
     }
 
-    run_hardened_rounds(digest, |current| {
+    let max_block_len = (password.len() + 64 + extra.len())
+        .checked_mul(64)
+        .ok_or_else(|| malformed("AES-256 hardened hash input overflowed"))?;
+    let mut block = Vec::with_capacity(max_block_len);
+    let result = run_hardened_rounds(&initial, |current, next_digest| {
         if current.len() < 32 {
             return Err(malformed("AES-256 hardened hash produced a short digest"));
         }
-        let block_len = (password.len() + current.len() + extra.len())
-            .checked_mul(64)
-            .ok_or_else(|| malformed("AES-256 hardened hash input overflowed"))?;
-        let mut block = Vec::with_capacity(block_len);
+        block.clear();
         for _ in 0..64 {
             block.extend_from_slice(password);
             block.extend_from_slice(current);
             block.extend_from_slice(extra);
         }
-        let encrypted = encrypt_aes_cbc_no_padding(&current[..16], &current[16..32], &block)?;
-        let modulo: u32 = encrypted[..16].iter().map(|byte| u32::from(*byte)).sum();
-        let next_digest = match modulo % 3 {
-            0 => Sha256::digest(&encrypted).to_vec(),
-            1 => Sha384::digest(&encrypted).to_vec(),
-            _ => Sha512::digest(&encrypted).to_vec(),
+        encrypt_aes_cbc_no_padding_in_place(&current[..16], &current[16..32], &mut block)?;
+        let modulo: u32 = block[..16].iter().map(|byte| u32::from(*byte)).sum();
+        let next_len = match modulo % 3 {
+            0 => {
+                let sum = Sha256::digest(&block);
+                next_digest[..32].copy_from_slice(&sum);
+                32
+            }
+            1 => {
+                let sum = Sha384::digest(&block);
+                next_digest[..48].copy_from_slice(&sum);
+                48
+            }
+            _ => {
+                let sum = Sha512::digest(&block);
+                next_digest[..64].copy_from_slice(&sum);
+                64
+            }
         };
-        let last = *encrypted
+        let last = *block
             .last()
             .ok_or_else(|| malformed("AES-256 hardened hash produced empty ciphertext"))?;
-        Ok((next_digest, last))
-    })
+        Ok((next_len, last))
+    })?;
+    Ok(result.to_vec())
 }
 
 type Aes128CbcDecryptor = cbc::Decryptor<aes::Aes128>;
@@ -489,20 +548,22 @@ fn decrypt_aes_cbc_no_iv(key: &[u8], data: &[u8]) -> Result<Vec<u8>, DocsightErr
     Ok(output)
 }
 
-fn encrypt_aes_cbc_no_padding(
+fn encrypt_aes_cbc_no_padding_in_place(
     key: &[u8],
     iv: &[u8],
-    data: &[u8],
-) -> Result<Vec<u8>, DocsightError> {
+    data: &mut [u8],
+) -> Result<(), DocsightError> {
     if !data.len().is_multiple_of(16) {
         return Err(malformed("AES input is not a multiple of the block size"));
+    }
+    if iv.len() != 16 {
+        return Err(malformed("AES IV length is not supported"));
     }
     let cipher = aes::Aes128::new_from_slice(key)
         .map_err(|_| malformed("AES-128 key length is not supported"))?;
     let mut previous = [0_u8; 16];
     previous.copy_from_slice(iv);
-    let mut output = Vec::with_capacity(data.len());
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.chunks_exact_mut(16) {
         let mut block = [0_u8; 16];
         for (index, byte) in block.iter_mut().enumerate() {
             *byte = chunk[index] ^ previous[index];
@@ -510,9 +571,9 @@ fn encrypt_aes_cbc_no_padding(
         let mut array = Array::from(block);
         cipher.encrypt_block(&mut array);
         previous.copy_from_slice(&array);
-        output.extend_from_slice(&array);
+        chunk.copy_from_slice(&array);
     }
-    Ok(output)
+    Ok(())
 }
 
 fn strip_pkcs7(mut data: Vec<u8>) -> Result<Vec<u8>, DocsightError> {
@@ -600,20 +661,75 @@ mod tests {
     fn r6_hardened_hash_continues_past_round_256_through_round_287()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut calls = 0_usize;
-        let digest = super::run_hardened_rounds(vec![0_u8; 32], |_| {
+        let digest = super::run_hardened_rounds(&[0_u8; 32], |_, out| {
             calls += 1;
-            Ok((vec![calls as u8; 48], 225))
+            out[..48].fill(calls as u8);
+            Ok((48, 225))
         })?;
         assert_eq!(calls, 257);
-        assert_eq!(digest, vec![1_u8; 32]);
+        assert_eq!(digest, [1_u8; 32]);
 
         let mut max_calls = 0_usize;
-        let max_digest = super::run_hardened_rounds(vec![0_u8; 32], |_| {
+        let max_digest = super::run_hardened_rounds(&[0_u8; 32], |_, out| {
             max_calls += 1;
-            Ok((vec![(max_calls % 251) as u8; 48], 255))
+            out[..48].fill((max_calls % 251) as u8);
+            Ok((48, 255))
         })?;
         assert_eq!(max_calls, 287);
-        assert_eq!(max_digest, vec![(287 % 251) as u8; 32]);
+        assert_eq!(max_digest, [(287 % 251) as u8; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn stack_object_key_derives_legacy_rc4_aes_and_r5_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Cipher, Decryptor, ObjectKey};
+        use crate::syntax::ObjectRef;
+        use md5::{Digest as _, Md5};
+
+        let reference = ObjectRef {
+            number: 7,
+            generation: 2,
+        };
+        let base = [0x11_u8; 16];
+        let legacy = Decryptor {
+            key: ObjectKey::from_slice(&base)?.bytes,
+            key_len: 16,
+            stream_cipher: Cipher::Aes,
+            string_cipher: Cipher::Rc4,
+            revision: 4,
+        };
+        let mut expected_rc4 = Md5::new();
+        expected_rc4.update(base);
+        expected_rc4.update(&7_u32.to_le_bytes()[..3]);
+        expected_rc4.update(&2_u16.to_le_bytes()[..2]);
+        assert_eq!(
+            legacy.object_key(Cipher::Rc4, reference)?.as_slice(),
+            &expected_rc4.finalize()[..16]
+        );
+
+        let mut expected_aes = Md5::new();
+        expected_aes.update(base);
+        expected_aes.update(&7_u32.to_le_bytes()[..3]);
+        expected_aes.update(&2_u16.to_le_bytes()[..2]);
+        expected_aes.update([0x73, 0x41, 0x6C, 0x54]);
+        assert_eq!(
+            legacy.object_key(Cipher::Aes, reference)?.as_slice(),
+            &expected_aes.finalize()[..16]
+        );
+
+        let aes256_base = [0x42_u8; 32];
+        let modern = Decryptor {
+            key: aes256_base,
+            key_len: 32,
+            stream_cipher: Cipher::Aes,
+            string_cipher: Cipher::Aes,
+            revision: 6,
+        };
+        assert_eq!(
+            modern.object_key(Cipher::Aes, reference)?.as_slice(),
+            &aes256_base
+        );
         Ok(())
     }
 

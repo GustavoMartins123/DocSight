@@ -1,10 +1,140 @@
-use crate::font::{FontProgram, GlyphOutline};
+use crate::font::{FontProgram, GlyphOutline, GlyphRef};
 use crate::syntax::{ObjectRef, Value, malformed};
-use docsight_core::{DocsightError, ErrorLocation, Rect};
+use docsight_core::{DocsightError, ErrorLocation, FxHashMap, FxHashSet, FxHasher, Rect};
 use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hasher;
 use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ClipId(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct OutlineId(pub u32);
+
+pub(crate) type ClipStack = SmallVec<[ClipId; 4]>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClipArena {
+    entries: Vec<ClipRegion>,
+    index: FxHashMap<u64, SmallVec<[ClipId; 1]>>,
+}
+
+impl ClipArena {
+    pub(crate) fn intern(&mut self, clip: ClipRegion) -> Result<ClipId, DocsightError> {
+        let hash = hash_clip(&clip);
+        if let Some(bucket) = self.index.get(&hash) {
+            for &id in bucket {
+                if let Some(existing) = self.get(id)
+                    && clips_bitwise_eq(existing, &clip)
+                {
+                    return Ok(id);
+                }
+            }
+        }
+        let raw_id =
+            u32::try_from(self.entries.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "interned PDF clip regions".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        self.entries.push(clip);
+        let id = ClipId(raw_id);
+        self.index.entry(hash).or_default().push(id);
+        Ok(id)
+    }
+
+    pub(crate) fn get(&self, id: ClipId) -> Option<&ClipRegion> {
+        self.entries.get(id.0 as usize)
+    }
+}
+
+fn hash_clip(clip: &ClipRegion) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write_u8(u8::from(clip.even_odd));
+    hasher.write_usize(clip.polygons.len());
+    for polygon in &clip.polygons {
+        hasher.write_usize(polygon.len());
+        for point in polygon {
+            hasher.write_u32(point.x.to_bits());
+            hasher.write_u32(point.y.to_bits());
+        }
+    }
+    hasher.finish()
+}
+
+fn clips_bitwise_eq(left: &ClipRegion, right: &ClipRegion) -> bool {
+    if left.even_odd != right.even_odd || left.polygons.len() != right.polygons.len() {
+        return false;
+    }
+    left.polygons.iter().zip(&right.polygons).all(|(lp, rp)| {
+        lp.len() == rp.len()
+            && lp
+                .iter()
+                .zip(rp)
+                .all(|(a, b)| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits())
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutlineArena {
+    entries: Vec<GlyphOutline>,
+    font_ids: FxHashMap<String, u32>,
+    by_font_glyph: FxHashMap<(u32, u32), OutlineId>,
+}
+
+impl OutlineArena {
+    pub(crate) fn font_id(&mut self, sha256: &str) -> Result<u32, DocsightError> {
+        if let Some(&id) = self.font_ids.get(sha256) {
+            return Ok(id);
+        }
+        let raw_id =
+            u32::try_from(self.font_ids.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "interned PDF fonts".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        self.font_ids.insert(sha256.to_owned(), raw_id);
+        Ok(raw_id)
+    }
+
+    pub(crate) fn intern_font_glyph(
+        &mut self,
+        font_id: u32,
+        glyph_key: u32,
+        load: impl FnOnce() -> Result<GlyphOutline, DocsightError>,
+    ) -> Result<GlyphRef, DocsightError> {
+        if let Some(&outline_id) = self.by_font_glyph.get(&(font_id, glyph_key))
+            && let Some(outline) = self.get(outline_id)
+        {
+            return Ok(GlyphRef {
+                outline: outline_id,
+                advance: outline.advance,
+                units_per_em: outline.units_per_em,
+            });
+        }
+        let outline = load()?;
+        let advance = outline.advance;
+        let units_per_em = outline.units_per_em;
+        let raw_id =
+            u32::try_from(self.entries.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "interned PDF glyph outlines".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        self.entries.push(outline);
+        let outline_id = OutlineId(raw_id);
+        self.by_font_glyph.insert((font_id, glyph_key), outline_id);
+        Ok(GlyphRef {
+            outline: outline_id,
+            advance,
+            units_per_em,
+        })
+    }
+
+    pub(crate) fn get(&self, id: OutlineId) -> Option<&GlyphOutline> {
+        self.entries.get(id.0 as usize)
+    }
+}
 
 pub const MAX_OPERATIONS: usize = 1_000_000;
 const MAX_CID_TO_GID_ENTRIES: usize = 65_536;
@@ -99,11 +229,130 @@ pub(crate) struct ClipRegion {
     pub even_odd: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageTransform {
+    pub x0: f32,
+    pub y0: f32,
+    pub raw_width: f32,
+    pub raw_height: f32,
+    pub rotation: u16,
+    pub user_unit: f32,
+}
+
+impl PageTransform {
+    pub(crate) fn from_box(
+        x0: f32,
+        y0: f32,
+        raw_width: f32,
+        raw_height: f32,
+        rotation: u16,
+        user_unit: f32,
+    ) -> Self {
+        Self {
+            x0,
+            y0,
+            raw_width,
+            raw_height,
+            rotation,
+            user_unit,
+        }
+    }
+
+    pub(crate) fn scaled_width(self) -> f32 {
+        self.raw_width * self.user_unit
+    }
+
+    pub(crate) fn scaled_height(self) -> f32 {
+        self.raw_height * self.user_unit
+    }
+
+    pub(crate) fn width_pt(self) -> f32 {
+        if matches!(self.rotation, 90 | 270) {
+            self.scaled_height()
+        } else {
+            self.scaled_width()
+        }
+    }
+
+    pub(crate) fn height_pt(self) -> f32 {
+        if matches!(self.rotation, 90 | 270) {
+            self.scaled_width()
+        } else {
+            self.scaled_height()
+        }
+    }
+
+    pub(crate) fn pdf_to_public(self, point: Point) -> Point {
+        let su = (point.x - self.x0) * self.user_unit;
+        let sv = (point.y - self.y0) * self.user_unit;
+        let width = self.scaled_width();
+        let height = self.scaled_height();
+        match self.rotation {
+            90 => Point { x: sv, y: su },
+            180 => Point {
+                x: width - su,
+                y: sv,
+            },
+            270 => Point {
+                x: height - sv,
+                y: width - su,
+            },
+            _ => Point {
+                x: su,
+                y: height - sv,
+            },
+        }
+    }
+
+    pub(crate) fn public_to_pdf(self, point: Point) -> Point {
+        let width = self.scaled_width();
+        let height = self.scaled_height();
+        let (su, sv) = match self.rotation {
+            90 => (point.y, point.x),
+            180 => (width - point.x, point.y),
+            270 => (width - point.y, height - point.x),
+            _ => (point.x, height - point.y),
+        };
+        Point {
+            x: self.x0 + su / self.user_unit,
+            y: self.y0 + sv / self.user_unit,
+        }
+    }
+
+    pub(crate) fn transform_rect(
+        self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> Result<Rect, DocsightError> {
+        let corners = [
+            self.pdf_to_public(Point { x: x0, y: y0 }),
+            self.pdf_to_public(Point { x: x1, y: y0 }),
+            self.pdf_to_public(Point { x: x0, y: y1 }),
+            self.pdf_to_public(Point { x: x1, y: y1 }),
+        ];
+        let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = corners
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        Rect::new(min_x, min_y, max_x, max_y)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextRun {
     pub text: String,
     pub bbox: Rect,
+    pub baseline_x: f32,
     pub baseline_y: f32,
+    pub rotation: u16,
     pub font_size: f32,
     pub font_name: String,
     pub bold: bool,
@@ -114,14 +363,14 @@ pub(crate) struct TextRun {
     pub mirrored_x: bool,
     pub source_offset: u64,
     pub source_length: u64,
-    pub clips: Vec<ClipRegion>,
-    pub glyphs: Vec<GlyphOutline>,
+    pub clips: ClipStack,
+    pub glyphs: Vec<GlyphRef>,
     pub visual_issues: Vec<VisualIssue>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DisplayCommand {
-    Text(TextRun),
+    Text(usize),
     Image {
         image: Option<std::sync::Arc<docsight_core::DecodedImage>>,
         width: u32,
@@ -129,24 +378,23 @@ pub(crate) enum DisplayCommand {
         bbox: Rect,
         resource_name: String,
         matrix: Matrix,
-        page_left: f32,
-        page_height: f32,
+        page_transform: PageTransform,
         fill_alpha: f32,
-        clips: Vec<ClipRegion>,
+        clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
     Fill {
         path: Vec<PathSegment>,
         paint: Paint,
         even_odd: bool,
-        clips: Vec<ClipRegion>,
+        clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
     Stroke {
         path: Vec<PathSegment>,
         paint: Paint,
         style: StrokeStyle,
-        clips: Vec<ClipRegion>,
+        clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
 }
@@ -169,7 +417,9 @@ struct CidWidths {
     widths: BTreeMap<u16, f32>,
 }
 
+#[cfg(test)]
 const MAX_CACHED_FONTS: usize = 256;
+#[cfg(test)]
 const MAX_CACHED_FONT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -265,14 +515,21 @@ pub(crate) struct FontCache {
     state: RefCell<FontCacheState>,
     max_entries: usize,
     max_bytes: usize,
+    max_font_bytes: usize,
 }
 
 impl FontCache {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_limits(MAX_CACHED_FONTS, MAX_CACHED_FONT_BYTES)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self::with_budget(max_entries, max_bytes, crate::font::MAX_FONT_BYTES)
+    }
+
+    pub(crate) fn with_budget(max_entries: usize, max_bytes: usize, max_font_bytes: usize) -> Self {
         Self {
             state: RefCell::new(FontCacheState {
                 entries: BTreeMap::new(),
@@ -283,7 +540,12 @@ impl FontCache {
             }),
             max_entries,
             max_bytes,
+            max_font_bytes,
         }
+    }
+
+    pub(crate) fn max_font_bytes(&self) -> usize {
+        self.max_font_bytes
     }
 
     #[cfg(test)]
@@ -391,17 +653,7 @@ fn font_cache_size(font: &FontInfo) -> usize {
         FontDecoder::Simple(_encoding) => std::mem::size_of::<SimpleEncoding>()
             .saturating_add(std::mem::size_of::<Rc<SimpleEncoding>>()),
         FontDecoder::GlyphIdentity(program) => program.cache_size(),
-        FontDecoder::ToUnicode(map) => map
-            .mappings
-            .iter()
-            .fold(0_usize, |total, (key, value)| {
-                total.saturating_add(key.len()).saturating_add(value.len())
-            })
-            .saturating_add(
-                map.code_lengths
-                    .len()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            ),
+        FontDecoder::ToUnicode(map) => map.byte_size(),
     };
     let outline = font
         .outline
@@ -446,22 +698,48 @@ struct SimpleEncoding {
     characters: [Option<char>; 256],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ToUnicodeEntry {
+    code: u32,
+    target_offset: u32,
+    target_len: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ToUnicodeTable {
+    code_len: usize,
+    entries: Vec<ToUnicodeEntry>,
+}
+
 #[derive(Clone, Debug)]
 struct ToUnicodeMap {
-    mappings: BTreeMap<Vec<u8>, String>,
-    code_lengths: Vec<usize>,
+    tables: SmallVec<[ToUnicodeTable; 2]>,
+    arena: String,
+    min_code_len: usize,
+}
+
+impl ToUnicodeMap {
+    fn byte_size(&self) -> usize {
+        self.arena
+            .len()
+            .saturating_add(self.tables.iter().fold(0_usize, |total, table| {
+                total
+                    .saturating_add(std::mem::size_of::<ToUnicodeTable>())
+                    .saturating_add(
+                        table
+                            .entries
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ToUnicodeEntry>()),
+                    )
+            }))
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum XObjectEntry {
     Image(std::sync::Arc<docsight_core::DecodedImage>),
-    ImageMetadata {
-        width: u32,
-        height: u32,
-    },
-    Form(Box<FormXObject>),
-    /// A form XObject that is already being expanded higher up the resource chain. It is only
-    /// an error when content actually invokes it, which would recurse without end.
+    ImageMetadata { width: u32, height: u32 },
+    Form(Rc<FormXObject>),
     Recursive,
 }
 
@@ -470,98 +748,104 @@ pub(crate) struct FormXObject {
     pub content: Vec<u8>,
     pub matrix: [f32; 6],
     pub bbox: [f32; 4],
+    pub reference: Option<ObjectRef>,
+    pub raw_resources: Rc<BTreeMap<String, Value>>,
     pub resources: ContentResources,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContentResources {
     pub fonts: BTreeMap<String, Rc<FontInfo>>,
-    pub xobjects: BTreeMap<String, XObjectEntry>,
     pub ext_graphics_states: BTreeMap<String, ExtGraphicsState>,
 }
 
 pub(crate) struct ParsedContent {
     pub commands: Vec<DisplayCommand>,
     pub text_runs: Vec<TextRun>,
+    pub clip_arena: ClipArena,
+    pub outline_arena: OutlineArena,
+    pub used_xobjects: BTreeSet<String>,
     pub approximated_font: bool,
     pub total_text_codes: u64,
     pub unmapped_text_codes: u64,
+    pub invisible_text_glyphs: u64,
+    pub visible_non_ws_chars: u64,
     pub operations: usize,
     pub page_visual_issues: Vec<VisualIssue>,
 }
 
 pub(crate) const MAX_FORM_XOBJECT_DEPTH: usize = 12;
 
-pub(crate) fn parse_content(
-    bytes: &[u8],
-    page_left: f32,
-    page_height: f32,
-    resources: &ContentResources,
-) -> Result<ParsedContent, DocsightError> {
-    let mut error_location = ErrorLocation::default();
-    parse_content_inner(
-        bytes,
-        page_left,
-        page_height,
-        resources,
-        GraphicsState::default(),
-        0,
-        &mut error_location,
-    )
-    .map_err(|error| error.with_error_location(error_location))
+pub(crate) enum ContentError {
+    Parse(DocsightError),
+    Resolver(DocsightError),
 }
 
-pub(crate) fn xobject_uses(bytes: &[u8]) -> Result<BTreeSet<String>, DocsightError> {
-    let mut lexer = ContentLexer::new(bytes);
-    let mut operands = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut operations = 0_usize;
-    while let Some(token) = lexer.next_token()? {
-        match token {
-            ContentToken::Operand(value) => {
-                if operands.len() >= MAX_OPERANDS {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "PDF content operands".to_owned(),
-                        limit: MAX_OPERANDS as u64,
-                    });
-                }
-                operands.push(value);
-            }
-            ContentToken::Operator(operator, _, _) => {
-                operations += 1;
-                if operations > MAX_OPERATIONS {
-                    return Err(operation_limit());
-                }
-                if operator == "Do" {
-                    if operands.len() != 1 {
-                        return Err(malformed("Do requires one XObject name"));
-                    }
-                    names.insert(name(&operands[0], &operator)?.to_owned());
-                }
-                if operator == "ID" {
-                    return Err(DocsightError::UnsupportedFeature {
-                        feature: "PDF inline image data".to_owned(),
-                    });
-                }
-                operands.clear();
-            }
+pub(crate) fn parse_content(
+    bytes: &[u8],
+    page_transform: PageTransform,
+    resources: &ContentResources,
+    raw_resources: &Rc<BTreeMap<String, Value>>,
+    resolve_xobject: &impl Fn(
+        &str,
+        &Rc<BTreeMap<String, Value>>,
+        &BTreeSet<ObjectRef>,
+    ) -> Result<Option<XObjectEntry>, DocsightError>,
+) -> Result<ParsedContent, ContentError> {
+    let mut error_location = ErrorLocation::default();
+    let mut clip_arena = ClipArena::default();
+    let mut outline_arena = OutlineArena::default();
+    let mut visited = BTreeSet::new();
+    let mut resolver_failed = false;
+    let mut parsed = parse_content_inner(
+        bytes,
+        page_transform,
+        resources,
+        raw_resources,
+        GraphicsState::default(),
+        0,
+        &mut visited,
+        resolve_xobject,
+        &mut resolver_failed,
+        &mut clip_arena,
+        &mut outline_arena,
+        &mut error_location,
+    )
+    .map_err(|error| {
+        if resolver_failed {
+            ContentError::Resolver(error)
+        } else {
+            ContentError::Parse(error.with_error_location(error_location))
         }
-    }
-    Ok(names)
+    })?;
+    parsed.clip_arena = clip_arena;
+    parsed.outline_arena = outline_arena;
+    Ok(parsed)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn parse_content_inner(
     bytes: &[u8],
-    page_left: f32,
-    page_height: f32,
+    page_transform: PageTransform,
     content_resources: &ContentResources,
+    raw_resources: &Rc<BTreeMap<String, Value>>,
     initial_state: GraphicsState,
     depth: usize,
+    visited: &mut BTreeSet<ObjectRef>,
+    resolve_xobject: &impl Fn(
+        &str,
+        &Rc<BTreeMap<String, Value>>,
+        &BTreeSet<ObjectRef>,
+    ) -> Result<Option<XObjectEntry>, DocsightError>,
+    resolver_failed: &mut bool,
+    clip_arena: &mut ClipArena,
+    outline_arena: &mut OutlineArena,
     error_location: &mut ErrorLocation,
 ) -> Result<ParsedContent, DocsightError> {
     let fonts = &content_resources.fonts;
     let ext_graphics_states = &content_resources.ext_graphics_states;
+    let mut local_xobjects: BTreeMap<String, XObjectEntry> = BTreeMap::new();
+    let mut used_xobjects: BTreeSet<String> = BTreeSet::new();
     let mut lexer = ContentLexer::new(bytes);
     let mut operands = Vec::new();
     let mut state = initial_state;
@@ -575,6 +859,8 @@ fn parse_content_inner(
     let mut approximated_font = false;
     let mut total_text_codes = 0_u64;
     let mut unmapped_text_codes = 0_u64;
+    let mut invisible_text_glyphs = 0_u64;
+    let mut visible_non_ws_chars = 0_u64;
     let mut page_visual_issues: BTreeSet<VisualIssue> = BTreeSet::new();
     let mut inline_image = false;
     loop {
@@ -749,8 +1035,7 @@ fn parse_content_inner(
                         let values = numbers(&operands, 2, &operator)?;
                         path.push(PathSegment::Move(public_point(
                             state.ctm.transform(values[0], values[1]),
-                            page_left,
-                            page_height,
+                            page_transform,
                         )?));
                     }
                     "l" => {
@@ -758,8 +1043,7 @@ fn parse_content_inner(
                         require_open_subpath(&path, &operator)?;
                         path.push(PathSegment::Line(public_point(
                             state.ctm.transform(values[0], values[1]),
-                            page_left,
-                            page_height,
+                            page_transform,
                         )?));
                     }
                     "c" => {
@@ -768,18 +1052,15 @@ fn parse_content_inner(
                         path.push(PathSegment::Cubic(
                             public_point(
                                 state.ctm.transform(values[0], values[1]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                             public_point(
                                 state.ctm.transform(values[2], values[3]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                             public_point(
                                 state.ctm.transform(values[4], values[5]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                         ));
                     }
@@ -791,13 +1072,11 @@ fn parse_content_inner(
                             first,
                             public_point(
                                 state.ctm.transform(values[0], values[1]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                             public_point(
                                 state.ctm.transform(values[2], values[3]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                         ));
                     }
@@ -805,15 +1084,13 @@ fn parse_content_inner(
                         let values = numbers(&operands, 4, &operator)?;
                         let end = public_point(
                             state.ctm.transform(values[2], values[3]),
-                            page_left,
-                            page_height,
+                            page_transform,
                         )?;
                         require_open_subpath(&path, &operator)?;
                         path.push(PathSegment::Cubic(
                             public_point(
                                 state.ctm.transform(values[0], values[1]),
-                                page_left,
-                                page_height,
+                                page_transform,
                             )?,
                             end,
                             end,
@@ -821,7 +1098,7 @@ fn parse_content_inner(
                     }
                     "re" => {
                         let values = numbers(&operands, 4, &operator)?;
-                        append_rectangle(&mut path, &state.ctm, page_left, page_height, &values)?;
+                        append_rectangle(&mut path, &state.ctm, page_transform, &values)?;
                     }
                     "h" => {
                         require_empty(&operands, &operator)?;
@@ -842,11 +1119,15 @@ fn parse_content_inner(
                             return Err(malformed("stroke operator has no current path"));
                         }
                         let width = state.ctm.stroke_width(state.line_width)?;
-                        commit_pending_clip(&mut state)?;
+                        commit_pending_clip(&mut state, clip_arena)?;
                         commands.push(DisplayCommand::Stroke {
                             path: std::mem::take(&mut path),
                             paint: state.stroke_paint(),
-                            style: state.stroke_style(width, state.ctm.stroke_scale()?),
+                            style: state.stroke_style(
+                                width,
+                                state.ctm.stroke_scale()?,
+                                page_transform.user_unit,
+                            ),
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Stroke),
                         });
@@ -856,7 +1137,7 @@ fn parse_content_inner(
                         if path.is_empty() {
                             return Err(malformed("fill operator has no current path"));
                         }
-                        commit_pending_clip(&mut state)?;
+                        commit_pending_clip(&mut state, clip_arena)?;
                         commands.push(DisplayCommand::Fill {
                             path: std::mem::take(&mut path),
                             paint: state.fill_paint(),
@@ -875,7 +1156,7 @@ fn parse_content_inner(
                         if matches!(operator.as_str(), "b" | "b*") {
                             path.push(PathSegment::Close);
                         }
-                        commit_pending_clip(&mut state)?;
+                        commit_pending_clip(&mut state, clip_arena)?;
                         let even_odd = matches!(operator.as_str(), "B*" | "b*");
                         let stroke_path = path.clone();
                         let width = state.ctm.stroke_width(state.line_width)?;
@@ -889,14 +1170,18 @@ fn parse_content_inner(
                         commands.push(DisplayCommand::Stroke {
                             path: stroke_path,
                             paint: state.stroke_paint(),
-                            style: state.stroke_style(width, state.ctm.stroke_scale()?),
+                            style: state.stroke_style(
+                                width,
+                                state.ctm.stroke_scale()?,
+                                page_transform.user_unit,
+                            ),
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Stroke),
                         });
                     }
                     "n" => {
                         require_empty(&operands, &operator)?;
-                        commit_pending_clip(&mut state)?;
+                        commit_pending_clip(&mut state, clip_arena)?;
                         path.clear();
                     }
                     "BT" => {
@@ -1001,14 +1286,16 @@ fn parse_content_inner(
                         append_text(
                             bytes,
                             &mut state,
-                            page_left,
-                            page_height,
+                            page_transform,
                             anchor_offset,
                             anchor_length,
+                            outline_arena,
                             &mut commands,
                             &mut text_runs,
                             &mut total_text_codes,
                             &mut unmapped_text_codes,
+                            &mut invisible_text_glyphs,
+                            &mut visible_non_ws_chars,
                         )?;
                     }
                     "TJ" => {
@@ -1019,14 +1306,16 @@ fn parse_content_inner(
                                 ContentValue::String(bytes) => append_text(
                                     bytes,
                                     &mut state,
-                                    page_left,
-                                    page_height,
+                                    page_transform,
                                     anchor_offset,
                                     anchor_length,
+                                    outline_arena,
                                     &mut commands,
                                     &mut text_runs,
                                     &mut total_text_codes,
                                     &mut unmapped_text_codes,
+                                    &mut invisible_text_glyphs,
+                                    &mut visible_non_ws_chars,
                                 )?,
                                 ContentValue::Number(adjustment) => {
                                     let font = state
@@ -1054,14 +1343,16 @@ fn parse_content_inner(
                         append_text(
                             bytes,
                             &mut state,
-                            page_left,
-                            page_height,
+                            page_transform,
                             anchor_offset,
                             anchor_length,
+                            outline_arena,
                             &mut commands,
                             &mut text_runs,
                             &mut total_text_codes,
                             &mut unmapped_text_codes,
+                            &mut invisible_text_glyphs,
+                            &mut visible_non_ws_chars,
                         )?;
                     }
                     "BMC" => {
@@ -1190,42 +1481,60 @@ fn parse_content_inner(
                             return Err(malformed("Do requires one XObject name"));
                         }
                         let resource_name = name(&operands[0], &operator)?.to_owned();
-                        let Some(entry) = content_resources.xobjects.get(&resource_name) else {
-                            return Err(malformed("Do references an unknown XObject resource"));
+                        let entry = match local_xobjects.get(&resource_name) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let resolved =
+                                    match resolve_xobject(&resource_name, raw_resources, visited) {
+                                        Ok(Some(resolved)) => resolved,
+                                        Ok(None) => {
+                                            return Err(malformed(
+                                                "Do references an unknown XObject resource",
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            *resolver_failed = true;
+                                            return Err(error);
+                                        }
+                                    };
+                                if !matches!(resolved, XObjectEntry::Recursive) {
+                                    local_xobjects.insert(resource_name.clone(), resolved.clone());
+                                    if depth == 0 {
+                                        used_xobjects.insert(resource_name.clone());
+                                    }
+                                }
+                                resolved
+                            }
                         };
                         match entry {
                             XObjectEntry::Recursive => {
                                 return Err(malformed("cycle detected between PDF form XObjects"));
                             }
                             XObjectEntry::Image(image) => {
-                                let bbox =
-                                    transformed_unit_bbox(&state.ctm, page_left, page_height)?;
+                                let bbox = transformed_unit_bbox(&state.ctm, page_transform)?;
                                 commands.push(DisplayCommand::Image {
-                                    image: Some(std::sync::Arc::clone(image)),
+                                    image: Some(std::sync::Arc::clone(&image)),
                                     width: image.width,
                                     height: image.height,
                                     bbox,
                                     resource_name,
                                     matrix: state.ctm,
-                                    page_left,
-                                    page_height,
+                                    page_transform,
                                     fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
                                     clips: state.clips.clone(),
                                     visual_issues: state.visual_issues(PaintScope::Common),
                                 });
                             }
                             XObjectEntry::ImageMetadata { width, height } => {
-                                let bbox =
-                                    transformed_unit_bbox(&state.ctm, page_left, page_height)?;
+                                let bbox = transformed_unit_bbox(&state.ctm, page_transform)?;
                                 commands.push(DisplayCommand::Image {
                                     image: None,
-                                    width: *width,
-                                    height: *height,
+                                    width,
+                                    height,
                                     bbox,
                                     resource_name,
                                     matrix: state.ctm,
-                                    page_left,
-                                    page_height,
+                                    page_transform,
                                     fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
                                     clips: state.clips.clone(),
                                     visual_issues: state.visual_issues(PaintScope::Common),
@@ -1237,6 +1546,13 @@ fn parse_content_inner(
                                         resource: "PDF form XObject nesting".to_owned(),
                                         limit: MAX_FORM_XOBJECT_DEPTH as u64,
                                     });
+                                }
+                                if let Some(reference) = form.reference
+                                    && !visited.insert(reference)
+                                {
+                                    return Err(malformed(
+                                        "cycle detected between PDF form XObjects",
+                                    ));
                                 }
                                 let mut nested_state = state.clone();
                                 nested_state.ctm = Matrix::new(
@@ -1259,29 +1575,42 @@ fn parse_content_inner(
                                         limit: MAX_GRAPHICS_DEPTH as u64,
                                     });
                                 }
-                                nested_state.clips.push(form_bbox_clip(
-                                    form.bbox,
-                                    &nested_state.ctm,
-                                    page_left,
-                                    page_height,
-                                )?);
+                                let bbox_clip =
+                                    form_bbox_clip(form.bbox, &nested_state.ctm, page_transform)?;
+                                nested_state.clips.push(clip_arena.intern(bbox_clip)?);
                                 let mut nested_location = ErrorLocation::default();
                                 let nested = parse_content_inner(
                                     &form.content,
-                                    page_left,
-                                    page_height,
+                                    page_transform,
                                     &form.resources,
+                                    &form.raw_resources,
                                     nested_state,
                                     depth + 1,
+                                    visited,
+                                    resolve_xobject,
+                                    resolver_failed,
+                                    clip_arena,
+                                    outline_arena,
                                     &mut nested_location,
                                 )?;
+                                if let Some(reference) = form.reference {
+                                    visited.remove(&reference);
+                                }
                                 operations = operations
                                     .checked_add(nested.operations)
                                     .ok_or_else(operation_limit)?;
                                 if operations > MAX_OPERATIONS {
                                     return Err(operation_limit());
                                 }
-                                commands.extend(nested.commands);
+                                let run_base = text_runs.len();
+                                commands.extend(nested.commands.into_iter().map(|command| {
+                                    match command {
+                                        DisplayCommand::Text(index) => {
+                                            DisplayCommand::Text(index + run_base)
+                                        }
+                                        other => other,
+                                    }
+                                }));
                                 for mut run in nested.text_runs {
                                     run.source_offset = token_offset;
                                     run.source_length = 1;
@@ -1292,6 +1621,10 @@ fn parse_content_inner(
                                     total_text_codes.saturating_add(nested.total_text_codes);
                                 unmapped_text_codes =
                                     unmapped_text_codes.saturating_add(nested.unmapped_text_codes);
+                                invisible_text_glyphs = invisible_text_glyphs
+                                    .saturating_add(nested.invisible_text_glyphs);
+                                visible_non_ws_chars = visible_non_ws_chars
+                                    .saturating_add(nested.visible_non_ws_chars);
                                 page_visual_issues.extend(nested.page_visual_issues);
                             }
                         }
@@ -1360,9 +1693,14 @@ fn parse_content_inner(
     Ok(ParsedContent {
         commands,
         text_runs,
+        clip_arena: ClipArena::default(),
+        outline_arena: OutlineArena::default(),
+        used_xobjects,
         approximated_font,
         total_text_codes,
         unmapped_text_codes,
+        invisible_text_glyphs,
+        visible_non_ws_chars,
         operations,
         page_visual_issues: page_visual_issues.into_iter().collect(),
     })
@@ -1379,14 +1717,16 @@ fn operation_limit() -> DocsightError {
 fn append_text(
     bytes: &[u8],
     state: &mut GraphicsState,
-    page_left: f32,
-    page_height: f32,
+    page_transform: PageTransform,
     anchor_offset: u64,
     anchor_length: u64,
+    outline_arena: &mut OutlineArena,
     commands: &mut Vec<DisplayCommand>,
     text_runs: &mut Vec<TextRun>,
     total_text_codes: &mut u64,
     unmapped_text_codes: &mut u64,
+    invisible_text_glyphs: &mut u64,
+    visible_non_ws_chars: &mut u64,
 ) -> Result<(), DocsightError> {
     let font = state
         .text
@@ -1397,13 +1737,27 @@ fn append_text(
     *total_text_codes = total_text_codes.saturating_add(decoded.total_codes);
     *unmapped_text_codes = unmapped_text_codes.saturating_add(decoded.unmapped_codes);
     let text = decoded.text;
-    let mut glyphs = match &font.outline {
+    if state.text.render_mode == 3 {
+        *invisible_text_glyphs = invisible_text_glyphs.saturating_add(decoded.total_codes);
+    } else {
+        let non_ws = text.chars().filter(|ch| !ch.is_whitespace()).count() as u64;
+        *visible_non_ws_chars = visible_non_ws_chars.saturating_add(non_ws);
+    }
+    let mut glyphs = Vec::new();
+    match &font.outline {
         Some(program) if font.cid_identity => {
-            program.glyphs_for_identity(bytes, font.cid_to_gid.as_deref().map(Vec::as_slice))?
+            program.glyphs_for_identity_into(
+                bytes,
+                font.cid_to_gid.as_deref().map(Vec::as_slice),
+                outline_arena,
+                &mut glyphs,
+            )?;
         }
-        Some(program) => program.glyphs_for_simple_text(bytes, &text)?,
-        None => Vec::new(),
-    };
+        Some(program) => {
+            program.glyphs_for_simple_text_into(bytes, &text, outline_arena, &mut glyphs)?;
+        }
+        None => {}
+    }
     if let Some(widths) = &font.simple_widths
         && font.outline.is_some()
     {
@@ -1448,16 +1802,16 @@ fn append_text(
     }
     let combined = state.text.matrix.concat(state.ctm);
     validate_text_matrix(&combined)?;
-    let baseline = combined.transform(0.0, state.text.rise);
-    let endpoint = combined.transform(width, state.text.rise);
-    let baseline_y = page_height - baseline.y;
+    let baseline_pdf = combined.transform(0.0, state.text.rise);
+    let endpoint_pdf = combined.transform(width, state.text.rise);
+    let baseline_pub = page_transform.pdf_to_public(baseline_pdf);
     let text_y0 = state.text.rise - font.size * 0.2;
     let text_y1 = state.text.rise + font.size * 0.8;
     let corners = [
-        combined.transform(0.0, text_y0),
-        combined.transform(width, text_y0),
-        combined.transform(0.0, text_y1),
-        combined.transform(width, text_y1),
+        page_transform.pdf_to_public(combined.transform(0.0, text_y0)),
+        page_transform.pdf_to_public(combined.transform(width, text_y0)),
+        page_transform.pdf_to_public(combined.transform(0.0, text_y1)),
+        page_transform.pdf_to_public(combined.transform(width, text_y1)),
     ];
     let min_x = corners
         .iter()
@@ -1475,13 +1829,7 @@ fn append_text(
         .iter()
         .map(|point| point.y)
         .fold(f32::NEG_INFINITY, f32::max);
-    let bbox = Rect::new(
-        min_x - page_left,
-        page_height - max_y,
-        max_x - page_left,
-        page_height - min_y,
-    )
-    .map_err(|_| {
+    let bbox = Rect::new(min_x, min_y, max_x, max_y).map_err(|_| {
         malformed(format!(
             "text operator at content offset {anchor_offset} produced invalid geometry"
         ))
@@ -1501,23 +1849,26 @@ fn append_text(
     let run = TextRun {
         text,
         bbox,
-        baseline_y,
-        font_size: font.size.abs(),
+        baseline_x: baseline_pub.x,
+        baseline_y: baseline_pub.y,
+        rotation: page_transform.rotation,
+        font_size: font.size.abs() * page_transform.user_unit,
         font_name: font.font_name.clone(),
         bold: font.bold,
         argb,
         stroke_argb,
-        stroke_style: state.stroke_style(stroke_width, stroke_scale),
+        stroke_style: state.stroke_style(stroke_width, stroke_scale, page_transform.user_unit),
         render_mode: state.text.render_mode,
-        mirrored_x: endpoint.x < baseline.x,
+        mirrored_x: endpoint_pdf.x < baseline_pdf.x,
         source_offset: anchor_offset,
         source_length: anchor_length,
         clips: state.clips.clone(),
         glyphs,
         visual_issues: state.text_visual_issues(font.size),
     };
-    commands.push(DisplayCommand::Text(run.clone()));
+    let run_index = text_runs.len();
     text_runs.push(run);
+    commands.push(DisplayCommand::Text(run_index));
     state.text.matrix = state.text.matrix.translated(width, 0.0);
     Ok(())
 }
@@ -1525,8 +1876,7 @@ fn append_text(
 fn append_rectangle(
     path: &mut Vec<PathSegment>,
     matrix: &Matrix,
-    page_left: f32,
-    page_height: f32,
+    page_transform: PageTransform,
     values: &[f32],
 ) -> Result<(), DocsightError> {
     let width = values[2];
@@ -1542,35 +1892,16 @@ fn append_rectangle(
         matrix.transform(values[0] + width, values[1] + height),
         matrix.transform(values[0], values[1] + height),
     ];
-    path.push(PathSegment::Move(public_point(
-        points[0],
-        page_left,
-        page_height,
-    )?));
-    path.push(PathSegment::Line(public_point(
-        points[1],
-        page_left,
-        page_height,
-    )?));
-    path.push(PathSegment::Line(public_point(
-        points[2],
-        page_left,
-        page_height,
-    )?));
-    path.push(PathSegment::Line(public_point(
-        points[3],
-        page_left,
-        page_height,
-    )?));
+    path.push(PathSegment::Move(public_point(points[0], page_transform)?));
+    path.push(PathSegment::Line(public_point(points[1], page_transform)?));
+    path.push(PathSegment::Line(public_point(points[2], page_transform)?));
+    path.push(PathSegment::Line(public_point(points[3], page_transform)?));
     path.push(PathSegment::Close);
     Ok(())
 }
 
-fn public_point(point: Point, page_left: f32, page_height: f32) -> Result<Point, DocsightError> {
-    let point = Point {
-        x: point.x - page_left,
-        y: page_height - point.y,
-    };
+fn public_point(point: Point, page_transform: PageTransform) -> Result<Point, DocsightError> {
+    let point = page_transform.pdf_to_public(point);
     if !point.x.is_finite() || !point.y.is_finite() {
         return Err(malformed("graphics operator produced non-finite geometry"));
     }
@@ -1579,14 +1910,13 @@ fn public_point(point: Point, page_left: f32, page_height: f32) -> Result<Point,
 
 fn transformed_unit_bbox(
     matrix: &Matrix,
-    page_left: f32,
-    page_height: f32,
+    page_transform: PageTransform,
 ) -> Result<Rect, DocsightError> {
     let points = [
-        public_point(matrix.transform(0.0, 0.0), page_left, page_height)?,
-        public_point(matrix.transform(1.0, 0.0), page_left, page_height)?,
-        public_point(matrix.transform(0.0, 1.0), page_left, page_height)?,
-        public_point(matrix.transform(1.0, 1.0), page_left, page_height)?,
+        public_point(matrix.transform(0.0, 0.0), page_transform)?,
+        public_point(matrix.transform(1.0, 0.0), page_transform)?,
+        public_point(matrix.transform(0.0, 1.0), page_transform)?,
+        public_point(matrix.transform(1.0, 1.0), page_transform)?,
     ];
     let x0 = points
         .iter()
@@ -1610,14 +1940,13 @@ fn transformed_unit_bbox(
 fn form_bbox_clip(
     bbox: [f32; 4],
     matrix: &Matrix,
-    page_left: f32,
-    page_height: f32,
+    page_transform: PageTransform,
 ) -> Result<ClipRegion, DocsightError> {
     let mut polygon = vec![
-        public_point(matrix.transform(bbox[0], bbox[1]), page_left, page_height)?,
-        public_point(matrix.transform(bbox[2], bbox[1]), page_left, page_height)?,
-        public_point(matrix.transform(bbox[2], bbox[3]), page_left, page_height)?,
-        public_point(matrix.transform(bbox[0], bbox[3]), page_left, page_height)?,
+        public_point(matrix.transform(bbox[0], bbox[1]), page_transform)?,
+        public_point(matrix.transform(bbox[2], bbox[1]), page_transform)?,
+        public_point(matrix.transform(bbox[2], bbox[3]), page_transform)?,
+        public_point(matrix.transform(bbox[0], bbox[3]), page_transform)?,
     ];
     close_polygon(&mut polygon);
     Ok(ClipRegion {
@@ -1871,7 +2200,7 @@ struct GraphicsState {
     dash: Vec<f32>,
     dash_phase: f32,
     text: TextState,
-    clips: Vec<ClipRegion>,
+    clips: ClipStack,
     pending_clip: Option<ClipRegion>,
     fill_pattern: Option<String>,
     stroke_pattern: Option<String>,
@@ -1905,7 +2234,7 @@ impl Default for GraphicsState {
             dash: Vec::new(),
             dash_phase: 0.0,
             text: TextState::default(),
-            clips: Vec::new(),
+            clips: ClipStack::new(),
             pending_clip: None,
             fill_pattern: None,
             stroke_pattern: None,
@@ -1989,14 +2318,18 @@ impl GraphicsState {
         }
     }
 
-    fn stroke_style(&self, width: f32, scale: f32) -> StrokeStyle {
+    fn stroke_style(&self, width: f32, scale: f32, user_unit: f32) -> StrokeStyle {
         StrokeStyle {
-            width,
+            width: width * user_unit,
             cap: self.line_cap,
             join: self.line_join,
             miter_limit: self.miter_limit,
-            dash: self.dash.iter().map(|value| value * scale).collect(),
-            dash_phase: self.dash_phase * scale,
+            dash: self
+                .dash
+                .iter()
+                .map(|value| value * scale * user_unit)
+                .collect(),
+            dash_phase: self.dash_phase * scale * user_unit,
         }
     }
 
@@ -2109,7 +2442,10 @@ pub(crate) struct Matrix {
     pub(crate) f: f32,
 }
 
-fn commit_pending_clip(state: &mut GraphicsState) -> Result<(), DocsightError> {
+fn commit_pending_clip(
+    state: &mut GraphicsState,
+    clip_arena: &mut ClipArena,
+) -> Result<(), DocsightError> {
     if let Some(clip) = state.pending_clip.take() {
         if state.clips.len() >= MAX_GRAPHICS_DEPTH {
             return Err(DocsightError::ResourceLimit {
@@ -2117,7 +2453,7 @@ fn commit_pending_clip(state: &mut GraphicsState) -> Result<(), DocsightError> {
                 limit: MAX_GRAPHICS_DEPTH as u64,
             });
         }
-        state.clips.push(clip);
+        state.clips.push(clip_arena.intern(clip)?);
     }
     Ok(())
 }
@@ -2746,11 +3082,16 @@ pub(crate) fn fonts_from_resources(
             }
             if let Some((kind, value)) = files.first() {
                 let data = decode_stream_value(value)?;
+                let max_font_bytes = font_cache.max_font_bytes();
                 let program = match *kind {
-                    "FontFile2" => FontProgram::parse(data)?,
-                    "FontFile" => {
-                        FontProgram::postscript(data, false, encoding.as_ref(), simple_widths)?
-                    }
+                    "FontFile2" => FontProgram::parse_with_limit(data, max_font_bytes)?,
+                    "FontFile" => FontProgram::postscript_with_limit(
+                        data,
+                        false,
+                        encoding.as_ref(),
+                        simple_widths,
+                        max_font_bytes,
+                    )?,
                     "FontFile3" => {
                         let Value::Stream(stream) = resolve(value)? else {
                             return Err(malformed("FontFile3 must be a stream"));
@@ -2759,11 +3100,12 @@ pub(crate) fn fonts_from_resources(
                             Some(Value::Name(name))
                                 if matches!(name.as_str(), "Type1C" | "CIDFontType0C") =>
                             {
-                                FontProgram::postscript(
+                                FontProgram::postscript_with_limit(
                                     data,
                                     true,
                                     encoding.as_ref(),
                                     simple_widths,
+                                    max_font_bytes,
                                 )?
                             }
                             _ => return Err(DocsightError::UnsupportedFeature {
@@ -3329,6 +3671,58 @@ mod cid_width_tests {
         assert_eq!(character_glyph_name('\u{2122}'), Some("trademark"));
         assert_eq!(character_glyph_name('\u{10ffff}'), None);
     }
+
+    #[test]
+    fn flat_to_unicode_decodes_bfchar_bfrange_multibyte_and_surrogates() -> Result<(), DocsightError>
+    {
+        let cmap = br#"
+/CIDInit /ProcSet findresource begin
+begincmap
+2 beginbfchar
+<01> <0041>
+<0201> <D83DDE00>
+endbfchar
+2 beginbfrange
+<03> <05> <0061>
+<0010> <0011> [<00660069> <00E9>]
+endbfrange
+endcmap
+"#;
+        let map = parse_to_unicode(cmap)?;
+        let decoded = map.decode(&[0x02, 0x01, 0x01, 0x03, 0x05, 0x00, 0x10, 0x00, 0x11, 0xfe])?;
+        assert_eq!(decoded.text, "\u{1f600}Aacfié\u{fffd}");
+        assert_eq!(decoded.total_codes, 7);
+        assert_eq!(decoded.unmapped_codes, 1);
+
+        let duplicate = br#"
+2 beginbfchar
+<01> <0041>
+<01> <0042>
+endbfchar
+"#;
+        assert!(parse_to_unicode(duplicate).is_err());
+
+        let mut clip_arena = ClipArena::default();
+        let clip_a = ClipRegion {
+            polygons: vec![vec![
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 1.0, y: 0.0 },
+                Point { x: 0.0, y: 1.0 },
+            ]],
+            even_odd: false,
+        };
+        let clip_b = clip_a.clone();
+        let clip_c = ClipRegion {
+            polygons: clip_a.polygons.clone(),
+            even_odd: true,
+        };
+        let id_a = clip_arena.intern(clip_a)?;
+        let id_b = clip_arena.intern(clip_b)?;
+        let id_c = clip_arena.intern(clip_c)?;
+        assert_eq!(id_a, id_b);
+        assert_ne!(id_a, id_c);
+        Ok(())
+    }
 }
 
 fn cid_code(value: &Value) -> Result<u16, DocsightError> {
@@ -3420,22 +3814,38 @@ impl ToUnicodeMap {
         let mut output = String::new();
         let mut total_codes = 0_u64;
         let mut unmapped_codes = 0_u64;
+        let skip = self.min_code_len.max(1);
         while cursor < bytes.len() {
             total_codes = total_codes.saturating_add(1);
-            let mapping = self.code_lengths.iter().find_map(|length| {
-                let end = cursor.checked_add(*length)?;
-                let code = bytes.get(cursor..end)?;
-                self.mappings.get(code).map(|value| (*length, value))
-            });
-            let Some((length, value)) = mapping else {
-                let skip = self.code_lengths.iter().copied().min().unwrap_or(1).max(1);
+            let mut matched = false;
+            for table in &self.tables {
+                let Some(end) = cursor.checked_add(table.code_len) else {
+                    continue;
+                };
+                let Some(slice) = bytes.get(cursor..end) else {
+                    continue;
+                };
+                let code = pack_code_be(slice);
+                if let Ok(index) = table
+                    .entries
+                    .binary_search_by_key(&code, |entry| entry.code)
+                {
+                    let entry = table.entries[index];
+                    let start = entry.target_offset as usize;
+                    let stop = start.saturating_add(entry.target_len as usize);
+                    if let Some(value) = self.arena.get(start..stop) {
+                        output.push_str(value);
+                        cursor = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
                 output.push(char::REPLACEMENT_CHARACTER);
                 unmapped_codes = unmapped_codes.saturating_add(1);
                 cursor = cursor.saturating_add(skip);
-                continue;
-            };
-            output.push_str(value);
-            cursor += length;
+            }
         }
         Ok(DecodedText {
             text: output,
@@ -3443,6 +3853,12 @@ impl ToUnicodeMap {
             unmapped_codes,
         })
     }
+}
+
+fn pack_code_be(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0_u32, |value, &byte| (value << 8) | u32::from(byte))
 }
 
 fn parse_simple_widths(
@@ -4216,9 +4632,88 @@ enum CMapToken {
     ArrayEnd,
 }
 
+struct ToUnicodeBuilder {
+    buckets: [Vec<ToUnicodeEntry>; 4],
+    arena: String,
+    seen: FxHashSet<u64>,
+}
+
+impl ToUnicodeBuilder {
+    fn new() -> Self {
+        Self {
+            buckets: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            arena: String::new(),
+            seen: FxHashSet::default(),
+        }
+    }
+
+    fn insert_utf16be(
+        &mut self,
+        code_len: usize,
+        code: u32,
+        target_bytes: &[u8],
+    ) -> Result<(), DocsightError> {
+        if !(1..=4).contains(&code_len) {
+            return Err(malformed("ToUnicode source code has invalid width"));
+        }
+        let seen_key = ((code_len as u64) << 32) | u64::from(code);
+        if self.seen.len() >= MAX_CMAP_MAPPINGS && !self.seen.contains(&seen_key) {
+            return Err(DocsightError::ResourceLimit {
+                resource: "ToUnicode CMap mappings".to_owned(),
+                limit: MAX_CMAP_MAPPINGS as u64,
+            });
+        }
+        if !self.seen.insert(seen_key) {
+            return Err(malformed("ToUnicode CMap contains duplicate source codes"));
+        }
+        let target_offset =
+            u32::try_from(self.arena.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "ToUnicode arena bytes".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        decode_utf16be_into(target_bytes, &mut self.arena)?;
+        let target_len =
+            u32::try_from(self.arena.len() - target_offset as usize).map_err(|_| {
+                DocsightError::ResourceLimit {
+                    resource: "ToUnicode target bytes".to_owned(),
+                    limit: u64::from(u32::MAX),
+                }
+            })?;
+        self.buckets[code_len - 1].push(ToUnicodeEntry {
+            code,
+            target_offset,
+            target_len,
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ToUnicodeMap, DocsightError> {
+        if self.seen.is_empty() {
+            return Err(malformed("ToUnicode CMap has no supported mappings"));
+        }
+        let mut tables: SmallVec<[ToUnicodeTable; 2]> = SmallVec::new();
+        for (width_minus_one, mut entries) in self.buckets.into_iter().enumerate().rev() {
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_unstable_by_key(|entry| entry.code);
+            tables.push(ToUnicodeTable {
+                code_len: width_minus_one + 1,
+                entries,
+            });
+        }
+        let min_code_len = tables.last().map_or(1, |table| table.code_len);
+        Ok(ToUnicodeMap {
+            tables,
+            arena: self.arena,
+            min_code_len,
+        })
+    }
+}
+
 fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
     let tokens = tokenize_cmap(bytes)?;
-    let mut mappings = BTreeMap::new();
+    let mut builder = ToUnicodeBuilder::new();
     let mut cursor = 0usize;
     while cursor < tokens.len() {
         match tokens.get(cursor) {
@@ -4226,9 +4721,13 @@ fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
                 let count = preceding_count(&tokens, cursor)?;
                 cursor += 1;
                 for _ in 0..count {
-                    let source = cmap_hex(&tokens, cursor)?.to_vec();
-                    let target = decode_utf16be(cmap_hex(&tokens, cursor + 1)?)?;
-                    insert_cmap_mapping(&mut mappings, source, target)?;
+                    let source = cmap_hex(&tokens, cursor)?;
+                    if source.is_empty() || source.len() > 4 {
+                        return Err(malformed("ToUnicode source code has invalid width"));
+                    }
+                    let code = pack_code_be(source);
+                    let target = cmap_hex(&tokens, cursor + 1)?;
+                    builder.insert_utf16be(source.len(), code, target)?;
                     cursor += 2;
                 }
             }
@@ -4236,21 +4735,16 @@ fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
                 let count = preceding_count(&tokens, cursor)?;
                 cursor += 1;
                 for _ in 0..count {
-                    let start = cmap_hex(&tokens, cursor)?.to_vec();
-                    let end = cmap_hex(&tokens, cursor + 1)?.to_vec();
+                    let start = cmap_hex(&tokens, cursor)?;
+                    let end = cmap_hex(&tokens, cursor + 1)?;
                     cursor += 2;
-                    let sources = cmap_code_range(&start, &end)?;
+                    let (code_len, start_value, end_value) = cmap_code_range_bounds(start, end)?;
                     match tokens.get(cursor) {
                         Some(CMapToken::Hex(target_start)) => {
                             let mut target = target_start.clone();
-                            let source_count = sources.len();
-                            for (index, source) in sources.into_iter().enumerate() {
-                                insert_cmap_mapping(
-                                    &mut mappings,
-                                    source,
-                                    decode_utf16be(&target)?,
-                                )?;
-                                if index + 1 < source_count {
+                            for value in start_value..=end_value {
+                                builder.insert_utf16be(code_len, value as u32, &target)?;
+                                if value < end_value {
                                     increment_big_endian(&mut target)?;
                                 }
                             }
@@ -4258,9 +4752,9 @@ fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
                         }
                         Some(CMapToken::ArrayStart) => {
                             cursor += 1;
-                            for source in sources {
-                                let target = decode_utf16be(cmap_hex(&tokens, cursor)?)?;
-                                insert_cmap_mapping(&mut mappings, source, target)?;
+                            for value in start_value..=end_value {
+                                let target = cmap_hex(&tokens, cursor)?;
+                                builder.insert_utf16be(code_len, value as u32, target)?;
                                 cursor += 1;
                             }
                             if !matches!(tokens.get(cursor), Some(CMapToken::ArrayEnd)) {
@@ -4275,17 +4769,7 @@ fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
             _ => cursor += 1,
         }
     }
-    if mappings.is_empty() {
-        return Err(malformed("ToUnicode CMap has no supported mappings"));
-    }
-    let mut code_lengths = mappings.keys().map(Vec::len).collect::<Vec<_>>();
-    code_lengths.sort_unstable();
-    code_lengths.dedup();
-    code_lengths.reverse();
-    Ok(ToUnicodeMap {
-        mappings,
-        code_lengths,
-    })
+    builder.finish()
 }
 
 fn tokenize_cmap(bytes: &[u8]) -> Result<Vec<CMapToken>, DocsightError> {
@@ -4394,9 +4878,9 @@ fn cmap_hex(tokens: &[CMapToken], cursor: usize) -> Result<&[u8], DocsightError>
     }
 }
 
-fn decode_utf16be(bytes: &[u8]) -> Result<String, DocsightError> {
+fn decode_utf16be_into(bytes: &[u8], out: &mut String) -> Result<(), DocsightError> {
     if bytes.is_empty() {
-        return Ok(String::new());
+        return Ok(());
     }
     if !bytes.len().is_multiple_of(2) {
         return Err(malformed("ToUnicode target must be UTF-16BE"));
@@ -4404,12 +4888,13 @@ fn decode_utf16be(bytes: &[u8]) -> Result<String, DocsightError> {
     let units = bytes
         .chunks_exact(2)
         .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-    std::char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .map_err(|_| malformed("ToUnicode target is invalid UTF-16BE"))
+    for decoded in std::char::decode_utf16(units) {
+        out.push(decoded.map_err(|_| malformed("ToUnicode target is invalid UTF-16BE"))?);
+    }
+    Ok(())
 }
 
-fn cmap_code_range(start: &[u8], end: &[u8]) -> Result<Vec<Vec<u8>>, DocsightError> {
+fn cmap_code_range_bounds(start: &[u8], end: &[u8]) -> Result<(usize, u64, u64), DocsightError> {
     if start.is_empty() || start.len() != end.len() || start.len() > 4 {
         return Err(malformed("ToUnicode source range has invalid code widths"));
     }
@@ -4425,24 +4910,13 @@ fn cmap_code_range(start: &[u8], end: &[u8]) -> Result<Vec<Vec<u8>>, DocsightErr
             limit: MAX_CMAP_MAPPINGS as u64,
         });
     }
-    (start_value..=end_value)
-        .map(|value| big_endian_bytes(value, start.len()))
-        .collect()
+    Ok((start.len(), start_value, end_value))
 }
 
 fn big_endian_value(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0u64, |value, byte| value << 8 | u64::from(*byte))
-}
-
-fn big_endian_bytes(value: u64, length: usize) -> Result<Vec<u8>, DocsightError> {
-    let bytes = value.to_be_bytes();
-    let start = bytes
-        .len()
-        .checked_sub(length)
-        .ok_or_else(|| malformed("invalid CMap code width"))?;
-    Ok(bytes[start..].to_vec())
 }
 
 fn increment_big_endian(bytes: &mut [u8]) -> Result<(), DocsightError> {
@@ -4454,26 +4928,6 @@ fn increment_big_endian(bytes: &mut [u8]) -> Result<(), DocsightError> {
         }
     }
     Err(malformed("ToUnicode destination range overflows"))
-}
-
-fn insert_cmap_mapping(
-    mappings: &mut BTreeMap<Vec<u8>, String>,
-    source: Vec<u8>,
-    target: String,
-) -> Result<(), DocsightError> {
-    if source.is_empty() || source.len() > 4 {
-        return Err(malformed("ToUnicode source code has invalid width"));
-    }
-    if mappings.len() >= MAX_CMAP_MAPPINGS && !mappings.contains_key(&source) {
-        return Err(DocsightError::ResourceLimit {
-            resource: "ToUnicode CMap mappings".to_owned(),
-            limit: MAX_CMAP_MAPPINGS as u64,
-        });
-    }
-    if mappings.insert(source, target).is_some() {
-        return Err(malformed("ToUnicode CMap contains duplicate source codes"));
-    }
-    Ok(())
 }
 
 fn canonical_base_font(name: &str) -> &str {

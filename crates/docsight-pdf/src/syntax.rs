@@ -2,6 +2,7 @@ use docsight_core::DocsightError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 const MAX_OBJECTS: usize = 100_000;
 const MAX_XREF_SECTIONS: usize = 64;
 const MAX_DEPTH: usize = 64;
@@ -40,16 +41,43 @@ pub(crate) enum Value {
     Stream(StreamValue),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ObjectRef {
     pub number: u32,
     pub generation: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StreamData {
+    Slice { offset: usize, len: usize },
+    Owned(Vec<u8>),
+}
+
+impl StreamData {
+    pub(crate) fn as_bytes<'a>(&'a self, source: &'a [u8]) -> Result<&'a [u8], DocsightError> {
+        match self {
+            Self::Slice { offset, len } => {
+                let end = offset
+                    .checked_add(*len)
+                    .ok_or_else(|| malformed("stream slice overflow"))?;
+                source
+                    .get(*offset..end)
+                    .ok_or_else(|| malformed("stream slice extends beyond the document"))
+            }
+            Self::Owned(bytes) => Ok(bytes.as_slice()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_slice(&self) -> bool {
+        matches!(self, Self::Slice { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StreamValue {
     pub dict: BTreeMap<String, Value>,
-    pub data: Vec<u8>,
+    pub data: StreamData,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,7 +99,10 @@ struct XrefSection {
     hybrid: Option<usize>,
 }
 
-pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
+pub(crate) fn parse_xref_with_limit(
+    bytes: &[u8],
+    max_objects: usize,
+) -> Result<Xref, DocsightError> {
     if bytes.len() < 9
         || !bytes.starts_with(b"%PDF-1.")
         || !bytes[7].is_ascii_digit()
@@ -96,7 +127,12 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
         .rposition(|window| window == marker)
         .ok_or_else(|| malformed("missing startxref"))?;
     let normalizations = Normalizations::default();
-    let mut start_parser = Parser::new(bytes, marker_offset + marker.len(), &normalizations);
+    let mut start_parser = Parser::new(
+        bytes,
+        marker_offset + marker.len(),
+        &normalizations,
+        max_objects,
+    );
     let xref_offset = start_parser.parse_usize()?;
     if xref_offset >= bytes.len() {
         return Err(malformed("startxref points outside the document"));
@@ -116,8 +152,8 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
                 limit: MAX_XREF_SECTIONS as u64,
             });
         }
-        let section = parse_xref_section(bytes, offset, &normalizations)?;
-        merge_xref_entries(&mut entries, section.entries)?;
+        let section = parse_xref_section(bytes, offset, &normalizations, max_objects)?;
+        merge_xref_entries(&mut entries, section.entries, max_objects)?;
         if let Some(hybrid) = section.hybrid
             && visited.insert(hybrid)
         {
@@ -127,8 +163,8 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
                     limit: MAX_XREF_SECTIONS as u64,
                 });
             }
-            let stream = parse_xref_section(bytes, hybrid, &normalizations)?;
-            merge_xref_entries(&mut entries, stream.entries)?;
+            let stream = parse_xref_section(bytes, hybrid, &normalizations, max_objects)?;
+            merge_xref_entries(&mut entries, stream.entries, max_objects)?;
         }
         if trailer.is_none() {
             trailer = Some(section.trailer);
@@ -138,7 +174,11 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
 
     let trailer = trailer.ok_or_else(|| malformed("PDF has no trailer"))?;
     match trailer.get("Size") {
-        Some(Value::Int(size)) if *size >= 0 && (*size as u64) <= MAX_OBJECTS as u64 => {}
+        Some(Value::Int(size)) if *size >= 0 => {
+            if (*size as u64) > max_objects as u64 {
+                return Err(xref_limit_with(max_objects));
+            }
+        }
         _ => return Err(malformed("trailer has no valid Size")),
     }
     Ok(Xref {
@@ -151,13 +191,11 @@ pub(crate) fn parse_xref(bytes: &[u8]) -> Result<Xref, DocsightError> {
 fn merge_xref_entries(
     into: &mut BTreeMap<ObjectRef, XrefEntry>,
     from: BTreeMap<ObjectRef, XrefEntry>,
+    max_objects: usize,
 ) -> Result<(), DocsightError> {
     for (reference, entry) in from {
-        if into.len() >= MAX_OBJECTS && !into.contains_key(&reference) {
-            return Err(DocsightError::ResourceLimit {
-                resource: "PDF xref entries".to_owned(),
-                limit: MAX_OBJECTS as u64,
-            });
+        if into.len() >= max_objects && !into.contains_key(&reference) {
+            return Err(xref_limit_with(max_objects));
         }
         into.entry(reference).or_insert(entry);
     }
@@ -168,19 +206,21 @@ fn parse_xref_section(
     bytes: &[u8],
     offset: usize,
     normalizations: &Normalizations,
+    max_objects: usize,
 ) -> Result<XrefSection, DocsightError> {
     if offset >= bytes.len() {
         return Err(malformed("xref section points outside the document"));
     }
-    let mut parser = Parser::new(bytes, offset, normalizations);
+    let mut parser = Parser::new(bytes, offset, normalizations, max_objects);
     if parser.consume_keyword(b"xref") {
         return parse_xref_table(parser, bytes);
     }
-    parse_xref_stream(bytes, offset, normalizations)
+    parse_xref_stream(bytes, offset, normalizations, max_objects)
 }
 
 fn parse_xref_table(mut parser: Parser<'_>, bytes: &[u8]) -> Result<XrefSection, DocsightError> {
     let mut entries = BTreeMap::new();
+    let max_objects = parser.max_objects;
     loop {
         parser.skip_space_and_comments();
         if parser.consume_keyword(b"trailer") {
@@ -188,16 +228,19 @@ fn parse_xref_table(mut parser: Parser<'_>, bytes: &[u8]) -> Result<XrefSection,
         }
         let first = parser.parse_u32()?;
         let count = parser.parse_usize()?;
-        let projected = entries.len().checked_add(count).ok_or_else(xref_limit)?;
-        if count > MAX_OBJECTS || projected > MAX_OBJECTS {
-            return Err(xref_limit());
+        let projected = entries
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| xref_limit_with(max_objects))?;
+        if count > max_objects || projected > max_objects {
+            return Err(xref_limit_with(max_objects));
         }
         for index in 0..count {
             let offset = parser.parse_usize()?;
             let generation = parser.parse_u16()?;
             let status = parser.read_word()?;
             if status == b"n" {
-                let index = u32::try_from(index).map_err(|_| xref_limit())?;
+                let index = u32::try_from(index).map_err(|_| xref_limit_with(max_objects))?;
                 let number = first
                     .checked_add(index)
                     .ok_or_else(|| malformed("xref object number overflow"))?;
@@ -233,8 +276,9 @@ fn parse_xref_stream(
     bytes: &[u8],
     offset: usize,
     normalizations: &Normalizations,
+    max_objects: usize,
 ) -> Result<XrefSection, DocsightError> {
-    let mut parser = Parser::new(bytes, offset, normalizations);
+    let mut parser = Parser::new(bytes, offset, normalizations, max_objects);
     let number = parser.parse_u32()?;
     let generation = parser.parse_u16()?;
     parser.object = Some(ObjectRef { number, generation });
@@ -248,7 +292,7 @@ fn parse_xref_stream(
     if !matches!(stream.dict.get("Type"), Some(Value::Name(name)) if name == "XRef") {
         return Err(malformed("cross-reference stream is not of type XRef"));
     }
-    let data = crate::filters::decode_stream(&stream)?;
+    let data = crate::filters::decode_stream(&stream, bytes)?;
 
     let widths = match stream.dict.get("W") {
         Some(Value::Array(values)) if (1..=8).contains(&values.len()) => values
@@ -266,7 +310,10 @@ fn parse_xref_stream(
     }
 
     let size = match stream.dict.get("Size") {
-        Some(Value::Int(size)) if *size >= 0 && (*size as u64) <= MAX_OBJECTS as u64 => {
+        Some(Value::Int(size)) if *size >= 0 => {
+            if (*size as u64) > max_objects as u64 {
+                return Err(xref_limit_with(max_objects));
+            }
             *size as u32
         }
         _ => return Err(malformed("xref stream has no valid Size")),
@@ -277,11 +324,11 @@ fn parse_xref_stream(
             .chunks(2)
             .map(|pair| match (&pair[0], &pair[1]) {
                 (Value::Int(start), Value::Int(count))
-                    if *start >= 0
-                        && *count >= 0
-                        && *start <= u32::MAX as i64
-                        && (*count as u64) <= MAX_OBJECTS as u64 =>
+                    if *start >= 0 && *count >= 0 && *start <= u32::MAX as i64 =>
                 {
+                    if (*count as u64) > max_objects as u64 {
+                        return Err(xref_limit_with(max_objects));
+                    }
                     Ok((*start as u32, *count as usize))
                 }
                 _ => Err(malformed("xref stream Index entry is out of range")),
@@ -293,8 +340,8 @@ fn parse_xref_stream(
     let mut entries = BTreeMap::new();
     let mut cursor = 0_usize;
     for (start, count) in index {
-        if count > MAX_OBJECTS || entries.len().saturating_add(count) > MAX_OBJECTS {
-            return Err(xref_limit());
+        if count > max_objects || entries.len().saturating_add(count) > max_objects {
+            return Err(xref_limit_with(max_objects));
         }
         for position in 0..count {
             let end = cursor
@@ -319,7 +366,7 @@ fn parse_xref_stream(
                 fields[slot] = value;
                 field_cursor += width;
             }
-            let position = u32::try_from(position).map_err(|_| xref_limit())?;
+            let position = u32::try_from(position).map_err(|_| xref_limit_with(max_objects))?;
             let number = match start.checked_add(position) {
                 Some(number) => number,
                 None => return Err(malformed("xref stream object number overflow")),
@@ -387,16 +434,17 @@ fn section_offset(
     }
 }
 
-pub(crate) fn parse_object_stream_index(
+pub(crate) fn parse_object_stream_index_with_limit(
     data: &[u8],
     count: usize,
     first: usize,
+    max_objects: usize,
 ) -> Result<Vec<(u32, usize)>, DocsightError> {
-    if count > MAX_OBJECTS {
-        return Err(xref_limit());
+    if count > max_objects {
+        return Err(xref_limit_with(max_objects));
     }
     let normalizations = Normalizations::default();
-    let mut parser = Parser::new(data, 0, &normalizations);
+    let mut parser = Parser::new(data, 0, &normalizations, max_objects);
     let mut index = Vec::with_capacity(count);
     for _ in 0..count {
         let number = parser.parse_u32()?;
@@ -415,6 +463,7 @@ pub(crate) fn parse_object_stream_index(
     Ok(index)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_object_stream_value(
     data: &[u8],
     offset: usize,
@@ -422,7 +471,25 @@ pub(crate) fn parse_object_stream_value(
     reference: ObjectRef,
     normalizations: &Normalizations,
 ) -> Result<Value, DocsightError> {
-    let mut parser = Parser::new(data, offset, normalizations);
+    parse_object_stream_value_with_limit(
+        data,
+        offset,
+        container,
+        reference,
+        normalizations,
+        MAX_OBJECTS,
+    )
+}
+
+pub(crate) fn parse_object_stream_value_with_limit(
+    data: &[u8],
+    offset: usize,
+    container: u32,
+    reference: ObjectRef,
+    normalizations: &Normalizations,
+    max_objects: usize,
+) -> Result<Value, DocsightError> {
+    let mut parser = Parser::new(data, offset, normalizations, max_objects);
     parser.origin = SyntaxOrigin::ObjectStream(container);
     parser.object = Some(reference);
     let value = parser.parse_value(0)?;
@@ -432,14 +499,15 @@ pub(crate) fn parse_object_stream_value(
     Ok(value)
 }
 
-pub(crate) fn parse_object(
+pub(crate) fn parse_object_with_limit(
     bytes: &[u8],
     offset: usize,
     expected: ObjectRef,
     entries: &BTreeMap<ObjectRef, XrefEntry>,
     normalizations: &Normalizations,
+    max_objects: usize,
 ) -> Result<Value, DocsightError> {
-    let mut parser = Parser::with_entries(bytes, offset, entries, normalizations);
+    let mut parser = Parser::with_entries(bytes, offset, entries, normalizations, max_objects);
     parser.object = Some(expected);
     let number = parser.parse_u32()?;
     let generation = parser.parse_u16()?;
@@ -461,10 +529,16 @@ struct Parser<'a> {
     normalizations: &'a Normalizations,
     origin: SyntaxOrigin,
     object: Option<ObjectRef>,
+    max_objects: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(bytes: &'a [u8], cursor: usize, normalizations: &'a Normalizations) -> Self {
+    fn new(
+        bytes: &'a [u8],
+        cursor: usize,
+        normalizations: &'a Normalizations,
+        max_objects: usize,
+    ) -> Self {
         Self {
             bytes,
             cursor,
@@ -472,6 +546,7 @@ impl<'a> Parser<'a> {
             normalizations,
             origin: SyntaxOrigin::File,
             object: None,
+            max_objects,
         }
     }
 
@@ -480,6 +555,7 @@ impl<'a> Parser<'a> {
         cursor: usize,
         entries: &'a BTreeMap<ObjectRef, XrefEntry>,
         normalizations: &'a Normalizations,
+        max_objects: usize,
     ) -> Self {
         Self {
             bytes,
@@ -488,6 +564,7 @@ impl<'a> Parser<'a> {
             normalizations,
             origin: SyntaxOrigin::File,
             object: None,
+            max_objects,
         }
     }
 
@@ -597,7 +674,10 @@ impl<'a> Parser<'a> {
         if end > self.bytes.len() {
             return Err(malformed("stream extends beyond the document"));
         }
-        let data = self.bytes[self.cursor..end].to_vec();
+        let data = StreamData::Slice {
+            offset: self.cursor,
+            len: length,
+        };
         self.cursor = end;
         self.skip_line_ending();
         self.require_keyword(b"endstream")?;
@@ -622,7 +702,7 @@ impl<'a> Parser<'a> {
                 )));
             }
         };
-        let mut parser = Parser::new(self.bytes, offset, self.normalizations);
+        let mut parser = Parser::new(self.bytes, offset, self.normalizations, self.max_objects);
         let number = parser.parse_u32()?;
         let generation = parser.parse_u16()?;
         if number != reference.number || generation != reference.generation {
@@ -653,10 +733,10 @@ impl<'a> Parser<'a> {
                 self.cursor += 1;
                 break;
             }
-            if values.len() >= MAX_OBJECTS {
+            if values.len() >= self.max_objects {
                 return Err(DocsightError::ResourceLimit {
                     resource: "PDF array items".to_owned(),
-                    limit: MAX_OBJECTS as u64,
+                    limit: self.max_objects as u64,
                 });
             }
             values.push(self.parse_value(depth + 1)?);
@@ -972,10 +1052,10 @@ pub(crate) fn malformed(message: impl Into<String>) -> DocsightError {
     }
 }
 
-fn xref_limit() -> DocsightError {
+fn xref_limit_with(limit: usize) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "PDF xref entries".to_owned(),
-        limit: MAX_OBJECTS as u64,
+        limit: limit as u64,
     }
 }
 
@@ -994,7 +1074,7 @@ mod dictionary_normalization_tests {
     use super::*;
 
     fn parse(bytes: &[u8], normalizations: &Normalizations) -> Result<Value, DocsightError> {
-        Parser::new(bytes, 0, normalizations).parse_value(0)
+        Parser::new(bytes, 0, normalizations, MAX_OBJECTS).parse_value(0)
     }
 
     #[test]
@@ -1093,6 +1173,24 @@ mod dictionary_normalization_tests {
             .ok_or_else(|| malformed("normalization missing"))?;
         assert_eq!(record.origin, SyntaxOrigin::ObjectStream(5));
         assert_eq!(record.object, Some(reference));
+        Ok(())
+    }
+
+    #[test]
+    fn unencrypted_pdf_stream_uses_zero_copy_slice_range() -> Result<(), DocsightError> {
+        let payload = b"BT (Hello) Tj ET";
+        let bytes = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            payload.len(),
+            std::str::from_utf8(payload).map_err(|_| malformed("utf8"))?
+        );
+        let records = Normalizations::default();
+        let value = parse(bytes.as_bytes(), &records)?;
+        let Value::Stream(stream) = value else {
+            return Err(malformed("expected stream"));
+        };
+        assert!(stream.data.is_slice());
+        assert_eq!(stream.data.as_bytes(bytes.as_bytes())?, payload);
         Ok(())
     }
 }

@@ -6,12 +6,17 @@ use std::io::{Read, Take};
 const MAX_FLATE_OUTPUT_BYTES: u64 = docsight_core::MAX_INSPECT_BYTES;
 const MAX_PREDICTOR_COLUMNS: usize = 1 << 20;
 
-pub(crate) fn decode_stream(stream: &StreamValue) -> Result<Vec<u8>, DocsightError> {
-    decode_filtered(&stream.dict, &stream.data, &indirect_unsupported)
+pub(crate) fn decode_stream(stream: &StreamValue, source: &[u8]) -> Result<Vec<u8>, DocsightError> {
+    decode_filtered(
+        &stream.dict,
+        stream.data.as_bytes(source)?,
+        &indirect_unsupported,
+    )
 }
 
 pub(crate) fn decode_stream_without_final_filter(
     stream: &StreamValue,
+    source: &[u8],
 ) -> Result<Vec<u8>, DocsightError> {
     let mut dict = stream.dict.clone();
     let filter_value = dict.get("Filter").cloned();
@@ -52,7 +57,7 @@ pub(crate) fn decode_stream_without_final_filter(
             ));
         }
     }
-    decode_filtered(&dict, &stream.data, &indirect_unsupported)
+    decode_filtered(&dict, stream.data.as_bytes(source)?, &indirect_unsupported)
 }
 
 fn indirect_unsupported(_: &Value) -> Result<Value, DocsightError> {
@@ -363,63 +368,91 @@ pub(crate) fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
     Ok(output)
 }
 
+const LZW_CLEAR_CODE: u16 = 256;
+const LZW_EOD_CODE: u16 = 257;
+const LZW_TABLE_SIZE: usize = 4096;
+const LZW_NO_PREFIX: u16 = u16::MAX;
+
 fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>, DocsightError> {
+    lzw_decode_with_limit(data, early_change, MAX_FLATE_OUTPUT_BYTES)
+}
+
+fn lzw_decode_with_limit(
+    data: &[u8],
+    early_change: bool,
+    max_output_bytes: u64,
+) -> Result<Vec<u8>, DocsightError> {
     let mut reader = LzwCodeReader::new(data);
     let mut out = Vec::new();
-    let mut table: Vec<Vec<u8>> = (0..256).map(|value| vec![value as u8]).collect();
-    table.push(Vec::new());
-    table.push(Vec::new());
-    let mut previous: Option<Vec<u8>> = None;
+    let mut prefix = [LZW_NO_PREFIX; LZW_TABLE_SIZE];
+    let mut suffix = [0_u8; LZW_TABLE_SIZE];
+    let mut decode_stack = [0_u8; LZW_TABLE_SIZE];
+    for (value, slot) in suffix.iter_mut().enumerate().take(256) {
+        *slot = value as u8;
+    }
+    let mut table_len = 258_usize;
+    let mut prev_code: Option<u16> = None;
+    let mut prev_first = 0_u8;
     while let Some(code) = reader.next_code()? {
         match code {
-            256 => {
-                table.truncate(258);
-                previous = None;
+            LZW_CLEAR_CODE => {
+                table_len = 258;
+                prev_code = None;
                 reader.width = 9;
             }
-            257 => break,
+            LZW_EOD_CODE => break,
             _ => {
-                let entry = if (code as usize) < table.len() {
-                    table[code as usize].clone()
-                } else if code as usize == table.len() {
-                    match &previous {
-                        Some(previous) if !previous.is_empty() => {
-                            let mut entry = previous.clone();
-                            entry.push(previous[0]);
-                            entry
-                        }
-                        _ => {
-                            return Err(malformed("LZWDecode stream references an undefined code"));
-                        }
-                    }
+                let mut stack_len = 0_usize;
+                let mut cursor = if (code as usize) < table_len {
+                    code
+                } else if code as usize == table_len {
+                    let Some(prev) = prev_code else {
+                        return Err(malformed("LZWDecode stream references an undefined code"));
+                    };
+                    decode_stack[0] = prev_first;
+                    stack_len = 1;
+                    prev
                 } else {
                     return Err(malformed("LZWDecode stream references an undefined code"));
                 };
-                out.extend_from_slice(&entry);
-                if out.len() as u64 > MAX_FLATE_OUTPUT_BYTES {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "decoded PDF content bytes".to_owned(),
-                        limit: MAX_FLATE_OUTPUT_BYTES,
-                    });
+                while cursor != LZW_NO_PREFIX {
+                    let index = usize::from(cursor);
+                    if index >= table_len || stack_len >= LZW_TABLE_SIZE {
+                        return Err(malformed("LZWDecode stream references an undefined code"));
+                    }
+                    decode_stack[stack_len] = suffix[index];
+                    stack_len += 1;
+                    cursor = prefix[index];
                 }
-                if let Some(previous) = &previous
-                    && table.len() < 4096
+                if stack_len == 0 {
+                    return Err(malformed("LZWDecode stream references an undefined code"));
+                }
+                let first_byte = decode_stack[stack_len - 1];
+                ensure_output_capacity(out.len(), stack_len, max_output_bytes)?;
+                let decoded = &mut decode_stack[..stack_len];
+                decoded.reverse();
+                out.extend_from_slice(decoded);
+                if let Some(prev) = prev_code
+                    && table_len < LZW_TABLE_SIZE
                 {
-                    let mut next = previous.clone();
-                    next.push(entry[0]);
-                    table.push(next);
+                    prefix[table_len] = prev;
+                    suffix[table_len] = first_byte;
+                    table_len += 1;
                 }
-                previous = Some(entry);
+                prev_code = Some(code);
+                prev_first = first_byte;
             }
         }
-        reader.observe_table(table.len(), early_change)?;
+        reader.observe_table(table_len, early_change);
     }
     Ok(out)
 }
 
 struct LzwCodeReader<'a> {
     data: &'a [u8],
-    bit_offset: usize,
+    byte_index: usize,
+    bit_buf: u64,
+    bit_count: u8,
     width: u8,
 }
 
@@ -427,39 +460,42 @@ impl<'a> LzwCodeReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
             data,
-            bit_offset: 0,
+            byte_index: 0,
+            bit_buf: 0,
+            bit_count: 0,
             width: 9,
         }
     }
 
+    fn refill(&mut self) {
+        while self.bit_count <= 56 && self.byte_index < self.data.len() {
+            self.bit_buf = (self.bit_buf << 8) | u64::from(self.data[self.byte_index]);
+            self.byte_index += 1;
+            self.bit_count += 8;
+        }
+    }
+
     fn next_code(&mut self) -> Result<Option<u16>, DocsightError> {
-        let total_bits = self
-            .data
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| malformed("LZWDecode stream is too large"))?;
-        if self.bit_offset + usize::from(self.width) > total_bits {
-            if total_bits - self.bit_offset < 8 {
+        self.refill();
+        if self.bit_count < self.width {
+            if self.bit_count < 8 {
                 return Ok(None);
             }
             return Err(malformed("LZWDecode stream ends inside a code"));
         }
-        let mut code = 0_u16;
-        for _ in 0..self.width {
-            let byte = self.data[self.bit_offset / 8];
-            let bit = (byte >> (7 - (self.bit_offset % 8))) & 1;
-            code = (code << 1) | u16::from(bit);
-            self.bit_offset += 1;
-        }
+        let shift = self.bit_count - self.width;
+        let mask = (1_u64 << self.width) - 1;
+        let code = ((self.bit_buf >> shift) & mask) as u16;
+        self.bit_count = shift;
+        self.bit_buf &= (1_u64 << shift) - 1;
         Ok(Some(code))
     }
 
-    fn observe_table(&mut self, table_len: usize, early_change: bool) -> Result<(), DocsightError> {
+    fn observe_table(&mut self, table_len: usize, early_change: bool) {
         let offset = usize::from(early_change);
         while self.width < 12 && table_len >= (1_usize << self.width).saturating_sub(offset) {
             self.width += 1;
         }
-        Ok(())
     }
 }
 
@@ -683,6 +719,62 @@ mod tests {
             lzw_decode(&pack_lzw_codes(&codes), true),
             Err(DocsightError::MalformedDocument { .. })
         ));
+    }
+
+    #[test]
+    fn lzw_slab_decodes_kwkwk_multi_kb_and_enforces_limits() -> Result<(), DocsightError> {
+        let kwkwk = [(256, 9), (65, 9), (258, 9), (259, 9), (260, 9), (257, 9)];
+        assert_eq!(lzw_decode(&pack_lzw_codes(&kwkwk), true)?, vec![65; 10]);
+
+        for early_change in [false, true] {
+            let mut codes = vec![(256, 9), (65, 9)];
+            let mut table_len = 258_usize;
+            let mut width = 9_u8;
+            let mut expected = vec![65_u8];
+            let mut next_code = 258_u16;
+            for step in 0..300_usize {
+                let target_code = if step < 80 {
+                    next_code
+                } else {
+                    65 + (step % 26) as u16
+                };
+                let offset = usize::from(early_change);
+                while width < 12 && table_len >= (1_usize << width).saturating_sub(offset) {
+                    width += 1;
+                }
+                if target_code == next_code && table_len < 4096 {
+                    let prev_len = step + 1;
+                    expected.extend(std::iter::repeat_n(65_u8, prev_len + 1));
+                    codes.push((target_code, width));
+                    table_len += 1;
+                    next_code += 1;
+                } else {
+                    expected.push((65 + (step % 26)) as u8);
+                    codes.push((target_code, width));
+                    if table_len < 4096 {
+                        table_len += 1;
+                    }
+                }
+            }
+            codes.push((257, width));
+            let decoded = lzw_decode(&pack_lzw_codes(&codes), early_change)?;
+            assert_eq!(decoded, expected);
+            assert!(decoded.len() > 2048);
+        }
+
+        let limited = [(256, 9), (65, 9), (258, 9), (259, 9), (257, 9)];
+        let packed = pack_lzw_codes(&limited);
+        assert_eq!(super::lzw_decode_with_limit(&packed, true, 6)?, vec![65; 6]);
+        assert!(matches!(
+            super::lzw_decode_with_limit(&packed, true, 5),
+            Err(DocsightError::ResourceLimit { limit: 5, .. })
+        ));
+        let undefined = [(256, 9), (259, 9), (257, 9)];
+        assert!(matches!(
+            lzw_decode(&pack_lzw_codes(&undefined), true),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        Ok(())
     }
 
     #[test]

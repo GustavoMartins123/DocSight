@@ -1,23 +1,22 @@
 use crate::content::{DisplayCommand, PathSegment, Point, TextRun};
 use docsight_core::{
-    Block, BlockContent, BlockKind, FigureBlock, HeadingBlock, ObjectId, ParagraphBlock, Rect,
-    SourceSpan,
+    Block, BlockContent, BlockKind, FigureBlock, FxHashMap, FxHashSet, HeadingBlock, ObjectId,
+    ParagraphBlock, Rect, SourceSpan,
 };
 use docsight_tables::{RulingSegment, TextSpanItem, detect_tables};
-use std::collections::{BTreeMap, BTreeSet};
 
 const RUN_ROW_INDEX_CELL_SIZE: f32 = 32.0;
 const MAX_RUN_ROW_INDEX_CELLS: usize = 4096;
 
 struct TextRunRowIndex {
-    buckets: BTreeMap<i64, Vec<usize>>,
+    buckets: FxHashMap<i64, Vec<usize>>,
     wide: Vec<usize>,
     run_count: usize,
 }
 
 impl TextRunRowIndex {
     fn new(runs: &[TextRun]) -> Self {
-        let mut buckets: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        let mut buckets: FxHashMap<i64, Vec<usize>> = FxHashMap::default();
         let mut wide = Vec::new();
         for (index, run) in runs.iter().enumerate() {
             let center_y = (run.bbox.y0 + run.bbox.y1) * 0.5;
@@ -96,7 +95,7 @@ pub(crate) fn reconstruct_page_semantics(
     let tables = detect_tables(page, &span_items, &rulings, page_width, page_height)?;
 
     let run_index = TextRunRowIndex::new(text_runs);
-    let mut covered_span_indices = BTreeSet::new();
+    let mut covered_span_indices = FxHashSet::default();
     for table in &tables {
         for cell_bbox in table.cells.iter().filter_map(|cell| cell.bbox) {
             for idx in run_index.candidates(cell_bbox.y0, cell_bbox.y1) {
@@ -114,14 +113,11 @@ pub(crate) fn reconstruct_page_semantics(
         }
     }
 
-    let remaining_runs: Vec<TextRun> = text_runs
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !covered_span_indices.contains(idx))
-        .map(|(_, r)| r.clone())
+    let remaining_run_indices: Vec<usize> = (0..text_runs.len())
+        .filter(|idx| !covered_span_indices.contains(idx))
         .collect();
 
-    let lines = cluster_runs_into_lines(&remaining_runs);
+    let lines = cluster_runs_into_lines(text_runs, &remaining_run_indices);
 
     let mut font_sizes: Vec<f32> = lines.iter().map(|l| l.font_size).collect();
     font_sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -137,14 +133,15 @@ pub(crate) fn reconstruct_page_semantics(
     let flush_paragraph = |current: &mut Option<(String, Rect, f32, u64, u64)>,
                            blocks: &mut Vec<Block>,
                            page_num: u32,
-                           digest: &str| {
+                           digest: &str|
+     -> Result<(), docsight_core::DocsightError> {
         if let Some((text, bbox, _, source_offset, source_end)) = current.take() {
             let anchor_length = source_end.saturating_sub(source_offset).max(1);
             let anchor_path = format!(
                 "pdf::page[{page_num}]::p[{source_offset}_{anchor_length}]::text-block[{}]::{text}",
                 blocks.len() + 1
             );
-            let p_id = ObjectId::new("p", digest, &anchor_path);
+            let p_id = ObjectId::new("p", digest, &anchor_path)?;
             blocks.push(Block {
                 id: p_id,
                 kind: BlockKind::Paragraph,
@@ -168,6 +165,7 @@ pub(crate) fn reconstruct_page_semantics(
                 }),
             });
         }
+        Ok(())
     };
 
     for line in &lines {
@@ -189,7 +187,7 @@ pub(crate) fn reconstruct_page_semantics(
                 &mut text_blocks,
                 page,
                 document_digest,
-            );
+            )?;
 
             let level = if line.font_size >= median_font_size * 1.45 {
                 1
@@ -211,7 +209,7 @@ pub(crate) fn reconstruct_page_semantics(
                     text_blocks.len() + 1,
                     line.text
                 ),
-            );
+            )?;
 
             text_blocks.push(Block {
                 id: h_id,
@@ -264,7 +262,7 @@ pub(crate) fn reconstruct_page_semantics(
                     &mut text_blocks,
                     page,
                     document_digest,
-                );
+                )?;
                 current_paragraph = Some((
                     line.text.clone(),
                     line.bbox,
@@ -289,18 +287,18 @@ pub(crate) fn reconstruct_page_semantics(
         &mut text_blocks,
         page,
         document_digest,
-    );
+    )?;
 
     let mut all_page_blocks: Vec<Block> = Vec::new();
     for (t_idx, table) in tables.into_iter().enumerate() {
-        all_page_blocks.push(table.to_block(document_digest, t_idx, 0));
+        all_page_blocks.push(table.to_block(document_digest, t_idx, 0)?);
     }
     for (figure_index, (bbox, resource_name)) in figures.into_iter().enumerate() {
         let figure_id = ObjectId::new(
             "fig",
             document_digest,
             &format!("pdf::page[{page}]::xobject[{figure_index}]::{resource_name}"),
-        );
+        )?;
         all_page_blocks.push(Block {
             id: figure_id,
             kind: BlockKind::Figure,
@@ -320,6 +318,7 @@ pub(crate) fn reconstruct_page_semantics(
                 resource_id: Some(resource_name),
                 width_pt: Some(bbox.width()),
                 height_pt: Some(bbox.height()),
+                floating: None,
             }),
         });
     }
@@ -346,7 +345,7 @@ pub(crate) fn reconstruct_page_semantics(
             }
         })?;
         block.reading_order = *global_reading_order;
-        block_ids.push(block.id.clone());
+        block_ids.push(block.id);
     }
 
     Ok(ReconstructedPage {
@@ -365,52 +364,62 @@ struct LineCandidate {
     source_end: u64,
 }
 
-fn cluster_runs_into_lines(runs: &[TextRun]) -> Vec<LineCandidate> {
-    if runs.is_empty() {
+struct LineGroup {
+    center_y: f32,
+    height: f32,
+    run_indices: Vec<usize>,
+}
+
+fn cluster_runs_into_lines(runs: &[TextRun], indices: &[usize]) -> Vec<LineCandidate> {
+    if indices.is_empty() {
         return Vec::new();
     }
 
-    let mut sorted_runs = runs.to_vec();
-    sorted_runs.sort_by(|a, b| {
-        a.bbox
-            .y0
-            .partial_cmp(&b.bbox.y0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                a.bbox
-                    .x0
-                    .partial_cmp(&b.bbox.x0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+    let mut sorted_indices = indices.to_vec();
+    sorted_indices.sort_by(|&a, &b| {
+        let ra = &runs[a];
+        let rb = &runs[b];
+        let acy = (ra.bbox.y0 + ra.bbox.y1) * 0.5;
+        let bcy = (rb.bbox.y0 + rb.bbox.y1) * 0.5;
+        acy.total_cmp(&bcy)
+            .then_with(|| ra.bbox.y0.total_cmp(&rb.bbox.y0))
+            .then_with(|| ra.bbox.x0.total_cmp(&rb.bbox.x0))
+            .then_with(|| a.cmp(&b))
     });
 
-    let mut line_groups: Vec<Vec<TextRun>> = Vec::new();
-    for run in sorted_runs {
+    let mut line_groups: Vec<LineGroup> = Vec::new();
+    for run_index in sorted_indices {
+        let run = &runs[run_index];
         let run_cy = (run.bbox.y0 + run.bbox.y1) * 0.5;
+        let run_h = run.bbox.height();
+        let lower_bound = run_cy - run_h * 0.45 - 1e-4;
+        let start = line_groups.partition_point(|group| group.center_y < lower_bound);
         let mut placed = false;
 
-        for group in &mut line_groups {
-            if let Some(first) = group.first() {
-                let group_cy = (first.bbox.y0 + first.bbox.y1) * 0.5;
-                let overlap_h = first.bbox.height().min(run.bbox.height());
-                if (run_cy - group_cy).abs() <= overlap_h * 0.45 {
-                    group.push(run.clone());
-                    placed = true;
-                    break;
-                }
+        for group in &mut line_groups[start..] {
+            let overlap_h = group.height.min(run_h);
+            if (run_cy - group.center_y).abs() <= overlap_h * 0.45 {
+                group.run_indices.push(run_index);
+                placed = true;
+                break;
             }
         }
         if !placed {
-            line_groups.push(vec![run]);
+            line_groups.push(LineGroup {
+                center_y: run_cy,
+                height: run_h,
+                run_indices: vec![run_index],
+            });
         }
     }
 
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(line_groups.len());
     for mut group in line_groups {
-        group.sort_by(|a, b| {
-            a.bbox
+        group.run_indices.sort_by(|&a, &b| {
+            runs[a]
+                .bbox
                 .x0
-                .partial_cmp(&b.bbox.x0)
+                .partial_cmp(&runs[b].bbox.x0)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -425,7 +434,8 @@ fn cluster_runs_into_lines(runs: &[TextRun]) -> Vec<LineCandidate> {
         let mut source_offset = u64::MAX;
         let mut source_end = 0_u64;
 
-        for run in &group {
+        for &run_index in &group.run_indices {
+            let run = &runs[run_index];
             if let Some(last_x) = prev_x1 {
                 let gap = run.bbox.x0 - last_x;
                 let space_threshold = (run.font_size * 0.22).max(2.2);
@@ -460,13 +470,13 @@ fn cluster_runs_into_lines(runs: &[TextRun]) -> Vec<LineCandidate> {
             Err(_) => continue,
         };
 
-        let count = group.len() as f32;
+        let count = group.run_indices.len() as f32;
         let font_size = if count > 0.0 {
             total_font_size / count
         } else {
             10.0
         };
-        let bold = bold_count > group.len() / 2;
+        let bold = bold_count > group.run_indices.len() / 2;
 
         lines.push(LineCandidate {
             text: line_text,
@@ -607,21 +617,24 @@ fn merge_contiguous_runs_for_spans(runs: &[TextRun]) -> Vec<TextSpanItem> {
     if runs.is_empty() {
         return Vec::new();
     }
-    let mut sorted = runs.to_vec();
-    sorted.sort_by(|a, b| {
-        a.bbox
+    let mut sorted_indices: Vec<usize> = (0..runs.len()).collect();
+    sorted_indices.sort_by(|&a, &b| {
+        runs[a]
+            .bbox
             .y0
-            .partial_cmp(&b.bbox.y0)
+            .partial_cmp(&runs[b].bbox.y0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
-                a.bbox
+                runs[a]
+                    .bbox
                     .x0
-                    .partial_cmp(&b.bbox.x0)
+                    .partial_cmp(&runs[b].bbox.x0)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     });
     let mut items: Vec<TextSpanItem> = Vec::new();
-    for run in sorted {
+    for idx in sorted_indices {
+        let run = &runs[idx];
         if let Some(last) = items.last_mut() {
             let same_line = (run.bbox.y0 - last.bbox.y0).abs()
                 <= (last.font_size.min(run.font_size) * 0.35).max(3.0);
@@ -683,5 +696,57 @@ mod ruling_tests {
             &mut rulings,
         );
         assert_eq!(rulings.len(), 1);
+    }
+
+    #[test]
+    fn cluster_runs_into_lines_groups_many_runs_deterministically()
+    -> Result<(), docsight_core::DocsightError> {
+        use crate::content::{ClipStack, LineCap, LineJoin, StrokeStyle};
+
+        let mut runs = Vec::with_capacity(2400);
+        for row in 0..800 {
+            let y0 = row as f32 * 12.0;
+            for col in [2_usize, 0, 1] {
+                let x0 = col as f32 * 40.0;
+                runs.push(TextRun {
+                    text: format!("r{row}c{col}"),
+                    bbox: Rect::new(x0, y0, x0 + 30.0, y0 + 10.0)?,
+                    baseline_x: x0,
+                    baseline_y: y0 + 8.0,
+                    rotation: 0,
+                    font_size: 10.0,
+                    font_name: "Helvetica".to_owned(),
+                    bold: false,
+                    argb: 0xff00_0000,
+                    stroke_argb: 0xff00_0000,
+                    stroke_style: StrokeStyle {
+                        width: 1.0,
+                        cap: LineCap::Butt,
+                        join: LineJoin::Miter,
+                        miter_limit: 10.0,
+                        dash: Vec::new(),
+                        dash_phase: 0.0,
+                    },
+                    render_mode: 0,
+                    mirrored_x: false,
+                    source_offset: (row * 3 + col) as u64,
+                    source_length: 1,
+                    clips: ClipStack::new(),
+                    glyphs: Vec::new(),
+                    visual_issues: Vec::new(),
+                });
+            }
+        }
+        let indices: Vec<usize> = (0..runs.len()).collect();
+        let first = cluster_runs_into_lines(&runs, &indices);
+        let second = cluster_runs_into_lines(&runs, &indices);
+        assert_eq!(first.len(), 800);
+        assert_eq!(first[0].text, "r0c0 r0c1 r0c2");
+        assert_eq!(first[799].text, "r799c0 r799c1 r799c2");
+        for (a, b) in first.iter().zip(&second) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.bbox, b.bbox);
+        }
+        Ok(())
     }
 }

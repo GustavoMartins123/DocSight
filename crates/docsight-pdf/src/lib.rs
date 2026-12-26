@@ -7,19 +7,21 @@ mod images;
 mod postscript;
 mod raster;
 mod reconstruction;
+mod semantics;
 mod syntax;
+mod xmp;
 
 use content::{
-    ClipRegion, ContentResources, DisplayCommand, ExtGraphicsState, FontCache, FontInfo,
-    FormXObject, LineCap, LineJoin, MAX_FORM_XOBJECT_DEPTH, Paint, PathSegment, Point, TextRun,
-    VisualIssue, XObjectEntry, ext_graphics_states_from_resources, fonts_from_resources,
-    parse_content,
+    ClipArena, ClipId, ContentError, ContentResources, DisplayCommand, ExtGraphicsState, FontCache,
+    FontInfo, FormXObject, LineCap, LineJoin, MAX_FORM_XOBJECT_DEPTH, OutlineArena, PageTransform,
+    Paint, PathSegment, Point, TextRun, VisualIssue, XObjectEntry,
+    ext_graphics_states_from_resources, fonts_from_resources, parse_content,
 };
 use crypt::Decryptor;
 use docsight_core::{
-    Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat, DocumentMetadata,
-    DocumentSource, ErrorLocation, Hyperlink, IrVersion, ObjectId, Overlay, OverlayKind, Page,
-    Rect, SourceSpan, validate_canonical,
+    ByteLru, Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat,
+    DocumentMetadata, DocumentSource, ErrorLocation, Hyperlink, IrVersion, ObjectId, Overlay,
+    OverlayKind, Page, Rect, ResourceBudget, SourceSpan, validate_canonical,
 };
 use filters::{decode_stream, decode_stream_without_final_filter};
 use images::ImageColorSpace;
@@ -28,7 +30,10 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use syntax::{ObjectRef, StreamValue, Value, Xref, XrefEntry, malformed, parse_object, parse_xref};
+use syntax::{
+    ObjectRef, StreamValue, Value, Xref, XrefEntry, malformed, parse_object_with_limit,
+    parse_xref_with_limit,
+};
 
 pub const ENGINE_NAME: &str = "docsight-pdf-native";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -234,6 +239,12 @@ pub struct PdfDocumentStats {
     pub page_cache_hits: u64,
     pub image_decodes: u64,
     pub cached_pages: usize,
+    pub image_cache_entries: usize,
+    pub image_cache_bytes: usize,
+    pub image_cache_evictions: u64,
+    pub object_stream_cache_entries: usize,
+    pub object_stream_cache_bytes: usize,
+    pub object_stream_cache_evictions: u64,
 }
 
 struct CachedPage {
@@ -311,14 +322,18 @@ impl ParsedPageCache {
 pub struct PdfDocument<'a> {
     source: &'a DocumentSource,
     store: ObjectStore<'a>,
+    catalog_ref: ObjectRef,
     pages: Vec<PageRecord>,
+    page_ref_to_number: BTreeMap<ObjectRef, u32>,
+    widget_to_page: BTreeMap<ObjectRef, u32>,
     parsed_pages: RefCell<ParsedPageCache>,
     page_parses: Cell<u64>,
     page_cache_hits: Cell<u64>,
     image_decodes: Cell<u64>,
     font_cache: FontCache,
-    image_cache: RefCell<BTreeMap<ObjectRef, XObjectEntry>>,
+    image_cache: RefCell<ByteLru<ObjectRef, XObjectEntry>>,
     header_offset: usize,
+    budget: ResourceBudget,
 }
 
 impl<'a> PdfDocument<'a> {
@@ -326,10 +341,26 @@ impl<'a> PdfDocument<'a> {
         Self::open_with_password(source, b"")
     }
 
+    pub fn open_with_budget(
+        source: &'a DocumentSource,
+        budget: &ResourceBudget,
+    ) -> Result<Self, DocsightError> {
+        Self::open_with_password_and_budget(source, b"", budget)
+    }
+
     pub fn open_with_password(
         source: &'a DocumentSource,
         password: &[u8],
     ) -> Result<Self, DocsightError> {
+        Self::open_with_password_and_budget(source, password, &ResourceBudget::default())
+    }
+
+    pub fn open_with_password_and_budget(
+        source: &'a DocumentSource,
+        password: &[u8],
+        budget: &ResourceBudget,
+    ) -> Result<Self, DocsightError> {
+        budget.validate()?;
         if source.format() != DocumentFormat::Pdf {
             return Err(DocsightError::UnsupportedOperation {
                 operation: "PDF parsing".to_owned(),
@@ -339,7 +370,7 @@ impl<'a> PdfDocument<'a> {
         let header_offset = docsight_core::pdf_header_offset(source.bytes())
             .ok_or_else(|| malformed("missing PDF header"))?;
         let bytes = &source.bytes()[header_offset..];
-        let xref = parse_xref(bytes)?;
+        let xref = parse_xref_with_limit(bytes, budget.max_objects)?;
         let root = match xref.trailer.get("Root") {
             Some(Value::Ref(reference)) => *reference,
             _ => return Err(malformed("trailer has no indirect Root reference")),
@@ -347,8 +378,9 @@ impl<'a> PdfDocument<'a> {
         let mut store = ObjectStore {
             bytes,
             xref,
-            object_streams: RefCell::new(BTreeMap::new()),
+            object_streams: RefCell::new(ByteLru::new(budget.object_stream_cache_bytes)),
             decryptor: None,
+            max_objects: budget.max_objects,
         };
         if let Some(entry) = store.xref.trailer.get("Encrypt").cloned() {
             let dictionary = store.resolve_dict(&entry)?;
@@ -366,6 +398,8 @@ impl<'a> PdfDocument<'a> {
             )?);
         }
         let mut pages = Vec::new();
+        let mut page_ref_to_number = BTreeMap::new();
+        let mut widget_to_page = BTreeMap::new();
         let mut active = BTreeSet::new();
         let catalog = store.resolve_dict(&Value::Ref(root))?;
         if !matches!(catalog.get("Type"), Some(Value::Name(value)) if value == "Catalog") {
@@ -380,26 +414,34 @@ impl<'a> PdfDocument<'a> {
             pages_root,
             InheritedPage::default(),
             0,
+            budget.max_pages,
             &mut active,
             &mut pages,
+            &mut page_ref_to_number,
+            &mut widget_to_page,
         )?;
-        if pages.len() > MAX_PAGES as usize {
-            return Err(DocsightError::ResourceLimit {
-                resource: "PDF pages".to_owned(),
-                limit: u64::from(MAX_PAGES),
-            });
+        if pages.len() > budget.max_pages as usize {
+            return Err(page_limit_with(budget.max_pages));
         }
+        let max_font_bytes =
+            usize::try_from(budget.max_font_bytes).map_err(|_| DocsightError::InvalidArgument {
+                message: "max_font_bytes exceeds platform pointer range".to_owned(),
+            })?;
         Ok(Self {
             source,
             store,
+            catalog_ref: root,
             pages,
+            page_ref_to_number,
+            widget_to_page,
             parsed_pages: RefCell::new(ParsedPageCache::new(DEFAULT_PARSED_PAGE_CACHE_ENTRIES)),
             page_parses: Cell::new(0),
             page_cache_hits: Cell::new(0),
             image_decodes: Cell::new(0),
-            font_cache: FontCache::new(),
-            image_cache: RefCell::new(BTreeMap::new()),
+            font_cache: FontCache::with_budget(256, budget.font_cache_bytes, max_font_bytes),
+            image_cache: RefCell::new(ByteLru::new(budget.image_cache_bytes)),
             header_offset,
+            budget: budget.clone(),
         })
     }
 
@@ -408,12 +450,32 @@ impl<'a> PdfDocument<'a> {
         self
     }
 
+    pub fn image_cache_stats(&self) -> (usize, usize, u64) {
+        let cache = self.image_cache.borrow();
+        (cache.len(), cache.current_bytes(), cache.evictions())
+    }
+
+    pub fn object_stream_cache_stats(&self) -> (usize, usize, u64) {
+        let cache = self.store.object_streams.borrow();
+        (cache.len(), cache.current_bytes(), cache.evictions())
+    }
+
     pub fn stats(&self) -> PdfDocumentStats {
+        let (image_cache_entries, image_cache_bytes, image_cache_evictions) =
+            self.image_cache_stats();
+        let (object_stream_cache_entries, object_stream_cache_bytes, object_stream_cache_evictions) =
+            self.object_stream_cache_stats();
         PdfDocumentStats {
             page_parses: self.page_parses.get(),
             page_cache_hits: self.page_cache_hits.get(),
             image_decodes: self.image_decodes.get(),
             cached_pages: self.parsed_pages.borrow().len(),
+            image_cache_entries,
+            image_cache_bytes,
+            image_cache_evictions,
+            object_stream_cache_entries,
+            object_stream_cache_bytes,
+            object_stream_cache_evictions,
         }
     }
 
@@ -446,8 +508,8 @@ impl<'a> PdfDocument<'a> {
                 let number = u32::try_from(index + 1).map_err(|_| page_limit())?;
                 Ok(PdfPageInfo {
                     number,
-                    width_pt: page.media_box.width(),
-                    height_pt: page.media_box.height(),
+                    width_pt: page.transform.width_pt(),
+                    height_pt: page.transform.height_pt(),
                 })
             })
             .collect::<Result<Vec<_>, DocsightError>>()?;
@@ -483,8 +545,10 @@ impl<'a> PdfDocument<'a> {
             operations: parsed
                 .commands
                 .iter()
-                .map(trace_display_operation)
-                .collect(),
+                .map(|command| {
+                    trace_display_operation(command, &parsed.text_runs, &parsed.clip_arena)
+                })
+                .collect::<Result<Vec<_>, DocsightError>>()?,
             warnings: projection.warnings,
         })
     }
@@ -509,18 +573,43 @@ impl<'a> PdfDocument<'a> {
         }
         let warning_objects = spans
             .iter()
-            .map(|span| (span.id.clone(), span.bbox))
+            .map(|span| (span.id, span.bbox))
             .collect::<Vec<_>>();
         warnings.extend(graphics_state_visual_warnings(
             number,
             parsed,
             &warning_objects,
-        ));
+        )?);
         let page = self.page_record(number)?;
+        if parsed.invisible_text_glyphs > 0 {
+            warnings.push(invisible_text_warning(
+                number,
+                parsed.invisible_text_glyphs,
+                parsed.total_text_codes,
+            ));
+        }
+        let image_coverage = page_image_coverage_ratio(
+            &parsed.commands,
+            page.transform.width_pt(),
+            page.transform.height_pt(),
+        );
+        if is_hybrid_scanned_page(
+            image_coverage,
+            parsed.text_runs.is_empty(),
+            parsed.invisible_text_glyphs,
+            parsed.visible_non_ws_chars,
+        ) {
+            warnings.push(hybrid_scanned_warning(
+                number,
+                image_coverage,
+                parsed.invisible_text_glyphs,
+                parsed.visible_non_ws_chars,
+            ));
+        }
         Ok(PageProjection {
             number,
-            width_pt: page.media_box.width(),
-            height_pt: page.media_box.height(),
+            width_pt: page.transform.width_pt(),
+            height_pt: page.transform.height_pt(),
             spans,
             warnings,
         })
@@ -542,10 +631,16 @@ impl<'a> PdfDocument<'a> {
         &self,
         number: u32,
         page: &PageRecord,
+        consumed_widgets: &BTreeSet<ObjectRef>,
+        annot_ids: &BTreeMap<ObjectRef, ObjectId>,
     ) -> Result<(Vec<Hyperlink>, Vec<Overlay>), DocsightError> {
         let mut links = Vec::new();
         let mut overlays = Vec::new();
         for (index, value) in page.annotations.iter().enumerate() {
+            let annot_ref = match value {
+                Value::Ref(reference) => Some(*reference),
+                _ => None,
+            };
             let dict = match self.store.resolve(value)? {
                 Value::Dict(dict) => dict,
                 Value::Null => continue,
@@ -555,6 +650,11 @@ impl<'a> PdfDocument<'a> {
                 Some(Value::Name(name)) => name.clone(),
                 _ => return Err(malformed("page annotation has no Subtype name")),
             };
+            if subtype == "Widget"
+                && annot_ref.is_some_and(|reference| consumed_widgets.contains(&reference))
+            {
+                continue;
+            }
             let bbox = match dict.get("Rect") {
                 Some(value) => Some(self.annotation_rect(value, page)?),
                 None => None,
@@ -565,7 +665,7 @@ impl<'a> PdfDocument<'a> {
                     continue;
                 };
                 links.push(Hyperlink {
-                    id: self.source.object_id("lnk", &source_path),
+                    id: self.source.object_id("lnk", &source_path)?,
                     text: String::new(),
                     target: target.target,
                     is_external: target.is_external,
@@ -576,35 +676,116 @@ impl<'a> PdfDocument<'a> {
                 });
                 continue;
             }
-            let text = match dict.get("Contents") {
-                Some(value) => match self.store.resolve(value)? {
-                    Value::String(bytes) => decode_pdf_text_string(&bytes).unwrap_or_default(),
-                    _ => String::new(),
-                },
-                None => String::new(),
-            };
+            let text = self
+                .optional_annot_text(&dict, "Contents")?
+                .unwrap_or_default();
+            let author = self.optional_annot_text(&dict, "T")?;
+            let subject = self.optional_annot_text(&dict, "Subj")?;
+            let modified = self.optional_annot_text(&dict, "M")?;
+            let in_reply_to = self.annotation_in_reply_to(&dict, annot_ids)?;
+            let quad_points = self.annotation_quad_points(&dict, page)?;
             overlays.push(Overlay {
-                id: self.source.object_id("anno", &source_path),
+                id: self.source.object_id("anno", &source_path)?,
                 kind: OverlayKind::Annotation,
                 page: number,
                 bbox,
                 text,
                 source: SourceSpan::new(source_path),
+                subtype: Some(subtype),
+                author,
+                subject,
+                modified,
+                in_reply_to,
+                quad_points,
             });
         }
         Ok((links, overlays))
     }
 
+    fn optional_annot_text(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        key: &str,
+    ) -> Result<Option<String>, DocsightError> {
+        let Some(value) = dict.get(key) else {
+            return Ok(None);
+        };
+        match self.store.resolve(value)? {
+            Value::String(bytes) => Ok(decode_pdf_text_string(&bytes)),
+            Value::Null => Ok(None),
+            _ => Ok(None),
+        }
+    }
+
+    fn annotation_in_reply_to(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        annot_ids: &BTreeMap<ObjectRef, ObjectId>,
+    ) -> Result<Option<String>, DocsightError> {
+        let Some(value) = dict.get("IRT") else {
+            return Ok(None);
+        };
+        match value {
+            Value::Ref(reference) => {
+                if let Some(id) = annot_ids.get(reference) {
+                    return Ok(Some(id.as_str().to_owned()));
+                }
+                match self.store.resolve(value)? {
+                    Value::Dict(_) => Ok(Some(format!(
+                        "{} {} R",
+                        reference.number, reference.generation
+                    ))),
+                    Value::Null => Ok(None),
+                    _ => Err(malformed("annotation IRT must reference a dictionary")),
+                }
+            }
+            Value::String(bytes) => Ok(decode_pdf_text_string(bytes)),
+            Value::Null => Ok(None),
+            _ => Err(malformed(
+                "annotation IRT must be a dictionary reference or string",
+            )),
+        }
+    }
+
+    fn annotation_quad_points(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        page: &PageRecord,
+    ) -> Result<Vec<[[f32; 2]; 4]>, DocsightError> {
+        let Some(value) = dict.get("QuadPoints") else {
+            return Ok(Vec::new());
+        };
+        let items = match self.store.resolve(value)? {
+            Value::Array(items) => items,
+            Value::Null => return Ok(Vec::new()),
+            _ => return Err(malformed("annotation QuadPoints must be an array")),
+        };
+        if !items.len().is_multiple_of(8) {
+            return Err(malformed(
+                "annotation QuadPoints array length must be a multiple of 8",
+            ));
+        }
+        let mut quads = Vec::with_capacity(items.len() / 8);
+        for chunk in items.chunks_exact(8) {
+            let mut quad = [[0.0_f32; 2]; 4];
+            for (slot, pair) in quad.iter_mut().zip(chunk.chunks_exact(2)) {
+                let x = pdf_number(&self.store.resolve(&pair[0])?)?;
+                let y = pdf_number(&self.store.resolve(&pair[1])?)?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(malformed("annotation QuadPoints coordinate is not finite"));
+                }
+                let mapped = page.transform.pdf_to_public(Point { x, y });
+                *slot = [mapped.x, mapped.y];
+            }
+            quads.push(quad);
+        }
+        Ok(quads)
+    }
+
     fn annotation_rect(&self, value: &Value, page: &PageRecord) -> Result<Rect, DocsightError> {
         let native = parse_box(&self.store, value)?;
-        let left = page.media_box.x0;
-        let top = page.media_box.y1;
-        Rect::new(
-            native.x0 - left,
-            top - native.y1,
-            native.x1 - left,
-            top - native.y0,
-        )
+        page.transform
+            .transform_rect(native.x0, native.y0, native.x1, native.y1)
     }
 
     fn link_target(
@@ -656,7 +837,7 @@ impl<'a> PdfDocument<'a> {
             return self.inspect_image_xobject_metadata(stream);
         }
         if let Some(reference) = reference
-            && let Some(cached) = self.image_cache.borrow().get(&reference).cloned()
+            && let Some(cached) = self.image_cache.borrow_mut().get(&reference).cloned()
         {
             return Ok(cached);
         }
@@ -664,9 +845,10 @@ impl<'a> PdfDocument<'a> {
             .set(self.image_decodes.get().saturating_add(1));
         let entry = self.decode_image_xobject(stream)?;
         if let Some(reference) = reference {
+            let entry_bytes = xobject_entry_bytes(&entry);
             self.image_cache
                 .borrow_mut()
-                .insert(reference, entry.clone());
+                .insert(reference, entry.clone(), entry_bytes);
         }
         Ok(entry)
     }
@@ -689,17 +871,22 @@ impl<'a> PdfDocument<'a> {
         let height = self
             .resolve_int_field(dict, "Height")?
             .ok_or_else(|| malformed("image XObject has no Height"))?;
-        let (width, height) = images::check_dimensions(width, height)?;
+        let (width, height) =
+            images::check_dimensions_with_limit(width, height, self.budget.max_raster_pixels)?;
         let (filter, parms) = self.parse_final_filter(dict)?;
         match filter.as_str() {
             "JBIG2Decode" => {
-                let data = decode_stream_without_final_filter(stream)?;
+                let data = decode_stream_without_final_filter(stream, self.store.bytes)?;
                 let globals = self.jbig2_globals(&parms)?;
                 images::check_jbig2_header(&data, globals.as_deref(), width, height)?;
             }
             "CCITTFaxDecode" | "CCF" => {
                 let settings = self.ccitt_settings(&parms, width, height)?;
-                images::check_dimensions(i64::from(settings.columns), i64::from(settings.rows))?;
+                images::check_dimensions_with_limit(
+                    i64::from(settings.columns),
+                    i64::from(settings.rows),
+                    self.budget.max_raster_pixels,
+                )?;
             }
             _ => {}
         }
@@ -732,122 +919,103 @@ impl<'a> PdfDocument<'a> {
         }
     }
 
-    fn xobject_entries(
+    fn resolve_xobject_entry(
         &self,
-        resources: &BTreeMap<String, Value>,
-        content_bytes: &[u8],
-        depth: usize,
-        visited: &mut BTreeSet<ObjectRef>,
+        name: &str,
+        resources: &Rc<BTreeMap<String, Value>>,
+        visited: &BTreeSet<ObjectRef>,
         mode: PageParseMode,
-    ) -> Result<BTreeMap<String, XObjectEntry>, DocsightError> {
-        let uses = content::xobject_uses(content_bytes)?;
-        if uses.is_empty() {
-            return Ok(BTreeMap::new());
-        }
+    ) -> Result<Option<XObjectEntry>, DocsightError> {
         let Some(value) = resources.get("XObject") else {
-            return Ok(BTreeMap::new());
+            return Ok(None);
         };
-        if depth > MAX_FORM_XOBJECT_DEPTH {
+        let dictionary = self.store.resolve_dict(value)?;
+        let entry = dictionary
+            .get(name)
+            .ok_or_else(|| malformed(format!("XObject resource {name} is unavailable")))?
+            .clone();
+        let reference = match entry {
+            Value::Ref(reference) => Some(reference),
+            _ => None,
+        };
+        let resolved = self.store.resolve(&entry)?;
+        let Value::Stream(stream) = resolved else {
+            return Err(malformed(format!(
+                "XObject resource {name} does not resolve to a stream"
+            )));
+        };
+        let subtype = match stream.dict.get("Subtype") {
+            Some(Value::Name(subtype)) => subtype.as_str(),
+            _ => "",
+        };
+        if subtype != "Form" {
+            return Ok(Some(self.image_xobject_entry(reference, &stream, mode)?));
+        }
+        if let Some(reference) = reference
+            && visited.contains(&reference)
+        {
+            return Ok(Some(XObjectEntry::Recursive));
+        }
+        if visited.len() >= MAX_FORM_XOBJECT_DEPTH {
             return Err(DocsightError::ResourceLimit {
                 resource: "PDF form XObject nesting".to_owned(),
                 limit: MAX_FORM_XOBJECT_DEPTH as u64,
             });
         }
-        let dictionary = self.store.resolve_dict(value)?;
-        let mut entries = BTreeMap::new();
-        for name in uses {
-            let entry = dictionary
-                .get(&name)
-                .ok_or_else(|| malformed(format!("XObject resource {name} is unavailable")))?
-                .clone();
-            let reference = match entry {
-                Value::Ref(reference) => Some(reference),
-                _ => None,
-            };
-            let resolved = self.store.resolve(&entry)?;
-            let Value::Stream(stream) = resolved else {
-                return Err(malformed(format!(
-                    "XObject resource {name} does not resolve to a stream"
-                )));
-            };
-            let subtype = match stream.dict.get("Subtype") {
-                Some(Value::Name(subtype)) => subtype.as_str(),
-                _ => "",
-            };
-            if subtype != "Form" {
-                let entry = self.image_xobject_entry(reference, &stream, mode)?;
-                entries.insert(name, entry);
-                continue;
-            }
-            if let Some(reference) = reference
-                && !visited.insert(reference)
-            {
-                entries.insert(name, XObjectEntry::Recursive);
-                continue;
-            }
-            let content = decode_stream(&stream)?;
-            let bbox = match stream.dict.get("BBox") {
-                Some(value) => parse_box(&self.store, value)?,
-                None => return Err(malformed("form XObject has no valid BBox")),
-            };
-            let matrix = match stream.dict.get("Matrix") {
-                Some(value) => match self.store.resolve(value)? {
-                    Value::Array(values) if values.len() == 6 => {
-                        let mut matrix = [0.0_f32; 6];
-                        for (slot, value) in matrix.iter_mut().zip(values.iter()) {
-                            *slot = pdf_number(value)?;
-                        }
-                        matrix
+        let content = decode_stream(&stream, self.store.bytes)?;
+        let bbox = match stream.dict.get("BBox") {
+            Some(value) => parse_box(&self.store, value)?,
+            None => return Err(malformed("form XObject has no valid BBox")),
+        };
+        let matrix = match stream.dict.get("Matrix") {
+            Some(value) => match self.store.resolve(value)? {
+                Value::Array(values) if values.len() == 6 => {
+                    let mut matrix = [0.0_f32; 6];
+                    for (slot, value) in matrix.iter_mut().zip(values.iter()) {
+                        *slot = pdf_number(value)?;
                     }
-                    _ => return Err(malformed("form XObject Matrix must hold six numbers")),
-                },
-                None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            };
-            if !matrix.iter().all(|value| value.is_finite()) {
-                return Err(malformed("form XObject Matrix is not finite"));
-            }
-            let nested_resources = match stream.dict.get("Resources") {
-                Some(value) => self.store.resolve_dict(value)?,
-                None => resources.clone(),
-            };
-            let fonts = fonts_from_resources(
-                &nested_resources,
-                |value| self.store.resolve(value),
-                |value| match self.store.resolve(value)? {
-                    Value::Stream(stream) => decode_stream(&stream),
-                    _ => Err(malformed("ToUnicode must resolve to a stream")),
-                },
-                &self.font_cache,
-            )?;
-            let graphics_states = ext_graphics_states_from_resources(
-                &nested_resources,
-                |value| self.store.resolve(value),
-                |value| match self.store.resolve(value)? {
-                    Value::Stream(stream) => decode_stream(&stream),
-                    _ => Err(malformed("font program must resolve to a stream")),
-                },
-                &self.font_cache,
-            )?;
-            let xobjects =
-                self.xobject_entries(&nested_resources, &content, depth + 1, visited, mode)?;
-            if let Some(reference) = reference {
-                visited.remove(&reference);
-            }
-            entries.insert(
-                name,
-                XObjectEntry::Form(Box::new(FormXObject {
-                    content,
-                    matrix,
-                    bbox: [bbox.x0, bbox.y0, bbox.x1, bbox.y1],
-                    resources: ContentResources {
-                        fonts,
-                        xobjects,
-                        ext_graphics_states: graphics_states.states,
-                    },
-                })),
-            );
+                    matrix
+                }
+                _ => return Err(malformed("form XObject Matrix must hold six numbers")),
+            },
+            None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        if !matrix.iter().all(|value| value.is_finite()) {
+            return Err(malformed("form XObject Matrix is not finite"));
         }
-        Ok(entries)
+        let nested_resources = match stream.dict.get("Resources") {
+            Some(value) => Rc::new(self.store.resolve_dict(value)?),
+            None => Rc::clone(resources),
+        };
+        let fonts = fonts_from_resources(
+            &nested_resources,
+            |value| self.store.resolve(value),
+            |value| match self.store.resolve(value)? {
+                Value::Stream(stream) => decode_stream(&stream, self.store.bytes),
+                _ => Err(malformed("ToUnicode must resolve to a stream")),
+            },
+            &self.font_cache,
+        )?;
+        let graphics_states = ext_graphics_states_from_resources(
+            &nested_resources,
+            |value| self.store.resolve(value),
+            |value| match self.store.resolve(value)? {
+                Value::Stream(stream) => decode_stream(&stream, self.store.bytes),
+                _ => Err(malformed("font program must resolve to a stream")),
+            },
+            &self.font_cache,
+        )?;
+        Ok(Some(XObjectEntry::Form(Rc::new(FormXObject {
+            content,
+            matrix,
+            bbox: [bbox.x0, bbox.y0, bbox.x1, bbox.y1],
+            reference,
+            raw_resources: nested_resources,
+            resources: ContentResources {
+                fonts,
+                ext_graphics_states: graphics_states.states,
+            },
+        }))))
     }
 
     fn parse_final_filter(
@@ -993,7 +1161,7 @@ impl<'a> PdfDocument<'a> {
                             .ok_or_else(|| malformed("Indexed color space has no lookup"))?;
                         let table = match self.store.resolve(lookup)? {
                             Value::String(bytes) => bytes,
-                            Value::Stream(stream) => decode_stream(&stream)?,
+                            Value::Stream(stream) => decode_stream(&stream, self.store.bytes)?,
                             _ => {
                                 return Err(malformed(
                                     "Indexed color space lookup must be a string or stream",
@@ -1125,7 +1293,11 @@ impl<'a> PdfDocument<'a> {
         let mask_height = self
             .resolve_int_field(&mask.dict, "Height")?
             .ok_or_else(|| malformed("soft mask has no Height"))?;
-        let (mask_width, mask_height) = images::check_dimensions(mask_width, mask_height)?;
+        let (mask_width, mask_height) = images::check_dimensions_with_limit(
+            mask_width,
+            mask_height,
+            self.budget.max_raster_pixels,
+        )?;
         if mask_width != width || mask_height != height {
             return Err(images::image_error(format!(
                 "soft mask is {mask_width}x{mask_height}, image is {width}x{height}"
@@ -1142,7 +1314,7 @@ impl<'a> PdfDocument<'a> {
         let (filter, parms) = self.parse_final_filter(&mask.dict)?;
         let (samples, max_sample): (Vec<u16>, u16) = match filter.as_str() {
             "DCTDecode" | "DCT" => {
-                let jpeg = decode_stream_without_final_filter(mask)?;
+                let jpeg = decode_stream_without_final_filter(mask, self.store.bytes)?;
                 let decoded = docsight_core::decode_jpeg(&jpeg).map_err(|error| {
                     images::image_error(format!("soft mask DCTDecode failed: {error}"))
                 })?;
@@ -1161,7 +1333,7 @@ impl<'a> PdfDocument<'a> {
                 )
             }
             "JPXDecode" => {
-                let data = decode_stream_without_final_filter(mask)?;
+                let data = decode_stream_without_final_filter(mask, self.store.bytes)?;
                 let image = images::decode_jpx(&data)?;
                 if image.width != width || image.height != height {
                     return Err(images::image_error(
@@ -1176,7 +1348,7 @@ impl<'a> PdfDocument<'a> {
                 (image.data.into_iter().map(u16::from).collect(), 255)
             }
             "JBIG2Decode" => {
-                let data = decode_stream_without_final_filter(mask)?;
+                let data = decode_stream_without_final_filter(mask, self.store.bytes)?;
                 let globals = self.jbig2_globals(&parms)?;
                 (
                     images::decode_jbig2(&data, globals.as_deref(), width, height)?
@@ -1188,7 +1360,7 @@ impl<'a> PdfDocument<'a> {
                 )
             }
             "CCITTFaxDecode" | "CCF" => {
-                let data = decode_stream_without_final_filter(mask)?;
+                let data = decode_stream_without_final_filter(mask, self.store.bytes)?;
                 let settings = self.ccitt_settings(&parms, width, height)?;
                 (
                     images::decode_ccitt(&data, settings, width, height)?
@@ -1214,9 +1386,16 @@ impl<'a> PdfDocument<'a> {
                     .unwrap_or(8);
                 let bits = u8::try_from(bits)
                     .map_err(|_| malformed("soft mask BitsPerComponent is out of range"))?;
-                let decoded = decode_stream(mask)?;
+                let decoded = decode_stream(mask, self.store.bytes)?;
                 (
-                    images::unpack_samples(&decoded, width, height, bits, 1)?,
+                    images::unpack_samples(
+                        &decoded,
+                        width,
+                        height,
+                        bits,
+                        1,
+                        self.budget.max_raster_pixels,
+                    )?,
                     images::sample_max(bits)?,
                 )
             }
@@ -1234,7 +1413,7 @@ impl<'a> PdfDocument<'a> {
         match dict.get("JBIG2Globals") {
             None | Some(Value::Null) => Ok(None),
             Some(value) => match self.store.resolve(value)? {
-                Value::Stream(stream) => Ok(Some(decode_stream(&stream)?)),
+                Value::Stream(stream) => Ok(Some(decode_stream(&stream, self.store.bytes)?)),
                 _ => Err(malformed("JBIG2Globals must be a stream")),
             },
         }
@@ -1322,7 +1501,8 @@ impl<'a> PdfDocument<'a> {
         let height = self
             .resolve_int_field(dict, "Height")?
             .ok_or_else(|| malformed("image XObject has no Height"))?;
-        let (width, height) = images::check_dimensions(width, height)?;
+        let (width, height) =
+            images::check_dimensions_with_limit(width, height, self.budget.max_raster_pixels)?;
         let smask_alpha = match self.resolve_optional_field(dict, "SMask")? {
             None => None,
             Some(Value::Name(name)) if name == "None" => None,
@@ -1355,7 +1535,7 @@ impl<'a> PdfDocument<'a> {
         let (filter, parms) = self.parse_final_filter(dict)?;
         match filter.as_str() {
             "DCTDecode" | "DCT" => {
-                let jpeg = decode_stream_without_final_filter(stream)?;
+                let jpeg = decode_stream_without_final_filter(stream, self.store.bytes)?;
                 let mut decoded = docsight_core::decode_jpeg(&jpeg)
                     .map_err(|error| images::image_error(format!("DCTDecode failed: {error}")))?;
                 if decoded.width != width || decoded.height != height {
@@ -1390,7 +1570,7 @@ impl<'a> PdfDocument<'a> {
                 Ok(XObjectEntry::Image(std::sync::Arc::new(decoded)))
             }
             "JPXDecode" => {
-                let data = decode_stream_without_final_filter(stream)?;
+                let data = decode_stream_without_final_filter(stream, self.store.bytes)?;
                 let image = images::decode_jpx(&data)?;
                 if image.width != width || image.height != height {
                     return Err(images::image_error(format!(
@@ -1439,7 +1619,7 @@ impl<'a> PdfDocument<'a> {
                         }
                     }
                 }
-                let data = decode_stream_without_final_filter(stream)?;
+                let data = decode_stream_without_final_filter(stream, self.store.bytes)?;
                 let globals = self.jbig2_globals(&parms)?;
                 let image = images::decode_jbig2(&data, globals.as_deref(), width, height)?;
                 let ranges = self.image_decode_range(dict, 1, None)?;
@@ -1477,7 +1657,7 @@ impl<'a> PdfDocument<'a> {
                         }
                     }
                 }
-                let data = decode_stream_without_final_filter(stream)?;
+                let data = decode_stream_without_final_filter(stream, self.store.bytes)?;
                 let settings = self.ccitt_settings(&parms, width, height)?;
                 let image = images::decode_ccitt(&data, settings, width, height)?;
                 let ranges = self.image_decode_range(dict, 1, None)?;
@@ -1517,8 +1697,15 @@ impl<'a> PdfDocument<'a> {
                         return Err(malformed("image XObject has no BitsPerComponent"));
                     }
                 };
-                let data = decode_stream(stream)?;
-                let samples = images::unpack_samples(&data, width, height, bits, components)?;
+                let data = decode_stream(stream, self.store.bytes)?;
+                let samples = images::unpack_samples(
+                    &data,
+                    width,
+                    height,
+                    bits,
+                    components,
+                    self.budget.max_raster_pixels,
+                )?;
                 let max_sample = images::sample_max(bits)?;
                 let default_max = match &space {
                     ImageColorSpace::Indexed { .. } => Some(f32::from(max_sample)),
@@ -1571,10 +1758,33 @@ impl<'a> PdfDocument<'a> {
             author: entry("Author")?,
             subject: entry("Subject")?,
             producer: entry("Producer")?,
+            custom_properties: std::collections::BTreeMap::new(),
         })
     }
 
     pub fn to_document(&self) -> Result<Document, DocsightError> {
+        let catalog = self.store.resolve_dict(&Value::Ref(self.catalog_ref))?;
+        let named_dests = semantics::parse_named_destinations(&self.store, &catalog)?;
+        let outlines = semantics::parse_outlines(
+            &self.store,
+            &catalog,
+            &self.page_ref_to_number,
+            &named_dests,
+        )?;
+        let page_labels = semantics::parse_page_labels(&self.store, &catalog, self.page_count())?;
+        let structure_tree =
+            semantics::parse_structure_tree(&self.store, &catalog, &self.page_ref_to_number)?;
+        let (form_fields, consumed_widgets) = semantics::parse_form_fields(
+            &self.store,
+            &catalog,
+            &self.pages,
+            &self.page_ref_to_number,
+            &self.widget_to_page,
+        )?;
+        let xmp_metadata = self.document_xmp(&catalog)?;
+        let attachments = semantics::parse_attachments(&self.store, &catalog, &self.pages)?;
+        let annot_ids = self.annotation_id_map()?;
+
         let mut blocks = Vec::new();
         let mut pages = Vec::new();
         let mut links = Vec::new();
@@ -1586,12 +1796,21 @@ impl<'a> PdfDocument<'a> {
 
         for page_num in 1..=self.page_count() {
             let page_record = self.page_record(page_num)?;
+            let page_width = page_record.transform.width_pt();
+            let page_height = page_record.transform.height_pt();
             let parsed = self.parse_page(page_num, PageParseMode::GeometryAndText)?;
             if parsed.approximated_font {
                 all_warnings.push(font_outline_warning(page_num));
             }
             if parsed.unmapped_text_codes > 0 {
                 all_warnings.push(unmapped_text_warning(page_num));
+            }
+            if parsed.invisible_text_glyphs > 0 {
+                all_warnings.push(invisible_text_warning(
+                    page_num,
+                    parsed.invisible_text_glyphs,
+                    parsed.total_text_codes,
+                ));
             }
             let has_images = parsed
                 .commands
@@ -1600,11 +1819,26 @@ impl<'a> PdfDocument<'a> {
             if parsed.text_runs.is_empty() && has_images {
                 all_warnings.push(no_text_layer_warning(page_num));
             }
+            let image_coverage =
+                page_image_coverage_ratio(&parsed.commands, page_width, page_height);
+            if is_hybrid_scanned_page(
+                image_coverage,
+                parsed.text_runs.is_empty(),
+                parsed.invisible_text_glyphs,
+                parsed.visible_non_ws_chars,
+            ) {
+                all_warnings.push(hybrid_scanned_warning(
+                    page_num,
+                    image_coverage,
+                    parsed.invisible_text_glyphs,
+                    parsed.visible_non_ws_chars,
+                ));
+            }
             let reconstructed = reconstruction::reconstruct_page_semantics(
                 page_num,
                 self.source.sha256(),
-                page_record.media_box.width(),
-                page_record.media_box.height(),
+                page_width,
+                page_height,
                 &parsed.text_runs,
                 &parsed.commands,
                 &mut global_reading_order,
@@ -1612,21 +1846,24 @@ impl<'a> PdfDocument<'a> {
             let warning_objects = reconstructed
                 .blocks
                 .iter()
-                .filter_map(|block| block.bbox.map(|bbox| (block.id.clone(), bbox)))
+                .filter_map(|block| block.bbox.map(|bbox| (block.id, bbox)))
                 .collect::<Vec<_>>();
             all_warnings.extend(graphics_state_visual_warnings(
                 page_num,
                 &parsed,
                 &warning_objects,
-            ));
+            )?);
             blocks.extend(reconstructed.blocks);
 
-            let (page_links, overlays) = self.page_annotations(page_num, page_record)?;
+            let (page_links, overlays) =
+                self.page_annotations(page_num, page_record, &consumed_widgets, &annot_ids)?;
             links.extend(page_links);
             pages.push(Page {
                 number: page_num,
-                width_pt: page_record.media_box.width(),
-                height_pt: page_record.media_box.height(),
+                width_pt: page_width,
+                height_pt: page_height,
+                rotation: page_record.transform.rotation,
+                user_unit: page_record.transform.user_unit,
                 section_index: None,
                 block_ids: reconstructed.block_ids,
                 continued_block_ids: Vec::new(),
@@ -1659,9 +1896,49 @@ impl<'a> PdfDocument<'a> {
             comments: Vec::new(),
             tracked_changes: docsight_core::TrackedChanges::default(),
             warnings: all_warnings,
+            outlines,
+            page_labels,
+            structure_tree,
+            form_fields,
+            xmp_metadata,
+            attachments,
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         };
         validate_canonical(&document)?;
         Ok(document)
+    }
+
+    fn document_xmp(
+        &self,
+        catalog: &BTreeMap<String, Value>,
+    ) -> Result<Option<docsight_core::XmpMetadata>, DocsightError> {
+        let Some(metadata_value) = catalog.get("Metadata") else {
+            return Ok(None);
+        };
+        match self.store.resolve(metadata_value)? {
+            Value::Null => Ok(None),
+            Value::Stream(stream) => {
+                let bytes = decode_stream(&stream, self.store.bytes)?;
+                xmp::parse_xmp(&bytes)
+            }
+            _ => Err(malformed("Catalog Metadata must resolve to a stream")),
+        }
+    }
+
+    fn annotation_id_map(&self) -> Result<BTreeMap<ObjectRef, ObjectId>, DocsightError> {
+        let mut map = BTreeMap::new();
+        for (page_index, page) in self.pages.iter().enumerate() {
+            let number = u32::try_from(page_index + 1).map_err(|_| page_limit())?;
+            for (index, value) in page.annotations.iter().enumerate() {
+                if let Value::Ref(reference) = value {
+                    let source_path = format!("pdf::page[{number}]::annot[{index}]");
+                    map.insert(*reference, self.source.object_id("anno", &source_path)?);
+                }
+            }
+        }
+        Ok(map)
     }
 
     pub fn glyph_coverage(&self) -> Result<f32, DocsightError> {
@@ -1700,7 +1977,12 @@ impl<'a> PdfDocument<'a> {
             });
         }
         let page = self.page_record(number)?;
-        let public_page = Rect::new(0.0, 0.0, page.media_box.width(), page.media_box.height())?;
+        let public_page = Rect::new(
+            0.0,
+            0.0,
+            page.transform.width_pt(),
+            page.transform.height_pt(),
+        )?;
         let target = match bbox {
             Some(bbox) => bbox,
             None => public_page,
@@ -1713,8 +1995,19 @@ impl<'a> PdfDocument<'a> {
         if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
         }
-        warnings.extend(graphics_state_visual_warnings(number, &parsed, &[]));
-        let raster = raster::rasterize(&parsed.commands, public_page, target, dpi, emit_png)?;
+        warnings.extend(graphics_state_visual_warnings(number, &parsed, &[])?);
+        let raster = raster::rasterize_with_budget(
+            &parsed.commands,
+            &parsed.text_runs,
+            &parsed.clip_arena,
+            &parsed.outline_arena,
+            public_page,
+            target,
+            dpi,
+            emit_png,
+            self.budget.max_raster_pixels,
+            self.budget.glyph_cache_bytes,
+        )?;
         Ok(RasterizedPage {
             page: number,
             dpi,
@@ -1748,9 +2041,13 @@ impl<'a> PdfDocument<'a> {
             let parsed = Rc::new(ParsedPage {
                 commands: Vec::new(),
                 text_runs: Vec::new(),
+                clip_arena: ClipArena::default(),
+                outline_arena: OutlineArena::default(),
                 approximated_font: false,
                 total_text_codes: 0,
                 unmapped_text_codes: 0,
+                invisible_text_glyphs: 0,
+                visible_non_ws_chars: 0,
                 page_visual_issues: Vec::new(),
                 trace_resources: Vec::new(),
             });
@@ -1776,7 +2073,7 @@ impl<'a> PdfDocument<'a> {
             |value| {
                 let value = self.store.resolve(value)?;
                 match value {
-                    Value::Stream(stream) => decode_stream(&stream),
+                    Value::Stream(stream) => decode_stream(&stream, self.store.bytes),
                     _ => Err(malformed("ToUnicode must resolve to a stream")),
                 }
             },
@@ -1788,50 +2085,58 @@ impl<'a> PdfDocument<'a> {
             |value| {
                 let value = self.store.resolve(value)?;
                 match value {
-                    Value::Stream(stream) => decode_stream(&stream),
+                    Value::Stream(stream) => decode_stream(&stream, self.store.bytes),
                     _ => Err(malformed("font program must resolve to a stream")),
                 }
             },
             &self.font_cache,
         )?;
         let content = self.read_content_streams(&page.contents)?;
-        let mut visited = BTreeSet::new();
-        let xobject_entries =
-            self.xobject_entries(&resources, &content.bytes, 0, &mut visited, mode)?;
-        let xobjects: BTreeSet<String> = xobject_entries.keys().cloned().collect();
-        let trace_resources = trace_resources(&fonts, &xobjects, &graphics_states.states);
+        let raw_resources = Rc::new(resources);
         let content_resources = ContentResources {
             fonts,
-            xobjects: xobject_entries,
             ext_graphics_states: graphics_states.states,
         };
         let parsed = parse_content(
             &content.bytes,
-            page.media_box.x0,
-            page.media_box.y1,
+            page.transform,
             &content_resources,
+            &raw_resources,
+            &|name, scope, visited| self.resolve_xobject_entry(name, scope, visited, mode),
         )
-        .map_err(|error| {
-            let mut location = ErrorLocation {
-                page: Some(number),
-                ..ErrorLocation::default()
-            };
-            if let Some(error_location) = error.error_location()
-                && let Some(offset) = error_location.offset
-            {
-                let stream_location = content.location(offset);
-                location.object = stream_location.object;
-                location.offset = stream_location.offset;
+        .map_err(|error| match error {
+            ContentError::Resolver(error) => error,
+            ContentError::Parse(error) => {
+                let mut location = ErrorLocation {
+                    page: Some(number),
+                    ..ErrorLocation::default()
+                };
+                if let Some(error_location) = error.error_location()
+                    && let Some(offset) = error_location.offset
+                {
+                    let stream_location = content.location(offset);
+                    location.object = stream_location.object;
+                    location.offset = stream_location.offset;
+                }
+                error.with_error_location(location)
             }
-            error.with_error_location(location)
         })?;
+        let trace_resources = trace_resources(
+            &content_resources.fonts,
+            &parsed.used_xobjects,
+            &content_resources.ext_graphics_states,
+        );
         let parsed = Rc::new(ParsedPage {
             commands: parsed.commands,
             text_runs: parsed.text_runs,
+            clip_arena: parsed.clip_arena,
+            outline_arena: parsed.outline_arena,
             approximated_font: parsed.approximated_font,
             page_visual_issues: parsed.page_visual_issues,
             total_text_codes: parsed.total_text_codes,
             unmapped_text_codes: parsed.unmapped_text_codes,
+            invisible_text_glyphs: parsed.invisible_text_glyphs,
+            visible_non_ws_chars: parsed.visible_non_ws_chars,
             trace_resources,
         });
         self.parsed_pages
@@ -1855,7 +2160,7 @@ impl<'a> PdfDocument<'a> {
                 Value::Stream(stream) => stream,
                 _ => return Err(malformed("Contents must resolve to a stream")),
             };
-            let data = decode_stream(&stream)?;
+            let data = decode_stream(&stream, self.store.bytes)?;
             let projected = combined
                 .len()
                 .checked_add(data.len())
@@ -1908,7 +2213,7 @@ impl<'a> PdfDocument<'a> {
         })?;
         let source_path = format!("/pdf/page[{page}]/content/span[{ordinal}]");
         Ok(PdfTextSpan {
-            id: self.source.object_id("span", &source_path),
+            id: self.source.object_id("span", &source_path)?,
             text: run.text.clone(),
             bbox: run.bbox,
             reading_order: ordinal,
@@ -1936,9 +2241,13 @@ struct PageProjection {
 struct ParsedPage {
     commands: Vec<DisplayCommand>,
     text_runs: Vec<TextRun>,
+    clip_arena: ClipArena,
+    outline_arena: OutlineArena,
     approximated_font: bool,
     total_text_codes: u64,
     unmapped_text_codes: u64,
+    invisible_text_glyphs: u64,
+    visible_non_ws_chars: u64,
     page_visual_issues: Vec<VisualIssue>,
     trace_resources: Vec<PdfTraceResource>,
 }
@@ -1979,6 +2288,7 @@ fn decrypt_value(
     decryptor: &Decryptor,
     reference: ObjectRef,
     value: &mut Value,
+    source: &[u8],
     depth: usize,
 ) -> Result<(), DocsightError> {
     if depth > 64 {
@@ -1991,20 +2301,21 @@ fn decrypt_value(
         Value::String(bytes) => *bytes = decryptor.decrypt_string(reference, bytes)?,
         Value::Array(values) => {
             for item in values {
-                decrypt_value(decryptor, reference, item, depth + 1)?;
+                decrypt_value(decryptor, reference, item, source, depth + 1)?;
             }
         }
         Value::Dict(entries) => {
             for item in entries.values_mut() {
-                decrypt_value(decryptor, reference, item, depth + 1)?;
+                decrypt_value(decryptor, reference, item, source, depth + 1)?;
             }
         }
         Value::Stream(stream) => {
             for item in stream.dict.values_mut() {
-                decrypt_value(decryptor, reference, item, depth + 1)?;
+                decrypt_value(decryptor, reference, item, source, depth + 1)?;
             }
             if !matches!(stream.dict.get("Type"), Some(Value::Name(name)) if name == "XRef") {
-                stream.data = decryptor.decrypt_stream(reference, &stream.data)?;
+                let raw = stream.data.as_bytes(source)?;
+                stream.data = syntax::StreamData::Owned(decryptor.decrypt_stream(reference, raw)?);
             }
         }
         _ => {}
@@ -2044,21 +2355,33 @@ fn trace_resources(
     resources
 }
 
-fn trace_display_operation(command: &DisplayCommand) -> PdfTraceDisplayOperation {
-    match command {
-        DisplayCommand::Text(run) => PdfTraceDisplayOperation::Text {
-            text: run.text.clone(),
-            bbox: run.bbox,
-            font_size_pt: run.font_size,
-            font_name: run.font_name.clone(),
-            bold: run.bold,
-            color_argb: run.argb,
-            stroke_color_argb: run.stroke_argb,
-            stroke_width_pt: run.stroke_style.width,
-            render_mode: run.render_mode,
-            mirrored_x: run.mirrored_x,
-            clips: trace_clips(&run.clips),
-        },
+fn trace_display_operation(
+    command: &DisplayCommand,
+    text_runs: &[TextRun],
+    clip_arena: &ClipArena,
+) -> Result<PdfTraceDisplayOperation, DocsightError> {
+    Ok(match command {
+        DisplayCommand::Text(run_index) => {
+            let run = text_runs
+                .get(*run_index)
+                .ok_or_else(|| DocsightError::BackendFailure {
+                    backend: "docsight-pdf".to_owned(),
+                    message: "text display command referenced an unknown text run".to_owned(),
+                })?;
+            PdfTraceDisplayOperation::Text {
+                text: run.text.clone(),
+                bbox: run.bbox,
+                font_size_pt: run.font_size,
+                font_name: run.font_name.clone(),
+                bold: run.bold,
+                color_argb: run.argb,
+                stroke_color_argb: run.stroke_argb,
+                stroke_width_pt: run.stroke_style.width,
+                render_mode: run.render_mode,
+                mirrored_x: run.mirrored_x,
+                clips: trace_clips(&run.clips, clip_arena)?,
+            }
+        }
         DisplayCommand::Fill {
             path,
             paint,
@@ -2069,7 +2392,7 @@ fn trace_display_operation(command: &DisplayCommand) -> PdfTraceDisplayOperation
             path: path.iter().map(trace_path_segment).collect(),
             color_argb: paint_argb(*paint),
             fill_rule: trace_fill_rule(*even_odd),
-            clips: trace_clips(clips),
+            clips: trace_clips(clips, clip_arena)?,
         },
         DisplayCommand::Stroke {
             path,
@@ -2094,7 +2417,7 @@ fn trace_display_operation(command: &DisplayCommand) -> PdfTraceDisplayOperation
             miter_limit: style.miter_limit,
             dash_pattern_pt: style.dash.clone(),
             dash_phase_pt: style.dash_phase,
-            clips: trace_clips(clips),
+            clips: trace_clips(clips, clip_arena)?,
         },
         DisplayCommand::Image {
             bbox,
@@ -2104,9 +2427,9 @@ fn trace_display_operation(command: &DisplayCommand) -> PdfTraceDisplayOperation
         } => PdfTraceDisplayOperation::Figure {
             bbox: *bbox,
             resource_name: resource_name.clone(),
-            clips: trace_clips(clips),
+            clips: trace_clips(clips, clip_arena)?,
         },
-    }
+    })
 }
 
 fn trace_path_segment(segment: &PathSegment) -> PdfTracePathSegment {
@@ -2126,16 +2449,27 @@ fn trace_path_segment(segment: &PathSegment) -> PdfTracePathSegment {
     }
 }
 
-fn trace_clips(clips: &[ClipRegion]) -> Vec<PdfTraceClip> {
+fn trace_clips(
+    clips: &[ClipId],
+    clip_arena: &ClipArena,
+) -> Result<Vec<PdfTraceClip>, DocsightError> {
     clips
         .iter()
-        .map(|clip| PdfTraceClip {
-            polygons: clip
-                .polygons
-                .iter()
-                .map(|polygon| polygon.iter().copied().map(trace_point).collect())
-                .collect(),
-            fill_rule: trace_fill_rule(clip.even_odd),
+        .map(|&id| {
+            let clip = clip_arena
+                .get(id)
+                .ok_or_else(|| DocsightError::BackendFailure {
+                    backend: "docsight-pdf".to_owned(),
+                    message: format!("clip region {} was missing from page arena", id.0),
+                })?;
+            Ok(PdfTraceClip {
+                polygons: clip
+                    .polygons
+                    .iter()
+                    .map(|polygon| polygon.iter().copied().map(trace_point).collect())
+                    .collect(),
+                fill_rule: trace_fill_rule(clip.even_odd),
+            })
         })
         .collect()
 }
@@ -2168,11 +2502,12 @@ struct ObjectStreamIndex {
     entries: Vec<(u32, usize)>,
 }
 
-struct ObjectStore<'a> {
-    bytes: &'a [u8],
+pub(crate) struct ObjectStore<'a> {
+    pub(crate) bytes: &'a [u8],
     xref: Xref,
-    object_streams: RefCell<BTreeMap<u32, Rc<ObjectStreamIndex>>>,
+    object_streams: RefCell<ByteLru<u32, Rc<ObjectStreamIndex>>>,
     decryptor: Option<Decryptor>,
+    max_objects: usize,
 }
 
 impl ObjectStore<'_> {
@@ -2185,15 +2520,16 @@ impl ObjectStore<'_> {
         })?;
         match entry {
             XrefEntry::Offset(offset) => {
-                let mut value = parse_object(
+                let mut value = parse_object_with_limit(
                     self.bytes,
                     offset,
                     reference,
                     &self.xref.entries,
                     &self.xref.normalizations,
+                    self.max_objects,
                 )?;
                 if let Some(decryptor) = &self.decryptor {
-                    decrypt_value(decryptor, reference, &mut value, 0)?;
+                    decrypt_value(decryptor, reference, &mut value, self.bytes, 0)?;
                 }
                 Ok(value)
             }
@@ -2222,18 +2558,24 @@ impl ObjectStore<'_> {
                 reference.number
             )));
         }
-        syntax::parse_object_stream_value(
+        syntax::parse_object_stream_value_with_limit(
             &stream.data,
             offset,
             container,
             reference,
             &self.xref.normalizations,
+            self.max_objects,
         )
     }
 
     fn object_stream(&self, container: u32) -> Result<Rc<ObjectStreamIndex>, DocsightError> {
-        if let Some(cached) = self.object_streams.borrow().get(&container) {
-            return Ok(Rc::clone(cached));
+        if let Some(cached) = self
+            .object_streams
+            .borrow_mut()
+            .get(&container)
+            .map(Rc::clone)
+        {
+            return Ok(cached);
         }
         let reference = ObjectRef {
             number: container,
@@ -2252,15 +2594,16 @@ impl ObjectStore<'_> {
                 )));
             }
         };
-        let mut value = parse_object(
+        let mut value = parse_object_with_limit(
             self.bytes,
             offset,
             reference,
             &self.xref.entries,
             &self.xref.normalizations,
+            self.max_objects,
         )?;
         if let Some(decryptor) = &self.decryptor {
-            decrypt_value(decryptor, reference, &mut value, 0)?;
+            decrypt_value(decryptor, reference, &mut value, self.bytes, 0)?;
         }
         let Value::Stream(stream) = value else {
             return Err(malformed(format!("object {container} is not a stream")));
@@ -2281,19 +2624,21 @@ impl ObjectStore<'_> {
                 .map_err(|_| malformed("object stream First is out of range"))?,
             _ => return Err(malformed("object stream has no valid First")),
         };
-        let data = decode_stream(&stream)?;
+        let data = decode_stream(&stream, self.bytes)?;
         if first > data.len() {
             return Err(malformed("object stream First is past the decoded stream"));
         }
-        let entries = syntax::parse_object_stream_index(&data, count, first)?;
+        let entries =
+            syntax::parse_object_stream_index_with_limit(&data, count, first, self.max_objects)?;
         let indexed = Rc::new(ObjectStreamIndex { data, entries });
+        let entry_bytes = object_stream_bytes(&indexed);
         self.object_streams
             .borrow_mut()
-            .insert(container, Rc::clone(&indexed));
+            .insert(container, Rc::clone(&indexed), entry_bytes);
         Ok(indexed)
     }
 
-    fn resolve(&self, value: &Value) -> Result<Value, DocsightError> {
+    pub(crate) fn resolve(&self, value: &Value) -> Result<Value, DocsightError> {
         let mut resolved = value.clone();
         for _ in 0..64 {
             match resolved {
@@ -2319,21 +2664,22 @@ impl ObjectStore<'_> {
 struct InheritedPage {
     media_box: Option<NativeBox>,
     resources: Option<Value>,
+    rotation: Option<u16>,
 }
 
-struct PageRecord {
-    media_box: NativeBox,
+pub(crate) struct PageRecord {
+    pub(crate) transform: PageTransform,
     resources: Option<Value>,
     contents: Vec<Value>,
-    annotations: Vec<Value>,
+    pub(crate) annotations: Vec<Value>,
 }
 
 #[derive(Clone, Copy)]
-struct NativeBox {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+pub(crate) struct NativeBox {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
 }
 
 impl NativeBox {
@@ -2346,13 +2692,17 @@ impl NativeBox {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_pages(
     store: &ObjectStore<'_>,
     reference: ObjectRef,
     inherited: InheritedPage,
     depth: usize,
+    max_pages: u32,
     active: &mut BTreeSet<ObjectRef>,
     pages: &mut Vec<PageRecord>,
+    page_ref_to_number: &mut BTreeMap<ObjectRef, u32>,
+    widget_to_page: &mut BTreeMap<ObjectRef, u32>,
 ) -> Result<(), DocsightError> {
     if depth > 64 {
         return Err(DocsightError::ResourceLimit {
@@ -2375,6 +2725,9 @@ fn collect_pages(
     if let Some(value) = dict.get("Resources") {
         current.resources = Some(value.clone());
     }
+    if let Some(value) = dict.get("Rotate") {
+        current.rotation = Some(parse_rotation(store, value)?);
+    }
     match node_type {
         "Pages" => {
             let kids = match dict.get("Kids") {
@@ -2386,9 +2739,19 @@ fn collect_pages(
                     Value::Ref(reference) => *reference,
                     _ => return Err(malformed("page tree Kid must be an indirect reference")),
                 };
-                collect_pages(store, kid, current.clone(), depth + 1, active, pages)?;
-                if pages.len() > MAX_PAGES as usize {
-                    return Err(page_limit());
+                collect_pages(
+                    store,
+                    kid,
+                    current.clone(),
+                    depth + 1,
+                    max_pages,
+                    active,
+                    pages,
+                    page_ref_to_number,
+                    widget_to_page,
+                )?;
+                if pages.len() > max_pages as usize {
+                    return Err(page_limit_with(max_pages));
                 }
             }
         }
@@ -2414,6 +2777,26 @@ fn collect_pages(
                 }
                 None => media_box,
             };
+            let rotation = current.rotation.unwrap_or(0);
+            let user_unit = match dict.get("UserUnit") {
+                Some(value) => parse_user_unit(store, value)?,
+                None => 1.0,
+            };
+            let transform = PageTransform::from_box(
+                effective_box.x0,
+                effective_box.y0,
+                effective_box.width(),
+                effective_box.height(),
+                rotation,
+                user_unit,
+            );
+            if !transform.width_pt().is_finite()
+                || !transform.height_pt().is_finite()
+                || transform.width_pt() <= 0.0
+                || transform.height_pt() <= 0.0
+            {
+                return Err(malformed("PDF page dimensions after UserUnit are invalid"));
+            }
             let contents = match dict.get("Contents") {
                 None => Vec::new(),
                 Some(Value::Array(values)) => values.clone(),
@@ -2437,8 +2820,15 @@ fn collect_pages(
                     limit: u64::from(MAX_ANNOTATIONS),
                 });
             }
+            let page_number = u32::try_from(pages.len() + 1).map_err(|_| page_limit())?;
+            page_ref_to_number.insert(reference, page_number);
+            for annot in &annotations {
+                if let Value::Ref(annot_ref) = annot {
+                    widget_to_page.insert(*annot_ref, page_number);
+                }
+            }
             pages.push(PageRecord {
-                media_box: effective_box,
+                transform,
                 resources: current.resources,
                 contents,
                 annotations,
@@ -2450,7 +2840,29 @@ fn collect_pages(
     Ok(())
 }
 
-fn parse_box(store: &ObjectStore<'_>, value: &Value) -> Result<NativeBox, DocsightError> {
+fn parse_rotation(store: &ObjectStore<'_>, value: &Value) -> Result<u16, DocsightError> {
+    let raw = match store.resolve(value)? {
+        Value::Int(raw) => raw,
+        _ => return Err(malformed("PDF page Rotate must be an integer")),
+    };
+    if raw % 90 != 0 {
+        return Err(malformed("PDF page Rotate must be a multiple of 90"));
+    }
+    Ok(raw.rem_euclid(360) as u16)
+}
+
+fn parse_user_unit(store: &ObjectStore<'_>, value: &Value) -> Result<f32, DocsightError> {
+    let unit = pdf_number(&store.resolve(value)?)?;
+    if !unit.is_finite() || unit <= 0.0 {
+        return Err(malformed("PDF page UserUnit must be positive and finite"));
+    }
+    Ok(unit)
+}
+
+pub(crate) fn parse_box(
+    store: &ObjectStore<'_>,
+    value: &Value,
+) -> Result<NativeBox, DocsightError> {
     let value = store.resolve(value)?;
     let values = match value {
         Value::Array(values) if values.len() == 4 => values,
@@ -2480,6 +2892,83 @@ fn pdf_number(value: &Value) -> Result<f32, DocsightError> {
         Value::Int(value) => Ok(*value as f32),
         Value::Real(value) => Ok(*value),
         _ => Err(malformed("page box coordinate must be numeric")),
+    }
+}
+
+fn page_image_coverage_ratio(
+    commands: &[DisplayCommand],
+    page_width: f32,
+    page_height: f32,
+) -> f32 {
+    let page_area = f64::from(page_width) * f64::from(page_height);
+    if !page_area.is_finite() || page_area <= 0.0 {
+        return 0.0;
+    }
+    let Ok(page_rect) = Rect::new(0.0, 0.0, page_width, page_height) else {
+        return 0.0;
+    };
+    let mut covered = 0.0_f64;
+    for command in commands {
+        if let DisplayCommand::Image { bbox, .. } = command
+            && let Some(clipped) = bbox.intersection(page_rect)
+        {
+            covered += f64::from(clipped.width()) * f64::from(clipped.height());
+        }
+    }
+    (covered / page_area).clamp(0.0, 1.0) as f32
+}
+
+fn is_hybrid_scanned_page(
+    image_coverage: f32,
+    text_runs_empty: bool,
+    invisible_text_glyphs: u64,
+    visible_non_ws_chars: u64,
+) -> bool {
+    if text_runs_empty || image_coverage < 0.70 {
+        return false;
+    }
+    invisible_text_glyphs > 0 || visible_non_ws_chars <= 40
+}
+
+fn invisible_text_warning(page: u32, invisible_glyphs: u64, total_glyphs: u64) -> Diagnostic {
+    let ratio = if total_glyphs > 0 {
+        invisible_glyphs as f32 / total_glyphs as f32
+    } else {
+        0.0
+    };
+    Diagnostic {
+        code: "PDF_INVISIBLE_TEXT_LAYER".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        message: format!(
+            "page {page} contains {invisible_glyphs} of {total_glyphs} glyphs rendered invisibly ({:.1}%)",
+            ratio * 100.0
+        ),
+        effect: "invisible text render mode 3 is commonly produced by an OCR overlay; verify alignment against the rendered page"
+            .to_owned(),
+        object: None,
+        page: Some(page),
+        occurrences: None,
+    }
+}
+
+fn hybrid_scanned_warning(
+    page: u32,
+    image_coverage: f32,
+    invisible_glyphs: u64,
+    visible_non_ws_chars: u64,
+) -> Diagnostic {
+    Diagnostic {
+        code: "PDF_HYBRID_SCANNED_PAGE".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        message: format!(
+            "page {page} has {:.1}% raster image coverage with {visible_non_ws_chars} visible non-whitespace characters and {invisible_glyphs} invisible glyphs",
+            image_coverage * 100.0
+        ),
+        effect: "most of the page is rasterized content alongside sparse or invisible text; visual inspection is advised because this engine does not perform OCR"
+            .to_owned(),
+        object: None,
+        page: Some(page),
+        occurrences: None,
     }
 }
 
@@ -2594,20 +3083,20 @@ fn graphics_state_visual_warnings(
     page: u32,
     parsed: &ParsedPage,
     objects: &[(ObjectId, Rect)],
-) -> Vec<Diagnostic> {
+) -> Result<Vec<Diagnostic>, DocsightError> {
     let mut warning_targets = BTreeSet::new();
     for issue in &parsed.page_visual_issues {
         warning_targets.insert((issue.clone(), None));
     }
     for command in &parsed.commands {
-        let (issues, bbox) = command_visual_evidence(command);
+        let (issues, bbox) = command_visual_evidence(command, &parsed.text_runs)?;
         for issue in issues {
             let affected = bbox
                 .map(|bbox| {
                     objects
                         .iter()
                         .filter(|(_, object_bbox)| bbox.intersects(*object_bbox))
-                        .map(|(id, _)| id.clone())
+                        .map(|(id, _)| *id)
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -2622,20 +3111,31 @@ fn graphics_state_visual_warnings(
             }
         }
     }
-    warning_targets
+    Ok(warning_targets
         .into_iter()
         .map(|(issue, object)| visual_warning(page, issue, object))
-        .collect()
+        .collect())
 }
 
-fn command_visual_evidence(command: &DisplayCommand) -> (&[VisualIssue], Option<Rect>) {
+fn command_visual_evidence<'a>(
+    command: &'a DisplayCommand,
+    text_runs: &'a [TextRun],
+) -> Result<(&'a [VisualIssue], Option<Rect>), DocsightError> {
     match command {
-        DisplayCommand::Text(run) => (&run.visual_issues, Some(run.bbox)),
+        DisplayCommand::Text(run_index) => {
+            let run = text_runs
+                .get(*run_index)
+                .ok_or_else(|| DocsightError::BackendFailure {
+                    backend: "docsight-pdf".to_owned(),
+                    message: "text display command referenced an unknown text run".to_owned(),
+                })?;
+            Ok((&run.visual_issues, Some(run.bbox)))
+        }
         DisplayCommand::Image {
             bbox,
             visual_issues,
             ..
-        } => (visual_issues, Some(*bbox)),
+        } => Ok((visual_issues, Some(*bbox))),
         DisplayCommand::Fill {
             path,
             visual_issues,
@@ -2645,7 +3145,7 @@ fn command_visual_evidence(command: &DisplayCommand) -> (&[VisualIssue], Option<
             path,
             visual_issues,
             ..
-        } => (visual_issues, path_bbox(path)),
+        } => Ok((visual_issues, path_bbox(path))),
     }
 }
 
@@ -2737,10 +3237,42 @@ fn visual_warning(page: u32, issue: VisualIssue, object: Option<ObjectId>) -> Di
 }
 
 fn page_limit() -> DocsightError {
+    page_limit_with(MAX_PAGES)
+}
+
+fn page_limit_with(limit: u32) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "PDF pages".to_owned(),
-        limit: u64::from(MAX_PAGES),
+        limit: u64::from(limit),
     }
+}
+
+fn xobject_entry_bytes(entry: &XObjectEntry) -> usize {
+    let base = std::mem::size_of::<XObjectEntry>()
+        .saturating_add(std::mem::size_of::<ObjectRef>())
+        .saturating_add(64);
+    match entry {
+        XObjectEntry::Image(image) => base
+            .saturating_add(std::mem::size_of::<docsight_core::DecodedImage>())
+            .saturating_add(image.rgba.len()),
+        XObjectEntry::ImageMetadata { .. } | XObjectEntry::Recursive => base,
+        XObjectEntry::Form(form) => base
+            .saturating_add(std::mem::size_of::<FormXObject>())
+            .saturating_add(form.content.len())
+            .saturating_add(form.resources.fonts.len().saturating_mul(64)),
+    }
+}
+
+fn object_stream_bytes(index: &ObjectStreamIndex) -> usize {
+    std::mem::size_of::<ObjectStreamIndex>()
+        .saturating_add(index.data.len())
+        .saturating_add(
+            index
+                .entries
+                .len()
+                .saturating_mul(std::mem::size_of::<(u32, usize)>()),
+        )
+        .saturating_add(64)
 }
 
 fn content_limit() -> DocsightError {
@@ -2795,12 +3327,16 @@ const PDF_DOC_ENCODING_ACCENTS: [char; 8] = [
     '\u{02D8}', '\u{02C7}', '\u{02C6}', '\u{02D9}', '\u{02DD}', '\u{02DB}', '\u{02DA}', '\u{02DC}',
 ];
 
-fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
-    let text = if bytes.starts_with(&[0xFE, 0xFF]) {
+pub(crate) fn decode_pdf_string_exact(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFE, 0xFF]) {
         decode_utf16_be(&bytes[2..])
     } else {
         decode_pdf_doc_encoding(bytes)
-    };
+    }
+}
+
+pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
+    let text = decode_pdf_string_exact(bytes);
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -2833,7 +3369,7 @@ struct LinkTarget {
     is_external: bool,
 }
 
-fn destination_name(value: &Value) -> Option<String> {
+pub(crate) fn destination_name(value: &Value) -> Option<String> {
     match value {
         Value::Name(name) => Some(name.clone()),
         Value::String(bytes) => decode_pdf_text_string(bytes),

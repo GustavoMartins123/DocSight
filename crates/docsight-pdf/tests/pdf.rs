@@ -1584,6 +1584,82 @@ fn a_form_that_lists_but_never_invokes_an_ancestor_is_not_a_cycle()
 }
 
 #[test]
+fn image_xobject_inside_max_depth_form_renders_without_nesting_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Fm0 4 0 R >> >> /Contents 17 0 R >>".to_owned(),
+    ];
+    for depth in 0..12_usize {
+        let obj_num = 4 + depth;
+        let next_ref = obj_num + 1;
+        let body = if depth == 11 {
+            "q 50 0 0 50 10 10 cm /Im0 Do Q"
+        } else {
+            "q /Fm0 Do Q"
+        };
+        let resource_entry = if depth == 11 {
+            format!("/Im0 {next_ref} 0 R")
+        } else {
+            format!("/Fm0 {next_ref} 0 R")
+        };
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << {resource_entry} >> >> /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        ));
+    }
+    objects.push(
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\0\0\0\nendstream".to_owned(),
+    );
+    let page_content = "q /Fm0 Do Q";
+    objects.push(format!(
+        "<< /Length {} >>\nstream\n{page_content}\nendstream",
+        page_content.len()
+    ));
+    let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
+    let raster = PdfDocument::open(&source)?.rasterize(1, 72, None)?;
+    assert!(raster.pixels.contains(&0));
+    Ok(())
+}
+
+#[test]
+fn cyclic_form_at_max_depth_reports_malformed_cycle_not_nesting_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Fm0 4 0 R >> >> /Contents 16 0 R >>".to_owned(),
+    ];
+    for depth in 0..12_usize {
+        let obj_num = 4 + depth;
+        let next_ref = if depth == 11 { obj_num } else { obj_num + 1 };
+        let body = "q /Fm0 Do Q";
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Fm0 {next_ref} 0 R >> >> /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        ));
+    }
+    let page_content = "q /Fm0 Do Q";
+    objects.push(format!(
+        "<< /Length {} >>\nstream\n{page_content}\nendstream",
+        page_content.len()
+    ));
+    let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
+    let error = PdfDocument::open(&source)?.page(1).err();
+    assert!(
+        matches!(
+            error,
+            Some(DocsightError::MalformedDocument { ref message })
+                | Some(DocsightError::MalformedDocumentAt { ref message, .. })
+                if message.contains("cycle")
+        ),
+        "expected cycle error at max depth, got {error:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_form_that_invokes_itself_through_inherited_resources_is_a_cycle()
 -> Result<(), Box<dyn std::error::Error>> {
     let objects = inherited_form_objects("", "q /Fm0 Do Q");
@@ -2173,6 +2249,249 @@ fn hybrid_xref_stm_sections_count_against_section_limit() -> Result<(), Box<dyn 
         PdfDocument::open(&source),
         Err(DocsightError::ResourceLimit { resource, limit })
             if resource == "PDF xref sections" && limit == 64
+    ));
+    Ok(())
+}
+
+fn build_scanned_objstm_pdf(
+    page_count: u32,
+    img_dim: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let pages_per_stm = 10_u32;
+    let stm_count = page_count.div_ceil(pages_per_stm);
+    let page_base = 10_u32;
+    let img_base = page_base + page_count;
+    let content_base = img_base + page_count;
+    let stm_base = content_base + page_count;
+    let xref_id = stm_base + stm_count;
+    let total_objects = xref_id + 1;
+
+    let mut bytes = b"%PDF-1.5\n".to_vec();
+    let mut entries: Vec<(u8, u64, u16)> = vec![(0, 0, 65535); total_objects as usize];
+
+    let push_obj = |bytes: &mut Vec<u8>, entries: &mut [(u8, u64, u16)], id: u32, body: &[u8]| {
+        entries[id as usize] = (1, bytes.len() as u64, 0);
+        bytes.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(b"\nendobj\n");
+    };
+
+    push_obj(
+        &mut bytes,
+        &mut entries,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    let kids = (0..page_count)
+        .map(|i| format!("{} 0 R", page_base + i))
+        .collect::<Vec<_>>()
+        .join(" ");
+    push_obj(
+        &mut bytes,
+        &mut entries,
+        2,
+        format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").as_bytes(),
+    );
+
+    let pixel_count = (img_dim * img_dim) as usize;
+    for i in 0..page_count {
+        let r = (i % 256) as u8;
+        let g = ((i.saturating_mul(3)) % 256) as u8;
+        let b = ((i.saturating_mul(7)) % 256) as u8;
+        let mut raw_rgb = Vec::with_capacity(pixel_count * 3);
+        for _ in 0..pixel_count {
+            raw_rgb.extend_from_slice(&[r, g, b]);
+        }
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw_rgb)?;
+        let compressed = encoder.finish()?;
+        let mut img_obj = format!(
+            "<< /Type /XObject /Subtype /Image /Width {img_dim} /Height {img_dim} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        img_obj.extend_from_slice(&compressed);
+        img_obj.extend_from_slice(b"\nendstream");
+        push_obj(&mut bytes, &mut entries, img_base + i, &img_obj);
+
+        let content = format!("q {img_dim} 0 0 {img_dim} 0 0 cm /Im0 Do Q");
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        );
+        push_obj(
+            &mut bytes,
+            &mut entries,
+            content_base + i,
+            content_obj.as_bytes(),
+        );
+    }
+
+    for stm_idx in 0..stm_count {
+        let stm_id = stm_base + stm_idx;
+        let start_i = stm_idx * pages_per_stm;
+        let end_i = (start_i + pages_per_stm).min(page_count);
+        let mut header = String::new();
+        let mut body = Vec::new();
+        let mut count_in_stm = 0_u32;
+        for i in start_i..end_i {
+            let page_id = page_base + i;
+            let rel_offset = body.len();
+            header.push_str(&format!("{page_id} {rel_offset} "));
+            let page_dict = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {img_dim} {img_dim}] /Resources << /XObject << /Im0 {} 0 R >> >> /Contents {} 0 R >>\n",
+                img_base + i,
+                content_base + i
+            );
+            body.extend_from_slice(page_dict.as_bytes());
+            entries[page_id as usize] = (2, u64::from(stm_id), count_in_stm as u16);
+            count_in_stm += 1;
+        }
+        let first = header.len();
+        let mut stm_raw = header.into_bytes();
+        stm_raw.extend_from_slice(&body);
+        let mut stm_obj = format!(
+            "<< /Type /ObjStm /N {count_in_stm} /First {first} /Length {} >>\nstream\n",
+            stm_raw.len()
+        )
+        .into_bytes();
+        stm_obj.extend_from_slice(&stm_raw);
+        stm_obj.extend_from_slice(b"\nendstream");
+        push_obj(&mut bytes, &mut entries, stm_id, &stm_obj);
+    }
+
+    let xref_offset = bytes.len();
+    entries[xref_id as usize] = (1, xref_offset as u64, 0);
+    let mut xref_data = Vec::with_capacity(entries.len() * 7);
+    for &(kind, field1, field2) in &entries {
+        xref_data.push(kind);
+        xref_data.extend_from_slice(&(field1 as u32).to_be_bytes());
+        xref_data.extend_from_slice(&field2.to_be_bytes());
+    }
+    let mut xref_obj = format!(
+        "<< /Type /XRef /Size {total_objects} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+        xref_data.len()
+    )
+    .into_bytes();
+    xref_obj.extend_from_slice(&xref_data);
+    xref_obj.extend_from_slice(b"\nendstream");
+    bytes.extend_from_slice(format!("{xref_id} 0 obj\n").as_bytes());
+    bytes.extend_from_slice(&xref_obj);
+    bytes.extend_from_slice(b"\nendobj\n");
+    bytes.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    Ok(bytes)
+}
+
+#[test]
+fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let page_count = 200_u32;
+    let img_dim = 32_u32;
+    let pdf_bytes = build_scanned_objstm_pdf(page_count, img_dim)?;
+    let source = DocumentSource::from_bytes(pdf_bytes)?;
+
+    let tight_budget = docsight_core::ResourceBudget {
+        image_cache_bytes: 16 * 1024,
+        object_stream_cache_bytes: 4 * 1024,
+        ..docsight_core::ResourceBudget::default()
+    };
+    let pdf = PdfDocument::open_with_budget(&source, &tight_budget)?;
+    let first_ir = pdf.to_document()?;
+    assert_eq!(first_ir.pages.len(), page_count as usize);
+    let stats_after_ir = pdf.stats();
+    assert!(
+        stats_after_ir.object_stream_cache_evictions > 0,
+        "expected object stream evictions: {stats_after_ir:?}"
+    );
+    assert!(
+        stats_after_ir.object_stream_cache_bytes <= tight_budget.object_stream_cache_bytes,
+        "object stream cache exceeded budget: {stats_after_ir:?}"
+    );
+
+    let mut sampled = Vec::new();
+    for page in 1..=page_count {
+        let rendered = pdf.rasterize_with_output(page, 72, None, false)?;
+        assert_eq!(rendered.width_px, img_dim);
+        assert_eq!(rendered.height_px, img_dim);
+        if matches!(page, 1 | 100 | 200) {
+            let idx = page - 1;
+            let expected = [
+                (idx % 256) as u8,
+                ((idx * 3) % 256) as u8,
+                ((idx * 7) % 256) as u8,
+            ];
+            assert_eq!(
+                &rendered.pixels[..3],
+                &expected,
+                "page {page} pixel mismatch"
+            );
+            sampled.push(rendered.pixels);
+        }
+        let (img_entries, img_bytes, _) = pdf.image_cache_stats();
+        assert!(img_bytes <= tight_budget.image_cache_bytes);
+        let (_, objstm_bytes, _) = pdf.object_stream_cache_stats();
+        assert!(objstm_bytes <= tight_budget.object_stream_cache_bytes);
+        let _ = img_entries;
+    }
+    let stats_after_render = pdf.stats();
+    assert!(
+        stats_after_render.image_cache_evictions > 0,
+        "expected image cache evictions: {stats_after_render:?}"
+    );
+    assert!(stats_after_render.image_cache_bytes <= tight_budget.image_cache_bytes);
+
+    let second_ir = pdf.to_document()?;
+    assert_eq!(first_ir, second_ir);
+    assert_eq!(sampled.len(), 3);
+
+    let page_limit_fail = docsight_core::ResourceBudget {
+        max_pages: page_count - 1,
+        ..docsight_core::ResourceBudget::default()
+    };
+    assert!(matches!(
+        PdfDocument::open_with_budget(&source, &page_limit_fail),
+        Err(DocsightError::ResourceLimit { resource, limit })
+            if resource == "PDF pages" && limit == u64::from(page_count - 1)
+    ));
+
+    let page_limit_exact = docsight_core::ResourceBudget {
+        max_pages: page_count,
+        ..docsight_core::ResourceBudget::default()
+    };
+    assert!(PdfDocument::open_with_budget(&source, &page_limit_exact).is_ok());
+
+    let total_objects =
+        10_usize + (page_count as usize) * 3 + (page_count as usize).div_ceil(10) + 1;
+    let obj_limit_fail = docsight_core::ResourceBudget {
+        max_objects: total_objects - 1,
+        ..docsight_core::ResourceBudget::default()
+    };
+    assert!(matches!(
+        PdfDocument::open_with_budget(&source, &obj_limit_fail),
+        Err(DocsightError::ResourceLimit { .. })
+    ));
+
+    let pixel_limit_exact = docsight_core::ResourceBudget {
+        max_raster_pixels: u64::from(img_dim * img_dim),
+        ..docsight_core::ResourceBudget::default()
+    };
+    let pixel_exact_pdf = PdfDocument::open_with_budget(&source, &pixel_limit_exact)?;
+    assert!(
+        pixel_exact_pdf
+            .rasterize_with_output(1, 72, None, false)
+            .is_ok()
+    );
+
+    let pixel_limit_fail = docsight_core::ResourceBudget {
+        max_raster_pixels: u64::from(img_dim * img_dim) - 1,
+        ..docsight_core::ResourceBudget::default()
+    };
+    let pixel_fail_pdf = PdfDocument::open_with_budget(&source, &pixel_limit_fail)?;
+    assert!(matches!(
+        pixel_fail_pdf.rasterize_with_output(1, 72, None, false),
+        Err(DocsightError::ResourceLimit { .. })
     ));
     Ok(())
 }

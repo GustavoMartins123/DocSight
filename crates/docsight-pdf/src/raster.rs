@@ -1,14 +1,18 @@
 use crate::content::{
-    ClipRegion, Color, DisplayCommand, LineCap, LineJoin, Matrix, Paint, PathSegment, Point,
-    StrokeStyle, TextRun,
+    ClipArena, ClipId, ClipRegion, Color, DisplayCommand, LineCap, LineJoin, Matrix, OutlineArena,
+    OutlineId, PageTransform, Paint, PathSegment, Point, StrokeStyle, TextRun,
 };
 use crate::font::GlyphOutline;
-use docsight_core::{DocsightError, Rect};
+use docsight_core::{ByteLru, DocsightError, Rect};
 
 pub const MIN_DPI: u16 = 36;
 pub const MAX_DPI: u16 = 600;
 pub const MAX_RASTER_PIXELS: u64 = 25_000_000;
 const MAX_FLATTENED_POINTS: usize = 1_000_000;
+const TILE_SIZE: i32 = 256;
+const GLYPH_CACHE_MAX_DPI: u16 = 300;
+const GLYPH_CACHE_MAX_PIXELS: usize = 65_536;
+const GLYPH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const COVERAGE_SAMPLES: [(f32, f32); 16] = [
     (0.125, 0.125),
     (0.375, 0.125),
@@ -33,14 +37,48 @@ pub(crate) struct Raster {
     pub height: u32,
     pub png: Vec<u8>,
     pub pixels: Vec<u8>,
+    #[cfg(test)]
+    pub culled_commands: usize,
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize(
     commands: &[DisplayCommand],
+    text_runs: &[TextRun],
+    clip_arena: &ClipArena,
+    outline_arena: &OutlineArena,
     page: Rect,
     target: Rect,
     dpi: u16,
     emit_png: bool,
+) -> Result<Raster, DocsightError> {
+    rasterize_with_budget(
+        commands,
+        text_runs,
+        clip_arena,
+        outline_arena,
+        page,
+        target,
+        dpi,
+        emit_png,
+        MAX_RASTER_PIXELS,
+        GLYPH_CACHE_MAX_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_with_budget(
+    commands: &[DisplayCommand],
+    text_runs: &[TextRun],
+    clip_arena: &ClipArena,
+    outline_arena: &OutlineArena,
+    page: Rect,
+    target: Rect,
+    dpi: u16,
+    emit_png: bool,
+    max_raster_pixels: u64,
+    glyph_cache_bytes: usize,
 ) -> Result<Raster, DocsightError> {
     if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
         return Err(DocsightError::InvalidArgument {
@@ -57,30 +95,45 @@ pub(crate) fn rasterize(
     let height = checked_dimension(target.height(), scale, "height")?;
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
-        .ok_or_else(raster_limit)?;
-    if pixels > MAX_RASTER_PIXELS {
-        return Err(raster_limit());
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+    if pixels > max_raster_pixels {
+        return Err(raster_limit_with(max_raster_pixels));
     }
-    let pixel_count = usize::try_from(pixels).map_err(|_| raster_limit())?;
-    let byte_len = pixel_count.checked_mul(3).ok_or_else(raster_limit)?;
+    let pixel_count = usize::try_from(pixels).map_err(|_| raster_limit_with(max_raster_pixels))?;
+    let byte_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
     let mut canvas = Canvas {
         width,
         height,
         pixels: vec![255; byte_len],
         scale,
+        dpi,
         offset_x: target.x0,
         offset_y: target.y0,
         fill_scratch: FillScratch::default(),
+        stroke_scratch: StrokeScratch::default(),
+        glyph_cache: GlyphBitmapCache::with_max_bytes(glyph_cache_bytes),
+        culled_commands: 0,
     };
     for command in commands {
         match command {
-            DisplayCommand::Text(run) => canvas.draw_text(run)?,
+            DisplayCommand::Text(run_index) => {
+                let run =
+                    text_runs
+                        .get(*run_index)
+                        .ok_or_else(|| DocsightError::BackendFailure {
+                            backend: "docsight-pdf".to_owned(),
+                            message: "text display command referenced an unknown text run"
+                                .to_owned(),
+                        })?;
+                canvas.draw_text(run, clip_arena, outline_arena)?;
+            }
             DisplayCommand::Image {
                 image,
                 bbox,
                 matrix,
-                page_left,
-                page_height,
+                page_transform,
                 fill_alpha,
                 clips,
                 ..
@@ -91,14 +144,18 @@ pub(crate) fn rasterize(
                         backend: "docsight-pdf".to_owned(),
                         message: "image XObject was not decoded for rasterization".to_owned(),
                     })?;
+                if !canvas.rect_visible(bbox.x0, bbox.y0, bbox.x1, bbox.y1) {
+                    canvas.culled_commands += 1;
+                    continue;
+                }
                 canvas.draw_image(
                     image,
                     *bbox,
                     *matrix,
-                    *page_left,
-                    *page_height,
+                    *page_transform,
                     *fill_alpha,
                     clips,
+                    clip_arena,
                 )?;
             }
             DisplayCommand::Fill {
@@ -107,7 +164,15 @@ pub(crate) fn rasterize(
                 even_odd,
                 clips,
                 ..
-            } => canvas.fill_path(path, *paint, *even_odd, clips)?,
+            } => {
+                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path)
+                    && !canvas.rect_visible(min_x, min_y, max_x, max_y)
+                {
+                    canvas.culled_commands += 1;
+                    continue;
+                }
+                canvas.fill_path(path, *paint, *even_odd, clips, clip_arena)?;
+            }
             DisplayCommand::Stroke {
                 path,
                 paint,
@@ -115,7 +180,20 @@ pub(crate) fn rasterize(
                 clips,
                 ..
             } => {
-                canvas.stroke_path(path, *paint, style, clips)?;
+                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path) {
+                    let expansion =
+                        canvas.stroke_half_width(style) * style.miter_limit.max(1.5) + 1.0 / scale;
+                    if !canvas.rect_visible(
+                        min_x - expansion,
+                        min_y - expansion,
+                        max_x + expansion,
+                        max_y + expansion,
+                    ) {
+                        canvas.culled_commands += 1;
+                        continue;
+                    }
+                }
+                canvas.stroke_path(path, *paint, style, clips, clip_arena)?;
             }
         }
     }
@@ -128,7 +206,50 @@ pub(crate) fn rasterize(
             Vec::new()
         },
         pixels: canvas.pixels,
+        #[cfg(test)]
+        culled_commands: canvas.culled_commands,
     })
+}
+
+fn path_bounds(path: &[PathSegment]) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut has_point = false;
+    let mut cursor_valid = false;
+    let mut extend = |point: Point| {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+        has_point = true;
+    };
+    for segment in path {
+        match *segment {
+            PathSegment::Move(point) => {
+                extend(point);
+                cursor_valid = true;
+            }
+            PathSegment::Line(point) => {
+                if !cursor_valid {
+                    return None;
+                }
+                extend(point);
+            }
+            PathSegment::Cubic(first, second, end) => {
+                if !cursor_valid {
+                    return None;
+                }
+                extend(first);
+                extend(second);
+                extend(end);
+            }
+            PathSegment::Close => {}
+        }
+    }
+    (has_point && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        .then_some((min_x, min_y, max_x, max_y))
 }
 
 fn argb_paint(argb: u32) -> Paint {
@@ -142,26 +263,120 @@ fn argb_paint(argb: u32) -> Paint {
     }
 }
 
-fn transformed_glyph_contours(
+fn fill_glyph_contours(
     glyph: &GlyphOutline,
     origin_x: f32,
     baseline_y: f32,
     scale_x: f32,
     scale_y: f32,
-) -> Vec<Vec<Point>> {
-    glyph
-        .contours
-        .iter()
-        .map(|contour| {
-            contour
-                .iter()
-                .map(|point| Point {
-                    x: origin_x + point.x * scale_x,
-                    y: baseline_y - point.y * scale_y,
-                })
-                .collect()
-        })
-        .collect()
+    contours: &mut Vec<Vec<Point>>,
+    pool: &mut Vec<Vec<Point>>,
+) {
+    for mut existing in contours.drain(..) {
+        existing.clear();
+        pool.push(existing);
+    }
+    for contour in &glyph.contours {
+        let mut points = pool.pop().unwrap_or_default();
+        points.reserve(contour.len());
+        for point in contour {
+            points.push(Point {
+                x: origin_x + point.x * scale_x,
+                y: baseline_y - point.y * scale_y,
+            });
+        }
+        contours.push(points);
+    }
+}
+
+fn fill_glyph_contours_rotated(
+    glyph: &GlyphOutline,
+    origin: Point,
+    scale_x: f32,
+    scale_y: f32,
+    rotation: u16,
+    contours: &mut Vec<Vec<Point>>,
+    pool: &mut Vec<Vec<Point>>,
+) {
+    for mut existing in contours.drain(..) {
+        existing.clear();
+        pool.push(existing);
+    }
+    for contour in &glyph.contours {
+        let mut points = pool.pop().unwrap_or_default();
+        points.reserve(contour.len());
+        for point in contour {
+            let dx = point.x * scale_x;
+            let dy = point.y * scale_y;
+            let rotated = match rotation {
+                90 => Point {
+                    x: origin.x + dy,
+                    y: origin.y + dx,
+                },
+                180 => Point {
+                    x: origin.x - dx,
+                    y: origin.y + dy,
+                },
+                270 => Point {
+                    x: origin.x - dy,
+                    y: origin.y - dx,
+                },
+                _ => Point {
+                    x: origin.x + dx,
+                    y: origin.y - dy,
+                },
+            };
+            points.push(rotated);
+        }
+        contours.push(points);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GlyphCacheKey {
+    outline: OutlineId,
+    scale_x_bits: u32,
+    scale_y_bits: u32,
+    sub_x: u8,
+    sub_y: u8,
+}
+
+struct GlyphBitmap {
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+}
+
+struct GlyphBitmapCache {
+    lru: ByteLru<GlyphCacheKey, GlyphBitmap>,
+}
+
+impl Default for GlyphBitmapCache {
+    fn default() -> Self {
+        Self::with_max_bytes(GLYPH_CACHE_MAX_BYTES)
+    }
+}
+
+impl GlyphBitmapCache {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            lru: ByteLru::new(max_bytes),
+        }
+    }
+
+    fn get(&mut self, key: &GlyphCacheKey) -> Option<&GlyphBitmap> {
+        self.lru.get(key)
+    }
+
+    fn insert(&mut self, key: GlyphCacheKey, bitmap: GlyphBitmap) {
+        let entry_bytes = bitmap
+            .alpha
+            .len()
+            .saturating_add(std::mem::size_of::<GlyphBitmap>());
+        self.lru.insert(key, bitmap, entry_bytes);
+    }
 }
 
 struct ScanEdge {
@@ -180,6 +395,20 @@ struct FillScratch {
     crossings: Vec<(f32, i32, usize)>,
     spans: Vec<(f32, f32)>,
     coverage: Vec<u8>,
+    alpha_row: Vec<u16>,
+    contours: Vec<Vec<Point>>,
+    contour_pool: Vec<Vec<Point>>,
+    stroke_path: Vec<PathSegment>,
+}
+
+#[derive(Default)]
+struct StrokeScratch {
+    masks: Vec<u16>,
+    subpaths: Vec<Vec<Point>>,
+    pieces: Vec<StrokePiece>,
+    point_pool: Vec<Vec<Point>>,
+    dash_effective: Vec<f32>,
+    alpha_row: Vec<u16>,
 }
 
 struct Canvas {
@@ -187,22 +416,43 @@ struct Canvas {
     height: u32,
     pixels: Vec<u8>,
     scale: f32,
+    dpi: u16,
     offset_x: f32,
     offset_y: f32,
     fill_scratch: FillScratch,
+    stroke_scratch: StrokeScratch,
+    glyph_cache: GlyphBitmapCache,
+    culled_commands: usize,
 }
 
 impl Canvas {
+    fn rect_visible(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
+        if !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || min_x > max_x
+            || min_y > max_y
+        {
+            return false;
+        }
+        let x0 = self.pixel_floor_x(min_x).max(0);
+        let y0 = self.pixel_floor_y(min_y).max(0);
+        let x1 = self.pixel_ceil_x(max_x).min(self.width as i32);
+        let y1 = self.pixel_ceil_y(max_y).min(self.height as i32);
+        x1 > x0 && y1 > y0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
         image: &docsight_core::DecodedImage,
         bbox: Rect,
         matrix: Matrix,
-        page_left: f32,
-        page_height: f32,
+        page_transform: PageTransform,
         fill_alpha: f32,
-        clips: &[ClipRegion],
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
         if !fill_alpha.is_finite() || fill_alpha <= 0.0 {
             return Ok(());
@@ -219,16 +469,156 @@ impl Canvas {
         if px0 >= px1 || py0 >= py1 {
             return Ok(());
         }
-        for py in py0..py1 {
-            for px in px0..px1 {
-                let page_point = self.sample_point(px, py, 0.5, 0.5);
-                if !clips.is_empty() && !clips.iter().all(|clip| clip_contains(clip, page_point)) {
+        let target_span_w = bbox.width() * self.scale;
+        let target_span_h = bbox.height() * self.scale;
+        let axis_aligned_downscale = clips.is_empty()
+            && page_transform.rotation == 0
+            && matrix.b == 0.0
+            && matrix.c == 0.0
+            && matrix.a > 0.0
+            && matrix.d > 0.0
+            && (target_span_w < image.width as f32 || target_span_h < image.height as f32);
+        let mut tile_y0 = py0;
+        while tile_y0 < py1 {
+            let tile_y1 = (tile_y0 + TILE_SIZE).min(py1);
+            let mut tile_x0 = px0;
+            while tile_x0 < px1 {
+                let tile_x1 = (tile_x0 + TILE_SIZE).min(px1);
+                if axis_aligned_downscale {
+                    self.draw_image_tile_box(
+                        image,
+                        matrix,
+                        page_transform,
+                        clamped_fill_alpha,
+                        tile_x0,
+                        tile_y0,
+                        tile_x1,
+                        tile_y1,
+                    );
+                } else {
+                    self.draw_image_tile_sampled(
+                        image,
+                        matrix,
+                        det,
+                        page_transform,
+                        clamped_fill_alpha,
+                        clips,
+                        clip_arena,
+                        tile_x0,
+                        tile_y0,
+                        tile_x1,
+                        tile_y1,
+                    );
+                }
+                tile_x0 = tile_x1;
+            }
+            tile_y0 = tile_y1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_tile_box(
+        &mut self,
+        image: &docsight_core::DecodedImage,
+        matrix: Matrix,
+        page_transform: PageTransform,
+        clamped_fill_alpha: f32,
+        tile_x0: i32,
+        tile_y0: i32,
+        tile_x1: i32,
+        tile_y1: i32,
+    ) {
+        let img_w = image.width as f32;
+        let img_h = image.height as f32;
+        let inv_a = 1.0 / matrix.a;
+        let inv_d = 1.0 / matrix.d;
+        for py in tile_y0..tile_y1 {
+            let top_pdf = page_transform.public_to_pdf(Point {
+                x: self.offset_x,
+                y: py as f32 / self.scale + self.offset_y,
+            });
+            let bot_pdf = page_transform.public_to_pdf(Point {
+                x: self.offset_x,
+                y: (py + 1) as f32 / self.scale + self.offset_y,
+            });
+            let v_top = (top_pdf.y - matrix.f) * inv_d;
+            let v_bot = (bot_pdf.y - matrix.f) * inv_d;
+            let sy_lo = (1.0 - v_top).clamp(0.0, 1.0);
+            let sy_hi = (1.0 - v_bot).clamp(0.0, 1.0);
+            if sy_hi <= sy_lo {
+                continue;
+            }
+            let sy0 = ((sy_lo * img_h).floor() as u32).min(image.height.saturating_sub(1));
+            let sy1 = ((sy_hi * img_h).ceil() as u32)
+                .max(sy0.saturating_add(1))
+                .min(image.height);
+            let row_base = py as usize * self.width as usize;
+            for px in tile_x0..tile_x1 {
+                let left_pdf = page_transform.public_to_pdf(Point {
+                    x: px as f32 / self.scale + self.offset_x,
+                    y: self.offset_y,
+                });
+                let right_pdf = page_transform.public_to_pdf(Point {
+                    x: (px + 1) as f32 / self.scale + self.offset_x,
+                    y: self.offset_y,
+                });
+                let sx_lo = ((left_pdf.x - matrix.e) * inv_a).clamp(0.0, 1.0);
+                let sx_hi = ((right_pdf.x - matrix.e) * inv_a).clamp(0.0, 1.0);
+                if sx_hi <= sx_lo {
                     continue;
                 }
-                let x_pdf = page_point.x + page_left;
-                let y_pdf = page_height - page_point.y;
-                let dx = x_pdf - matrix.e;
-                let dy = y_pdf - matrix.f;
+                let sx0 = ((sx_lo * img_w).floor() as u32).min(image.width.saturating_sub(1));
+                let sx1 = ((sx_hi * img_w).ceil() as u32)
+                    .max(sx0.saturating_add(1))
+                    .min(image.width);
+                let sample = box_average_rgba(image, sx0, sy0, sx1, sy1);
+                let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
+                    .round()
+                    .clamp(0.0, 256.0) as u16;
+                if alpha == 0 {
+                    continue;
+                }
+                let index = (row_base + px as usize) * 3;
+                let inv = 256_u16 - alpha;
+                if let Some(slot) = self.pixels.get_mut(index..index + 3) {
+                    slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128) >> 8)
+                        as u8;
+                    slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128) >> 8)
+                        as u8;
+                    slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128) >> 8)
+                        as u8;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_tile_sampled(
+        &mut self,
+        image: &docsight_core::DecodedImage,
+        matrix: Matrix,
+        det: f32,
+        page_transform: PageTransform,
+        clamped_fill_alpha: f32,
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
+        tile_x0: i32,
+        tile_y0: i32,
+        tile_x1: i32,
+        tile_y1: i32,
+    ) {
+        for py in tile_y0..tile_y1 {
+            let row_base = py as usize * self.width as usize;
+            for px in tile_x0..tile_x1 {
+                let page_point =
+                    sample_point_values(px, py, 0.5, 0.5, self.scale, self.offset_x, self.offset_y);
+                if !clips.is_empty() && !all_clips_contain(clips, clip_arena, page_point) {
+                    continue;
+                }
+                let pdf_point = page_transform.public_to_pdf(page_point);
+                let dx = pdf_point.x - matrix.e;
+                let dy = pdf_point.y - matrix.f;
                 let u = (matrix.d * dx - matrix.c * dy) / det;
                 let v = (-matrix.b * dx + matrix.a * dy) / det;
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
@@ -241,25 +631,32 @@ impl Canvas {
                 let Some(sample) = image.pixel(img_x, img_y) else {
                     continue;
                 };
-                let alpha = (f32::from(sample[3]) * clamped_fill_alpha).round() as u32;
+                let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
+                    .round()
+                    .clamp(0.0, 256.0) as u16;
                 if alpha == 0 {
                     continue;
                 }
-                let index = (py as usize * self.width as usize + px as usize) * 3;
+                let index = (row_base + px as usize) * 3;
+                let inv = 256_u16 - alpha;
                 if let Some(slot) = self.pixels.get_mut(index..index + 3) {
-                    for channel in 0..3 {
-                        let source = u32::from(sample[channel]);
-                        let destination = u32::from(slot[channel]);
-                        slot[channel] =
-                            ((source * alpha + destination * (255 - alpha)) / 255) as u8;
-                    }
+                    slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128) >> 8)
+                        as u8;
+                    slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128) >> 8)
+                        as u8;
+                    slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128) >> 8)
+                        as u8;
                 }
             }
         }
-        Ok(())
     }
 
-    fn draw_text(&mut self, run: &TextRun) -> Result<(), DocsightError> {
+    fn draw_text(
+        &mut self,
+        run: &TextRun,
+        clip_arena: &ClipArena,
+        outline_arena: &OutlineArena,
+    ) -> Result<(), DocsightError> {
         if matches!(run.render_mode, 3 | 7) {
             return Ok(());
         }
@@ -268,7 +665,31 @@ impl Canvas {
         let fill_paint = argb_paint(run.argb);
         let stroke_paint = argb_paint(run.stroke_argb);
         if !run.glyphs.is_empty() {
-            return self.draw_outline_text(run, fill, stroke, fill_paint, stroke_paint);
+            let mut pad = run.font_size.max(0.0);
+            if stroke {
+                let stroke_pad = self.stroke_half_width(&run.stroke_style)
+                    * run.stroke_style.miter_limit.max(1.5)
+                    + 1.0 / self.scale;
+                pad = pad.max(stroke_pad);
+            }
+            if !self.rect_visible(
+                run.bbox.x0 - pad,
+                run.bbox.y0 - pad,
+                run.bbox.x1 + pad,
+                run.bbox.y1 + pad,
+            ) {
+                self.culled_commands += 1;
+                return Ok(());
+            }
+            return self.draw_outline_text(
+                run,
+                fill,
+                stroke,
+                fill_paint,
+                stroke_paint,
+                clip_arena,
+                outline_arena,
+            );
         }
         let visible = run.text.chars().any(|character| {
             !character.is_whitespace()
@@ -286,6 +707,7 @@ impl Canvas {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_outline_text(
         &mut self,
         run: &TextRun,
@@ -293,6 +715,8 @@ impl Canvas {
         stroke: bool,
         fill_paint: Paint,
         stroke_paint: Paint,
+        clip_arena: &ClipArena,
+        outline_arena: &OutlineArena,
     ) -> Result<(), DocsightError> {
         let units_per_em = run
             .glyphs
@@ -317,33 +741,173 @@ impl Canvas {
                 feature: "PDF outline text without a positive finite glyph advance".to_owned(),
             });
         }
-        let horizontal_scale = run.bbox.width() / advance;
-        let direction = if run.mirrored_x { -1.0 } else { 1.0 };
-        let mut cursor = if run.mirrored_x {
-            run.bbox.x1
+        let span_len = if matches!(run.rotation, 90 | 270) {
+            run.bbox.height()
         } else {
-            run.bbox.x0
+            run.bbox.width()
         };
-        for glyph in &run.glyphs {
-            let scale_x = nominal_scale * horizontal_scale * direction;
-            let contours =
-                transformed_glyph_contours(glyph, cursor, run.baseline_y, scale_x, nominal_scale);
+        let horizontal_scale = span_len / advance;
+        let direction = if run.mirrored_x { -1.0 } else { 1.0 };
+        let use_glyph_cache = self.dpi <= GLYPH_CACHE_MAX_DPI
+            && fill
+            && !stroke
+            && run.render_mode == 0
+            && !run.mirrored_x
+            && run.rotation == 0
+            && run.clips.is_empty();
+        let (mut cursor_x, mut cursor_y) = if run.rotation == 0 {
+            (
+                if run.mirrored_x {
+                    run.bbox.x1
+                } else {
+                    run.bbox.x0
+                },
+                run.baseline_y,
+            )
+        } else {
+            (run.baseline_x, run.baseline_y)
+        };
+        let scale_x_pt = nominal_scale * horizontal_scale * direction;
+        let paint_alpha_256 = (fill_paint.alpha.clamp(0.0, 1.0) * 256.0).round() as u16;
+        for glyph_ref in &run.glyphs {
+            let glyph = outline_arena.get(glyph_ref.outline).ok_or_else(|| {
+                DocsightError::BackendFailure {
+                    backend: "docsight-pdf".to_owned(),
+                    message: "glyph outline reference was missing from page arena".to_owned(),
+                }
+            })?;
+            if use_glyph_cache {
+                let gx = (cursor_x - self.offset_x) * self.scale;
+                let gy = (run.baseline_y - self.offset_y) * self.scale;
+                let gx64 = f64::from(gx);
+                let gy64 = f64::from(gy);
+                if gx64.is_finite()
+                    && gy64.is_finite()
+                    && gx64 >= f64::from(i32::MIN)
+                    && gx64 < f64::from(i32::MAX)
+                    && gy64 >= f64::from(i32::MIN)
+                    && gy64 < f64::from(i32::MAX)
+                {
+                    let mut ix = gx64.floor() as i32;
+                    let mut iy = gy64.floor() as i32;
+                    let mut sub_x = ((gx - ix as f32) * 4.0).round() as u8;
+                    let mut sub_y = ((gy - iy as f32) * 4.0).round() as u8;
+                    if sub_x >= 4 {
+                        ix = ix.saturating_add(1);
+                        sub_x = 0;
+                    }
+                    if sub_y >= 4 {
+                        iy = iy.saturating_add(1);
+                        sub_y = 0;
+                    }
+                    let scale_x_px = scale_x_pt * self.scale;
+                    let scale_y_px = nominal_scale * self.scale;
+                    let key = GlyphCacheKey {
+                        outline: glyph_ref.outline,
+                        scale_x_bits: scale_x_px.to_bits(),
+                        scale_y_bits: scale_y_px.to_bits(),
+                        sub_x,
+                        sub_y,
+                    };
+                    if let Some(bitmap) = self.glyph_cache.get(&key) {
+                        blit_glyph_bitmap(
+                            &mut self.pixels,
+                            self.width,
+                            self.height,
+                            ix.saturating_add(bitmap.left),
+                            iy.saturating_add(bitmap.top),
+                            bitmap,
+                            fill_paint.color,
+                            paint_alpha_256,
+                            &mut self.fill_scratch.alpha_row,
+                        );
+                        cursor_x += glyph_ref.advance * scale_x_pt;
+                        continue;
+                    }
+                    if let Some(bitmap) = rasterize_glyph_bitmap(
+                        glyph,
+                        sub_x as f32 * 0.25,
+                        sub_y as f32 * 0.25,
+                        scale_x_px,
+                        scale_y_px,
+                        &mut self.fill_scratch,
+                    ) {
+                        blit_glyph_bitmap(
+                            &mut self.pixels,
+                            self.width,
+                            self.height,
+                            ix.saturating_add(bitmap.left),
+                            iy.saturating_add(bitmap.top),
+                            &bitmap,
+                            fill_paint.color,
+                            paint_alpha_256,
+                            &mut self.fill_scratch.alpha_row,
+                        );
+                        self.glyph_cache.insert(key, bitmap);
+                        cursor_x += glyph_ref.advance * scale_x_pt;
+                        continue;
+                    }
+                }
+            }
+            let mut contours = std::mem::take(&mut self.fill_scratch.contours);
+            let mut pool = std::mem::take(&mut self.fill_scratch.contour_pool);
+            if run.rotation == 0 {
+                fill_glyph_contours(
+                    glyph,
+                    cursor_x,
+                    run.baseline_y,
+                    scale_x_pt,
+                    nominal_scale,
+                    &mut contours,
+                    &mut pool,
+                );
+            } else {
+                fill_glyph_contours_rotated(
+                    glyph,
+                    Point {
+                        x: cursor_x,
+                        y: cursor_y,
+                    },
+                    scale_x_pt,
+                    nominal_scale,
+                    run.rotation,
+                    &mut contours,
+                    &mut pool,
+                );
+            }
+            self.fill_scratch.contour_pool = pool;
             if stroke {
                 for contour in &contours {
                     if contour.is_empty() {
                         continue;
                     }
-                    let mut path = Vec::with_capacity(contour.len() + 1);
+                    let mut path = std::mem::take(&mut self.fill_scratch.stroke_path);
+                    path.clear();
+                    path.reserve(contour.len() + 1);
                     path.push(PathSegment::Move(contour[0]));
                     path.extend(contour.iter().skip(1).copied().map(PathSegment::Line));
                     path.push(PathSegment::Close);
-                    self.stroke_path(&path, stroke_paint, &run.stroke_style, &run.clips)?;
+                    let result = self.stroke_path(
+                        &path,
+                        stroke_paint,
+                        &run.stroke_style,
+                        &run.clips,
+                        clip_arena,
+                    );
+                    self.fill_scratch.stroke_path = path;
+                    result?;
                 }
             }
             if fill {
-                self.fill_polygons(&contours, fill_paint, false, &run.clips);
+                self.fill_polygons(&contours, fill_paint, false, &run.clips, clip_arena);
             }
-            cursor += glyph.advance * nominal_scale * horizontal_scale * direction;
+            self.fill_scratch.contours = contours;
+            match run.rotation {
+                90 => cursor_y += glyph_ref.advance * scale_x_pt,
+                180 => cursor_x -= glyph_ref.advance * scale_x_pt,
+                270 => cursor_y -= glyph_ref.advance * scale_x_pt,
+                _ => cursor_x += glyph_ref.advance * scale_x_pt,
+            }
         }
         Ok(())
     }
@@ -353,27 +917,41 @@ impl Canvas {
         path: &[PathSegment],
         paint: Paint,
         even_odd: bool,
-        clips: &[ClipRegion],
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
-        let polygons = flatten_subpaths(path, 0.125 / self.scale)?
-            .into_iter()
-            .filter(|polygon| polygon.len() >= 3)
-            .collect::<Vec<_>>();
-        if polygons.is_empty() {
-            return Ok(());
+        let mut subpaths = std::mem::take(&mut self.stroke_scratch.subpaths);
+        let mut point_pool = std::mem::take(&mut self.stroke_scratch.point_pool);
+        recycle_point_vecs(&mut subpaths, &mut point_pool);
+        let flattened =
+            flatten_subpaths_into(path, 0.25 / self.scale, &mut subpaths, &mut point_pool);
+        if let Err(error) = flattened {
+            recycle_point_vecs(&mut subpaths, &mut point_pool);
+            self.stroke_scratch.subpaths = subpaths;
+            self.stroke_scratch.point_pool = point_pool;
+            return Err(error);
         }
-        let polygons = polygons
-            .into_iter()
-            .map(|mut polygon| {
-                if polygon.first() != polygon.last()
-                    && let Some(first) = polygon.first().copied()
-                {
-                    polygon.push(first);
-                }
-                polygon
-            })
-            .collect::<Vec<_>>();
-        self.fill_polygons(&polygons, paint, even_odd, clips);
+        let mut polygons = std::mem::take(&mut self.fill_scratch.contours);
+        for mut polygon in subpaths.drain(..) {
+            if polygon.len() < 3 {
+                polygon.clear();
+                point_pool.push(polygon);
+                continue;
+            }
+            if polygon.first() != polygon.last()
+                && let Some(first) = polygon.first().copied()
+            {
+                polygon.push(first);
+            }
+            polygons.push(polygon);
+        }
+        self.stroke_scratch.subpaths = subpaths;
+        self.stroke_scratch.point_pool = point_pool;
+        if !polygons.is_empty() {
+            self.fill_polygons(&polygons, paint, even_odd, clips, clip_arena);
+        }
+        recycle_point_vecs(&mut polygons, &mut self.stroke_scratch.point_pool);
+        self.fill_scratch.contours = polygons;
         Ok(())
     }
 
@@ -382,14 +960,65 @@ impl Canvas {
         path: &[PathSegment],
         paint: Paint,
         style: &StrokeStyle,
-        clips: &[ClipRegion],
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
-        let subpaths = flatten_subpaths(path, 0.125 / self.scale)?;
-        let mut pieces = Vec::new();
-        for points in subpaths {
-            pieces.extend(dashed_pieces(&points, &style.dash, style.dash_phase));
+        let mut subpaths = std::mem::take(&mut self.stroke_scratch.subpaths);
+        let mut point_pool = std::mem::take(&mut self.stroke_scratch.point_pool);
+        recycle_point_vecs(&mut subpaths, &mut point_pool);
+        let flattened =
+            flatten_subpaths_into(path, 0.25 / self.scale, &mut subpaths, &mut point_pool);
+        if let Err(error) = flattened {
+            recycle_point_vecs(&mut subpaths, &mut point_pool);
+            self.stroke_scratch.subpaths = subpaths;
+            self.stroke_scratch.point_pool = point_pool;
+            return Err(error);
         }
-        self.stroke_pieces(&pieces, paint, style, clips);
+        if style.dash.is_empty() {
+            let piece_refs: Vec<StrokePieceRef<'_>> = subpaths
+                .iter()
+                .filter(|points| points.len() >= 2)
+                .map(|points| StrokePieceRef {
+                    points: points.as_slice(),
+                    closed: points.first() == points.last(),
+                })
+                .collect();
+            self.stroke_pieces_refs(&piece_refs, paint, style, clips, clip_arena);
+        } else {
+            let mut pieces = std::mem::take(&mut self.stroke_scratch.pieces);
+            for mut piece in pieces.drain(..) {
+                piece.points.clear();
+                point_pool.push(piece.points);
+            }
+            let mut dash_effective = std::mem::take(&mut self.stroke_scratch.dash_effective);
+            for points in &subpaths {
+                dashed_pieces_into(
+                    points,
+                    &style.dash,
+                    style.dash_phase,
+                    &mut dash_effective,
+                    &mut point_pool,
+                    &mut pieces,
+                );
+            }
+            self.stroke_scratch.dash_effective = dash_effective;
+            let piece_refs: Vec<StrokePieceRef<'_>> = pieces
+                .iter()
+                .map(|piece| StrokePieceRef {
+                    points: piece.points.as_slice(),
+                    closed: piece.closed,
+                })
+                .collect();
+            self.stroke_pieces_refs(&piece_refs, paint, style, clips, clip_arena);
+            for mut piece in pieces.drain(..) {
+                piece.points.clear();
+                point_pool.push(piece.points);
+            }
+            self.stroke_scratch.pieces = pieces;
+        }
+        recycle_point_vecs(&mut subpaths, &mut point_pool);
+        self.stroke_scratch.subpaths = subpaths;
+        self.stroke_scratch.point_pool = point_pool;
         Ok(())
     }
 
@@ -398,31 +1027,22 @@ impl Canvas {
         polygons: &[Vec<Point>],
         paint: Paint,
         even_odd: bool,
-        clips: &[ClipRegion],
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
     ) {
         if polygons.is_empty() || polygons.iter().all(|polygon| polygon.is_empty()) {
             return;
         }
-        let min_x = polygons
-            .iter()
-            .flatten()
-            .map(|point| point.x)
-            .fold(f32::INFINITY, f32::min);
-        let min_y = polygons
-            .iter()
-            .flatten()
-            .map(|point| point.y)
-            .fold(f32::INFINITY, f32::min);
-        let max_x = polygons
-            .iter()
-            .flatten()
-            .map(|point| point.x)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let max_y = polygons
-            .iter()
-            .flatten()
-            .map(|point| point.y)
-            .fold(f32::NEG_INFINITY, f32::max);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for point in polygons.iter().flatten() {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
         if !min_x.is_finite()
             || !min_y.is_finite()
             || !max_x.is_finite()
@@ -440,11 +1060,6 @@ impl Canvas {
             return;
         }
         let raster_width = (x1 - x0) as usize;
-        let raster_height = (y1 - y0) as usize;
-        let coverage_len = raster_width.saturating_mul(raster_height);
-        self.fill_scratch.coverage.clear();
-        self.fill_scratch.coverage.resize(coverage_len, 0);
-        self.fill_scratch.edges.clear();
         self.fill_scratch.edges.clear();
         for (ordinal, edge) in polygons
             .iter()
@@ -466,19 +1081,30 @@ impl Canvas {
         });
         self.fill_scratch.active_edges.clear();
         self.fill_scratch.next_edge = 0;
+        self.fill_scratch.coverage.resize(raster_width, 0);
+        let tile_row_cap = raster_width.min(TILE_SIZE as usize);
+        self.fill_scratch.alpha_row.resize(tile_row_cap, 0);
         let scale = self.scale;
         let offset_x = self.offset_x;
         let offset_y = self.offset_y;
-        {
-            let FillScratch {
-                edges,
-                active_edges,
-                next_edge,
-                crossings,
-                spans,
-                coverage,
-            } = &mut self.fill_scratch;
-            for y in y0..y1 {
+        let paint_alpha_256 = (paint.alpha.clamp(0.0, 1.0) * 256.0).round() as u16;
+        let width_usize = self.width as usize;
+        let has_clips = !clips.is_empty();
+        let FillScratch {
+            edges,
+            active_edges,
+            next_edge,
+            crossings,
+            spans,
+            coverage,
+            alpha_row,
+            ..
+        } = &mut self.fill_scratch;
+        let mut tile_y0 = y0;
+        while tile_y0 < y1 {
+            let tile_y1 = (tile_y0 + TILE_SIZE).min(y1);
+            for y in tile_y0..tile_y1 {
+                coverage[..raster_width].fill(0);
                 for sample_y in [0.125, 0.375, 0.625, 0.875] {
                     let scan_y = (y as f32 + sample_y) / scale + offset_y;
                     while *next_edge < edges.len()
@@ -507,79 +1133,128 @@ impl Canvas {
                                 break;
                             }
                             if point.x >= spans[span_index].0
-                                && clips.iter().all(|clip| clip_contains(clip, point))
+                                && (!has_clips || all_clips_contain(clips, clip_arena, point))
                             {
                                 let local_x = (x - x0) as usize;
-                                let local_y = (y - y0) as usize;
-                                let index = local_y * raster_width + local_x;
-                                coverage[index] = coverage[index].saturating_add(1);
+                                coverage[local_x] = coverage[local_x].saturating_add(1);
                             }
                         }
                     }
                 }
-            }
-        }
-        let width = self.width;
-        let height = self.height;
-        let pixels = &mut self.pixels;
-        for (local_y, row) in self
-            .fill_scratch
-            .coverage
-            .chunks_exact(raster_width)
-            .enumerate()
-        {
-            for (local_x, count) in row.iter().enumerate() {
-                if *count != 0 {
-                    blend_pixel_at(
-                        pixels,
-                        width,
-                        height,
-                        x0 + local_x as i32,
-                        y0 + local_y as i32,
-                        paint.color,
-                        f32::from(*count) / COVERAGE_SAMPLES.len() as f32 * paint.alpha,
-                    );
+                let row_offset = (y as usize * width_usize + x0 as usize) * 3;
+                let mut local_x0 = 0_usize;
+                while local_x0 < raster_width {
+                    let chunk_len = (raster_width - local_x0).min(TILE_SIZE as usize);
+                    let mut any_nonzero = false;
+                    for (dst, &count) in alpha_row[..chunk_len]
+                        .iter_mut()
+                        .zip(&coverage[local_x0..local_x0 + chunk_len])
+                    {
+                        if count == 0 {
+                            *dst = 0;
+                        } else {
+                            *dst = (u16::from(count) * paint_alpha_256 + 8) >> 4;
+                            any_nonzero = true;
+                        }
+                    }
+                    if any_nonzero {
+                        let start = row_offset + local_x0 * 3;
+                        blend_row_u8(
+                            &mut self.pixels[start..start + chunk_len * 3],
+                            paint.color,
+                            &alpha_row[..chunk_len],
+                        );
+                    }
+                    local_x0 += chunk_len;
                 }
             }
+            tile_y0 = tile_y1;
         }
     }
 
-    fn stroke_pieces(
+    fn stroke_pieces_refs(
         &mut self,
-        pieces: &[StrokePiece],
+        pieces: &[StrokePieceRef<'_>],
         paint: Paint,
         style: &StrokeStyle,
-        clips: &[ClipRegion],
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
     ) {
         if pieces.is_empty() {
             return;
         }
         let half_width = self.stroke_half_width(style);
-        let Some(area) = self.stroke_area(pieces, half_width, style) else {
+        let Some(area) = self.stroke_area_refs(pieces, half_width, style) else {
             return;
         };
-        let masks = self.stroke_masks(pieces, &area, half_width, style);
-        for y in area.y0..area.y1 {
-            for x in area.x0..area.x1 {
-                let mask = masks[area.index(x, y)];
-                if mask == 0 {
-                    continue;
+        self.stroke_masks_into(pieces, &area, half_width, style);
+        let area_width = (area.x1 - area.x0) as usize;
+        let tile_row_cap = area_width.min(TILE_SIZE as usize);
+        self.stroke_scratch.alpha_row.resize(tile_row_cap, 0);
+        let paint_alpha_256 = (paint.alpha.clamp(0.0, 1.0) * 256.0).round() as u16;
+        let width_usize = self.width as usize;
+        let has_clips = !clips.is_empty();
+        let scale = self.scale;
+        let offset_x = self.offset_x;
+        let offset_y = self.offset_y;
+        let masks = &self.stroke_scratch.masks;
+        let alpha_row = &mut self.stroke_scratch.alpha_row;
+        let mut tile_y0 = area.y0;
+        while tile_y0 < area.y1 {
+            let tile_y1 = (tile_y0 + TILE_SIZE).min(area.y1);
+            let mut tile_x0 = area.x0;
+            while tile_x0 < area.x1 {
+                let tile_x1 = (tile_x0 + TILE_SIZE).min(area.x1);
+                let chunk_len = (tile_x1 - tile_x0) as usize;
+                for y in tile_y0..tile_y1 {
+                    let row_mask_base =
+                        (y - area.y0) as usize * area_width + (tile_x0 - area.x0) as usize;
+                    let mut any_nonzero = false;
+                    for (offset, dst) in alpha_row[..chunk_len].iter_mut().enumerate() {
+                        let mask = masks[row_mask_base + offset];
+                        if mask == 0 {
+                            *dst = 0;
+                            continue;
+                        }
+                        let covered = if !has_clips {
+                            mask.count_ones() as u16
+                        } else {
+                            let x = tile_x0 + offset as i32;
+                            COVERAGE_SAMPLES
+                                .iter()
+                                .enumerate()
+                                .filter(|(bit, (sample_x, sample_y))| {
+                                    mask & (1 << bit) != 0
+                                        && all_clips_contain(
+                                            clips,
+                                            clip_arena,
+                                            sample_point_values(
+                                                x, y, *sample_x, *sample_y, scale, offset_x,
+                                                offset_y,
+                                            ),
+                                        )
+                                })
+                                .count() as u16
+                        };
+                        if covered == 0 {
+                            *dst = 0;
+                        } else {
+                            *dst = (covered * paint_alpha_256 + 8) >> 4;
+                            any_nonzero = true;
+                        }
+                    }
+                    if any_nonzero {
+                        let start = (y as usize * width_usize + tile_x0 as usize) * 3;
+                        blend_row_u8(
+                            &mut self.pixels[start..start + chunk_len * 3],
+                            paint.color,
+                            &alpha_row[..chunk_len],
+                        );
+                    }
                 }
-                let covered = COVERAGE_SAMPLES
-                    .iter()
-                    .enumerate()
-                    .filter(|(bit, (sample_x, sample_y))| {
-                        mask & (1 << bit) != 0
-                            && clips.iter().all(|clip| {
-                                clip_contains(clip, self.sample_point(x, y, *sample_x, *sample_y))
-                            })
-                    })
-                    .count();
-                let coverage = covered as f32 / COVERAGE_SAMPLES.len() as f32;
-                if coverage > 0.0 {
-                    self.blend_pixel(x, y, paint.color, coverage * paint.alpha);
-                }
+                tile_x0 = tile_x1;
             }
+            tile_y0 = tile_y1;
         }
     }
 
@@ -591,71 +1266,60 @@ impl Canvas {
         }
     }
 
-    /// Pixels a stroke may touch: the bounds of all its points, expanded by the widest join.
-    fn stroke_area(
+    fn stroke_area_refs(
         &self,
-        pieces: &[StrokePiece],
+        pieces: &[StrokePieceRef<'_>],
         half_width: f32,
         style: &StrokeStyle,
     ) -> Option<PixelArea> {
         let expansion = half_width * style.miter_limit.max(1.0) + 1.0 / self.scale;
-        let min_x = pieces
-            .iter()
-            .flat_map(|piece| piece.points.iter())
-            .map(|point| point.x)
-            .fold(f32::INFINITY, f32::min)
-            - expansion;
-        let min_y = pieces
-            .iter()
-            .flat_map(|piece| piece.points.iter())
-            .map(|point| point.y)
-            .fold(f32::INFINITY, f32::min)
-            - expansion;
-        let max_x = pieces
-            .iter()
-            .flat_map(|piece| piece.points.iter())
-            .map(|point| point.x)
-            .fold(f32::NEG_INFINITY, f32::max)
-            + expansion;
-        let max_y = pieces
-            .iter()
-            .flat_map(|piece| piece.points.iter())
-            .map(|point| point.y)
-            .fold(f32::NEG_INFINITY, f32::max)
-            + expansion;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for point in pieces.iter().flat_map(|piece| piece.points.iter()) {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
         let area = PixelArea {
-            x0: self.pixel_floor_x(min_x).max(0),
-            y0: self.pixel_floor_y(min_y).max(0),
-            x1: self.pixel_ceil_x(max_x).min(self.width as i32),
-            y1: self.pixel_ceil_y(max_y).min(self.height as i32),
+            x0: self.pixel_floor_x(min_x - expansion).max(0),
+            y0: self.pixel_floor_y(min_y - expansion).max(0),
+            x1: self.pixel_ceil_x(max_x + expansion).min(self.width as i32),
+            y1: self.pixel_ceil_y(max_y + expansion).min(self.height as i32),
         };
         (area.x1 > area.x0 && area.y1 > area.y0).then_some(area)
     }
 
-    /// Coverage-sample bitmask of every pixel in `area`, testing each segment, join and cap
-    /// only over the pixels it can reach instead of over the whole stroke.
-    fn stroke_masks(
-        &self,
-        pieces: &[StrokePiece],
+    fn stroke_masks_into(
+        &mut self,
+        pieces: &[StrokePieceRef<'_>],
         area: &PixelArea,
         half_width: f32,
         style: &StrokeStyle,
-    ) -> Vec<u16> {
-        let mut masks = vec![0u16; area.len()];
-        let margin = 1.0 / self.scale;
+    ) {
+        let area_len = area.len();
+        self.stroke_scratch.masks.clear();
+        self.stroke_scratch.masks.resize(area_len, 0);
+        let scale = self.scale;
+        let offset_x = self.offset_x;
+        let offset_y = self.offset_y;
+        let margin = 1.0 / scale;
         let strip_reach = half_width + margin;
         let vertex_reach = half_width * style.miter_limit.max(1.5) + margin;
+        let masks = &mut self.stroke_scratch.masks;
         for piece in pieces {
             for pair in piece.points.windows(2) {
                 let bounds = PointBounds::around(&[pair[0], pair[1]], strip_reach);
-                self.mark_samples(&mut masks, area, bounds, |point| {
+                mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
                     point_in_segment_strip(point, pair[0], pair[1], half_width)
                 });
             }
             let vertices = if piece.closed && piece.points.len() > 2 {
                 &piece.points[..piece.points.len() - 1]
             } else {
-                &piece.points[..]
+                piece.points
             };
             if piece.closed {
                 for index in 0..vertices.len() {
@@ -663,14 +1327,14 @@ impl Canvas {
                     let current = vertices[index];
                     let next = vertices[(index + 1) % vertices.len()];
                     let bounds = PointBounds::around(&[current], vertex_reach);
-                    self.mark_samples(&mut masks, area, bounds, |point| {
+                    mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
                         point_in_join(point, previous, current, next, half_width, style)
                     });
                 }
             } else {
                 for window in vertices.windows(3) {
                     let bounds = PointBounds::around(&[window[1]], vertex_reach);
-                    self.mark_samples(&mut masks, area, bounds, |point| {
+                    mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
                         point_in_join(point, window[0], window[1], window[2], half_width, style)
                     });
                 }
@@ -681,43 +1345,11 @@ impl Canvas {
                         (vertices[last], vertices[last - 1]),
                     ] {
                         let bounds = PointBounds::around(&[endpoint], vertex_reach);
-                        self.mark_samples(&mut masks, area, bounds, |point| {
+                        mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
                             point_in_cap(point, endpoint, adjacent, half_width, style.cap)
                         });
                     }
                 }
-            }
-        }
-        masks
-    }
-
-    /// Sets the bit of every coverage sample inside `area` and `bounds` that `contains` accepts.
-    fn mark_samples(
-        &self,
-        masks: &mut [u16],
-        area: &PixelArea,
-        bounds: PointBounds,
-        contains: impl Fn(Point) -> bool,
-    ) {
-        let x0 = self.pixel_floor_x(bounds.min_x).max(area.x0);
-        let y0 = self.pixel_floor_y(bounds.min_y).max(area.y0);
-        let x1 = self.pixel_ceil_x(bounds.max_x).min(area.x1);
-        let y1 = self.pixel_ceil_y(bounds.max_y).min(area.y1);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let index = area.index(x, y);
-                let mut mask = masks[index];
-                if mask == u16::MAX {
-                    continue;
-                }
-                for (bit, (sample_x, sample_y)) in COVERAGE_SAMPLES.iter().enumerate() {
-                    if mask & (1 << bit) == 0
-                        && contains(self.sample_point(x, y, *sample_x, *sample_y))
-                    {
-                        mask |= 1 << bit;
-                    }
-                }
-                masks[index] = mask;
             }
         }
     }
@@ -749,29 +1381,362 @@ impl Canvas {
         }
         ((value - self.offset_y) * self.scale).ceil() as i32
     }
+}
 
-    fn sample_point(&self, x: i32, y: i32, sample_x: f32, sample_y: f32) -> Point {
-        sample_point_values(
-            x,
-            y,
-            sample_x,
-            sample_y,
-            self.scale,
-            self.offset_x,
-            self.offset_y,
-        )
+fn blend_row_u8(dst_rgb: &mut [u8], color: Color, alphas: &[u16]) {
+    let red = u16::from(color.red);
+    let green = u16::from(color.green);
+    let blue = u16::from(color.blue);
+    for (pixel, &alpha) in dst_rgb.chunks_exact_mut(3).zip(alphas.iter()) {
+        let inv = 256_u16 - alpha;
+        pixel[0] = ((red * alpha + u16::from(pixel[0]) * inv + 128) >> 8) as u8;
+        pixel[1] = ((green * alpha + u16::from(pixel[1]) * inv + 128) >> 8) as u8;
+        pixel[2] = ((blue * alpha + u16::from(pixel[2]) * inv + 128) >> 8) as u8;
     }
+}
 
-    fn blend_pixel(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
-        blend_pixel_at(
-            &mut self.pixels,
-            self.width,
-            self.height,
-            x,
-            y,
-            color,
-            coverage,
-        );
+fn box_average_rgba(
+    image: &docsight_core::DecodedImage,
+    sx0: u32,
+    sy0: u32,
+    sx1: u32,
+    sy1: u32,
+) -> [u8; 4] {
+    let mut red_sum = 0_u64;
+    let mut green_sum = 0_u64;
+    let mut blue_sum = 0_u64;
+    let mut alpha_sum = 0_u64;
+    let mut count = 0_u64;
+    for sy in sy0..sy1 {
+        for sx in sx0..sx1 {
+            if let Some(sample) = image.pixel(sx, sy) {
+                let a = u64::from(sample[3]);
+                red_sum += u64::from(sample[0]) * a;
+                green_sum += u64::from(sample[1]) * a;
+                blue_sum += u64::from(sample[2]) * a;
+                alpha_sum += a;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 || alpha_sum == 0 {
+        return [0, 0, 0, 0];
+    }
+    let alpha = ((alpha_sum + count / 2) / count) as u8;
+    let half = alpha_sum / 2;
+    [
+        ((red_sum + half) / alpha_sum) as u8,
+        ((green_sum + half) / alpha_sum) as u8,
+        ((blue_sum + half) / alpha_sum) as u8,
+        alpha,
+    ]
+}
+
+fn rasterize_glyph_bitmap(
+    glyph: &GlyphOutline,
+    origin_x: f32,
+    baseline_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    scratch: &mut FillScratch,
+) -> Option<GlyphBitmap> {
+    let mut contours = std::mem::take(&mut scratch.contours);
+    let mut pool = std::mem::take(&mut scratch.contour_pool);
+    fill_glyph_contours(
+        glyph,
+        origin_x,
+        baseline_y,
+        scale_x,
+        scale_y,
+        &mut contours,
+        &mut pool,
+    );
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in contours.iter().flatten() {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || min_x > max_x
+        || min_y > max_y
+    {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return Some(GlyphBitmap {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            alpha: Vec::new(),
+        });
+    }
+    let min_x64 = f64::from(min_x).floor();
+    let min_y64 = f64::from(min_y).floor();
+    let max_x64 = f64::from(max_x).ceil();
+    let max_y64 = f64::from(max_y).ceil();
+    let i32_min = f64::from(i32::MIN);
+    let i32_max = f64::from(i32::MAX);
+    if min_x64 < i32_min || max_x64 > i32_max || min_y64 < i32_min || max_y64 > i32_max {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return None;
+    }
+    let px0_i64 = min_x64 as i64;
+    let py0_i64 = min_y64 as i64;
+    let px1_i64 = max_x64 as i64;
+    let py1_i64 = max_y64 as i64;
+    let span_w = px1_i64.checked_sub(px0_i64)?;
+    let span_h = py1_i64.checked_sub(py0_i64)?;
+    if span_w <= 0 || span_h <= 0 {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return Some(GlyphBitmap {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            alpha: Vec::new(),
+        });
+    }
+    let (Ok(width), Ok(height), Ok(left), Ok(top)) = (
+        usize::try_from(span_w),
+        usize::try_from(span_h),
+        i32::try_from(px0_i64),
+        i32::try_from(py0_i64),
+    ) else {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return None;
+    };
+    let Some(pixel_len) = width.checked_mul(height) else {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return None;
+    };
+    if pixel_len > GLYPH_CACHE_MAX_PIXELS {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return None;
+    }
+    let px0 = left;
+    let py0 = top;
+    let px1 = px1_i64 as i32;
+    let py1 = py1_i64 as i32;
+    scratch.edges.clear();
+    for (ordinal, edge) in contours
+        .iter()
+        .flat_map(|contour| contour.windows(2))
+        .enumerate()
+    {
+        scratch.edges.push(ScanEdge {
+            start: edge[0],
+            end: edge[1],
+            min_y: edge[0].y.min(edge[1].y),
+            max_y: edge[0].y.max(edge[1].y),
+            ordinal,
+        });
+    }
+    scratch.edges.sort_by(|left, right| {
+        left.min_y
+            .total_cmp(&right.min_y)
+            .then_with(|| left.ordinal.cmp(&right.ordinal))
+    });
+    scratch.active_edges.clear();
+    scratch.next_edge = 0;
+    let mut alpha = vec![0_u8; pixel_len];
+    for y in py0..py1 {
+        let row_base = (y - py0) as usize * width;
+        for sample_y in [0.125, 0.375, 0.625, 0.875] {
+            let scan_y = y as f32 + sample_y;
+            while scratch.next_edge < scratch.edges.len()
+                && (scratch.edges[scratch.next_edge].min_y.is_nan()
+                    || scratch.edges[scratch.next_edge].min_y <= scan_y)
+            {
+                if !scratch.edges[scratch.next_edge].min_y.is_nan() {
+                    scratch.active_edges.push(scratch.next_edge);
+                }
+                scratch.next_edge += 1;
+            }
+            scratch
+                .active_edges
+                .retain(|index| scratch.edges[*index].max_y > scan_y);
+            scanline_spans_into(
+                &scratch.edges,
+                &scratch.active_edges,
+                scan_y,
+                false,
+                &mut scratch.crossings,
+                &mut scratch.spans,
+            );
+            if scratch.spans.is_empty() {
+                continue;
+            }
+            let mut span_index = 0_usize;
+            for x in px0..px1 {
+                for sample_x in [0.125, 0.375, 0.625, 0.875] {
+                    let point_x = x as f32 + sample_x;
+                    while span_index < scratch.spans.len() && point_x >= scratch.spans[span_index].1
+                    {
+                        span_index += 1;
+                    }
+                    if span_index == scratch.spans.len() {
+                        break;
+                    }
+                    if point_x >= scratch.spans[span_index].0 {
+                        let local_x = (x - px0) as usize;
+                        alpha[row_base + local_x] = alpha[row_base + local_x].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    scratch.contours = contours;
+    scratch.contour_pool = pool;
+    Some(GlyphBitmap {
+        left,
+        top,
+        width,
+        height,
+        alpha,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_glyph_bitmap(
+    pixels: &mut [u8],
+    canvas_width: u32,
+    canvas_height: u32,
+    dest_x: i32,
+    dest_y: i32,
+    bitmap: &GlyphBitmap,
+    color: Color,
+    paint_alpha_256: u16,
+    alpha_row: &mut Vec<u16>,
+) {
+    if bitmap.width == 0 || bitmap.height == 0 || paint_alpha_256 == 0 {
+        return;
+    }
+    let (Ok(bw_i32), Ok(bh_i32)) = (i32::try_from(bitmap.width), i32::try_from(bitmap.height))
+    else {
+        return;
+    };
+    let width_i64 = i64::from(canvas_width);
+    let height_i64 = i64::from(canvas_height);
+    let dest_x64 = i64::from(dest_x);
+    let dest_y64 = i64::from(dest_y);
+    let x0 = dest_x64.max(0);
+    let y0 = dest_y64.max(0);
+    let x1 = dest_x64.saturating_add(i64::from(bw_i32)).min(width_i64);
+    let y1 = dest_y64.saturating_add(i64::from(bh_i32)).min(height_i64);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (Ok(skip_x), Ok(copy_w)) = (usize::try_from(x0 - dest_x64), usize::try_from(x1 - x0))
+    else {
+        return;
+    };
+    let canvas_w = canvas_width as usize;
+    alpha_row.resize(copy_w.min(TILE_SIZE as usize), 0);
+    for y in y0..y1 {
+        let Ok(src_y) = usize::try_from(y - dest_y64) else {
+            continue;
+        };
+        let src_start = src_y * bitmap.width + skip_x;
+        let dst_start = (y as usize * canvas_w + x0 as usize) * 3;
+        let mut offset = 0_usize;
+        while offset < copy_w {
+            let chunk = (copy_w - offset).min(TILE_SIZE as usize);
+            let mut any_nonzero = false;
+            for (dst, &count) in alpha_row[..chunk]
+                .iter_mut()
+                .zip(&bitmap.alpha[src_start + offset..src_start + offset + chunk])
+            {
+                if count == 0 {
+                    *dst = 0;
+                } else {
+                    *dst = (u16::from(count) * paint_alpha_256 + 8) >> 4;
+                    any_nonzero = true;
+                }
+            }
+            if any_nonzero {
+                let row_dst = dst_start + offset * 3;
+                blend_row_u8(
+                    &mut pixels[row_dst..row_dst + chunk * 3],
+                    color,
+                    &alpha_row[..chunk],
+                );
+            }
+            offset += chunk;
+        }
+    }
+}
+
+fn mark_samples_at(
+    masks: &mut [u16],
+    area: &PixelArea,
+    bounds: PointBounds,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    contains: impl Fn(Point) -> bool,
+) {
+    let x0 = if bounds.min_x.is_finite() {
+        ((bounds.min_x - offset_x) * scale).floor() as i32
+    } else {
+        0
+    }
+    .max(area.x0);
+    let y0 = if bounds.min_y.is_finite() {
+        ((bounds.min_y - offset_y) * scale).floor() as i32
+    } else {
+        0
+    }
+    .max(area.y0);
+    let x1 = if bounds.max_x.is_finite() {
+        ((bounds.max_x - offset_x) * scale).ceil() as i32
+    } else {
+        0
+    }
+    .min(area.x1);
+    let y1 = if bounds.max_y.is_finite() {
+        ((bounds.max_y - offset_y) * scale).ceil() as i32
+    } else {
+        0
+    }
+    .min(area.y1);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let index = area.index(x, y);
+            let mut mask = masks[index];
+            if mask == u16::MAX {
+                continue;
+            }
+            for (bit, (sample_x, sample_y)) in COVERAGE_SAMPLES.iter().enumerate() {
+                if mask & (1 << bit) == 0
+                    && contains(sample_point_values(
+                        x, y, *sample_x, *sample_y, scale, offset_x, offset_y,
+                    ))
+                {
+                    mask |= 1 << bit;
+                }
+            }
+            masks[index] = mask;
+        }
+    }
+}
+
+fn recycle_point_vecs(vecs: &mut Vec<Vec<Point>>, pool: &mut Vec<Vec<Point>>) {
+    for mut vec in vecs.drain(..) {
+        vec.clear();
+        pool.push(vec);
     }
 }
 
@@ -790,27 +1755,12 @@ fn sample_point_values(
     }
 }
 
-fn blend_pixel_at(
-    pixels: &mut [u8],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    color: Color,
-    coverage: f32,
-) {
-    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
-        return;
-    }
-    let index = (y as usize * width as usize + x as usize) * 3;
-    let coverage = coverage.clamp(0.0, 1.0);
-    let inverse = 1.0 - coverage;
-    pixels[index] =
-        (f32::from(color.red) * coverage + f32::from(pixels[index]) * inverse).round() as u8;
-    pixels[index + 1] =
-        (f32::from(color.green) * coverage + f32::from(pixels[index + 1]) * inverse).round() as u8;
-    pixels[index + 2] =
-        (f32::from(color.blue) * coverage + f32::from(pixels[index + 2]) * inverse).round() as u8;
+fn all_clips_contain(clips: &[ClipId], clip_arena: &ClipArena, point: Point) -> bool {
+    clips.iter().all(|&id| {
+        clip_arena
+            .get(id)
+            .is_some_and(|clip| clip_contains(clip, point))
+    })
 }
 
 fn clip_contains(clip: &ClipRegion, point: Point) -> bool {
@@ -894,6 +1844,11 @@ struct StrokePiece {
     closed: bool,
 }
 
+struct StrokePieceRef<'a> {
+    points: &'a [Point],
+    closed: bool,
+}
+
 /// Half-open pixel rectangle `[x0, x1) x [y0, y1)` of the raster.
 struct PixelArea {
     x0: i32,
@@ -938,18 +1893,19 @@ impl PointBounds {
     }
 }
 
-fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePiece> {
+fn dashed_pieces_into(
+    points: &[Point],
+    pattern: &[f32],
+    phase: f32,
+    effective: &mut Vec<f32>,
+    pool: &mut Vec<Vec<Point>>,
+    result: &mut Vec<StrokePiece>,
+) {
     if points.len() < 2 {
-        return Vec::new();
+        return;
     }
-    let closed = points.first() == points.last();
-    if pattern.is_empty() {
-        return vec![StrokePiece {
-            points: points.to_vec(),
-            closed,
-        }];
-    }
-    let mut effective = pattern.to_vec();
+    effective.clear();
+    effective.extend_from_slice(pattern);
     if effective.len() % 2 == 1 {
         effective.extend_from_slice(pattern);
     }
@@ -968,8 +1924,7 @@ fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePie
     }
     let mut remaining = effective[pattern_index] - offset;
     let mut on = pattern_index.is_multiple_of(2);
-    let mut current = Vec::new();
-    let mut result = Vec::new();
+    let mut current = pool.pop().unwrap_or_default();
     for pair in points.windows(2) {
         let start = pair[0];
         let end = pair[1];
@@ -981,8 +1936,9 @@ fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePie
         while traversed < length {
             while remaining <= f32::EPSILON {
                 if !on && current.len() >= 2 {
+                    let completed = std::mem::replace(&mut current, pool.pop().unwrap_or_default());
                     result.push(StrokePiece {
-                        points: std::mem::take(&mut current),
+                        points: completed,
                         closed: false,
                     });
                 }
@@ -999,8 +1955,9 @@ fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePie
                 }
                 current.push(segment_end);
             } else if current.len() >= 2 {
+                let completed = std::mem::replace(&mut current, pool.pop().unwrap_or_default());
                 result.push(StrokePiece {
-                    points: std::mem::take(&mut current),
+                    points: completed,
                     closed: false,
                 });
             }
@@ -1013,7 +1970,35 @@ fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePie
             points: current,
             closed: false,
         });
+    } else {
+        current.clear();
+        pool.push(current);
     }
+}
+
+#[cfg(test)]
+fn dashed_pieces(points: &[Point], pattern: &[f32], phase: f32) -> Vec<StrokePiece> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let closed = points.first() == points.last();
+    if pattern.is_empty() {
+        return vec![StrokePiece {
+            points: points.to_vec(),
+            closed,
+        }];
+    }
+    let mut effective = Vec::new();
+    let mut pool = Vec::new();
+    let mut result = Vec::new();
+    dashed_pieces_into(
+        points,
+        pattern,
+        phase,
+        &mut effective,
+        &mut pool,
+        &mut result,
+    );
     result
 }
 
@@ -1121,18 +2106,22 @@ fn point_in_join(
     let side = -turn.signum();
     let outer_incoming = add(current, scale(left_normal(incoming), side * half_width));
     let outer_outgoing = add(current, scale(left_normal(outgoing), side * half_width));
-    let mut polygon = vec![current, outer_incoming];
+    let mut polygon = [current; 5];
+    polygon[1] = outer_incoming;
+    let mut len = 2_usize;
     if style.join == LineJoin::Miter {
         let denominator = cross(incoming, outgoing);
         let parameter = cross(subtract(outer_outgoing, outer_incoming), outgoing) / denominator;
         let miter = add(outer_incoming, scale(incoming, parameter));
         if distance(current, miter) <= half_width * style.miter_limit {
-            polygon.push(miter);
+            polygon[len] = miter;
+            len += 1;
         }
     }
-    polygon.push(outer_outgoing);
-    polygon.push(current);
-    winding_number(point, &polygon) != 0
+    polygon[len] = outer_outgoing;
+    polygon[len + 1] = current;
+    len += 2;
+    winding_number(point, &polygon[..len]) != 0
 }
 
 fn normalize(point: Point) -> Point {
@@ -1195,32 +2184,40 @@ fn interpolate(start: Point, end: Point, amount: f32) -> Point {
     }
 }
 
-fn flatten_subpaths(
+fn flatten_subpaths_into(
     path: &[PathSegment],
     tolerance: f32,
-) -> Result<Vec<Vec<Point>>, DocsightError> {
-    let mut result = Vec::new();
-    let mut current = Vec::new();
+    result: &mut Vec<Vec<Point>>,
+    pool: &mut Vec<Vec<Point>>,
+) -> Result<(), DocsightError> {
+    let mut current = pool.pop().unwrap_or_default();
     let mut cursor = None;
     for segment in path {
         match segment {
             PathSegment::Move(point) => {
                 if !current.is_empty() {
-                    result.push(std::mem::take(&mut current));
+                    let completed = std::mem::replace(&mut current, pool.pop().unwrap_or_default());
+                    result.push(completed);
                 }
                 current.push(*point);
                 cursor = Some(*point);
             }
             PathSegment::Line(point) => {
                 if cursor.is_none() {
+                    current.clear();
+                    pool.push(current);
                     return Err(malformed_path("line segment has no starting point"));
                 }
                 current.push(*point);
                 cursor = Some(*point);
             }
             PathSegment::Cubic(control1, control2, end) => {
-                let start = cursor.ok_or_else(|| malformed_path("curve has no starting point"))?;
-                flatten_cubic(
+                let Some(start) = cursor else {
+                    current.clear();
+                    pool.push(current);
+                    return Err(malformed_path("curve has no starting point"));
+                };
+                if let Err(error) = flatten_cubic(
                     start,
                     *control1,
                     *control2,
@@ -1228,7 +2225,11 @@ fn flatten_subpaths(
                     tolerance,
                     0,
                     &mut current,
-                )?;
+                ) {
+                    current.clear();
+                    pool.push(current);
+                    return Err(error);
+                }
                 cursor = Some(*end);
             }
             PathSegment::Close => {
@@ -1242,8 +2243,10 @@ fn flatten_subpaths(
     }
     if !current.is_empty() {
         result.push(current);
+    } else {
+        pool.push(current);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn flatten_cubic(
@@ -1340,10 +2343,10 @@ fn checked_dimension(points: f32, scale: f32, axis: &str) -> Result<u32, Docsigh
     Ok(pixels as u32)
 }
 
-fn raster_limit() -> DocsightError {
+fn raster_limit_with(limit: u64) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "raster pixels".to_owned(),
-        limit: MAX_RASTER_PIXELS,
+        limit,
     }
 }
 
@@ -1359,6 +2362,28 @@ mod tests {
     use super::*;
     use crate::font::FontPoint;
 
+    fn make_test_canvas(
+        width: u32,
+        height: u32,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Canvas {
+        Canvas {
+            width,
+            height,
+            pixels: vec![255; (width * height * 3) as usize],
+            scale,
+            dpi: (scale * 72.0).round() as u16,
+            offset_x,
+            offset_y,
+            fill_scratch: FillScratch::default(),
+            stroke_scratch: StrokeScratch::default(),
+            glyph_cache: GlyphBitmapCache::default(),
+            culled_commands: 0,
+        }
+    }
+
     fn brute_force_masks(
         canvas: &Canvas,
         area: &PixelArea,
@@ -1371,7 +2396,15 @@ mod tests {
             for x in area.x0..area.x1 {
                 let mut mask = 0u16;
                 for (bit, (sample_x, sample_y)) in COVERAGE_SAMPLES.iter().enumerate() {
-                    let point = canvas.sample_point(x, y, *sample_x, *sample_y);
+                    let point = sample_point_values(
+                        x,
+                        y,
+                        *sample_x,
+                        *sample_y,
+                        canvas.scale,
+                        canvas.offset_x,
+                        canvas.offset_y,
+                    );
                     if pieces
                         .iter()
                         .any(|piece| stroke_contains(piece, point, half_width, style))
@@ -1387,15 +2420,7 @@ mod tests {
 
     #[test]
     fn culled_stroke_coverage_matches_testing_every_primitive_at_every_pixel() {
-        let canvas = Canvas {
-            width: 64,
-            height: 64,
-            pixels: vec![255; 64 * 64 * 3],
-            scale: 1.75,
-            offset_x: 3.3,
-            offset_y: -2.1,
-            fill_scratch: FillScratch::default(),
-        };
+        let mut canvas = make_test_canvas(64, 64, 1.75, 3.3, -2.1);
         let point = |x: f32, y: f32| Point { x, y };
         let zigzag = vec![
             point(4.0, 5.0),
@@ -1435,17 +2460,26 @@ mod tests {
                         };
                         let half_width = canvas.stroke_half_width(&style);
                         for pieces in &piece_sets {
-                            let Some(area) = canvas.stroke_area(pieces, half_width, &style) else {
+                            let piece_refs: Vec<StrokePieceRef<'_>> = pieces
+                                .iter()
+                                .map(|piece| StrokePieceRef {
+                                    points: piece.points.as_slice(),
+                                    closed: piece.closed,
+                                })
+                                .collect();
+                            let Some(area) =
+                                canvas.stroke_area_refs(&piece_refs, half_width, &style)
+                            else {
                                 continue;
                             };
-                            let culled = canvas.stroke_masks(pieces, &area, half_width, &style);
+                            canvas.stroke_masks_into(&piece_refs, &area, half_width, &style);
                             let reference =
                                 brute_force_masks(&canvas, &area, pieces, half_width, &style);
                             assert!(
-                                culled == reference,
+                                canvas.stroke_scratch.masks == reference,
                                 "width {width}, join {join:?}, cap {cap:?}, miter limit {miter_limit}"
                             );
-                            assert!(culled.iter().any(|mask| *mask != 0));
+                            assert!(canvas.stroke_scratch.masks.iter().any(|mask| *mask != 0));
                             compared += 1;
                         }
                     }
@@ -1457,15 +2491,7 @@ mod tests {
 
     #[test]
     fn embedded_outline_uses_fractional_pixel_coverage() {
-        let mut canvas = Canvas {
-            width: 20,
-            height: 20,
-            pixels: vec![255; 20 * 20 * 3],
-            scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            fill_scratch: FillScratch::default(),
-        };
+        let mut canvas = make_test_canvas(20, 20, 1.0, 0.0, 0.0);
         let glyph = GlyphOutline {
             contours: vec![vec![
                 FontPoint { x: 1.0, y: 1.0 },
@@ -1476,7 +2502,10 @@ mod tests {
             advance: 1000.0,
             units_per_em: 1000.0,
         };
-        let contours = transformed_glyph_contours(&glyph, 2.0, 16.0, 1.0, 1.0);
+        let mut contours = Vec::new();
+        let mut pool = Vec::new();
+        fill_glyph_contours(&glyph, 2.0, 16.0, 1.0, 1.0, &mut contours, &mut pool);
+        let clip_arena = ClipArena::default();
         canvas.fill_polygons(
             &contours,
             Paint {
@@ -1489,6 +2518,7 @@ mod tests {
             },
             false,
             &[],
+            &clip_arena,
         );
         assert!(canvas.pixels.chunks_exact(3).any(|pixel| {
             pixel[0] > 0 && pixel[0] < 255 && pixel[0] == pixel[1] && pixel[1] == pixel[2]
@@ -1497,15 +2527,8 @@ mod tests {
 
     #[test]
     fn vector_fill_uses_fractional_pixel_coverage() -> Result<(), DocsightError> {
-        let mut canvas = Canvas {
-            width: 20,
-            height: 20,
-            pixels: vec![255; 20 * 20 * 3],
-            scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            fill_scratch: FillScratch::default(),
-        };
+        let mut canvas = make_test_canvas(20, 20, 1.0, 0.0, 0.0);
+        let clip_arena = ClipArena::default();
         canvas.fill_path(
             &[
                 PathSegment::Move(Point { x: 1.0, y: 1.0 }),
@@ -1523,6 +2546,7 @@ mod tests {
             },
             false,
             &[],
+            &clip_arena,
         )?;
         assert!(canvas.pixels.chunks_exact(3).any(|pixel| {
             pixel[0] > 0 && pixel[0] < 255 && pixel[0] == pixel[1] && pixel[1] == pixel[2]
@@ -1542,31 +2566,381 @@ mod tests {
             e: 0.0,
             f: 0.0,
         };
-        let mut half = Canvas {
-            width: 4,
-            height: 4,
-            pixels: vec![255; 4 * 4 * 3],
-            scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            fill_scratch: FillScratch::default(),
-        };
-        half.draw_image(&image, bbox, matrix, 0.0, 4.0, 0.5, &[])?;
+        let transform = PageTransform::from_box(0.0, 0.0, 4.0, 4.0, 0, 1.0);
+        let mut half = make_test_canvas(4, 4, 1.0, 0.0, 0.0);
+        let clip_arena = ClipArena::default();
+        half.draw_image(&image, bbox, matrix, transform, 0.5, &[], &clip_arena)?;
         assert!((126..=129).contains(&half.pixels[0]));
         assert_eq!(half.pixels[0], half.pixels[1]);
         assert_eq!(half.pixels[1], half.pixels[2]);
 
-        let mut transparent = Canvas {
-            width: 4,
-            height: 4,
-            pixels: vec![255; 4 * 4 * 3],
-            scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            fill_scratch: FillScratch::default(),
-        };
-        transparent.draw_image(&image, bbox, matrix, 0.0, 4.0, 0.0, &[])?;
+        let mut transparent = make_test_canvas(4, 4, 1.0, 0.0, 0.0);
+        transparent.draw_image(&image, bbox, matrix, transform, 0.0, &[], &clip_arena)?;
         assert!(transparent.pixels.iter().all(|channel| *channel == 255));
+        Ok(())
+    }
+
+    #[test]
+    fn blend_row_u8_matches_exact_half_and_endpoints() {
+        let mut dst = [255_u8, 255, 255, 10, 20, 30, 0, 128, 255];
+        let red = Color {
+            red: 255,
+            green: 0,
+            blue: 0,
+        };
+        blend_row_u8(&mut dst, red, &[128, 0, 256]);
+        assert_eq!(dst, [255, 128, 128, 10, 20, 30, 255, 0, 0]);
+    }
+
+    #[test]
+    fn glyph_cache_evicts_lru_entries_and_respects_byte_budget() {
+        let entry_size = std::mem::size_of::<GlyphBitmap>() + 16;
+        let mut cache = GlyphBitmapCache::with_max_bytes(entry_size * 2);
+        let make_key = |id: u32| GlyphCacheKey {
+            outline: OutlineId(id),
+            scale_x_bits: 1.0_f32.to_bits(),
+            scale_y_bits: 1.0_f32.to_bits(),
+            sub_x: 0,
+            sub_y: 0,
+        };
+        let make_bitmap = |fill: u8, len: usize| GlyphBitmap {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: len / 4,
+            alpha: vec![fill; len],
+        };
+        cache.insert(make_key(1), make_bitmap(1, 16));
+        cache.insert(make_key(2), make_bitmap(2, 16));
+        assert!(cache.get(&make_key(1)).is_some());
+        cache.insert(make_key(3), make_bitmap(3, 16));
+        assert!(cache.get(&make_key(2)).is_none());
+        assert!(cache.get(&make_key(1)).is_some());
+        assert!(cache.get(&make_key(3)).is_some());
+        assert_eq!(cache.lru.current_bytes(), entry_size * 2);
+
+        cache.insert(make_key(4), make_bitmap(4, entry_size * 3));
+        assert!(cache.get(&make_key(4)).is_none());
+        assert!(cache.get(&make_key(1)).is_some());
+        assert!(cache.get(&make_key(3)).is_some());
+    }
+
+    #[test]
+    fn oversized_and_extreme_glyph_extents_bypass_cache_without_oom() -> Result<(), DocsightError> {
+        let mut scratch = FillScratch::default();
+        let extreme = GlyphOutline {
+            contours: vec![vec![
+                FontPoint { x: 0.0, y: 0.0 },
+                FontPoint { x: 1e20, y: 0.0 },
+                FontPoint { x: 0.0, y: 1e20 },
+                FontPoint { x: 0.0, y: 0.0 },
+            ]],
+            advance: 1000.0,
+            units_per_em: 1000.0,
+        };
+        assert!(rasterize_glyph_bitmap(&extreme, 0.0, 0.0, 1.0, 1.0, &mut scratch).is_none());
+
+        let huge = GlyphOutline {
+            contours: vec![vec![
+                FontPoint { x: 0.0, y: 0.0 },
+                FontPoint { x: 300.0, y: 0.0 },
+                FontPoint { x: 300.0, y: 300.0 },
+                FontPoint { x: 0.0, y: 300.0 },
+                FontPoint { x: 0.0, y: 0.0 },
+            ]],
+            advance: 300.0,
+            units_per_em: 300.0,
+        };
+        assert!(rasterize_glyph_bitmap(&huge, 0.0, 0.0, 1.0, 1.0, &mut scratch).is_none());
+
+        let mut outline_arena = OutlineArena::default();
+        let font_id = outline_arena.font_id("huge-font")?;
+        let glyph_ref = outline_arena.intern_font_glyph(font_id, 1, || Ok(huge))?;
+        let run = TextRun {
+            text: "A".to_owned(),
+            bbox: Rect::new(0.0, 0.0, 300.0, 300.0)?,
+            baseline_x: 0.0,
+            baseline_y: 300.0,
+            rotation: 0,
+            font_size: 300.0,
+            font_name: "Huge".to_owned(),
+            bold: false,
+            argb: 0xff00_0000,
+            stroke_argb: 0xff00_0000,
+            stroke_style: StrokeStyle {
+                width: 1.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                miter_limit: 4.0,
+                dash: Vec::new(),
+                dash_phase: 0.0,
+            },
+            render_mode: 0,
+            mirrored_x: false,
+            source_offset: 0,
+            source_length: 1,
+            clips: Default::default(),
+            glyphs: vec![glyph_ref],
+            visual_issues: Vec::new(),
+        };
+        let mut canvas = make_test_canvas(40, 40, 1.0, 0.0, 0.0);
+        let clip_arena = ClipArena::default();
+        canvas.draw_text(&run, &clip_arena, &outline_arena)?;
+        assert!(canvas.glyph_cache.lru.is_empty());
+        assert!(canvas.pixels.contains(&0));
+
+        let bitmap = GlyphBitmap {
+            left: 0,
+            top: 0,
+            width: 2,
+            height: 2,
+            alpha: vec![16; 4],
+        };
+        let mut alpha_row = Vec::new();
+        blit_glyph_bitmap(
+            &mut canvas.pixels,
+            canvas.width,
+            canvas.height,
+            i32::MIN,
+            i32::MIN,
+            &bitmap,
+            Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+            },
+            256,
+            &mut alpha_row,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_culling_matches_full_page_crop_pixels_exactly() -> Result<(), DocsightError> {
+        let page = Rect::new(0.0, 0.0, 200.0, 160.0)?;
+        let crop = Rect::new(40.0, 30.0, 120.0, 110.0)?;
+        let mut outline_arena = OutlineArena::default();
+        let font_id = outline_arena.font_id("sample-font")?;
+        let glyph_ref = outline_arena.intern_font_glyph(font_id, 65, || {
+            Ok(GlyphOutline {
+                contours: vec![vec![
+                    FontPoint { x: 100.0, y: 0.0 },
+                    FontPoint { x: 400.0, y: 700.0 },
+                    FontPoint { x: 700.0, y: 0.0 },
+                    FontPoint { x: 100.0, y: 0.0 },
+                ]],
+                advance: 800.0,
+                units_per_em: 1000.0,
+            })
+        })?;
+        let style = StrokeStyle {
+            width: 3.0,
+            cap: LineCap::Square,
+            join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash: vec![],
+            dash_phase: 0.0,
+        };
+        let text_runs = vec![
+            TextRun {
+                text: "AA".to_owned(),
+                bbox: Rect::new(50.0, 50.0, 90.0, 70.0)?,
+                baseline_x: 50.0,
+                baseline_y: 66.0,
+                rotation: 0,
+                font_size: 20.0,
+                font_name: "Sample".to_owned(),
+                bold: false,
+                argb: 0xff10_2030,
+                stroke_argb: 0xff00_0000,
+                stroke_style: style.clone(),
+                render_mode: 0,
+                mirrored_x: false,
+                source_offset: 0,
+                source_length: 2,
+                clips: Default::default(),
+                glyphs: vec![glyph_ref, glyph_ref],
+                visual_issues: Vec::new(),
+            },
+            TextRun {
+                text: "AA".to_owned(),
+                bbox: Rect::new(160.0, 135.0, 195.0, 155.0)?,
+                baseline_x: 160.0,
+                baseline_y: 151.0,
+                rotation: 0,
+                font_size: 16.0,
+                font_name: "Sample".to_owned(),
+                bold: false,
+                argb: 0xff40_1010,
+                stroke_argb: 0xff00_0000,
+                stroke_style: style.clone(),
+                render_mode: 0,
+                mirrored_x: false,
+                source_offset: 2,
+                source_length: 2,
+                clips: Default::default(),
+                glyphs: vec![glyph_ref, glyph_ref],
+                visual_issues: Vec::new(),
+            },
+        ];
+        let image = std::sync::Arc::new(docsight_core::decode_png(&docsight_core::encode_png(
+            4,
+            4,
+            &[0_u8; 4 * 4 * 3],
+        )?)?);
+        let commands = vec![
+            DisplayCommand::Fill {
+                path: vec![
+                    PathSegment::Move(Point { x: 5.0, y: 5.0 }),
+                    PathSegment::Line(Point { x: 25.0, y: 5.0 }),
+                    PathSegment::Line(Point { x: 25.0, y: 20.0 }),
+                    PathSegment::Close,
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 220,
+                        green: 40,
+                        blue: 40,
+                    },
+                    alpha: 1.0,
+                },
+                even_odd: false,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Fill {
+                path: vec![
+                    PathSegment::Move(Point { x: 30.0, y: 40.0 }),
+                    PathSegment::Cubic(
+                        Point { x: 70.0, y: 20.0 },
+                        Point { x: 100.0, y: 120.0 },
+                        Point { x: 140.0, y: 90.0 },
+                    ),
+                    PathSegment::Line(Point { x: 140.0, y: 120.0 }),
+                    PathSegment::Line(Point { x: 30.0, y: 120.0 }),
+                    PathSegment::Close,
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 20,
+                        green: 130,
+                        blue: 180,
+                    },
+                    alpha: 0.75,
+                },
+                even_odd: false,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Stroke {
+                path: vec![
+                    PathSegment::Move(Point { x: 150.0, y: 10.0 }),
+                    PathSegment::Line(Point { x: 190.0, y: 25.0 }),
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 10,
+                        green: 10,
+                        blue: 10,
+                    },
+                    alpha: 1.0,
+                },
+                style: style.clone(),
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Stroke {
+                path: vec![
+                    PathSegment::Move(Point { x: 35.0, y: 35.0 }),
+                    PathSegment::Line(Point { x: 115.0, y: 80.0 }),
+                    PathSegment::Line(Point { x: 70.0, y: 115.0 }),
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 90,
+                        green: 20,
+                        blue: 150,
+                    },
+                    alpha: 1.0,
+                },
+                style,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Image {
+                image: Some(std::sync::Arc::clone(&image)),
+                width: 4,
+                height: 4,
+                bbox: Rect::new(150.0, 130.0, 170.0, 150.0)?,
+                resource_name: "Off".to_owned(),
+                matrix: Matrix {
+                    a: 20.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 20.0,
+                    e: 150.0,
+                    f: 10.0,
+                },
+                page_transform: PageTransform::from_box(0.0, 0.0, 200.0, 160.0, 0, 1.0),
+                fill_alpha: 1.0,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Image {
+                image: Some(image),
+                width: 4,
+                height: 4,
+                bbox: Rect::new(90.0, 40.0, 110.0, 60.0)?,
+                resource_name: "On".to_owned(),
+                matrix: Matrix {
+                    a: 20.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 20.0,
+                    e: 90.0,
+                    f: 100.0,
+                },
+                page_transform: PageTransform::from_box(0.0, 0.0, 200.0, 160.0, 0, 1.0),
+                fill_alpha: 1.0,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Text(0),
+            DisplayCommand::Text(1),
+        ];
+        let clip_arena = ClipArena::default();
+        let full = rasterize(
+            &commands,
+            &text_runs,
+            &clip_arena,
+            &outline_arena,
+            page,
+            page,
+            72,
+            false,
+        )?;
+        let cropped = rasterize(
+            &commands,
+            &text_runs,
+            &clip_arena,
+            &outline_arena,
+            page,
+            crop,
+            72,
+            false,
+        )?;
+        assert_eq!(full.culled_commands, 0);
+        assert_eq!(cropped.culled_commands, 4);
+        assert_eq!((cropped.width, cropped.height), (80, 80));
+        for y in 0..80_usize {
+            let full_start = ((y + 30) * full.width as usize + 40) * 3;
+            let crop_start = y * cropped.width as usize * 3;
+            assert_eq!(
+                &cropped.pixels[crop_start..crop_start + 80 * 3],
+                &full.pixels[full_start..full_start + 80 * 3],
+                "row={y}"
+            );
+        }
         Ok(())
     }
 }

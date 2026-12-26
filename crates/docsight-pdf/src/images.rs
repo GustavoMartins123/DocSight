@@ -68,26 +68,38 @@ pub(crate) fn unsupported_image(feature: impl Into<String>) -> DocsightError {
 }
 
 pub(crate) fn image_limit() -> DocsightError {
+    image_limit_with(MAX_RASTER_PIXELS)
+}
+
+pub(crate) fn image_limit_with(limit: u64) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "PDF image pixels".to_owned(),
-        limit: MAX_RASTER_PIXELS,
+        limit,
     }
 }
 
 pub(crate) fn check_dimensions(width: i64, height: i64) -> Result<(u32, u32), DocsightError> {
+    check_dimensions_with_limit(width, height, MAX_RASTER_PIXELS)
+}
+
+pub(crate) fn check_dimensions_with_limit(
+    width: i64,
+    height: i64,
+    max_raster_pixels: u64,
+) -> Result<(u32, u32), DocsightError> {
     if width <= 0 || height <= 0 {
         return Err(image_error("dimensions must be positive"));
     }
     let width = u32::try_from(width).map_err(|_| image_error("width is out of range"))?;
     let height = u32::try_from(height).map_err(|_| image_error("height is out of range"))?;
     if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-        return Err(image_limit());
+        return Err(image_limit_with(max_raster_pixels));
     }
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
-        .ok_or_else(image_limit)?;
-    if pixels > MAX_RASTER_PIXELS {
-        return Err(image_limit());
+        .ok_or_else(|| image_limit_with(max_raster_pixels))?;
+    if pixels > max_raster_pixels {
+        return Err(image_limit_with(max_raster_pixels));
     }
     Ok((width, height))
 }
@@ -98,7 +110,9 @@ pub(crate) fn unpack_samples(
     height: u32,
     bits: u8,
     components: usize,
+    max_raster_pixels: u64,
 ) -> Result<Vec<u16>, DocsightError> {
+    let limit = || image_limit_with(max_raster_pixels);
     if components == 0 || components > MAX_CHANNELS {
         return Err(image_error("component count is unsupported"));
     }
@@ -106,11 +120,9 @@ pub(crate) fn unpack_samples(
     let row_bits = (width as usize)
         .checked_mul(components)
         .and_then(|value| value.checked_mul(usize::from(bits)))
-        .ok_or_else(image_limit)?;
+        .ok_or_else(limit)?;
     let row_bytes = row_bits.div_ceil(8);
-    let expected = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(image_limit)?;
+    let expected = row_bytes.checked_mul(height as usize).ok_or_else(limit)?;
     if data.len() != expected {
         return Err(image_error(format!(
             "sample data has {} bytes, expected {expected}",
@@ -120,7 +132,7 @@ pub(crate) fn unpack_samples(
     let sample_count = (width as usize)
         .checked_mul(height as usize)
         .and_then(|value| value.checked_mul(components))
-        .ok_or_else(image_limit)?;
+        .ok_or_else(limit)?;
     let mut samples = Vec::with_capacity(sample_count);
     match bits {
         8 => samples.extend(data.iter().copied().map(u16::from)),
