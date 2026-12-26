@@ -8,12 +8,12 @@ license.workspace = true
 [dependencies]
 docsight-core = { path = "../docsight-core" }
 docsight-ingest = { path = "../docsight-ingest" }
+docsight-ooxml = { path = "../docsight-ooxml" }
 docsight-render = { path = "../docsight-render" }
 docsight-tables = { path = "../docsight-tables" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

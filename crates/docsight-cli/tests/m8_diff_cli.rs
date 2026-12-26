@@ -931,3 +931,191 @@ fn diff_max_items_or_continue_without_ndjson_fails_closed() -> Result<(), Box<dy
 
     Ok(())
 }
+
+fn adversarial_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("adversarial")
+        .join(name)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn forge_crc32_suffix(prefix: &[u8], target_crc: u32) -> Vec<u8> {
+    let target_state = target_crc ^ !0_u32;
+    let current_state = crc32(prefix) ^ !0_u32;
+    let mut s = target_state;
+    for _ in 0..32 {
+        s = if s & 0x8000_0000 != 0 {
+            ((s ^ 0xedb8_8320) << 1) | 1
+        } else {
+            s << 1
+        };
+    }
+    let patch = s ^ current_state;
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&patch.to_le_bytes());
+    out
+}
+
+#[test]
+fn diff_rejects_adversarial_docx_packages() -> Result<(), Box<dyn std::error::Error>> {
+    let bomb = adversarial_fixture("docx_spoofed_ratio_bomb.docx");
+    let bomb_out = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "diff",
+            bomb.to_str().ok_or("bomb path")?,
+            bomb.to_str().ok_or("bomb path")?,
+        ])
+        .output()?;
+    assert_eq!(bomb_out.status.code(), Some(13));
+    assert!(bomb_out.stdout.is_empty());
+    let bomb_err: serde_json::Value = serde_json::from_slice(&bomb_out.stderr)?;
+    assert_eq!(bomb_err["error"]["code"], "RESOURCE_LIMIT");
+
+    for name in ["docx_case_collision.docx", "docx_encoded_traversal.docx"] {
+        let path = adversarial_fixture(name);
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                "diff",
+                path.to_str().ok_or("fixture path")?,
+                path.to_str().ok_or("fixture path")?,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(11), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "MALFORMED_DOCUMENT", "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_detects_crc32_colliding_package_part_change() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before.docx");
+    let after = temp.path().join("after.docx");
+    let first_payload = b"alpha-01\x00\x00\x00\x00".to_vec();
+    let second_payload = forge_crc32_suffix(b"bravo-02", crc32(&first_payload));
+    assert_eq!(first_payload.len(), second_payload.len());
+    assert_eq!(crc32(&first_payload), crc32(&second_payload));
+    assert_ne!(first_payload, second_payload);
+
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let document = format!(
+        r#"<w:document xmlns:w="{ns}"><w:body><w:p><w:r><w:t>Generic note</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    for (path, payload) in [(&before, &first_payload), (&after, &second_payload)] {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("[Content_Types].xml", options)?;
+        writer.write_all(b"<Types/>")?;
+        writer.start_file("word/document.xml", options)?;
+        writer.write_all(document.as_bytes())?;
+        writer.start_file("custom/note.bin", options)?;
+        writer.write_all(payload)?;
+        std::fs::write(path, writer.finish()?.into_inner())?;
+    }
+
+    let output = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "diff",
+            before.to_str().ok_or("before path")?,
+            after.to_str().ok_or("after path")?,
+            "--select",
+            "package",
+        ])
+        .output()?;
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        value["result"]["package"]["modified_parts"],
+        serde_json::json!(["custom/note.bin"])
+    );
+    Ok(())
+}
+
+#[test]
+fn diff_visual_reports_page_size_changed_without_white_fill()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("narrow.docx");
+    let after = temp.path().join("wide.docx");
+    let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    for (path, width_twips, height_twips) in [(&before, 6000_u32, 4000_u32), (&after, 8000, 4000)] {
+        let document = format!(
+            r#"<w:document xmlns:w="{ns}"><w:body><w:p><w:r><w:t>Quarterly note</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="{width_twips}" w:h="{height_twips}"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr></w:body></w:document>"#
+        );
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", options)?;
+        writer.write_all(b"<Types/>")?;
+        writer.start_file("word/document.xml", options)?;
+        writer.write_all(document.as_bytes())?;
+        std::fs::write(path, writer.finish()?.into_inner())?;
+    }
+
+    let output = docsight()
+        .args([
+            "--agent",
+            "diff",
+            before.to_str().ok_or("before path")?,
+            after.to_str().ok_or("after path")?,
+            "--visual",
+            "--dpi",
+            "36",
+        ])
+        .output()?;
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let visual = &value["result"]["visual"];
+    let page = &visual["page_diffs"][0];
+    assert_eq!(visual["authoritative"], false);
+    assert_eq!(visual["evidence_status"], "evidence_limited");
+    assert_eq!(page["total_pixels"], 20_000);
+    assert_eq!(page["changed_pixels"], 5_000);
+    assert!(
+        visual["reason_codes"]
+            .as_array()
+            .ok_or("visual reason codes")?
+            .iter()
+            .any(|code| code == "PAGE_SIZE_CHANGED")
+    );
+    assert!(
+        page["reason_codes"]
+            .as_array()
+            .ok_or("page reason codes")?
+            .iter()
+            .any(|code| code == "PAGE_SIZE_CHANGED")
+    );
+    let warning = value["warnings"]
+        .as_array()
+        .ok_or("warnings missing")?
+        .iter()
+        .find(|entry| entry["code"] == "PAGE_SIZE_CHANGED")
+        .ok_or("PAGE_SIZE_CHANGED diagnostic missing")?;
+    let message = warning["message"].as_str().ok_or("warning message")?;
+    assert!(message.contains("150x100 px"), "{message}");
+    assert!(message.contains("200x100 px"), "{message}");
+    assert!(message.contains("5000 pixels"), "{message}");
+    Ok(())
+}

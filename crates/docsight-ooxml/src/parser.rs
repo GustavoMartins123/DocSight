@@ -1,4 +1,4 @@
-use crate::package::read_parts;
+use crate::package::{contains_encoded_path_syntax, has_forbidden_path_chars, read_parts};
 use crate::sections::{
     SectionInputs, SectionLocation, defaulted_section, even_and_odd_headers, header_footer_parts,
     parse_section,
@@ -370,6 +370,7 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
                     numbering: &numbering,
                     header_tokens: None,
                 },
+                &mut warnings,
             )?);
         } else if child.has_tag_name((W_NS, "sectPr")) {
             body_section_index = body_section_index
@@ -476,8 +477,14 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
                 .ok_or_else(|| DocsightError::MalformedDocument {
                     message: format!("header or footer {} has no source part", entry.part),
                 })?;
-            entry.blocks =
-                formatted_header_footer(&raw.1, &entry.part, source, &styles, &paragraph_defaults)?;
+            entry.blocks = formatted_header_footer(
+                &raw.1,
+                &entry.part,
+                source,
+                &styles,
+                &paragraph_defaults,
+                &mut warnings,
+            )?;
         }
     }
     realize_numbering(&mut blocks, &numbering, &mut BTreeMap::new())?;
@@ -626,28 +633,25 @@ fn section_last_block(blocks: &[Block], section_start_block: usize) -> Option<Ob
         .map(|block| block.id.clone())
 }
 
-pub(crate) fn normalize_internal_target(target: &str) -> Option<String> {
-    if target.contains("://") || target.contains('\\') || target.contains(':') {
+pub(crate) fn normalize_internal_target(source_dir: &str, target: &str) -> Option<String> {
+    if target.is_empty()
+        || target.contains("://")
+        || has_forbidden_path_chars(target)
+        || contains_encoded_path_syntax(target)
+        || (!source_dir.is_empty()
+            && (has_forbidden_path_chars(source_dir) || contains_encoded_path_syntax(source_dir)))
+    {
         return None;
     }
-    if target.starts_with('/') {
-        let mut segments: Vec<&str> = Vec::new();
-        for segment in target.split('/') {
-            match segment {
-                "" | "." => {}
-                ".." => {
-                    segments.pop()?;
-                }
-                other => segments.push(other),
-            }
-        }
-        if segments.is_empty() {
-            return None;
-        }
-        return Some(segments.join("/"));
-    }
-    let source_dir = "word";
-    let mut segments: Vec<&str> = source_dir.split('/').collect();
+    let mut segments: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        source_dir
+            .trim_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    };
     for segment in target.split('/') {
         match segment {
             "" | "." => {}
@@ -697,8 +701,14 @@ fn parse_relationships(
         }
         let looks_external = target.contains("://") || target.starts_with("mailto:");
         match rel.attribute("TargetMode") {
-            Some("External") => {}
-            None if !looks_external && normalize_internal_target(target).is_some() => {}
+            Some("External") => {
+                if target.chars().any(char::is_control) {
+                    return Err(DocsightError::MalformedDocument {
+                        message: format!("relationship {id} has control characters in Target"),
+                    });
+                }
+            }
+            None if !looks_external && normalize_internal_target("word", target).is_some() => {}
             None if !looks_external => {
                 return Err(DocsightError::MalformedDocument {
                     message: format!("relationship {id} has an invalid internal target"),
@@ -924,7 +934,7 @@ fn extract_figures(
                 });
                 continue;
             }
-            let Some(normalized_target) = normalize_internal_target(target) else {
+            let Some(normalized_target) = normalize_internal_target("word", target) else {
                 warnings.push(unresolved(format!(
                     "invalid internal image relationship target: {target}"
                 )));
@@ -1911,9 +1921,10 @@ fn parse_table(
     source: &DocumentSource,
     reading_order: u32,
     context: &TableContext<'_>,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<Block, DocsightError> {
     let source_path = format!("/word/document.xml::body/tbl[{index}]");
-    let (id, table_block, span) = parse_table_at(node, source_path, source, 0, context)?;
+    let (id, table_block, span) = parse_table_at(node, source_path, source, 0, context, warnings)?;
     Ok(Block {
         id,
         kind: BlockKind::Table,
@@ -1937,6 +1948,7 @@ fn parse_table_at(
     source: &DocumentSource,
     depth: usize,
     context: &TableContext<'_>,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<(ObjectId, TableBlock, SourceSpan), DocsightError> {
     if depth > MAX_TABLE_DEPTH {
         return Err(DocsightError::ResourceLimit {
@@ -1990,6 +2002,7 @@ fn parse_table_at(
                         source,
                         depth + 1,
                         context,
+                        warnings,
                     )?;
                     order += 1;
                     nested_tables.push(Block {
@@ -2010,6 +2023,7 @@ fn parse_table_at(
                 } else if child.has_tag_name((W_NS, "p")) {
                     paragraph_index += 1;
                     let path = format!("{cell_source}/p[{paragraph_index}]");
+                    let mut paragraph_warnings = Vec::new();
                     let mut parsed = if let Some(tokens) = context.header_tokens {
                         order += 1;
                         vec![formatted_header_paragraph(
@@ -2035,20 +2049,30 @@ fn parse_table_at(
                             context.defaults,
                             context.numbering,
                             &mut order,
-                            &mut Vec::new(),
+                            &mut paragraph_warnings,
                         )?
                     };
+                    let mut id_map = BTreeMap::new();
                     for (segment, block) in parsed.iter_mut().enumerate() {
+                        let original_id = block.id.clone();
                         let path = if segment == 0 {
                             path.clone()
                         } else {
                             format!("{path}::part[{}]", segment + 1)
                         };
                         block.source = SourceSpan::new(path.clone());
-                        block.id = source.object_id("p", &path);
+                        let rewritten_id = source.object_id("p", &path);
+                        block.id = rewritten_id.clone();
+                        id_map.insert(original_id, rewritten_id);
                         for run in &mut block.inline_runs {
                             run.source = block.source.clone();
                         }
+                    }
+                    for mut warning in paragraph_warnings {
+                        if let Some(object) = warning.object.take() {
+                            warning.object = Some(id_map.get(&object).cloned().unwrap_or(object));
+                        }
+                        warnings.push(warning);
                     }
                     nested_tables.extend(parsed);
                 }
@@ -2522,6 +2546,7 @@ fn formatted_header_footer(
     source: &DocumentSource,
     styles: &BTreeMap<String, StyleDefinition>,
     defaults: &ParagraphDefaults,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Block>, DocsightError> {
     let parsed = parse_xml(xml)?;
     let decoded = crate::sections::header_footer_part(xml)?;
@@ -2569,6 +2594,7 @@ fn formatted_header_footer(
                 source,
                 0,
                 &context,
+                warnings,
             )?;
             blocks.push(Block {
                 id,
@@ -3223,7 +3249,7 @@ pub(crate) fn parse_xml(xml: &str) -> Result<XmlDocument<'_>, DocsightError> {
     Ok(document)
 }
 
-fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
+pub(crate) fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
     let bytes = xml.as_bytes();
     let mut cursor = 0_usize;
     let mut depth = 0_usize;
@@ -3237,38 +3263,40 @@ fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
             .checked_add(relative_start)
             .ok_or_else(xml_token_limit)?;
         validate_xml_token_length(start.saturating_sub(cursor))?;
+        let marker_index = start.checked_add(1).ok_or_else(xml_token_limit)?;
         let marker =
             bytes
-                .get(start + 1)
+                .get(marker_index)
                 .copied()
                 .ok_or_else(|| DocsightError::MalformedDocument {
                     message: "invalid OOXML: unterminated XML markup".to_owned(),
                 })?;
         if marker == b'!' {
-            let (end, counted) = if bytes[start..].starts_with(b"<!--") {
-                (find_xml_sequence(bytes, start + 4, b"-->")?, true)
+            let end = if bytes[start..].starts_with(b"<!--") {
+                let body_start = start.checked_add(4).ok_or_else(xml_token_limit)?;
+                find_xml_sequence(bytes, body_start, b"-->")?
             } else if bytes[start..].starts_with(b"<![CDATA[") {
-                (find_xml_sequence(bytes, start + 9, b"]]>")?, true)
+                let body_start = start.checked_add(9).ok_or_else(xml_token_limit)?;
+                find_xml_sequence(bytes, body_start, b"]]>")?
             } else {
                 return Err(DocsightError::MalformedDocument {
                     message: "invalid OOXML: DTD or entity declarations are forbidden".to_owned(),
                 });
             };
             validate_xml_token_length(end.saturating_sub(start))?;
-            if counted {
-                increment_xml_nodes(&mut nodes)?;
-            }
+            increment_xml_nodes(&mut nodes)?;
             cursor = end;
             continue;
         }
         if marker == b'?' {
-            let end = find_xml_sequence(bytes, start + 2, b"?>")?;
+            let body_start = start.checked_add(2).ok_or_else(xml_token_limit)?;
+            let end = find_xml_sequence(bytes, body_start, b"?>")?;
             validate_xml_token_length(end.saturating_sub(start))?;
             increment_xml_nodes(&mut nodes)?;
             cursor = end;
             continue;
         }
-        let end = find_xml_tag_end(bytes, start + 1)?;
+        let end = find_xml_tag_end(bytes, marker_index)?;
         validate_xml_token_length(end.saturating_sub(start))?;
         if marker == b'/' {
             depth = depth
@@ -3278,7 +3306,7 @@ fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
                 })?;
         } else {
             increment_xml_nodes(&mut nodes)?;
-            if !xml_tag_is_self_closing(&bytes[start + 1..end]) {
+            if !xml_tag_is_self_closing(&bytes[marker_index..end]) {
                 depth = depth.checked_add(1).ok_or_else(xml_depth_limit)?;
                 if depth > MAX_XML_DEPTH {
                     return Err(xml_depth_limit());
@@ -3286,6 +3314,11 @@ fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
             }
         }
         cursor = end.checked_add(1).ok_or_else(xml_token_limit)?;
+    }
+    if depth != 0 {
+        return Err(DocsightError::MalformedDocument {
+            message: "invalid OOXML: unclosed XML element".to_owned(),
+        });
     }
     Ok(())
 }
@@ -3387,5 +3420,93 @@ fn block_count_error() -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "DOCX block count".to_owned(),
         limit: u32::MAX as u64,
+    }
+}
+
+#[cfg(test)]
+mod path_and_xml_tests {
+    use super::{normalize_internal_target, parse_xml, preflight_xml};
+    use docsight_core::DocsightError;
+
+    #[test]
+    fn normalizes_internal_targets_relative_to_source_dir() {
+        assert_eq!(
+            normalize_internal_target("word", "media/diagram.png").as_deref(),
+            Some("word/media/diagram.png")
+        );
+        assert_eq!(
+            normalize_internal_target("word/header", "../media/logo.png").as_deref(),
+            Some("word/media/logo.png")
+        );
+        assert_eq!(
+            normalize_internal_target("word", "/media/root.png").as_deref(),
+            Some("media/root.png")
+        );
+        assert_eq!(
+            normalize_internal_target("", "word/document.xml").as_deref(),
+            Some("word/document.xml")
+        );
+        assert_eq!(
+            normalize_internal_target("word", "media/my%20image.png").as_deref(),
+            Some("word/media/my%20image.png")
+        );
+        assert_eq!(normalize_internal_target("word", "../../outside.xml"), None);
+        assert_eq!(
+            normalize_internal_target("word", "%2e%2e/outside.xml"),
+            None
+        );
+        assert_eq!(
+            normalize_internal_target("word", "%252e%252e/outside.xml"),
+            None
+        );
+        assert_eq!(normalize_internal_target("word", "media%2flogo.png"), None);
+        assert_eq!(normalize_internal_target("word", "media%5clogo.png"), None);
+        assert_eq!(
+            normalize_internal_target("word", "media%255clogo.png"),
+            None
+        );
+        assert_eq!(normalize_internal_target("word", "media/a\x00b.png"), None);
+        assert_eq!(normalize_internal_target("word", "media/a\x01b.png"), None);
+        assert_eq!(normalize_internal_target("word", "media/a\x7fb.png"), None);
+        assert_eq!(
+            normalize_internal_target("word", "media/cafe\u{0301}.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn preflight_xml_allows_comments_and_cdata_and_rejects_declarations() {
+        assert!(
+            preflight_xml(
+                "<root><!-- generic note mentioning <!ENTITY sample> and <!DOCTYPE xml> --></root>"
+            )
+            .is_ok()
+        );
+        assert!(preflight_xml("<root><![CDATA[<!DOCTYPE x><!ENTITY y \"z\">]]></root>").is_ok());
+        for bad in [
+            "<!doctype root><root/>",
+            "<!DOCTYPE root [<!ENTITY a \"b\">]><root/>",
+            "<!entity a \"b\"><root/>",
+            "<!ELEMENT root EMPTY><root/>",
+            "<!ATTLIST root id ID #IMPLIED><root/>",
+            "<![INCLUDE[<root/>]]>",
+            "<!-- <![CDATA[ --> <!DOCTYPE root><root/>",
+            "<![CDATA[ <!-- ]]> <!ENTITY a \"b\"> --><root/>",
+            "<!-- unclosed <!DOCTYPE root>",
+            "<root><![CDATA[ unclosed <!ENTITY a \"b\">",
+            "<root>",
+        ] {
+            assert!(
+                matches!(
+                    preflight_xml(bad),
+                    Err(DocsightError::MalformedDocument { .. })
+                ),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(matches!(
+            parse_xml("<root><child/></unmatched>"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
     }
 }

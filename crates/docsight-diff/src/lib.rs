@@ -2,11 +2,11 @@ use docsight_core::{
     Block, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect,
 };
 use docsight_ingest::ingest_with_password as load_doc;
+use docsight_ooxml::inspect_opc_parts;
 use docsight_render::{RenderRequest, RenderTarget, encode_png, render_document_with_password};
 use docsight_tables::table_to_tsv_string;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -347,11 +347,19 @@ pub fn diff_documents_with_passwords(
     let package = diff_package(source_before, source_after)?;
     let semantic = diff_semantic(&doc_before, &doc_after)?;
 
-    let pages_before = doc_before.pages.len() as u32;
-    let pages_after = doc_after.pages.len() as u32;
+    let pages_before =
+        u32::try_from(doc_before.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+            resource: "diff pages".to_owned(),
+            limit: u64::from(u32::MAX),
+        })?;
+    let pages_after =
+        u32::try_from(doc_after.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+            resource: "diff pages".to_owned(),
+            limit: u64::from(u32::MAX),
+        })?;
 
-    let visual = if options.visual || options.emit_visual_artifacts {
-        Some(diff_visual_with_passwords(VisualDiffInputs {
+    let (visual, visual_warnings) = if options.visual || options.emit_visual_artifacts {
+        let (visual, warnings) = diff_visual_with_passwords(VisualDiffInputs {
             source_before,
             source_after,
             doc_before: &doc_before,
@@ -361,9 +369,10 @@ pub fn diff_documents_with_passwords(
             emit_visual_artifacts: options.emit_visual_artifacts,
             password_before,
             password_after,
-        })?)
+        })?;
+        (Some(visual), warnings)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let layout_changed_pages = visual
@@ -392,6 +401,7 @@ pub fn diff_documents_with_passwords(
             .iter()
             .filter_map(lineage_ambiguity_warning),
     );
+    combined_warnings.extend(visual_warnings);
     if let Some(visual) = &visual
         && !visual.authoritative
     {
@@ -484,16 +494,16 @@ pub fn diff_package(
     if source_before.format() == DocumentFormat::Docx
         && source_after.format() == DocumentFormat::Docx
     {
-        let parts_before = inspect_zip_parts(source_before.bytes())?;
-        let parts_after = inspect_zip_parts(source_after.bytes())?;
+        let parts_before = inspect_opc_parts(source_before.bytes())?;
+        let parts_after = inspect_opc_parts(source_after.bytes())?;
 
         let mut added_parts = Vec::new();
         let mut removed_parts = Vec::new();
         let mut modified_parts = Vec::new();
 
-        for (name, (size_after, crc_after)) in &parts_after {
-            if let Some((size_before, crc_before)) = parts_before.get(name) {
-                if size_after != size_before || crc_after != crc_before {
+        for (name, digest_after) in &parts_after {
+            if let Some(digest_before) = parts_before.get(name) {
+                if digest_after != digest_before {
                     modified_parts.push(name.clone());
                 }
             } else {
@@ -527,27 +537,6 @@ pub fn diff_package(
             modified_parts,
         })
     }
-}
-
-fn inspect_zip_parts(bytes: &[u8]) -> Result<BTreeMap<String, (u64, u32)>, DocsightError> {
-    let reader = Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(reader).map_err(|error| DocsightError::MalformedDocument {
-            message: format!("ZIP package inspection error: {error}"),
-        })?;
-
-    let mut parts = BTreeMap::new();
-    for i in 0..archive.len() {
-        let file = archive
-            .by_index(i)
-            .map_err(|error| DocsightError::MalformedDocument {
-                message: format!("ZIP entry read error: {error}"),
-            })?;
-        if !file.is_dir() {
-            parts.insert(file.name().to_owned(), (file.size(), file.crc32()));
-        }
-    }
-    Ok(parts)
 }
 
 const TEXT_SIMILARITY_THRESHOLD: f32 = 0.6;
@@ -1942,6 +1931,8 @@ fn calculate_largest_drift(before: &Document, after: &Document) -> (Option<f32>,
     }
 }
 
+const PAGE_SIZE_CHANGED_CODE: &str = "PAGE_SIZE_CHANGED";
+
 pub fn diff_visual(
     source_before: &DocumentSource,
     source_after: &DocumentSource,
@@ -1951,7 +1942,7 @@ pub fn diff_visual(
     threshold: u8,
     emit_visual_artifacts: bool,
 ) -> Result<VisualDiff, DocsightError> {
-    diff_visual_with_passwords(VisualDiffInputs {
+    let (visual, _) = diff_visual_with_passwords(VisualDiffInputs {
         source_before,
         source_after,
         doc_before,
@@ -1961,7 +1952,8 @@ pub fn diff_visual(
         emit_visual_artifacts,
         password_before: b"",
         password_after: b"",
-    })
+    })?;
+    Ok(visual)
 }
 
 struct VisualDiffInputs<'a> {
@@ -1976,7 +1968,9 @@ struct VisualDiffInputs<'a> {
     password_after: &'a [u8],
 }
 
-fn diff_visual_with_passwords(inputs: VisualDiffInputs<'_>) -> Result<VisualDiff, DocsightError> {
+fn diff_visual_with_passwords(
+    inputs: VisualDiffInputs<'_>,
+) -> Result<(VisualDiff, Vec<Diagnostic>), DocsightError> {
     let VisualDiffInputs {
         source_before,
         source_after,
@@ -1988,13 +1982,10 @@ fn diff_visual_with_passwords(inputs: VisualDiffInputs<'_>) -> Result<VisualDiff
         password_before,
         password_after,
     } = inputs;
-    let reason_codes = visual_reason_codes(doc_before, doc_after, None);
-    let authoritative = reason_codes.is_empty();
-    let evidence_status = if authoritative {
-        VisualDiffEvidenceStatus::Exact
-    } else {
-        VisualDiffEvidenceStatus::EvidenceLimited
-    };
+    let mut reason_code_set: BTreeSet<String> = visual_reason_codes(doc_before, doc_after, None)
+        .into_iter()
+        .collect();
+    let mut visual_warnings = Vec::new();
     let pages_before =
         u32::try_from(doc_before.pages.len()).map_err(|_| DocsightError::ResourceLimit {
             resource: "visual diff pages".to_owned(),
@@ -2066,16 +2057,42 @@ fn diff_visual_with_passwords(inputs: VisualDiffInputs<'_>) -> Result<VisualDiff
             })?;
         let mut diff_canvas = vec![245_u8; canvas_bytes];
         let scale = 72.0 / f32::from(dpi);
+        let mut page_reason_codes = visual_reason_codes(doc_before, doc_after, Some(p));
         let (changed_pixels, changed_regions) = match (&before_image, &after_image) {
-            (Some(before), Some(after)) => compare_visual_pages(
-                before,
-                after,
-                width,
-                height,
-                threshold,
-                scale,
-                &mut diff_canvas,
-            )?,
+            (Some(before), Some(after)) => {
+                let comparison = compare_visual_pages(
+                    before,
+                    after,
+                    width,
+                    height,
+                    threshold,
+                    scale,
+                    &mut diff_canvas,
+                )?;
+                let size_changed = before.metadata.width_px != after.metadata.width_px
+                    || before.metadata.height_px != after.metadata.height_px
+                    || (before.metadata.bbox.width() - after.metadata.bbox.width()).abs() > 0.01
+                    || (before.metadata.bbox.height() - after.metadata.bbox.height()).abs() > 0.01;
+                if size_changed {
+                    visual_warnings.push(page_size_changed_warning(
+                        p,
+                        before.metadata.bbox,
+                        (before.metadata.width_px, before.metadata.height_px),
+                        after.metadata.bbox,
+                        (after.metadata.width_px, after.metadata.height_px),
+                        comparison.missing_pixels,
+                    ));
+                    if !page_reason_codes
+                        .iter()
+                        .any(|code| code == PAGE_SIZE_CHANGED_CODE)
+                    {
+                        page_reason_codes.push(PAGE_SIZE_CHANGED_CODE.to_owned());
+                        page_reason_codes.sort();
+                    }
+                    reason_code_set.insert(PAGE_SIZE_CHANGED_CODE.to_owned());
+                }
+                (comparison.changed_pixels, comparison.changed_regions)
+            }
             (Some(before), None) => {
                 fill_changed_canvas(&mut diff_canvas);
                 (total_pixels, vec![before.metadata.bbox])
@@ -2138,7 +2155,6 @@ fn diff_visual_with_passwords(inputs: VisualDiffInputs<'_>) -> Result<VisualDiff
         } else {
             (None, None)
         };
-        let page_reason_codes = visual_reason_codes(doc_before, doc_after, Some(p));
         let page_authoritative = page_reason_codes.is_empty();
         page_diffs.push(PageVisualDiff {
             page: p,
@@ -2158,26 +2174,66 @@ fn diff_visual_with_passwords(inputs: VisualDiffInputs<'_>) -> Result<VisualDiff
         });
     }
 
+    let reason_codes: Vec<String> = reason_code_set.into_iter().collect();
+    let authoritative = reason_codes.is_empty();
+    let evidence_status = if authoritative {
+        VisualDiffEvidenceStatus::Exact
+    } else {
+        VisualDiffEvidenceStatus::EvidenceLimited
+    };
+
     let layout_regression_score = if compared_area_pixels > 0 {
         (changed_area_pixels as f64 / compared_area_pixels as f64) as f32
     } else {
         0.0
     };
 
-    Ok(VisualDiff {
-        authoritative,
-        evidence_status,
-        reason_codes,
-        dpi,
-        threshold,
-        pages_before,
-        pages_after,
-        layout_changed_pages,
-        layout_regression_score,
-        largest_drift_pt,
-        largest_drift_page,
-        page_diffs,
-    })
+    Ok((
+        VisualDiff {
+            authoritative,
+            evidence_status,
+            reason_codes,
+            dpi,
+            threshold,
+            pages_before,
+            pages_after,
+            layout_changed_pages,
+            layout_regression_score,
+            largest_drift_pt,
+            largest_drift_page,
+            page_diffs,
+        },
+        visual_warnings,
+    ))
+}
+
+fn page_size_changed_warning(
+    page: u32,
+    before_bbox: Rect,
+    before_px: (u32, u32),
+    after_bbox: Rect,
+    after_px: (u32, u32),
+    missing_pixels: u32,
+) -> Diagnostic {
+    Diagnostic {
+        code: PAGE_SIZE_CHANGED_CODE.to_owned(),
+        severity: docsight_core::DiagnosticSeverity::Warning,
+        message: format!(
+            "page {page} dimensions changed from {:.2}x{:.2} pt ({}x{} px) to {:.2}x{:.2} pt ({}x{} px); {missing_pixels} pixels exist on only one page",
+            before_bbox.width(),
+            before_bbox.height(),
+            before_px.0,
+            before_px.1,
+            after_bbox.width(),
+            after_bbox.height(),
+            after_px.0,
+            after_px.1,
+        ),
+        effect: "out-of-bounds pixels are counted as changed instead of filled with white; page comparison covers mismatched canvas dimensions".to_owned(),
+        object: None,
+        page: Some(page),
+        occurrences: None,
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -2199,6 +2255,12 @@ fn visual_reason_codes(before: &Document, after: &Document, page: Option<u32>) -
         .collect()
 }
 
+struct VisualPageComparison {
+    changed_pixels: u32,
+    missing_pixels: u32,
+    changed_regions: Vec<Rect>,
+}
+
 fn compare_visual_pages(
     before: &docsight_render::RenderedImage,
     after: &docsight_render::RenderedImage,
@@ -2207,8 +2269,9 @@ fn compare_visual_pages(
     threshold: u8,
     scale: f32,
     diff_canvas: &mut [u8],
-) -> Result<(u32, Vec<Rect>), DocsightError> {
+) -> Result<VisualPageComparison, DocsightError> {
     let mut changed_pixels = 0_u32;
+    let mut missing_pixels = 0_u32;
     let mut min_x_pt = f32::INFINITY;
     let mut min_y_pt = f32::INFINITY;
     let mut max_x_pt = f32::NEG_INFINITY;
@@ -2217,13 +2280,30 @@ fn compare_visual_pages(
         for x in 0..width {
             let before_rgb = visual_pixel(before, x, y)?;
             let after_rgb = visual_pixel(after, x, y)?;
-            let difference = before_rgb
-                .0
-                .abs_diff(after_rgb.0)
-                .max(before_rgb.1.abs_diff(after_rgb.1))
-                .max(before_rgb.2.abs_diff(after_rgb.2));
+            let (changed, subdued_gray) = match (before_rgb, after_rgb) {
+                (Some(before_px), Some(after_px)) => {
+                    let difference = before_px
+                        .0
+                        .abs_diff(after_px.0)
+                        .max(before_px.1.abs_diff(after_px.1))
+                        .max(before_px.2.abs_diff(after_px.2));
+                    let gray =
+                        ((u16::from(before_px.0) + u16::from(before_px.1) + u16::from(before_px.2))
+                            / 3) as u8;
+                    (difference > threshold, Some(220 + (gray / 8)))
+                }
+                _ => {
+                    missing_pixels = missing_pixels.checked_add(1).ok_or_else(|| {
+                        DocsightError::ResourceLimit {
+                            resource: "missing visual diff pixels".to_owned(),
+                            limit: u64::from(u32::MAX),
+                        }
+                    })?;
+                    (true, None)
+                }
+            };
             let output_index = rgb_index(x, y, width)?;
-            if difference > threshold {
+            if changed {
                 changed_pixels =
                     changed_pixels
                         .checked_add(1)
@@ -2240,11 +2320,7 @@ fn compare_visual_pages(
                 min_y_pt = min_y_pt.min(y_pt);
                 max_x_pt = max_x_pt.max(x_pt);
                 max_y_pt = max_y_pt.max(y_pt);
-            } else {
-                let gray =
-                    ((u16::from(before_rgb.0) + u16::from(before_rgb.1) + u16::from(before_rgb.2))
-                        / 3) as u8;
-                let subdued = 220 + (gray / 8);
+            } else if let Some(subdued) = subdued_gray {
                 diff_canvas[output_index] = subdued;
                 diff_canvas[output_index + 1] = subdued;
                 diff_canvas[output_index + 2] = subdued;
@@ -2261,20 +2337,24 @@ fn compare_visual_pages(
             max_y_pt.max(min_y_pt + 1.0),
         )?]
     };
-    Ok((changed_pixels, regions))
+    Ok(VisualPageComparison {
+        changed_pixels,
+        missing_pixels,
+        changed_regions: regions,
+    })
 }
 
 fn visual_pixel(
     image: &docsight_render::RenderedImage,
     x: u32,
     y: u32,
-) -> Result<(u8, u8, u8), DocsightError> {
+) -> Result<Option<(u8, u8, u8)>, DocsightError> {
     if x >= image.metadata.width_px || y >= image.metadata.height_px {
-        return Ok((255, 255, 255));
+        return Ok(None);
     }
     let index = rgb_index(x, y, image.metadata.width_px)?;
     let pixels = image.pixels();
-    Ok((pixels[index], pixels[index + 1], pixels[index + 2]))
+    Ok(Some((pixels[index], pixels[index + 1], pixels[index + 2])))
 }
 
 fn fill_changed_canvas(canvas: &mut [u8]) {
@@ -2514,5 +2594,148 @@ mod m13_lineage_tests {
     #[test]
     fn change_kind_covers_moved() {
         assert_eq!(ChangeKind::Moved.to_string(), "moved");
+    }
+}
+
+#[cfg(test)]
+mod package_security_tests {
+    use super::diff_package;
+    use docsight_core::{DocsightError, DocumentSource};
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn forge_crc32_suffix(prefix: &[u8], target_crc: u32) -> Vec<u8> {
+        let target_state = target_crc ^ !0_u32;
+        let current_state = crc32(prefix) ^ !0_u32;
+        let mut s = target_state;
+        for _ in 0..32 {
+            s = if s & 0x8000_0000 != 0 {
+                ((s ^ 0xedb8_8320) << 1) | 1
+            } else {
+                s << 1
+            };
+        }
+        let patch = s ^ current_state;
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(&patch.to_le_bytes());
+        out
+    }
+
+    fn stored_docx(extra_name: &str, extra_bytes: &[u8]) -> Vec<u8> {
+        let content_types = b"<Types/>".as_slice();
+        let document = b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>".as_slice();
+        let entries = [
+            ("[Content_Types].xml", content_types),
+            ("word/document.xml", document),
+            (extra_name, extra_bytes),
+        ];
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let offset = out.len() as u32;
+            let name_len = name_bytes.len() as u16;
+            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            cd.extend_from_slice(&20_u16.to_le_bytes());
+            cd.extend_from_slice(&20_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn detects_same_size_same_crc32_modification_via_sha256()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let first_payload = b"alpha-01\x00\x00\x00\x00".to_vec();
+        let second_payload = forge_crc32_suffix(b"bravo-02", crc32(&first_payload));
+        assert_eq!(first_payload.len(), second_payload.len());
+        assert_eq!(crc32(&first_payload), crc32(&second_payload));
+        assert_ne!(first_payload, second_payload);
+
+        let before = DocumentSource::from_bytes(stored_docx("custom/note.bin", &first_payload))?;
+        let after = DocumentSource::from_bytes(stored_docx("custom/note.bin", &second_payload))?;
+        let diff = diff_package(&before, &after)?;
+        assert_eq!(diff.modified_parts, vec!["custom/note.bin"]);
+        assert!(diff.added_parts.is_empty());
+        assert!(diff.removed_parts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_package_enforces_unified_opc_security_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/adversarial");
+        let bomb =
+            DocumentSource::from_bytes(std::fs::read(root.join("docx_spoofed_ratio_bomb.docx"))?)?;
+        assert!(matches!(
+            diff_package(&bomb, &bomb),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        let case_dup =
+            DocumentSource::from_bytes(std::fs::read(root.join("docx_case_collision.docx"))?)?;
+        assert!(matches!(
+            diff_package(&case_dup, &case_dup),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        let encoded =
+            DocumentSource::from_bytes(std::fs::read(root.join("docx_encoded_traversal.docx"))?)?;
+        assert!(matches!(
+            diff_package(&encoded, &encoded),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        Ok(())
     }
 }

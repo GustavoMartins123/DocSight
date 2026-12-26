@@ -315,6 +315,7 @@ name = "docsight-core"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "libc",
  "same-file",
  "serde",
  "serde_json",
@@ -330,13 +331,13 @@ version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-ingest",
+ "docsight-ooxml",
  "docsight-render",
  "docsight-tables",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "zip",
 ]
 
 [[package]]

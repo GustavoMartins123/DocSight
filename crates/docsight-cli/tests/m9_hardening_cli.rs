@@ -674,3 +674,215 @@ fn max_document_bytes_override_enforces_limit_and_allows_increase()
 
     Ok(())
 }
+
+#[test]
+fn sandbox_render_overwrites_existing_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let source = fixture("sample_render.pdf");
+    let output = directory.path().join("page.png");
+    std::fs::write(&output, b"previous regular file")?;
+
+    for _ in 0..2 {
+        let result = docsight()
+            .args([
+                "--agent",
+                "--sandbox",
+                "render",
+                source.to_str().ok_or("source path")?,
+                "--page",
+                "1",
+                "--dpi",
+                "72",
+                "--out",
+                output.to_str().ok_or("output path")?,
+            ])
+            .output()?;
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty());
+        assert!(std::fs::read(&output)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn sandbox_render_rejects_junction_output_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let real_dir = directory.path().join("real");
+    let junction = directory.path().join("junction");
+    std::fs::create_dir(&real_dir)?;
+    let status = Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            junction.to_str().ok_or("junction path")?,
+            real_dir.to_str().ok_or("real path")?,
+        ])
+        .status()?;
+    assert!(status.success());
+
+    let source = fixture("sample_render.pdf");
+    let output = junction.join("page.png");
+    let result = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "--sandbox",
+            "render",
+            source.to_str().ok_or("source path")?,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            output.to_str().ok_or("output path")?,
+        ])
+        .output()?;
+    let _ = std::fs::remove_dir(&junction);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(error["error"]["code"], "USAGE");
+    assert!(!real_dir.join("page.png").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_render_rejects_symlink_output_and_parent() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir()?;
+    let real_dir = directory.path().join("real");
+    std::fs::create_dir(&real_dir)?;
+    let target = real_dir.join("existing.png");
+    std::fs::write(&target, b"keep")?;
+    let source = fixture("sample_render.pdf");
+
+    let link_file = directory.path().join("page.png");
+    symlink(&target, &link_file)?;
+    let result = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "--sandbox",
+            "render",
+            source.to_str().ok_or("source path")?,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            link_file.to_str().ok_or("link path")?,
+        ])
+        .output()?;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(error["error"]["code"], "USAGE");
+    assert_eq!(std::fs::read(&target)?, b"keep");
+
+    let link_dir = directory.path().join("linked-dir");
+    symlink(&real_dir, &link_dir)?;
+    let result = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "--sandbox",
+            "render",
+            source.to_str().ok_or("source path")?,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            link_dir.join("page.png").to_str().ok_or("link dir path")?,
+        ])
+        .output()?;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(error["error"]["code"], "USAGE");
+    assert!(!real_dir.join("page.png").exists());
+    Ok(())
+}
+
+fn adversarial_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("adversarial")
+        .join(name)
+}
+
+#[test]
+fn cli_enforces_opc_ratio_path_and_xml_declaration_checks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let bomb = adversarial_fixture("docx_spoofed_ratio_bomb.docx");
+    for subcommand in ["inspect", "text"] {
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                subcommand,
+                bomb.to_str().ok_or("bomb path")?,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(13), "{subcommand}");
+        assert!(output.stdout.is_empty(), "{subcommand}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "RESOURCE_LIMIT", "{subcommand}");
+    }
+
+    for name in [
+        "docx_case_collision.docx",
+        "docx_encoded_traversal.docx",
+        "docx_xxe_declaration.docx",
+    ] {
+        let path = adversarial_fixture(name);
+        for subcommand in ["inspect", "text"] {
+            let output = docsight()
+                .args([
+                    "--agent",
+                    "--json-errors",
+                    subcommand,
+                    path.to_str().ok_or("fixture path")?,
+                ])
+                .output()?;
+            assert_eq!(output.status.code(), Some(11), "{name} {subcommand}");
+            assert!(output.stdout.is_empty(), "{name} {subcommand}");
+            let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(
+                err["error"]["code"], "MALFORMED_DOCUMENT",
+                "{name} {subcommand}"
+            );
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let benign = temp.path().join("comment_decl.docx");
+    let doc_xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><!-- generic note mentioning <!ENTITY sample> and <!DOCTYPE xml> --><w:body><w:p><w:r><w:t>Generic note</w:t></w:r></w:p></w:body></w:document>";
+    std::fs::write(&benign, package(doc_xml, None)?)?;
+    for subcommand in ["inspect", "text"] {
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                subcommand,
+                benign.to_str().ok_or("benign path")?,
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{subcommand}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}

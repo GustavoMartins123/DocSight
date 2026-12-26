@@ -996,3 +996,318 @@ fn paragraph_tab_stops_do_not_become_text_characters() -> Result<(), Box<dyn std
     );
     Ok(())
 }
+
+fn adversarial_fixture(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial")
+        .join(name);
+    Ok(std::fs::read(path)?)
+}
+
+fn raw_zip(entries: &[(&str, Vec<u8>, u16, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data, method, crc, declared_uncompressed) in entries {
+        let name_bytes = name.as_bytes();
+        let offset = out.len() as u32;
+        let comp_len = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&declared_uncompressed.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        cd.extend_from_slice(&20_u16.to_le_bytes());
+        cd.extend_from_slice(&20_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&comp_len.to_le_bytes());
+        cd.extend_from_slice(&declared_uncompressed.to_le_bytes());
+        cd.extend_from_slice(&name_len.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn rejects_spoofed_ratio_bomb_in_parse_and_inspect() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = adversarial_fixture("docx_spoofed_ratio_bomb.docx")?;
+    let source = DocumentSource::from_bytes(bytes.clone())?;
+    let parse_err = parse_error(&source, "spoofed ratio bomb must fail parsing")?;
+    assert_eq!(resource_name(&parse_err), Some("package compression ratio"));
+    let inspect_err = docsight_ooxml::inspect_opc_parts(&bytes);
+    assert!(matches!(
+        inspect_err,
+        Err(DocsightError::ResourceLimit { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_zero_compressed_non_empty_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let content_types = b"<Types/>".to_vec();
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#)
+        .into_bytes();
+    let bytes = raw_zip(&[
+        (
+            "[Content_Types].xml",
+            content_types.clone(),
+            0,
+            crc32(&content_types),
+            content_types.len() as u32,
+        ),
+        (
+            "word/document.xml",
+            document.clone(),
+            0,
+            crc32(&document),
+            document.len() as u32,
+        ),
+        ("word/media/empty.bin", Vec::new(), 0, 0, 10),
+    ]);
+    let source = DocumentSource::from_bytes(bytes.clone())?;
+    let error = parse_error(&source, "zero compressed non-empty entry must fail")?;
+    assert_eq!(resource_name(&error), Some("package compression ratio"));
+    assert!(matches!(
+        docsight_ooxml::read_media_part(&bytes, "word/media/empty.bin"),
+        Err(DocsightError::ResourceLimit { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_case_collision_and_combining_and_encoded_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    let case_bytes = adversarial_fixture("docx_case_collision.docx")?;
+    let case_source = DocumentSource::from_bytes(case_bytes.clone())?;
+    assert!(matches!(
+        parse_docx(&case_source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    assert!(matches!(
+        docsight_ooxml::inspect_opc_parts(&case_bytes),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+
+    let enc_bytes = adversarial_fixture("docx_encoded_traversal.docx")?;
+    let enc_source = DocumentSource::from_bytes(enc_bytes.clone())?;
+    assert!(matches!(
+        parse_docx(&enc_source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    assert!(matches!(
+        docsight_ooxml::inspect_opc_parts(&enc_bytes),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+
+    for bad_name in [
+        "word/%2e%2e/secret.xml",
+        "word/%2E%2E/secret.xml",
+        "word/sub%2fsecret.xml",
+        "word/sub%5csecret.xml",
+        "word/%252f/secret.xml",
+        "word/%255c/secret.xml",
+        "word/a\x00b.xml",
+        "word/a\x01b.xml",
+        "word/a\x7fb.xml",
+        "word/cafe\u{0301}.xml",
+        "word/a\u{200b}b.xml",
+    ] {
+        let bytes = package_with_extra_part(bad_name)?;
+        let source = DocumentSource::from_bytes(bytes.clone())?;
+        assert!(
+            matches!(
+                parse_docx(&source),
+                Err(DocsightError::MalformedDocument { .. })
+            ),
+            "expected parse rejection for {bad_name:?}"
+        );
+        assert!(
+            matches!(
+                docsight_ooxml::read_media_part(&bytes, bad_name),
+                Err(DocsightError::MalformedDocument { .. })
+            ),
+            "expected media rejection for {bad_name:?}"
+        );
+    }
+
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    writer.start_file("[Content_Types].xml", options)?;
+    writer.write_all(b"<Types/>")?;
+    writer.start_file("word/document.xml", options)?;
+    writer.write_all(document.as_bytes())?;
+    writer.start_file("word/strasse.xml", options)?;
+    writer.write_all(b"a")?;
+    writer.start_file("word/stra\u{1e9e}e.xml", options)?;
+    writer.write_all(b"b")?;
+    let sharp_s = DocumentSource::from_bytes(writer.finish()?.into_inner())?;
+    assert!(matches!(
+        parse_docx(&sharp_s),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_xml_declaration_and_allows_comment_or_cdata_mentions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xxe_bytes = adversarial_fixture("docx_xxe_declaration.docx")?;
+    let xxe_source = DocumentSource::from_bytes(xxe_bytes)?;
+    let xxe_error = parse_error(&xxe_source, "real DTD declaration must fail")?;
+    assert!(matches!(xxe_error, DocsightError::MalformedDocument { .. }));
+    assert!(xxe_error.to_string().contains("DTD or entity declarations"));
+
+    let comment_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><!-- generic note mentioning <!ENTITY sample> and <!DOCTYPE xml> --><w:body><w:p><w:r><w:t>Allowed</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let comment_source = DocumentSource::from_bytes(stored_package(&comment_doc)?)?;
+    let comment_parsed = parse_docx(&comment_source)?;
+    assert_eq!(comment_parsed.blocks[0].text(), "Allowed");
+
+    let cdata_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t><![CDATA[<!ENTITY sample> <!DOCTYPE xml>]]></w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let cdata_source = DocumentSource::from_bytes(stored_package(&cdata_doc)?)?;
+    let cdata_parsed = parse_docx(&cdata_source)?;
+    assert_eq!(
+        cdata_parsed.blocks[0].text(),
+        "<!ENTITY sample> <!DOCTYPE xml>"
+    );
+    Ok(())
+}
+
+#[test]
+fn allows_percent_encoded_space_in_package_part_and_returns_sha256()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bytes = package_with_extra_part("word/media/sample%20item.bin")?;
+    let parts = docsight_ooxml::inspect_opc_parts(&bytes)?;
+    let entry = parts
+        .get("word/media/sample%20item.bin")
+        .ok_or("missing part digest")?;
+    assert_eq!(entry.size_bytes, b"hostile".len() as u64);
+    assert_eq!(entry.sha256.len(), 64);
+    Ok(())
+}
+
+#[test]
+fn rejects_spoofed_sub_ratio_uncompressed_size_mismatch() -> Result<(), Box<dyn std::error::Error>>
+{
+    let content_types = b"<Types/>".to_vec();
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#)
+        .into_bytes();
+    let real_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>"#,
+        "x".repeat(400)
+    )
+    .into_bytes();
+    let encoder =
+        zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut temp_zip = ZipWriter::new(Cursor::new(Vec::new()));
+    temp_zip.start_file("word/document.xml", encoder)?;
+    temp_zip.write_all(&real_doc)?;
+    let archive_bytes = temp_zip.finish()?.into_inner();
+    let lfh_name_len = u16::from_le_bytes([archive_bytes[26], archive_bytes[27]]) as usize;
+    let lfh_extra_len = u16::from_le_bytes([archive_bytes[28], archive_bytes[29]]) as usize;
+    let lfh_comp_len = u32::from_le_bytes([
+        archive_bytes[18],
+        archive_bytes[19],
+        archive_bytes[20],
+        archive_bytes[21],
+    ]) as usize;
+    let data_start = 30 + lfh_name_len + lfh_extra_len;
+    let compressed_doc = archive_bytes[data_start..data_start + lfh_comp_len].to_vec();
+    let spoofed = raw_zip(&[
+        (
+            "[Content_Types].xml",
+            content_types.clone(),
+            0,
+            crc32(&content_types),
+            content_types.len() as u32,
+        ),
+        (
+            "word/document.xml",
+            compressed_doc,
+            8,
+            crc32(&real_doc),
+            document.len() as u32,
+        ),
+    ]);
+    let source = DocumentSource::from_bytes(spoofed.clone())?;
+    assert!(matches!(
+        parse_docx(&source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    assert!(matches!(
+        docsight_ooxml::inspect_opc_parts(&spoofed),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn preserves_table_cell_paragraph_diagnostic_with_remapped_object_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial/docx_table_cell_unknown_element.docx");
+    let source = DocumentSource::open(&fixture)?;
+    let doc = parse_docx(&source)?;
+    let (_, table) = doc.tables().next().ok_or("missing table")?;
+    let cell_paragraph = table
+        .cells
+        .first()
+        .and_then(|cell| cell.blocks.first())
+        .ok_or("missing cell paragraph")?;
+    let warning = doc
+        .warnings
+        .iter()
+        .find(|entry| entry.code == "DOCX_RUN_ELEMENT_UNSUPPORTED")
+        .ok_or("missing DOCX_RUN_ELEMENT_UNSUPPORTED")?;
+    assert!(warning.message.contains("r/object"), "{}", warning.message);
+    assert_eq!(warning.object.as_ref(), Some(&cell_paragraph.id));
+    Ok(())
+}

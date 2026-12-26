@@ -545,7 +545,7 @@ fn resolve_reference<'a>(
 ) -> Option<(&'a String, &'a HeaderFooterPart)> {
     let relationship = reference.attribute((R_NS, "id"))?;
     let (_, target) = inputs.rels.get(relationship)?;
-    let name = normalize_internal_target(target)?;
+    let name = normalize_internal_target("word", target)?;
     inputs.parts.get_key_value(&name)
 }
 
