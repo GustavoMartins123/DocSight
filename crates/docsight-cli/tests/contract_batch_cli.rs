@@ -1052,7 +1052,7 @@ fn build_multi_image_docx() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     writer.start_file("[Content_Types].xml", options)?;
     writer.write_all(
-        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+        br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#,
     )?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;

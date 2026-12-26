@@ -8,9 +8,8 @@ use cache::{CacheAction, CacheSettings, DocumentLoader, Reporting};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Generator, Shell};
 use docsight_agent::{
-    AgentEnvelope, AgentErrorEnvelope, NdjsonWriter, OutputLimits, ProjectionProfile, QueryLimits,
-    WarningMode, adaptive_agent_envelope, apply_bounded_collection, encode_envelope,
-    encode_envelope_with_formatted_warnings, format_warnings_json, project_json,
+    AgentEnvelope, AgentErrorEnvelope, NdjsonWriter, ProjectionProfile, QueryLimits, WarningMode,
+    apply_bounded_collection, build_single_envelope_bytes, encode_envelope, project_json,
     truncate_json_text_fields, validate_projection,
 };
 use docsight_core::{
@@ -19,29 +18,33 @@ use docsight_core::{
     compute_evidence, document_capabilities, write_all, write_all_group, write_directory_atomic,
 };
 use docsight_diff::{
-    DiffDocumentIdentity, DiffOptions, DiffSummary, VisualDiff, diff_documents_with_passwords,
+    DiffDocumentIdentity, DiffOptions, DiffSummary, VisualDiff,
+    diff_documents_with_passwords_and_budget,
 };
 use docsight_pdf::{ENGINE_NAME, PdfDocument};
 use docsight_render::{
     ContactSheetRequest, HitQuery, PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget,
-    render_contact_sheet_with_password, render_prepared,
+    render_contact_sheet_with_password_and_budget, render_prepared,
     trace::{
         ArtifactLimits, ProofVerification, TraceDecisionCoverage, TraceTarget,
-        create_proof_bundle_with_password, read_proof_bundle_with_limits, read_trace_with_limits,
-        record_trace_prepared, reproduction_fingerprint, verify_proof_bundle_with_password,
-        verify_trace_with_password,
+        create_proof_bundle_with_password_and_budget, read_proof_bundle_with_limits,
+        read_trace_with_limits, record_trace_prepared, reproduction_fingerprint,
+        verify_proof_bundle_with_password_and_budget, verify_trace_with_password,
     },
 };
 use docsight_search::{
     FindMode, FindObjectKind, FindRequest, FindResult, PageRange, PeekResult, ResolveCandidate,
     ResolveReason, ResolveResult, ResolveStatus, SemanticKind, SemanticObject, SemanticViewport,
     SpatialQueryResult, TextMatch, ViewportObject, ViewportRole, context_neighborhood,
-    execute_spatial_query, find as find_occurrences, focus_object, focus_pages,
+    execute_spatial_query, execute_spatial_query_with_index, find_streaming_with_limit,
+    find_summary_with_index_with_limit, find_summary_with_limit, find_with_index_and_limit,
+    find_with_index_streaming_with_limit, find_with_limit, focus_object, focus_pages,
     overview as document_overview, peek_object, peek_pages, peek_section,
     resolve as resolve_descriptor,
 };
 use docsight_tables::{
-    table_to_csv, table_to_html, table_to_markdown, table_to_tsv, table_to_tsv_string,
+    table_has_non_whitespace_text, table_to_json, table_to_tsv_string, write_table_csv,
+    write_table_html, write_table_markdown, write_table_tsv,
 };
 use serde::Serialize;
 use sha2::Digest;
@@ -84,6 +87,57 @@ struct Cli {
         help = "Override maximum document size in bytes, such as 128mb"
     )]
     max_document_bytes: Option<usize>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        value_parser = parse_u64_byte_budget,
+        help = "Override worker memory limit in bytes, such as 1024mb"
+    )]
+    max_memory: Option<u64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "SECS",
+        help = "Override worker CPU timeout in seconds"
+    )]
+    max_cpu_secs: Option<u64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "SECS",
+        help = "Override worker wall-clock timeout in seconds"
+    )]
+    max_wall_secs: Option<u64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        value_parser = parse_u64_byte_budget,
+        help = "Override worker output byte limit, such as 128mb"
+    )]
+    max_output_bytes: Option<u64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        value_parser = parse_u64_byte_budget,
+        help = "Override maximum font file or embedded font stream size in bytes, such as 24mb"
+    )]
+    max_font_bytes: Option<u64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "COUNT",
+        help = "Override maximum page count accepted during PDF parsing or DOCX layout"
+    )]
+    max_pages: Option<u32>,
 
     #[arg(
         long,
@@ -200,6 +254,43 @@ impl Cli {
         self.max_document_bytes
             .map(|b| b as u64)
             .unwrap_or(docsight_core::MAX_INSPECT_BYTES)
+    }
+
+    fn resource_budget(&self) -> Result<docsight_core::ResourceBudget, DocsightError> {
+        let mut budget = docsight_core::ResourceBudget::from_env()?.unwrap_or_default();
+        if let Some(bytes) = self.max_document_bytes {
+            budget.max_document_bytes = bytes as u64;
+        }
+        if let Some(bytes) = self.max_memory {
+            budget.max_memory_bytes = bytes;
+        }
+        if let Some(secs) = self.max_cpu_secs {
+            budget.max_cpu_secs = secs;
+        }
+        if let Some(secs) = self.max_wall_secs {
+            budget.max_wall_secs = secs;
+        }
+        if let Some(bytes) = self.max_output_bytes {
+            budget.max_output_bytes = bytes;
+        }
+        if let Some(bytes) = self.max_font_bytes {
+            budget.max_font_bytes = bytes;
+        }
+        if let Some(pages) = self.max_pages {
+            budget.max_pages = pages;
+        }
+        budget.validate()?;
+        Ok(budget)
+    }
+
+    fn has_resource_budget_flags(&self) -> bool {
+        self.max_document_bytes.is_some()
+            || self.max_memory.is_some()
+            || self.max_cpu_secs.is_some()
+            || self.max_wall_secs.is_some()
+            || self.max_output_bytes.is_some()
+            || self.max_font_bytes.is_some()
+            || self.max_pages.is_some()
     }
 
     fn query_limits(&self) -> QueryLimits {
@@ -1373,6 +1464,16 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
+    if !matches!(cli.command, Command::Mcp { .. })
+        && let Err(error) = cli.resource_budget()
+    {
+        let exit_code = error.exit_code();
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(exit_code)
+        } else {
+            ExitCode::from(40)
+        };
+    }
     if std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV).is_none()
         && let Err(error) = validate_command_artifacts(&cli.command)
     {
@@ -1556,10 +1657,42 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
             .filter(|arg| arg != "--sandbox")
             .collect(),
     );
+    let budget = match cli.resource_budget() {
+        Ok(budget) => budget,
+        Err(error) => {
+            let exit_code = error.exit_code();
+            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                .is_ok()
+            {
+                ExitCode::from(exit_code)
+            } else {
+                ExitCode::from(40)
+            };
+        }
+    };
+    let sandbox_policy = docsight_worker::SandboxPolicy::from_budget(&budget);
+    let budget_json = match serde_json::to_string(&budget) {
+        Ok(json) => json,
+        Err(error) => {
+            let error = DocsightError::BackendFailure {
+                backend: "docsight-cli".to_owned(),
+                message: error.to_string(),
+            };
+            let exit_code = error.exit_code();
+            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                .is_ok()
+            {
+                ExitCode::from(exit_code)
+            } else {
+                ExitCode::from(40)
+            };
+        }
+    };
+    environment.push((docsight_core::RESOURCE_BUDGET_ENV.to_owned(), budget_json));
     if cli.ndjson && artifact_handoff.is_none() {
         match docsight_worker::run_in_sandbox_streaming_with_env(
             Some(&exe),
-            &docsight_worker::SandboxPolicy::default(),
+            &sandbox_policy,
             &raw_args,
             &environment,
             io::stdout(),
@@ -1592,7 +1725,7 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
     }
     match docsight_worker::run_in_sandbox_with_env(
         Some(&exe),
-        &docsight_worker::SandboxPolicy::default(),
+        &sandbox_policy,
         &raw_args,
         &environment,
     ) {
@@ -1826,7 +1959,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
         });
     }
     if matches!(cli.command, Command::Capabilities { .. })
-        && (cli.has_machine_output_limits() || cli.max_document_bytes.is_some())
+        && (cli.has_machine_output_limits() || cli.has_resource_budget_flags())
     {
         return Err(DocsightError::InvalidArgument {
             message: "resource and output limits apply to document operations, not capabilities"
@@ -1845,7 +1978,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
     let is_mcp = matches!(cli.command, Command::Mcp { .. });
     if is_mcp
         && (cli.has_machine_output_limits()
-            || cli.max_document_bytes.is_some()
+            || cli.has_resource_budget_flags()
             || cli.sandbox
             || cli.ndjson)
     {
@@ -1936,12 +2069,14 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
     let cache_settings = cli
         .cache_settings()
         .filter(|_| cached_document_path(&cli.command).is_some());
+    let budget = cli.resource_budget()?;
     let loader = DocumentLoader::for_invocation(
         password,
         cache_settings.as_ref(),
         cli.reporting(),
-        cli.max_document_bytes(),
-    )?;
+        budget.max_document_bytes,
+    )?
+    .with_budget(budget.clone());
     match &cli.command {
         Command::Capabilities { json } => capabilities(cli.is_agent_json(*json), cli.ndjson),
         Command::Cache { action } => {
@@ -2047,7 +2182,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
+            budget: &budget,
         }),
         Command::ContactSheet {
             path,
@@ -2057,7 +2193,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
         } => contact_sheet(ContactSheetCommandArgs {
             path,
             password,
-            pages: parse_contact_sheet_pages(pages)
+            pages: parse_contact_sheet_pages(pages, budget.max_contact_sheet_pages)
                 .map_err(|message| DocsightError::InvalidArgument { message })?,
             dpi: *dpi,
             out,
@@ -2066,7 +2202,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
+            budget: &budget,
         }),
         Command::Crop {
             path,
@@ -2102,7 +2239,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
                 limits: &limits,
                 quiet,
                 json_errors,
-                max_document_bytes: cli.max_document_bytes(),
+                max_document_bytes: budget.max_document_bytes,
+                budget: &budget,
             })
         }
         Command::Images {
@@ -2160,7 +2298,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
+            budget: &budget,
         }),
         Command::Fingerprint { path, json } => fingerprint(
             path,
@@ -2169,7 +2308,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             &limits,
             quiet,
             json_errors,
-            cli.max_document_bytes(),
+            budget.max_document_bytes,
         ),
         Command::Evidence {
             path,
@@ -2210,7 +2349,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
+            budget: &budget,
         }),
         Command::Replay {
             trace,
@@ -2225,7 +2365,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
         }),
         Command::Verify { bundle, json } => verify(VerifyArgs {
             bundle,
@@ -2235,7 +2375,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             limits: &limits,
             quiet,
             json_errors,
-            max_document_bytes: cli.max_document_bytes(),
+            max_document_bytes: budget.max_document_bytes,
+            budget: &budget,
         }),
         Command::Coverage {
             path,
@@ -3092,7 +3233,7 @@ pub(crate) fn inspect_result_from_document(
             let paragraphs = document.paragraphs().count() + document.list_items().count();
             let tracked = (document.tracked_changes.insertions > 0
                 || document.tracked_changes.deletions > 0)
-                .then_some(document.tracked_changes);
+                .then_some(document.tracked_changes.clone());
             let capability_details = InspectCapabilityDetails::from_document(document);
             let result = InspectResult {
                 format: source.format(),
@@ -3156,7 +3297,8 @@ fn inspect_pdf_source(
     loader: &DocumentLoader<'_>,
 ) -> Result<(InspectResult, Vec<Diagnostic>), DocsightError> {
     let document = loader.load_with(source, || {
-        PdfDocument::open_with_password(source, loader.password())?.to_document()
+        PdfDocument::open_with_password_and_budget(source, loader.password(), loader.budget())?
+            .to_document()
     })?;
     inspect_result_from_document(source, &document)
 }
@@ -3165,7 +3307,7 @@ pub(crate) fn document_outline(document: &Document) -> Vec<HeadingRecord> {
     document
         .headings()
         .map(|(block, heading)| HeadingRecord {
-            id: block.id.clone(),
+            id: block.id,
             level: heading.level,
             text: heading.text.clone(),
             source: block.source.path.clone(),
@@ -3278,7 +3420,7 @@ pub(crate) fn page_spans_and_overlays(
                         ),
                     })?;
             Ok(PageSpanRecord {
-                id: block.id.clone(),
+                id: block.id,
                 text,
                 bbox,
                 reading_order: block.reading_order,
@@ -3292,7 +3434,7 @@ pub(crate) fn page_spans_and_overlays(
         .overlays
         .iter()
         .map(|o| PageOverlayRecord {
-            id: o.id.clone(),
+            id: o.id,
             kind: o.kind,
             text: o.text.clone(),
             bbox: o.bbox,
@@ -3442,41 +3584,79 @@ fn page_command(args: PageCommandArgs<'_>) -> Result<(), DocsightError> {
     emit_warnings(&document.warnings, args.quiet, args.json_errors)
 }
 
+fn block_has_text(block: &docsight_core::Block) -> bool {
+    match &block.content {
+        BlockContent::Heading(h) => !h.text.trim().is_empty(),
+        BlockContent::ListItem(li) => !li.text.trim().is_empty(),
+        BlockContent::Paragraph(p) => !p.text.trim().is_empty(),
+        BlockContent::Table(t) => table_has_non_whitespace_text(t),
+        BlockContent::Figure(f) => f
+            .caption
+            .as_deref()
+            .or(f.alt_text.as_deref())
+            .is_some_and(|text| !text.trim().is_empty()),
+        BlockContent::Shape(s) => s
+            .label
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty()),
+        BlockContent::Note(n) => !n.text.trim().is_empty(),
+        BlockContent::Unknown(u) => u
+            .details
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty()),
+    }
+}
+
+fn block_to_text_record(block: &docsight_core::Block) -> TextRecord {
+    let (kind, text) = match &block.content {
+        BlockContent::Heading(h) => ("heading", h.text.clone()),
+        BlockContent::ListItem(li) => ("list_item", li.text.clone()),
+        BlockContent::Paragraph(p) => ("paragraph", p.text.clone()),
+        BlockContent::Table(t) => ("table", table_to_tsv_string(t)),
+        BlockContent::Figure(f) => (
+            "figure",
+            f.caption
+                .clone()
+                .or_else(|| f.alt_text.clone())
+                .unwrap_or_default(),
+        ),
+        BlockContent::Shape(s) => ("shape", s.label.clone().unwrap_or_default()),
+        BlockContent::Note(n) => ("note", n.text.clone()),
+        BlockContent::Unknown(u) => ("unknown", u.details.clone().unwrap_or_default()),
+    };
+    TextRecord {
+        id: block.id.to_string(),
+        kind,
+        text,
+    }
+}
+
 pub(crate) fn text_records(document: &Document) -> Vec<TextRecord> {
     document
         .blocks
         .iter()
-        .map(|block| {
-            let (kind, text) = match &block.content {
-                BlockContent::Heading(h) => ("heading", h.text.clone()),
-                BlockContent::ListItem(li) => ("list_item", li.text.clone()),
-                BlockContent::Paragraph(p) => ("paragraph", p.text.clone()),
-                BlockContent::Table(t) => ("table", table_to_tsv_string(t)),
-                BlockContent::Figure(f) => (
-                    "figure",
-                    f.caption
-                        .clone()
-                        .or_else(|| f.alt_text.clone())
-                        .unwrap_or_default(),
-                ),
-                BlockContent::Shape(s) => ("shape", s.label.clone().unwrap_or_default()),
-                BlockContent::Note(n) => ("note", n.text.clone()),
-                BlockContent::Unknown(u) => ("unknown", u.details.clone().unwrap_or_default()),
-            };
-            TextRecord {
-                id: block.id.to_string(),
-                kind,
-                text,
-            }
-        })
-        .filter(|record| !record.text.trim().is_empty())
+        .filter(|block| block_has_text(block))
+        .map(block_to_text_record)
         .collect()
 }
 
 fn text_blocks_by_kind(document: &Document) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
-    for record in text_records(document) {
-        *counts.entry(record.kind).or_insert(0) += 1;
+    for block in &document.blocks {
+        if !block_has_text(block) {
+            continue;
+        }
+        let kind = match &block.content {
+            BlockContent::Heading(_) => "heading",
+            BlockContent::ListItem(_) => "list_item",
+            BlockContent::Paragraph(_) => "paragraph",
+            BlockContent::Table(_) => "table",
+            BlockContent::Figure(_) => "figure",
+            BlockContent::Shape(_) => "shape",
+            BlockContent::Note(_) => "note",
+            BlockContent::Unknown(_) => "unknown",
+        };
+        *counts.entry(kind).or_insert(0) += 1;
     }
     counts
 }
@@ -3492,21 +3672,35 @@ fn document_text(
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
     let document = loader.load_semantic(&source)?;
-    let blocks = text_records(&document);
 
     if ndjson {
+        let total_items = document
+            .blocks
+            .iter()
+            .filter(|block| block_has_text(block))
+            .count();
         let stdout = io::stdout();
         let mut writer = NdjsonWriter::new(
             stdout.lock(),
             limits.clone(),
             "text".into(),
             source.sha256().to_owned(),
-            blocks.len(),
+            total_items,
         )?;
         writer.write_meta(&(&source).into())?;
-        for block in &blocks {
-            let val = serde_json::to_value(block).map_err(output_serialization_error)?;
-            if !writer.write_item("block", &val)? {
+        let skip_count = writer.continuation_start();
+        let mut skipped = 0_usize;
+        for block in &document.blocks {
+            if !block_has_text(block) {
+                continue;
+            }
+            if skipped < skip_count {
+                writer.skip_item()?;
+                skipped += 1;
+                continue;
+            }
+            let record = block_to_text_record(block);
+            if !writer.write_serializable_item("block", &record)? {
                 break;
             }
         }
@@ -3515,6 +3709,7 @@ fn document_text(
         return Ok(());
     }
 
+    let blocks = text_records(&document);
     if json {
         let envelope =
             apply_bounded_collection(&blocks, limits, "text", &source, document.warnings, |b| {
@@ -3584,7 +3779,7 @@ pub(crate) fn document_images(document: &Document) -> Vec<ImageRecord> {
     document
         .figures()
         .map(|(block, fig)| ImageRecord {
-            id: block.id.clone(),
+            id: block.id,
             alt_text: fig.alt_text.clone(),
             caption: fig.caption.clone(),
             width_pt: fig.width_pt,
@@ -3600,7 +3795,7 @@ pub(crate) fn document_links(document: &Document) -> Vec<LinkRecord> {
         .links
         .iter()
         .map(|link| LinkRecord {
-            id: link.id.clone(),
+            id: link.id,
             text: link.text.clone(),
             target: link.target.clone(),
             is_external: link.is_external,
@@ -3719,6 +3914,21 @@ struct TableCommandArgs<'a> {
     json_errors: bool,
 }
 
+struct FmtIoAdapter<'a, W: Write> {
+    writer: &'a mut W,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> std::fmt::Write for FmtIoAdapter<'_, W> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if let Err(err) = self.writer.write_all(text.as_bytes()) {
+            self.error = Some(err);
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
     let use_semantic =
@@ -3735,26 +3945,14 @@ fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
         .ok_or_else(|| DocsightError::ObjectNotFound {
             object: args.object.to_owned(),
         })?;
-    let json_target = || -> Result<serde_json::Value, DocsightError> {
-        let mut value = serde_json::to_value(target).map_err(output_serialization_error)?;
-        if use_semantic
-            && source.format() == DocumentFormat::Docx
-            && let Some(obj) = value.as_object_mut()
-        {
-            obj.insert(
-                "geometry_status".to_owned(),
-                serde_json::json!("semantic_only"),
-            );
-        }
-        Ok(value)
-    };
+    let json_semantic_only = use_semantic && source.format() == DocumentFormat::Docx;
 
     if args.ndjson {
         return write_single_ndjson(
             &source,
             "table",
             "table",
-            &json_target()?,
+            &table_to_json(target, json_semantic_only)?,
             &document.warnings,
             args.limits,
         );
@@ -3763,40 +3961,39 @@ fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
     if args.json {
         return write_single_json(
             &source,
-            &json_target()?,
+            &table_to_json(target, json_semantic_only)?,
+            document.warnings.clone(),
+            args.limits,
+        );
+    }
+
+    if args.format == TableFormat::Json {
+        return write_single_json(
+            &source,
+            &table_to_json(target, json_semantic_only)?,
             document.warnings.clone(),
             args.limits,
         );
     }
 
     let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    match args.format {
-        TableFormat::Json => {
-            return write_single_json(
-                &source,
-                &json_target()?,
-                document.warnings.clone(),
-                args.limits,
-            );
-        }
-        TableFormat::Markdown => {
-            let md = table_to_markdown(target)?;
-            write!(writer, "{md}").map_err(stdout_error)?;
-        }
-        TableFormat::Csv => {
-            let csv = table_to_csv(target)?;
-            write!(writer, "{csv}").map_err(stdout_error)?;
-        }
-        TableFormat::Html => {
-            let html = table_to_html(target)?;
-            write!(writer, "{html}").map_err(stdout_error)?;
-        }
-        TableFormat::Tsv => {
-            let tsv = table_to_tsv(target)?;
-            write!(writer, "{tsv}").map_err(stdout_error)?;
-        }
+    let mut buffered = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    let mut adapter = FmtIoAdapter {
+        writer: &mut buffered,
+        error: None,
+    };
+    let export_result = match args.format {
+        TableFormat::Json => Ok(()),
+        TableFormat::Markdown => write_table_markdown(target, &mut adapter),
+        TableFormat::Csv => write_table_csv(target, &mut adapter),
+        TableFormat::Html => write_table_html(target, &mut adapter),
+        TableFormat::Tsv => write_table_tsv(target, &mut adapter),
+    };
+    if let Some(err) = adapter.error {
+        return Err(stdout_error(err));
     }
+    export_result?;
+    buffered.flush().map_err(stdout_error)?;
     emit_warnings(&document.warnings, args.quiet, args.json_errors)
 }
 
@@ -3814,6 +4011,7 @@ struct RenderCommandArgs<'a> {
     quiet: bool,
     json_errors: bool,
     max_document_bytes: u64,
+    budget: &'a docsight_core::ResourceBudget,
 }
 
 fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
@@ -3822,7 +4020,8 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
         target: args.target,
         dpi: args.dpi,
     };
-    let prepared = PreparedDocument::open_with_password(&source, args.password)?;
+    let prepared =
+        PreparedDocument::open_with_password_and_budget(&source, args.password, args.budget)?;
     let rendered = render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels)?;
     let trace = args
         .trace
@@ -3982,17 +4181,19 @@ struct ContactSheetCommandArgs<'a> {
     quiet: bool,
     json_errors: bool,
     max_document_bytes: u64,
+    budget: &'a docsight_core::ResourceBudget,
 }
 
 fn contact_sheet(args: ContactSheetCommandArgs<'_>) -> Result<(), DocsightError> {
     let source = DocumentSource::open_with_limit(args.path, args.max_document_bytes)?;
-    let sheet = render_contact_sheet_with_password(
+    let sheet = render_contact_sheet_with_password_and_budget(
         &source,
         &ContactSheetRequest {
             pages: args.pages,
             dpi: args.dpi,
         },
         args.password,
+        args.budget,
     )?;
     let output_path = args
         .out
@@ -4091,6 +4292,7 @@ struct BundleArgs<'a> {
     quiet: bool,
     json_errors: bool,
     max_document_bytes: u64,
+    budget: &'a docsight_core::ResourceBudget,
 }
 
 fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
@@ -4115,7 +4317,7 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
         target,
         dpi: args.dpi,
     };
-    let proof = create_proof_bundle_with_password(
+    let proof = create_proof_bundle_with_password_and_budget(
         &source,
         &request,
         args.include_crop,
@@ -4123,6 +4325,7 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
         ArtifactLimits {
             max_document_bytes: args.max_document_bytes,
         },
+        args.budget,
     )?;
     let proof_bytes = proof.to_bytes_with_limits(ArtifactLimits {
         max_document_bytes: args.max_document_bytes,
@@ -4306,6 +4509,7 @@ struct VerifyArgs<'a> {
     quiet: bool,
     json_errors: bool,
     max_document_bytes: u64,
+    budget: &'a docsight_core::ResourceBudget,
 }
 
 fn verify(args: VerifyArgs<'_>) -> Result<(), DocsightError> {
@@ -4314,7 +4518,8 @@ fn verify(args: VerifyArgs<'_>) -> Result<(), DocsightError> {
     };
     let bundle = read_proof_bundle_with_limits(args.bundle, limits)?;
     let source = bundle.document_source()?;
-    let verification = verify_proof_bundle_with_password(&bundle, args.password, limits)?;
+    let verification =
+        verify_proof_bundle_with_password_and_budget(&bundle, args.password, limits, args.budget)?;
     let bundle_name = proof_bundle_name(args.bundle)?;
     let result = VerifyResult {
         bundle_name,
@@ -4540,71 +4745,7 @@ fn build_single_json<T: Serialize>(
         validate_projection(&val, select)?;
         val = project_json(&val, select);
     }
-    let warnings = docsight_agent::consolidate_warnings(warnings);
-    let total_warnings = if limits.warning_mode == WarningMode::Full {
-        warnings.len()
-    } else {
-        format_warnings_json(&warnings, limits.warning_mode)?.len()
-    };
-    let mut selected_warnings = warnings.clone();
-    let mut selected_formatted = if limits.warning_mode == WarningMode::Full {
-        Vec::new()
-    } else {
-        format_warnings_json(&warnings, limits.warning_mode)?
-    };
-    let mut warnings_truncated = false;
-    loop {
-        let limits_record = OutputLimits {
-            text_truncated,
-            warnings_truncated,
-            total_warnings: warnings_truncated.then_some(total_warnings),
-            returned_warnings: warnings_truncated.then_some(
-                if limits.warning_mode == WarningMode::Full {
-                    selected_warnings.len()
-                } else {
-                    selected_formatted.len()
-                },
-            ),
-            ..OutputLimits::default()
-        };
-        let envelope = adaptive_agent_envelope(
-            source,
-            val.clone(),
-            selected_warnings.clone(),
-            limits_record,
-            limits,
-        )?;
-        let mut bytes = if limits.warning_mode == WarningMode::Full {
-            encode_envelope(&envelope, WarningMode::Full)?
-        } else {
-            encode_envelope_with_formatted_warnings(
-                source,
-                &envelope.result,
-                &selected_formatted,
-                &envelope.limits,
-            )?
-        };
-        if let Some(max_bytes) = limits.max_bytes
-            && bytes.len().saturating_add(1) > max_bytes
-        {
-            let popped = if limits.warning_mode == WarningMode::Full {
-                selected_warnings.pop().is_some()
-            } else {
-                selected_formatted.pop().is_some()
-            };
-            if popped {
-                warnings_truncated = true;
-                continue;
-            }
-            return Err(DocsightError::InvalidArgument {
-                message: format!(
-                    "--max-bytes {max_bytes} is smaller than the requested single-result payload; increase the cap or use --select to reduce the output"
-                ),
-            });
-        }
-        bytes.push(b'\n');
-        return Ok(bytes);
-    }
+    build_single_envelope_bytes(source, &val, &warnings, text_truncated, limits)
 }
 
 fn write_single_ndjson<T: Serialize>(
@@ -4744,6 +4885,11 @@ fn stderr_error(source: io::Error) -> DocsightError {
 }
 
 fn parse_byte_budget(raw: &str) -> Result<usize, String> {
+    let value = parse_u64_byte_budget(raw)?;
+    usize::try_from(value).map_err(|_| "byte budget is out of range".to_owned())
+}
+
+fn parse_u64_byte_budget(raw: &str) -> Result<u64, String> {
     if raw.is_empty() || raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err(
             "byte budget must be a positive integer with optional b, kb or mb suffix".to_owned(),
@@ -4755,15 +4901,15 @@ fn parse_byte_budget(raw: &str) -> Result<usize, String> {
     }
     let (digits, suffix) = raw.split_at(digit_count);
     let value = digits
-        .parse::<usize>()
+        .parse::<u64>()
         .map_err(|_| "byte budget integer is out of range".to_owned())?;
     if value == 0 {
         return Err("byte budget must be greater than zero".to_owned());
     }
     let multiplier = match suffix.to_ascii_lowercase().as_str() {
-        "" | "b" => 1_usize,
-        "kb" => 1024_usize,
-        "mb" => 1024_usize
+        "" | "b" => 1_u64,
+        "kb" => 1024_u64,
+        "mb" => 1024_u64
             .checked_mul(1024)
             .ok_or_else(|| "byte budget multiplier overflowed".to_owned())?,
         _ => return Err("byte budget suffix must be b, kb or mb".to_owned()),
@@ -4806,7 +4952,7 @@ pub(crate) fn parse_page_range(raw: &str) -> Result<PageRange, String> {
     PageRange::new(start, end).map_err(|error| error.to_string())
 }
 
-pub(crate) fn parse_contact_sheet_pages(raw: &str) -> Result<Vec<u32>, String> {
+pub(crate) fn parse_contact_sheet_pages(raw: &str, max_pages: usize) -> Result<Vec<u32>, String> {
     let mut pages = Vec::new();
     for item in raw.split(',') {
         let item = item.trim();
@@ -4837,11 +4983,8 @@ pub(crate) fn parse_contact_sheet_pages(raw: &str) -> Result<Vec<u32>, String> {
         let next_count = current_count
             .checked_add(count)
             .ok_or_else(|| "contact sheet page selection is too large".to_owned())?;
-        if next_count > docsight_render::CONTACT_SHEET_MAX_PAGES as u64 {
-            return Err(format!(
-                "contact sheet accepts at most {} pages",
-                docsight_render::CONTACT_SHEET_MAX_PAGES
-            ));
+        if next_count > max_pages as u64 {
+            return Err(format!("contact sheet accepts at most {max_pages} pages"));
         }
         for page in start..=end {
             pages.push(page);
@@ -4853,9 +4996,148 @@ pub(crate) fn parse_contact_sheet_pages(raw: &str) -> Result<Vec<u32>, String> {
     Ok(pages)
 }
 
+fn format_scope_with_digest(command: &str, digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(command.len() + 1 + 16);
+    output.push_str(command);
+    output.push('_');
+    for &byte in digest.iter().take(8) {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
 fn continuation_scope(command: &str, parameter: &str) -> String {
-    let digest = digest_bytes(parameter.as_bytes());
-    format!("{command}_{}", &digest[..16])
+    let digest = sha2::Sha256::digest(parameter.as_bytes());
+    format_scope_with_digest(command, &digest)
+}
+
+struct ScopeHasher {
+    hasher: sha2::Sha256,
+}
+
+impl ScopeHasher {
+    fn new(command: &str) -> Self {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"docsight.scope.v1\0");
+        hasher.update((command.len() as u64).to_le_bytes());
+        hasher.update(command.as_bytes());
+        Self { hasher }
+    }
+
+    fn str(&mut self, value: &str) {
+        self.hasher.update([0x01]);
+        self.hasher.update((value.len() as u64).to_le_bytes());
+        self.hasher.update(value.as_bytes());
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.hasher.update([0x02, u8::from(value)]);
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.hasher.update([0x03, value]);
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.hasher.update([0x04]);
+        self.hasher.update(value.to_le_bytes());
+    }
+
+    fn f32(&mut self, value: f32) {
+        let canonical = if value == 0.0 { 0.0_f32 } else { value };
+        self.hasher.update([0x05]);
+        self.hasher.update(canonical.to_le_bytes());
+    }
+
+    fn count(&mut self, count: usize) {
+        self.hasher.update([0x06]);
+        self.hasher.update((count as u64).to_le_bytes());
+    }
+
+    fn tag_none(&mut self) {
+        self.hasher.update([0x00]);
+    }
+
+    fn tag_some(&mut self) {
+        self.hasher.update([0x07]);
+    }
+
+    fn finish(self, command: &str) -> String {
+        let digest = self.hasher.finalize();
+        format_scope_with_digest(command, &digest)
+    }
+}
+
+fn find_mode_tag(mode: FindMode) -> u8 {
+    match mode {
+        FindMode::Literal => 0,
+        FindMode::Regex => 1,
+    }
+}
+
+fn find_kind_tag(kind: FindObjectKind) -> u8 {
+    match kind {
+        FindObjectKind::Paragraph => 0,
+        FindObjectKind::Heading => 1,
+        FindObjectKind::ListItem => 2,
+        FindObjectKind::Table => 3,
+        FindObjectKind::Figure => 4,
+        FindObjectKind::Shape => 5,
+        FindObjectKind::Note => 6,
+        FindObjectKind::Unknown => 7,
+        FindObjectKind::TableCell => 8,
+        FindObjectKind::Header => 9,
+        FindObjectKind::Footer => 10,
+        FindObjectKind::Watermark => 11,
+        FindObjectKind::CommentMarker => 12,
+        FindObjectKind::Annotation => 13,
+        FindObjectKind::Hyperlink => 14,
+    }
+}
+
+fn find_continuation_scope(request: &FindRequest) -> String {
+    let mut hasher = ScopeHasher::new("find");
+    hasher.str(&request.pattern);
+    hasher.u8(find_mode_tag(request.mode));
+    hasher.bool(request.ignore_case);
+    hasher.count(request.kinds.len());
+    for &kind in &request.kinds {
+        hasher.u8(find_kind_tag(kind));
+    }
+    match request.pages {
+        Some((start, end)) => {
+            hasher.tag_some();
+            hasher.u32(start);
+            hasher.u32(end);
+        }
+        None => hasher.tag_none(),
+    }
+    match request.region {
+        Some(region) => {
+            hasher.tag_some();
+            hasher.f32(region.x0);
+            hasher.f32(region.y0);
+            hasher.f32(region.x1);
+            hasher.f32(region.y1);
+        }
+        None => hasher.tag_none(),
+    }
+    hasher.finish("find")
+}
+
+fn coverage_continuation_scope(page: Option<u32>, regions: bool) -> String {
+    let mut hasher = ScopeHasher::new("coverage");
+    match page {
+        Some(number) => {
+            hasher.tag_some();
+            hasher.u32(number);
+        }
+        None => hasher.tag_none(),
+    }
+    hasher.bool(regions);
+    hasher.finish("coverage")
 }
 
 struct FindArgs<'a> {
@@ -4886,7 +5168,7 @@ struct FindNdjsonSummary {
 
 fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
-    let document = args.loader.load(&source)?;
+    let (document, search_index) = args.loader.load_with_search_index(&source)?;
     let request = FindRequest {
         pattern: args.pattern.to_owned(),
         mode: if args.regex {
@@ -4899,56 +5181,83 @@ fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
         pages: args.pages.map(|range| (range.start, range.end)),
         region: args.bbox,
     };
-    let result = find_occurrences(&document, &request)?;
-    let warnings = document.warnings;
-    let scope = continuation_scope(
-        "find",
-        &format!(
-            "{}|{:?}|{}|{:?}|{:?}|{:?}",
-            request.pattern,
-            request.mode,
-            request.ignore_case,
-            request.kinds,
-            request.pages,
-            request.region
-        ),
-    );
+    let scope = find_continuation_scope(&request);
     let limits = bounded_machine_limits(args.limits, DEFAULT_QUERY_ITEMS);
 
     if args.ndjson {
+        let max_matches = args.loader.budget().max_find_matches;
+        let summary = match search_index.as_ref() {
+            Some(index) => {
+                find_summary_with_index_with_limit(&document, &request, index, max_matches)?
+            }
+            None => find_summary_with_limit(&document, &request, max_matches)?,
+        };
+        let warnings = document.warnings.clone();
         let stdout = io::stdout();
         let mut writer = NdjsonWriter::new(
             stdout.lock(),
             limits.clone(),
             scope,
             source.sha256().to_owned(),
-            1 + result.matches.len(),
+            1 + summary.total_matches,
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(FindNdjsonSummary {
-            pattern: result.pattern.clone(),
-            mode: result.mode,
-            ignore_case: result.ignore_case,
-            total_matches: result.total_matches,
-            searched_objects: result.searched_objects,
-            geometry_unavailable_matches: result.geometry_unavailable_matches,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("find.summary", &summary)? {
-            writer.write_warnings(&warnings)?;
-            writer.finish()?;
-            return Ok(());
-        }
-        for item in &result.matches {
-            let item = serde_json::to_value(item).map_err(output_serialization_error)?;
-            if !writer.write_item("find.match", &item)? {
-                break;
+        let skip_matches = if writer.continuation_start() == 0 {
+            let summary_record = FindNdjsonSummary {
+                pattern: summary.pattern,
+                mode: summary.mode,
+                ignore_case: summary.ignore_case,
+                total_matches: summary.total_matches,
+                searched_objects: summary.searched_objects,
+                geometry_unavailable_matches: summary.geometry_unavailable_matches,
+            };
+            if !writer.write_serializable_item("find.summary", &summary_record)? {
+                writer.write_warnings(&warnings)?;
+                writer.finish()?;
+                return Ok(());
+            }
+            0
+        } else {
+            writer.skip_item()?;
+            let skip_matches = writer.continuation_start() - 1;
+            for _ in 0..skip_matches {
+                writer.skip_item()?;
+            }
+            skip_matches
+        };
+        let on_match = |matched| writer.write_serializable_item("find.match", &matched);
+        match search_index.as_ref() {
+            Some(index) => {
+                find_with_index_streaming_with_limit(
+                    &document,
+                    &request,
+                    index,
+                    skip_matches,
+                    max_matches,
+                    on_match,
+                )?;
+            }
+            None => {
+                find_streaming_with_limit(
+                    &document,
+                    &request,
+                    skip_matches,
+                    max_matches,
+                    on_match,
+                )?;
             }
         }
         writer.write_warnings(&warnings)?;
         writer.finish()?;
         return Ok(());
     }
+
+    let bounded_matches = Some(args.loader.budget().bounded_find_matches());
+    let result = match search_index.as_ref() {
+        Some(index) => find_with_index_and_limit(&document, &request, index, bounded_matches)?,
+        None => find_with_limit(&document, &request, bounded_matches)?,
+    };
+    let warnings = document.warnings;
 
     if args.json {
         let FindResult {
@@ -5025,8 +5334,11 @@ struct QueryArgs<'a> {
 
 fn query(args: QueryArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
-    let document = args.loader.load(&source)?;
-    let execution = execute_spatial_query(&document, args.expression)?;
+    let (document, spatial_index) = args.loader.load_with_spatial_index(&source)?;
+    let execution = match spatial_index.as_ref() {
+        Some(index) => execute_spatial_query_with_index(&document, args.expression, index)?,
+        None => execute_spatial_query(&document, args.expression)?,
+    };
     let mut warnings = document.warnings;
     warnings.extend(execution.warnings);
     let result = execution.result;
@@ -5586,6 +5898,7 @@ struct ContextArgs<'a> {
     json_errors: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_context(
     document: &Document,
     source: &DocumentSource,
@@ -5593,6 +5906,8 @@ pub(crate) fn evaluate_context(
     find: Option<&str>,
     kind: Option<SemanticKind>,
     include: &[ContextInclude],
+    password: &[u8],
+    budget: &docsight_core::ResourceBudget,
 ) -> Result<(ContextResult, Vec<Diagnostic>), DocsightError> {
     let include_set = include.iter().copied().collect::<BTreeSet<_>>();
     if include_set.len() != include.len() {
@@ -5604,7 +5919,7 @@ pub(crate) fn evaluate_context(
     let (status, selection, total_candidates, candidates, target) = match (object, find) {
         (Some(object_id), None) if kind.is_none() => {
             context_neighborhood(document, object_id, false)?;
-            let id = ObjectId::from_raw(object_id);
+            let id = ObjectId::from_raw(object_id)?;
             let reason = ResolveReason {
                 code: docsight_search::ResolveReasonCode::ExplicitObjectId,
                 score: 1.0,
@@ -5617,7 +5932,7 @@ pub(crate) fn evaluate_context(
                 ContextSelection {
                     mode: ContextSelectionMode::ExplicitObject,
                     descriptor: None,
-                    chosen_object: Some(id.clone()),
+                    chosen_object: Some(id),
                     matched_range: None,
                     reasons: vec![reason],
                 },
@@ -5639,13 +5954,13 @@ pub(crate) fn evaluate_context(
             let selection = ContextSelection {
                 mode: ContextSelectionMode::Find,
                 descriptor: Some(query.to_owned()),
-                chosen_object: chosen.map(|candidate| candidate.object.id.clone()),
+                chosen_object: chosen.map(|candidate| candidate.object.id),
                 matched_range: chosen.and_then(|candidate| candidate.matched_range.clone()),
                 reasons: chosen
                     .map(|candidate| candidate.reasons.clone())
                     .unwrap_or_default(),
             };
-            let target = chosen.map(|candidate| candidate.object.id.clone());
+            let target = chosen.map(|candidate| candidate.object.id);
             let total_candidates = resolved.total_candidates;
             let candidates = if resolved.status == ResolveStatus::Resolved {
                 Vec::new()
@@ -5674,7 +5989,15 @@ pub(crate) fn evaluate_context(
     let package = target
         .as_ref()
         .map(|target_id| {
-            build_context_package(document, source, target_id, &include_set, &mut warnings)
+            build_context_package(
+                document,
+                source,
+                target_id,
+                &include_set,
+                password,
+                budget,
+                &mut warnings,
+            )
         })
         .transpose()?;
     let result = ContextResult {
@@ -5697,6 +6020,8 @@ fn context(args: ContextArgs<'_>) -> Result<(), DocsightError> {
         args.find,
         args.kind,
         args.include,
+        args.loader.password(),
+        args.loader.budget(),
     )?;
     let scope_input = serde_json::to_string(&serde_json::json!({
         "object": args.object,
@@ -5785,6 +6110,8 @@ fn build_context_package(
     source: &DocumentSource,
     target_id: &ObjectId,
     include: &BTreeSet<ContextInclude>,
+    password: &[u8],
+    budget: &docsight_core::ResourceBudget,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<ContextPackage, DocsightError> {
     let neighborhood = context_neighborhood(
@@ -5844,7 +6171,7 @@ fn build_context_package(
         ),
         DocumentFormat::Docx if let Some(section) = target_section => (
             Some(ContextSection {
-                id: section.id.clone(),
+                id: section.id,
                 index: section.section_index,
             }),
             ContextSectionStatus::Exact,
@@ -5857,7 +6184,7 @@ fn build_context_package(
                 message: "the target page cannot be assigned to one canonical DOCX section"
                     .to_owned(),
                 effect: "context omits the containing section".to_owned(),
-                object: Some(target_id.clone()),
+                object: Some(*target_id),
                 page: target.page,
                 occurrences: None,
             });
@@ -5885,7 +6212,8 @@ fn build_context_package(
     let fidelity = if include.contains(&ContextInclude::Fidelity) {
         match resolved.anchor_block() {
             Some(_) => {
-                let prepared = PreparedDocument::open(source, None)?;
+                let prepared =
+                    PreparedDocument::open_with_password_and_budget(source, password, budget)?;
                 let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
                 let evidence = compute_evidence(document, source, target_id, None, glyph_coverage)?;
                 Some(ContextFidelity {
@@ -5904,7 +6232,7 @@ fn build_context_package(
                     message: "object-level fidelity is unavailable for an object outside the reading flow".to_owned(),
                     effect: "context exposes provenance and geometry but no fidelity scores"
                         .to_owned(),
-                    object: Some(target_id.clone()),
+                    object: Some(*target_id),
                     page: target.page,
                     occurrences: None,
                 });
@@ -5950,7 +6278,7 @@ fn build_context_package(
     let container = resolved
         .container()
         .map(|container| ContextContainerObject {
-            id: container.id.clone(),
+            id: container.id,
             kind: container.kind,
         });
     Ok(ContextPackage {
@@ -6024,6 +6352,7 @@ struct DiffCommandArgs<'a> {
     quiet: bool,
     json_errors: bool,
     max_document_bytes: u64,
+    budget: &'a docsight_core::ResourceBudget,
 }
 
 #[derive(Serialize)]
@@ -6072,12 +6401,13 @@ impl<'a> From<&'a VisualDiff> for DiffNdjsonVisualSummary<'a> {
 fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
     let source_before = DocumentSource::open_with_limit(args.before, args.max_document_bytes)?;
     let source_after = DocumentSource::open_with_limit(args.after, args.max_document_bytes)?;
-    let mut diff_result = diff_documents_with_passwords(
+    let mut diff_result = diff_documents_with_passwords_and_budget(
         &source_before,
         &source_after,
         &args.options,
         args.password_before,
         args.password_after,
+        args.budget,
     )?;
     let visual_files = args
         .out_dir
@@ -6306,7 +6636,9 @@ fn object_evidence(
 ) -> Result<ObjectEvidence, DocsightError> {
     let source = loader.open_source(path)?;
     let document = loader.load(&source)?;
-    let object_id = ObjectId::from_raw(object);
+    let object_id = ObjectId::from_raw(object).map_err(|_| DocsightError::ObjectNotFound {
+        object: object.to_owned(),
+    })?;
     let mut warnings = document.warnings.clone();
     let request = RenderRequest {
         target: RenderTarget::Object {
@@ -6314,7 +6646,11 @@ fn object_evidence(
         },
         dpi: render_dpi,
     };
-    let prepared = PreparedDocument::open_with_password(&source, loader.password())?;
+    let prepared = PreparedDocument::open_with_password_and_budget(
+        &source,
+        loader.password(),
+        loader.budget(),
+    )?;
     let render_fingerprint =
         match render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels) {
             Ok(rendered) => {
@@ -6330,7 +6666,7 @@ fn object_evidence(
                         "render fingerprint was not computed for {object} ({error_code}): {error}"
                     ),
                     effect: "visual provenance for this object is missing".to_owned(),
-                    object: Some(object_id.clone()),
+                    object: Some(object_id),
                     page: None,
                     occurrences: None,
                 });
@@ -6453,13 +6789,14 @@ struct CoverageArgs<'a> {
 fn coverage(args: CoverageArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
     let doc = args.loader.load(&source)?;
-    let prepared = PreparedDocument::open_with_password(&source, args.loader.password())?;
+    let prepared = PreparedDocument::open_with_password_and_budget(
+        &source,
+        args.loader.password(),
+        args.loader.budget(),
+    )?;
     let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
     let report = compute_coverage(&doc, &source, args.page, args.regions, glyph_coverage)?;
-    let scope = continuation_scope(
-        "coverage",
-        &format!("page={:?};regions={}", args.page, args.regions),
-    );
+    let scope = coverage_continuation_scope(args.page, args.regions);
 
     if args.ndjson {
         let stdout = io::stdout();
@@ -6619,8 +6956,11 @@ fn hit(args: HitArgs<'_>) -> Result<(), DocsightError> {
     };
 
     let source = args.loader.open_source(args.path)?;
-    let doc = args.loader.load(&source)?;
-    let result = docsight_render::hit_test(&doc, args.page, &query)?;
+    let (doc, spatial_index) = args.loader.load_with_spatial_index(&source)?;
+    let result = match spatial_index.as_ref() {
+        Some(index) => docsight_render::hit_test_with_index(&doc, args.page, &query, index)?,
+        None => docsight_render::hit_test(&doc, args.page, &query)?,
+    };
 
     if args.ndjson {
         return write_single_ndjson(&source, "hit", "hit", &result, &doc.warnings, args.limits);
@@ -6683,4 +7023,64 @@ fn hit(args: HitArgs<'_>) -> Result<(), DocsightError> {
     }
 
     emit_warnings(&doc.warnings, args.quiet, args.json_errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_hasher_is_canonical_and_field_delimited() -> Result<(), DocsightError> {
+        let base = FindRequest {
+            pattern: "alpha".to_owned(),
+            mode: FindMode::Literal,
+            ignore_case: false,
+            kinds: BTreeSet::from([FindObjectKind::Paragraph, FindObjectKind::Heading]),
+            pages: Some((1, 2)),
+            region: Some(Rect::new(0.0, 1.0, 10.0, 20.0)?),
+        };
+        let neg_zero = FindRequest {
+            region: Some(Rect::new(-0.0, 1.0, 10.0, 20.0)?),
+            ..base.clone()
+        };
+        assert_eq!(
+            find_continuation_scope(&base),
+            find_continuation_scope(&neg_zero)
+        );
+        assert_eq!(
+            find_continuation_scope(&base),
+            find_continuation_scope(&base)
+        );
+
+        let reordered_mode = FindRequest {
+            mode: FindMode::Regex,
+            ..base.clone()
+        };
+        assert_ne!(
+            find_continuation_scope(&base),
+            find_continuation_scope(&reordered_mode)
+        );
+
+        let mut left = ScopeHasher::new("find");
+        left.str("a|b");
+        left.str("c");
+        let mut right = ScopeHasher::new("find");
+        right.str("a");
+        right.str("b|c");
+        assert_ne!(left.finish("find"), right.finish("find"));
+
+        assert_eq!(
+            coverage_continuation_scope(Some(1), true),
+            coverage_continuation_scope(Some(1), true)
+        );
+        assert_ne!(
+            coverage_continuation_scope(Some(1), true),
+            coverage_continuation_scope(Some(1), false)
+        );
+        assert_ne!(
+            coverage_continuation_scope(Some(1), false),
+            coverage_continuation_scope(None, false)
+        );
+        Ok(())
+    }
 }

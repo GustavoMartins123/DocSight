@@ -1,10 +1,63 @@
-use docsight_core::{Diagnostic, DocsightError, DocumentSource, ErrorLocation};
+use docsight_core::{
+    Diagnostic, DocsightError, DocumentSource, ErrorLocation, FxHashMap, FxHasher,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use smallvec::SmallVec;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::hash::Hasher;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 pub const AGENT_SCHEMA: &str = "docsight.agent/v2";
+const NDJSON_BUFFER_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CountingWriter {
+    pub bytes: usize,
+}
+
+impl CountingWriter {
+    pub fn new() -> Self {
+        Self { bytes: 0 }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.checked_add(buf.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "byte count overflow")
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn serialized_json_len<T: Serialize>(value: &T) -> Result<usize, DocsightError> {
+    let mut counter = CountingWriter::new();
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        DocsightError::MalformedDocument {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(counter.bytes)
+}
+
+fn push_hex_bytes(output: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    output.reserve(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,10 +239,9 @@ impl ContinuationToken {
             sha256
         };
         let raw = format!("{command}:{offset}:{prefix}");
-        raw.as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+        let mut encoded = String::with_capacity(raw.len() * 2);
+        push_hex_bytes(&mut encoded, raw.as_bytes());
+        encoded
     }
 
     pub fn decode(
@@ -203,17 +255,17 @@ impl ContinuationToken {
             });
         }
 
-        let bytes = (0..token.len())
-            .step_by(2)
-            .map(|i| {
-                let chunk = &token[i..i + 2];
-                u8::from_str_radix(chunk, 16).map_err(|_| DocsightError::InvalidArgument {
+        let mut bytes: SmallVec<[u8; 64]> = SmallVec::with_capacity(token.len() / 2);
+        for i in (0..token.len()).step_by(2) {
+            let chunk = &token[i..i + 2];
+            bytes.push(u8::from_str_radix(chunk, 16).map_err(|_| {
+                DocsightError::InvalidArgument {
                     message: "continuation token contains invalid hex characters".to_owned(),
-                })
-            })
-            .collect::<Result<Vec<u8>, DocsightError>>()?;
+                }
+            })?);
+        }
 
-        let raw = String::from_utf8(bytes).map_err(|_| DocsightError::InvalidArgument {
+        let raw = std::str::from_utf8(&bytes).map_err(|_| DocsightError::InvalidArgument {
             message: "continuation token is not valid UTF-8".to_owned(),
         })?;
 
@@ -300,6 +352,16 @@ pub struct WarningCodeRecord {
 }
 
 #[derive(Serialize)]
+struct BorrowedAgentEnvelope<'a, T: Serialize> {
+    schema: &'static str,
+    engine: &'static str,
+    document: &'a DocumentReference,
+    result: &'a T,
+    warnings: &'a [Diagnostic],
+    limits: &'a OutputLimits,
+}
+
+#[derive(Serialize)]
 struct FormattedAgentEnvelope<'a, T: Serialize> {
     schema: &'static str,
     engine: &'static str,
@@ -329,10 +391,10 @@ fn severity_sort_key(severity: docsight_core::DiagnosticSeverity) -> u8 {
 }
 
 pub fn summarize_warnings(warnings: &[Diagnostic]) -> Vec<WarningSummaryRecord> {
-    let mut grouped: BTreeMap<(String, u8), WarningSummaryRecord> = BTreeMap::new();
+    let mut grouped: FxHashMap<(&str, u8), WarningSummaryRecord> = FxHashMap::default();
     for warning in warnings {
         let count = u64::from(warning.occurrences.unwrap_or(1));
-        let key = (warning.code.clone(), severity_sort_key(warning.severity));
+        let key = (warning.code.as_str(), severity_sort_key(warning.severity));
         grouped
             .entry(key)
             .and_modify(|entry| {
@@ -343,18 +405,24 @@ pub fn summarize_warnings(warnings: &[Diagnostic]) -> Vec<WarningSummaryRecord> 
                 severity: warning.severity,
                 count,
                 sample_message: warning.message.clone(),
-                sample_object: warning.object.clone(),
+                sample_object: warning.object,
                 sample_page: warning.page,
             });
     }
-    grouped.into_values().collect()
+    let mut records: Vec<WarningSummaryRecord> = grouped.into_values().collect();
+    records.sort_by(|left, right| {
+        left.code
+            .cmp(&right.code)
+            .then_with(|| severity_sort_key(left.severity).cmp(&severity_sort_key(right.severity)))
+    });
+    records
 }
 
 pub fn warning_codes(warnings: &[Diagnostic]) -> Vec<WarningCodeRecord> {
-    let mut grouped: BTreeMap<(String, u8), WarningCodeRecord> = BTreeMap::new();
+    let mut grouped: FxHashMap<(&str, u8), WarningCodeRecord> = FxHashMap::default();
     for warning in warnings {
         let count = u64::from(warning.occurrences.unwrap_or(1));
-        let key = (warning.code.clone(), severity_sort_key(warning.severity));
+        let key = (warning.code.as_str(), severity_sort_key(warning.severity));
         grouped
             .entry(key)
             .and_modify(|entry| {
@@ -366,7 +434,13 @@ pub fn warning_codes(warnings: &[Diagnostic]) -> Vec<WarningCodeRecord> {
                 count,
             });
     }
-    grouped.into_values().collect()
+    let mut records: Vec<WarningCodeRecord> = grouped.into_values().collect();
+    records.sort_by(|left, right| {
+        left.code
+            .cmp(&right.code)
+            .then_with(|| severity_sort_key(left.severity).cmp(&severity_sort_key(right.severity)))
+    });
+    records
 }
 
 pub fn format_warnings_json(
@@ -435,23 +509,315 @@ pub fn encode_envelope_with_formatted_warnings<T: Serialize>(
     })
 }
 
+pub fn envelope_json_len<T: Serialize>(
+    doc_ref: &DocumentReference,
+    result: &T,
+    warnings: &[Diagnostic],
+    limits: &OutputLimits,
+) -> Result<usize, DocsightError> {
+    let wire = BorrowedAgentEnvelope {
+        schema: AGENT_SCHEMA,
+        engine: env!("CARGO_PKG_VERSION"),
+        document: doc_ref,
+        result,
+        warnings,
+        limits,
+    };
+    serialized_json_len(&wire)
+}
+
+pub fn envelope_with_formatted_warnings_len<T: Serialize>(
+    doc_ref: &DocumentReference,
+    result: &T,
+    warnings: &[serde_json::Value],
+    limits: &OutputLimits,
+) -> Result<usize, DocsightError> {
+    let wire = FormattedAgentEnvelope {
+        schema: AGENT_SCHEMA,
+        engine: env!("CARGO_PKG_VERSION"),
+        document: doc_ref,
+        result,
+        warnings,
+        limits,
+    };
+    serialized_json_len(&wire)
+}
+
+pub fn write_envelope_with_formatted_warnings<T: Serialize, W: Write>(
+    doc_ref: &DocumentReference,
+    result: &T,
+    warnings: &[serde_json::Value],
+    limits: &OutputLimits,
+    writer: &mut W,
+) -> Result<(), DocsightError> {
+    let wire = FormattedAgentEnvelope {
+        schema: AGENT_SCHEMA,
+        engine: env!("CARGO_PKG_VERSION"),
+        document: doc_ref,
+        result,
+        warnings,
+        limits,
+    };
+    serde_json::to_writer(writer, &wire).map_err(|error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    })
+}
+
+pub fn fit_warning_count<F>(
+    total_warnings: usize,
+    mut fits_at: F,
+) -> Result<Option<usize>, DocsightError>
+where
+    F: FnMut(usize, bool) -> Result<bool, DocsightError>,
+{
+    if fits_at(total_warnings, false)? {
+        return Ok(Some(total_warnings));
+    }
+    if total_warnings == 0 {
+        return Ok(None);
+    }
+    if !fits_at(0, true)? {
+        return Ok(None);
+    }
+    let mut lo = 0_usize;
+    let mut hi = total_warnings - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits_at(mid, true)? {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(Some(lo))
+}
+
+fn has_profile_switching_cap(limits: &QueryLimits) -> bool {
+    limits.budget_profile.is_none()
+        && limits
+            .budget_bytes
+            .is_some_and(|budget| limits.max_bytes.is_some_and(|max| max < budget))
+}
+
+pub fn build_single_envelope_bytes(
+    source: &DocumentSource,
+    result: &serde_json::Value,
+    warnings: &[Diagnostic],
+    text_truncated: bool,
+    limits: &QueryLimits,
+) -> Result<Vec<u8>, DocsightError> {
+    let warnings = consolidate_warnings(warnings.to_vec());
+    let doc_ref = DocumentReference::from(source);
+    let formatted_warnings = if limits.warning_mode == WarningMode::Full {
+        None
+    } else {
+        Some(format_warnings_json(&warnings, limits.warning_mode)?)
+    };
+    let total_warnings = formatted_warnings
+        .as_deref()
+        .map_or(warnings.len(), <[serde_json::Value]>::len);
+
+    let limits_for = |w_count: usize, warnings_truncated: bool| OutputLimits {
+        text_truncated,
+        warnings_truncated,
+        total_warnings: warnings_truncated.then_some(total_warnings),
+        returned_warnings: warnings_truncated.then_some(w_count),
+        ..OutputLimits::default()
+    };
+
+    let serialize = |projected: &serde_json::Value,
+                     projected_limits: &OutputLimits,
+                     w_count: usize,
+                     capacity: usize|
+     -> Result<Vec<u8>, DocsightError> {
+        let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
+        match formatted_warnings.as_deref() {
+            None => {
+                let wire = BorrowedAgentEnvelope {
+                    schema: AGENT_SCHEMA,
+                    engine: env!("CARGO_PKG_VERSION"),
+                    document: &doc_ref,
+                    result: projected,
+                    warnings: &warnings[..w_count],
+                    limits: projected_limits,
+                };
+                serde_json::to_writer(&mut bytes, &wire).map_err(|error| {
+                    DocsightError::MalformedDocument {
+                        message: error.to_string(),
+                    }
+                })?;
+            }
+            Some(all_formatted) => {
+                write_envelope_with_formatted_warnings(
+                    &doc_ref,
+                    projected,
+                    &all_formatted[..w_count],
+                    projected_limits,
+                    &mut bytes,
+                )?;
+            }
+        }
+        bytes.push(b'\n');
+        Ok(bytes)
+    };
+
+    let Some(max_bytes) = limits.max_bytes else {
+        let output_limits = limits_for(total_warnings, false);
+        let (projected, projected_limits, _) = select_adaptive_projection(
+            &doc_ref,
+            result,
+            &warnings,
+            formatted_warnings.as_deref(),
+            &output_limits,
+            limits,
+        )?
+        .ok_or_else(|| budget_too_small_error(limits))?;
+        return serialize(projected.as_ref(), &projected_limits, total_warnings, 0);
+    };
+
+    let full_limits = limits_for(total_warnings, false);
+    let (full_projected, full_projected_limits, full_len) = select_adaptive_projection(
+        &doc_ref,
+        result,
+        &warnings,
+        formatted_warnings.as_deref(),
+        &full_limits,
+        limits,
+    )?
+    .ok_or_else(|| budget_too_small_error(limits))?;
+    let full_bytes = full_len.unwrap_or(0);
+    if full_bytes
+        .checked_add(1)
+        .is_some_and(|bytes| bytes <= max_bytes)
+    {
+        return serialize(
+            full_projected.as_ref(),
+            &full_projected_limits,
+            total_warnings,
+            full_bytes,
+        );
+    }
+    drop(full_projected);
+
+    let mut saw_budget_failure = false;
+    let fitted = if has_profile_switching_cap(limits) {
+        let mut found = None;
+        for w_count in (0..total_warnings).rev() {
+            let output_limits = limits_for(w_count, true);
+            let active_warnings = if limits.warning_mode == WarningMode::Full {
+                &warnings[..w_count]
+            } else {
+                &warnings[..]
+            };
+            let active_formatted = formatted_warnings.as_deref().map(|all| &all[..w_count]);
+            let Some((_, _, encoded_len)) = select_adaptive_projection(
+                &doc_ref,
+                result,
+                active_warnings,
+                active_formatted,
+                &output_limits,
+                limits,
+            )?
+            else {
+                saw_budget_failure = true;
+                break;
+            };
+            if encoded_len
+                .unwrap_or(0)
+                .checked_add(1)
+                .is_some_and(|bytes| bytes <= max_bytes)
+            {
+                found = Some(w_count);
+                break;
+            }
+        }
+        found
+    } else {
+        fit_warning_count(total_warnings, |w_count, w_truncated| {
+            if !w_truncated {
+                return Ok(false);
+            }
+            let output_limits = limits_for(w_count, true);
+            let active_warnings = if limits.warning_mode == WarningMode::Full {
+                &warnings[..w_count]
+            } else {
+                &warnings[..]
+            };
+            let active_formatted = formatted_warnings.as_deref().map(|all| &all[..w_count]);
+            let Some((_, _, encoded_len)) = select_adaptive_projection(
+                &doc_ref,
+                result,
+                active_warnings,
+                active_formatted,
+                &output_limits,
+                limits,
+            )?
+            else {
+                saw_budget_failure = true;
+                return Ok(false);
+            };
+            Ok(encoded_len
+                .unwrap_or(0)
+                .checked_add(1)
+                .is_some_and(|bytes| bytes <= max_bytes))
+        })?
+    };
+
+    let Some(best_w) = fitted else {
+        if saw_budget_failure {
+            return Err(budget_too_small_error(limits));
+        }
+        return Err(DocsightError::InvalidArgument {
+            message: format!(
+                "--max-bytes {max_bytes} is smaller than the requested single-result payload; increase the cap or use --select to reduce the output"
+            ),
+        });
+    };
+
+    let output_limits = limits_for(best_w, best_w < total_warnings);
+    let active_warnings = if limits.warning_mode == WarningMode::Full {
+        &warnings[..best_w]
+    } else {
+        &warnings[..]
+    };
+    let active_formatted = formatted_warnings.as_deref().map(|all| &all[..best_w]);
+    let (projected, projected_limits, encoded_len) = select_adaptive_projection(
+        &doc_ref,
+        result,
+        active_warnings,
+        active_formatted,
+        &output_limits,
+        limits,
+    )?
+    .ok_or_else(|| budget_too_small_error(limits))?;
+    serialize(
+        projected.as_ref(),
+        &projected_limits,
+        best_w,
+        encoded_len.unwrap_or(0),
+    )
+}
+
 /// Merges diagnostics that repeat the same code, severity, message, effect and page, as happens
 /// when one condition affects many objects, keeping the first occurrence's position and recording
 /// how many diagnostics were merged. The object survives only if every merged diagnostic names it.
 pub fn consolidate_warnings(warnings: Vec<Diagnostic>) -> Vec<Diagnostic> {
     let mut merged: Vec<Diagnostic> = Vec::with_capacity(warnings.len());
-    let mut positions: BTreeMap<(String, bool, String, String, Option<u32>), usize> =
-        BTreeMap::new();
+    let mut positions: FxHashMap<u64, SmallVec<[usize; 1]>> = FxHashMap::default();
     for warning in warnings {
-        let key = (
-            warning.code.clone(),
-            warning.severity == docsight_core::DiagnosticSeverity::Error,
-            warning.message.clone(),
-            warning.effect.clone(),
-            warning.page,
-        );
-        match positions.get(&key) {
-            Some(&position) => {
+        let key_hash = diagnostic_key_hash(&warning);
+        let matched = positions.get(&key_hash).and_then(|bucket| {
+            bucket.iter().copied().find(|&position| {
+                let existing = &merged[position];
+                existing.code == warning.code
+                    && existing.severity == warning.severity
+                    && existing.message == warning.message
+                    && existing.effect == warning.effect
+                    && existing.page == warning.page
+            })
+        });
+        match matched {
+            Some(position) => {
                 let existing = &mut merged[position];
                 let total = existing
                     .occurrences
@@ -463,12 +829,34 @@ pub fn consolidate_warnings(warnings: Vec<Diagnostic>) -> Vec<Diagnostic> {
                 }
             }
             None => {
-                positions.insert(key, merged.len());
+                let position = merged.len();
+                positions.entry(key_hash).or_default().push(position);
                 merged.push(warning);
             }
         }
     }
     merged
+}
+
+fn diagnostic_key_hash(warning: &Diagnostic) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(warning.code.as_bytes());
+    hasher.write_u8(0xff);
+    hasher.write_u8(u8::from(
+        warning.severity == docsight_core::DiagnosticSeverity::Error,
+    ));
+    hasher.write(warning.message.as_bytes());
+    hasher.write_u8(0xff);
+    hasher.write(warning.effect.as_bytes());
+    hasher.write_u8(0xff);
+    match warning.page {
+        Some(page) => {
+            hasher.write_u8(1);
+            hasher.write_u32(page);
+        }
+        None => hasher.write_u8(0),
+    }
+    hasher.finish()
 }
 
 pub fn apply_text_limit(text: &str, limit: Option<usize>) -> (String, bool) {
@@ -824,12 +1212,12 @@ fn cap_text_snippets(
     }
 }
 
-fn project_agent_result(
-    result: &serde_json::Value,
+fn project_agent_result_cow<'a>(
+    result: &'a serde_json::Value,
     profile: ProjectionProfile,
-) -> (serde_json::Value, Vec<ProjectionOmission>) {
+) -> (Cow<'a, serde_json::Value>, Vec<ProjectionOmission>) {
     if profile == ProjectionProfile::Rich {
-        return (result.clone(), Vec::new());
+        return (Cow::Borrowed(result), Vec::new());
     }
     let mut projected = result.clone();
     let mut omissions = BTreeSet::new();
@@ -844,7 +1232,7 @@ fn project_agent_result(
         ProjectionProfile::Rich => usize::MAX,
     };
     cap_text_snippets(&mut projected, snippet_limit, &mut omissions);
-    (projected, omissions.into_iter().collect())
+    (Cow::Owned(projected), omissions.into_iter().collect())
 }
 
 fn projection_profiles(limits: &QueryLimits) -> Option<Vec<ProjectionProfile>> {
@@ -860,23 +1248,39 @@ fn projection_profiles(limits: &QueryLimits) -> Option<Vec<ProjectionProfile>> {
     })
 }
 
-fn try_adaptive_agent_envelope(
-    source: &DocumentSource,
-    result: &serde_json::Value,
+type AdaptiveProjection<'a> = (Cow<'a, serde_json::Value>, OutputLimits, Option<usize>);
+
+fn select_adaptive_projection<'a>(
+    doc_ref: &DocumentReference,
+    result: &'a serde_json::Value,
     warnings: &[Diagnostic],
+    formatted_warnings: Option<&[serde_json::Value]>,
     output_limits: &OutputLimits,
     limits: &QueryLimits,
-) -> Result<Option<AgentEnvelope<serde_json::Value>>, DocsightError> {
+) -> Result<Option<AdaptiveProjection<'a>>, DocsightError> {
     let Some(profiles) = projection_profiles(limits) else {
-        return Ok(Some(AgentEnvelope::with_limits(
-            source,
-            result.clone(),
-            warnings.to_vec(),
-            output_limits.clone(),
-        )));
+        let len = if limits.max_bytes.is_some() {
+            Some(match formatted_warnings {
+                Some(formatted) => {
+                    envelope_with_formatted_warnings_len(doc_ref, result, formatted, output_limits)?
+                }
+                None => envelope_json_len(doc_ref, result, warnings, output_limits)?,
+            })
+        } else {
+            None
+        };
+        return Ok(Some((Cow::Borrowed(result), output_limits.clone(), len)));
+    };
+    let budget_formatted = if limits.budget_bytes.is_some()
+        && limits.warning_mode != WarningMode::Full
+        && formatted_warnings.is_none()
+    {
+        Some(format_warnings_json(warnings, limits.warning_mode)?)
+    } else {
+        None
     };
     for profile in profiles {
-        let (projected, omitted_evidence) = project_agent_result(result, profile);
+        let (projected, omitted_evidence) = project_agent_result_cow(result, profile);
         let mut projected_limits = output_limits.clone();
         projected_limits.text_truncated = projected_limits.text_truncated
             || omitted_evidence.contains(&ProjectionOmission::ExtendedSnippets);
@@ -887,21 +1291,72 @@ fn try_adaptive_agent_envelope(
             selected_profile: profile,
             omitted_evidence,
         });
-        let envelope =
-            AgentEnvelope::with_limits(source, projected, warnings.to_vec(), projected_limits);
         let fits = if let Some(budget_bytes) = limits.budget_bytes {
-            encode_envelope(&envelope, limits.warning_mode)?
-                .len()
+            let budget_len = match limits.warning_mode {
+                WarningMode::Full => {
+                    envelope_json_len(doc_ref, projected.as_ref(), warnings, &projected_limits)?
+                }
+                _ => {
+                    let active_formatted = formatted_warnings
+                        .or(budget_formatted.as_deref())
+                        .ok_or_else(|| DocsightError::MalformedDocument {
+                            message: "formatted warnings buffer missing".to_owned(),
+                        })?;
+                    envelope_with_formatted_warnings_len(
+                        doc_ref,
+                        projected.as_ref(),
+                        active_formatted,
+                        &projected_limits,
+                    )?
+                }
+            };
+            budget_len
                 .checked_add(1)
                 .is_some_and(|bytes| bytes <= budget_bytes)
         } else {
             true
         };
         if fits {
-            return Ok(Some(envelope));
+            let len = if limits.max_bytes.is_some() {
+                Some(match formatted_warnings {
+                    Some(formatted) => envelope_with_formatted_warnings_len(
+                        doc_ref,
+                        projected.as_ref(),
+                        formatted,
+                        &projected_limits,
+                    )?,
+                    None => {
+                        envelope_json_len(doc_ref, projected.as_ref(), warnings, &projected_limits)?
+                    }
+                })
+            } else {
+                None
+            };
+            return Ok(Some((projected, projected_limits, len)));
         }
     }
     Ok(None)
+}
+
+fn try_adaptive_agent_envelope(
+    source: &DocumentSource,
+    result: &serde_json::Value,
+    warnings: &[Diagnostic],
+    output_limits: &OutputLimits,
+    limits: &QueryLimits,
+) -> Result<Option<AgentEnvelope<serde_json::Value>>, DocsightError> {
+    let doc_ref = DocumentReference::from(source);
+    let Some((projected, projected_limits, _)) =
+        select_adaptive_projection(&doc_ref, result, warnings, None, output_limits, limits)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AgentEnvelope::with_limits(
+        source,
+        projected.into_owned(),
+        warnings.to_vec(),
+        projected_limits,
+    )))
 }
 
 fn budget_too_small_error(limits: &QueryLimits) -> DocsightError {
@@ -1012,6 +1467,7 @@ where
     F: Fn(Vec<T>) -> Result<serde_json::Value, DocsightError>,
 {
     let warnings = consolidate_warnings(warnings);
+    let doc_ref = DocumentReference::from(source);
     let start_offset = if let Some(ref token) = limits.continue_token {
         ContinuationToken::decode(token, command, source.sha256())?
     } else {
@@ -1026,15 +1482,35 @@ where
         &[]
     };
 
-    let mut count = if let Some(max_items) = limits.max_items {
+    let max_count = if let Some(max_items) = limits.max_items {
         available.len().min(max_items)
     } else {
         available.len()
     };
 
-    'items: loop {
-        let current_slice = available[..count].to_vec();
-        let mut val = wrap_result(current_slice)?;
+    let all_formatted = if limits.warning_mode == WarningMode::Full {
+        None
+    } else {
+        Some(format_warnings_json(&warnings, limits.warning_mode)?)
+    };
+    let total_warnings = all_formatted
+        .as_deref()
+        .map_or(warnings.len(), <[serde_json::Value]>::len);
+
+    struct BoundedFit {
+        result: serde_json::Value,
+        limits: OutputLimits,
+        warning_count: usize,
+    }
+
+    enum ProbeOutcome {
+        Fit(Box<BoundedFit>),
+        BudgetTooSmall,
+        MaxBytesTooSmall,
+    }
+
+    let probe = |count: usize| -> Result<ProbeOutcome, DocsightError> {
+        let mut val = wrap_result(available[..count].to_vec())?;
         let mut text_truncated = false;
         if let Some(text_limit) = limits.text_limit {
             text_truncated = truncate_json_text_fields(&mut val, text_limit);
@@ -1046,104 +1522,323 @@ where
 
         let next_offset = start_offset + count;
         let truncated = next_offset < total_items;
-        let continuation_token = if truncated {
-            Some(ContinuationToken::encode(
-                command,
-                next_offset,
-                source.sha256(),
-            ))
-        } else {
-            None
+        let continuation_token =
+            truncated.then(|| ContinuationToken::encode(command, next_offset, source.sha256()));
+
+        let base_limits = |w_count: usize, warnings_truncated: bool| OutputLimits {
+            truncated,
+            text_truncated,
+            warnings_truncated,
+            continuation_token: continuation_token.clone(),
+            total_items: Some(total_items),
+            returned_items: Some(count),
+            total_warnings: warnings_truncated.then_some(total_warnings),
+            returned_warnings: warnings_truncated.then_some(w_count),
+            projection: None,
+            selected_fields: limits.select.clone(),
         };
 
-        let total_warnings = if limits.warning_mode == WarningMode::Full {
-            warnings.len()
-        } else {
-            format_warnings_json(&warnings, limits.warning_mode)?.len()
-        };
-        let mut selected_warnings = warnings.clone();
-        let mut selected_formatted = if limits.warning_mode == WarningMode::Full {
-            Vec::new()
-        } else {
-            format_warnings_json(&warnings, limits.warning_mode)?
-        };
-        let mut warnings_truncated = false;
-        loop {
-            let output_limits = OutputLimits {
-                truncated,
-                text_truncated,
-                warnings_truncated,
-                continuation_token: continuation_token.clone(),
-                total_items: Some(total_items),
-                returned_items: Some(count),
-                total_warnings: warnings_truncated.then_some(total_warnings),
-                returned_warnings: warnings_truncated.then_some(
-                    if limits.warning_mode == WarningMode::Full {
-                        selected_warnings.len()
-                    } else {
-                        selected_formatted.len()
-                    },
-                ),
-                projection: None,
-                selected_fields: limits.select.clone(),
-            };
-            let Some(envelope) = try_adaptive_agent_envelope(
-                source,
+        let Some(max_bytes) = limits.max_bytes else {
+            let output_limits = base_limits(total_warnings, false);
+            return match select_adaptive_projection(
+                &doc_ref,
                 &val,
-                &selected_warnings,
+                &warnings,
+                all_formatted.as_deref(),
                 &output_limits,
                 limits,
-            )?
-            else {
-                if count > 1 {
-                    count -= 1;
-                    continue 'items;
+            )? {
+                Some((projected, projected_limits, _)) => {
+                    Ok(ProbeOutcome::Fit(Box::new(BoundedFit {
+                        result: projected.into_owned(),
+                        limits: projected_limits,
+                        warning_count: total_warnings,
+                    })))
                 }
-                return Err(budget_too_small_error(limits));
+                None => Ok(ProbeOutcome::BudgetTooSmall),
             };
+        };
 
-            if let Some(max_bytes) = limits.max_bytes {
-                let encoded = if limits.warning_mode == WarningMode::Full {
-                    serde_json::to_vec(&envelope).map_err(|e| DocsightError::MalformedDocument {
-                        message: e.to_string(),
-                    })?
+        let full_limits = base_limits(total_warnings, false);
+        let Some((full_projected, full_projected_limits, full_len)) = select_adaptive_projection(
+            &doc_ref,
+            &val,
+            &warnings,
+            all_formatted.as_deref(),
+            &full_limits,
+            limits,
+        )?
+        else {
+            return Ok(ProbeOutcome::BudgetTooSmall);
+        };
+        if full_len
+            .unwrap_or(0)
+            .checked_add(1)
+            .is_some_and(|bytes| bytes <= max_bytes)
+        {
+            return Ok(ProbeOutcome::Fit(Box::new(BoundedFit {
+                result: full_projected.into_owned(),
+                limits: full_projected_limits,
+                warning_count: total_warnings,
+            })));
+        }
+        drop(full_projected);
+
+        if total_warnings == 0 {
+            return Ok(ProbeOutcome::MaxBytesTooSmall);
+        }
+
+        let mut winning_fit: Option<BoundedFit> = None;
+        let mut saw_budget_failure = false;
+        let fitted = if has_profile_switching_cap(limits) {
+            let mut found = None;
+            for w_count in (0..total_warnings).rev() {
+                let output_limits = base_limits(w_count, true);
+                let active_warnings = if limits.warning_mode == WarningMode::Full {
+                    &warnings[..w_count]
                 } else {
-                    encode_envelope_with_formatted_warnings(
-                        source,
-                        &envelope.result,
-                        &selected_formatted,
-                        &envelope.limits,
-                    )?
+                    &warnings[..]
                 };
-                if encoded.len().saturating_add(1) > max_bytes {
-                    let popped = if limits.warning_mode == WarningMode::Full {
-                        selected_warnings.pop().is_some()
-                    } else {
-                        selected_formatted.pop().is_some()
-                    };
-                    if popped {
-                        warnings_truncated = true;
-                        continue;
-                    }
-                    if count > 0 {
-                        count -= 1;
-                        continue 'items;
-                    }
-                    return Err(DocsightError::InvalidArgument {
-                        message: format!(
-                            "--max-bytes {max_bytes} is smaller than the minimum agent envelope; increase the cap or use --select to reduce the payload"
-                        ),
+                let active_formatted = all_formatted.as_deref().map(|all| &all[..w_count]);
+                let Some((projected, projected_limits, encoded_len)) = select_adaptive_projection(
+                    &doc_ref,
+                    &val,
+                    active_warnings,
+                    active_formatted,
+                    &output_limits,
+                    limits,
+                )?
+                else {
+                    saw_budget_failure = true;
+                    break;
+                };
+                if encoded_len
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .is_some_and(|bytes| bytes <= max_bytes)
+                {
+                    winning_fit = Some(BoundedFit {
+                        result: projected.into_owned(),
+                        limits: projected_limits,
+                        warning_count: w_count,
                     });
+                    found = Some(w_count);
+                    break;
                 }
             }
+            found
+        } else {
+            fit_warning_count(total_warnings, |w_count, w_truncated| {
+                if !w_truncated {
+                    return Ok(false);
+                }
+                let output_limits = base_limits(w_count, true);
+                let active_warnings = if limits.warning_mode == WarningMode::Full {
+                    &warnings[..w_count]
+                } else {
+                    &warnings[..]
+                };
+                let active_formatted = all_formatted.as_deref().map(|all| &all[..w_count]);
+                let Some((projected, projected_limits, encoded_len)) = select_adaptive_projection(
+                    &doc_ref,
+                    &val,
+                    active_warnings,
+                    active_formatted,
+                    &output_limits,
+                    limits,
+                )?
+                else {
+                    saw_budget_failure = true;
+                    return Ok(false);
+                };
+                let fits = encoded_len
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .is_some_and(|bytes| bytes <= max_bytes);
+                if fits {
+                    winning_fit = Some(BoundedFit {
+                        result: projected.into_owned(),
+                        limits: projected_limits,
+                        warning_count: w_count,
+                    });
+                }
+                Ok(fits)
+            })?
+        };
 
-            return Ok(envelope);
+        if let Some(best_w) = fitted
+            && let Some(mut fit) = winning_fit
+        {
+            if fit.warning_count != best_w {
+                let output_limits = base_limits(best_w, best_w < total_warnings);
+                let active_warnings = if limits.warning_mode == WarningMode::Full {
+                    &warnings[..best_w]
+                } else {
+                    &warnings[..]
+                };
+                let active_formatted = all_formatted.as_deref().map(|all| &all[..best_w]);
+                let Some((projected, projected_limits, _)) = select_adaptive_projection(
+                    &doc_ref,
+                    &val,
+                    active_warnings,
+                    active_formatted,
+                    &output_limits,
+                    limits,
+                )?
+                else {
+                    return Ok(ProbeOutcome::BudgetTooSmall);
+                };
+                fit = BoundedFit {
+                    result: projected.into_owned(),
+                    limits: projected_limits,
+                    warning_count: best_w,
+                };
+            }
+            return Ok(ProbeOutcome::Fit(Box::new(fit)));
         }
-    }
+        if saw_budget_failure {
+            Ok(ProbeOutcome::BudgetTooSmall)
+        } else {
+            Ok(ProbeOutcome::MaxBytesTooSmall)
+        }
+    };
+
+    let max_bytes_error = |max_bytes: usize| DocsightError::InvalidArgument {
+        message: format!(
+            "--max-bytes {max_bytes} is smaller than the minimum agent envelope; increase the cap or use --select to reduce the payload"
+        ),
+    };
+
+    let fit = match probe(max_count)? {
+        ProbeOutcome::Fit(fit) => fit,
+        ProbeOutcome::BudgetTooSmall if max_count <= 1 => {
+            return Err(budget_too_small_error(limits));
+        }
+        ProbeOutcome::MaxBytesTooSmall if max_count == 0 => {
+            return Err(max_bytes_error(limits.max_bytes.unwrap_or(0)));
+        }
+        ProbeOutcome::MaxBytesTooSmall if max_count == 1 => match probe(0)? {
+            ProbeOutcome::Fit(fit) => fit,
+            ProbeOutcome::BudgetTooSmall => return Err(budget_too_small_error(limits)),
+            ProbeOutcome::MaxBytesTooSmall => {
+                return Err(max_bytes_error(limits.max_bytes.unwrap_or(0)));
+            }
+        },
+        ProbeOutcome::BudgetTooSmall | ProbeOutcome::MaxBytesTooSmall
+            if has_profile_switching_cap(limits) =>
+        {
+            let mut found = None;
+            for count in (0..max_count).rev() {
+                match probe(count)? {
+                    ProbeOutcome::Fit(fit) => {
+                        found = Some(fit);
+                        break;
+                    }
+                    ProbeOutcome::BudgetTooSmall if count <= 1 => {
+                        return Err(budget_too_small_error(limits));
+                    }
+                    ProbeOutcome::MaxBytesTooSmall if count == 0 => {
+                        return Err(max_bytes_error(limits.max_bytes.unwrap_or(0)));
+                    }
+                    ProbeOutcome::BudgetTooSmall | ProbeOutcome::MaxBytesTooSmall => {}
+                }
+            }
+            found.ok_or_else(|| max_bytes_error(limits.max_bytes.unwrap_or(0)))?
+        }
+        ProbeOutcome::BudgetTooSmall | ProbeOutcome::MaxBytesTooSmall => {
+            let mut best = match probe(1)? {
+                ProbeOutcome::Fit(fit) => fit,
+                ProbeOutcome::BudgetTooSmall => return Err(budget_too_small_error(limits)),
+                ProbeOutcome::MaxBytesTooSmall => match probe(0)? {
+                    ProbeOutcome::Fit(fit) => fit,
+                    ProbeOutcome::BudgetTooSmall => return Err(budget_too_small_error(limits)),
+                    ProbeOutcome::MaxBytesTooSmall => {
+                        return Err(max_bytes_error(limits.max_bytes.unwrap_or(0)));
+                    }
+                },
+            };
+            let mut lo = 1_usize;
+            let mut hi = max_count - 1;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                match probe(mid)? {
+                    ProbeOutcome::Fit(fit) => {
+                        best = fit;
+                        lo = mid;
+                    }
+                    ProbeOutcome::BudgetTooSmall | ProbeOutcome::MaxBytesTooSmall => {
+                        hi = mid - 1;
+                    }
+                }
+            }
+            best
+        }
+    };
+    let selected_warnings = if limits.warning_mode == WarningMode::Full {
+        warnings[..fit.warning_count].to_vec()
+    } else {
+        warnings
+    };
+    Ok(AgentEnvelope::with_limits(
+        source,
+        fit.result,
+        selected_warnings,
+        fit.limits,
+    ))
+}
+
+#[derive(Serialize)]
+struct NdjsonMetaLine<'a> {
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    schema: &'static str,
+    engine: &'static str,
+    document: &'a DocumentReference,
+}
+
+#[derive(Serialize)]
+struct NdjsonPageLine {
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    page: u32,
+}
+
+#[derive(Serialize)]
+struct NdjsonWarningLine<'a, T: Serialize> {
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    diagnostic: &'a T,
+}
+
+#[derive(Serialize)]
+struct NdjsonDoneLine<'a> {
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    limits: &'a OutputLimits,
+}
+
+#[derive(Serialize)]
+struct NdjsonItemLine<'a, T: Serialize> {
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(flatten)]
+    payload: &'a T,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DoneReserveKey {
+    text_truncated: bool,
+    warnings_seen_log10: Option<u32>,
 }
 
 pub struct NdjsonWriter<W: Write> {
-    writer: W,
+    writer: BufWriter<W>,
+    scratch: Vec<u8>,
     seq: u64,
     limits: QueryLimits,
     command: String,
@@ -1159,6 +1854,7 @@ pub struct NdjsonWriter<W: Write> {
     warnings_seen: usize,
     warnings_emitted: usize,
     page_end_reserve: Option<usize>,
+    cached_done: Option<(DoneReserveKey, usize)>,
 }
 
 impl<W: Write> NdjsonWriter<W> {
@@ -1182,7 +1878,8 @@ impl<W: Write> NdjsonWriter<W> {
         )?;
 
         Ok(Self {
-            writer,
+            writer: BufWriter::with_capacity(NDJSON_BUFFER_BYTES, writer),
+            scratch: Vec::new(),
             seq: 0,
             limits,
             command,
@@ -1198,21 +1895,39 @@ impl<W: Write> NdjsonWriter<W> {
             warnings_seen: 0,
             warnings_emitted: 0,
             page_end_reserve: None,
+            cached_done: None,
         })
     }
 
-    fn serialized_line(val: &serde_json::Value) -> Result<String, DocsightError> {
-        serde_json::to_string(val).map_err(|e| DocsightError::MalformedDocument {
-            message: e.to_string(),
-        })
+    pub fn continuation_start(&self) -> usize {
+        self.continuation_start
     }
 
-    fn write_serialized_line(&mut self, line: &str) -> Result<(), DocsightError> {
-        let bytes = line.len() + 1;
+    pub fn skip_item(&mut self) -> Result<(), DocsightError> {
+        if self.skipped_items >= self.continuation_start {
+            return Err(DocsightError::MalformedDocument {
+                message: "NDJSON skipped item count exceeds continuation offset".to_owned(),
+            });
+        }
+        self.skipped_items += 1;
+        Ok(())
+    }
+
+    fn serialize_into_scratch<T: Serialize>(&mut self, val: &T) -> Result<usize, DocsightError> {
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, val).map_err(|e| {
+            DocsightError::MalformedDocument {
+                message: e.to_string(),
+            }
+        })?;
+        Ok(self.scratch.len() + 1)
+    }
+
+    fn write_scratch_line(&mut self) -> Result<(), DocsightError> {
+        let bytes = self.scratch.len() + 1;
         self.writer
-            .write_all(line.as_bytes())
+            .write_all(&self.scratch)
             .and_then(|_| self.writer.write_all(b"\n"))
-            .and_then(|_| self.writer.flush())
             .map_err(|e| DocsightError::Io {
                 path: PathBuf::from("stdout"),
                 source: e,
@@ -1221,7 +1936,16 @@ impl<W: Write> NdjsonWriter<W> {
         Ok(())
     }
 
-    fn maximum_done_bytes(&self) -> Result<usize, DocsightError> {
+    fn maximum_done_bytes(&mut self) -> Result<usize, DocsightError> {
+        let key = DoneReserveKey {
+            text_truncated: self.text_truncated,
+            warnings_seen_log10: self.warnings_seen.checked_ilog10(),
+        };
+        if let Some((cached_key, cached_bytes)) = self.cached_done
+            && cached_key == key
+        {
+            return Ok(cached_bytes);
+        }
         let continuation_token = if self.total_items > 0 {
             Some(ContinuationToken::encode(
                 &self.command,
@@ -1232,7 +1956,7 @@ impl<W: Write> NdjsonWriter<W> {
             None
         };
         let limits = OutputLimits {
-            truncated: true,
+            truncated: self.total_items > 0,
             text_truncated: self.text_truncated,
             warnings_truncated: false,
             continuation_token: continuation_token.clone(),
@@ -1243,11 +1967,11 @@ impl<W: Write> NdjsonWriter<W> {
             projection: None,
             selected_fields: self.limits.select.clone(),
         };
-        let line = serde_json::json!({
-            "seq": u64::MAX,
-            "type": "done",
-            "limits": limits,
-        });
+        let line = NdjsonDoneLine {
+            seq: u64::MAX,
+            kind: "done",
+            limits: &limits,
+        };
         let warning_limits = OutputLimits {
             truncated: true,
             text_truncated: self.text_truncated,
@@ -1256,22 +1980,24 @@ impl<W: Write> NdjsonWriter<W> {
             total_items: Some(self.total_items),
             returned_items: Some(self.total_items),
             total_warnings: Some(self.warnings_seen),
-            returned_warnings: Some(self.warnings_emitted),
+            returned_warnings: Some(self.warnings_seen),
             projection: None,
             selected_fields: self.limits.select.clone(),
         };
-        let warning_line = serde_json::json!({
-            "seq": u64::MAX,
-            "type": "done",
-            "limits": warning_limits,
-        });
-        Ok(Self::serialized_line(&line)
-            .map(|value| value.len() + 1)?
-            .max(Self::serialized_line(&warning_line)?.len() + 1))
+        let warning_line = NdjsonDoneLine {
+            seq: u64::MAX,
+            kind: "done",
+            limits: &warning_limits,
+        };
+        let max_bytes = serialized_json_len(&line)?
+            .saturating_add(1)
+            .max(serialized_json_len(&warning_line)?.saturating_add(1));
+        self.cached_done = Some((key, max_bytes));
+        Ok(max_bytes)
     }
 
     fn fits(
-        &self,
+        &mut self,
         additional_bytes: usize,
         additional_reserve: usize,
     ) -> Result<bool, DocsightError> {
@@ -1293,9 +2019,8 @@ impl<W: Write> NdjsonWriter<W> {
         Ok(required <= max_bytes)
     }
 
-    fn write_required_line(&mut self, val: &serde_json::Value) -> Result<(), DocsightError> {
-        let line = Self::serialized_line(val)?;
-        if !self.fits(line.len() + 1, 0)? {
+    fn write_required_scratch(&mut self, line_bytes: usize) -> Result<(), DocsightError> {
+        if !self.fits(line_bytes, 0)? {
             let max_bytes = self.limits.max_bytes.unwrap_or(0);
             return Err(DocsightError::InvalidArgument {
                 message: format!(
@@ -1303,29 +2028,29 @@ impl<W: Write> NdjsonWriter<W> {
                 ),
             });
         }
-        self.write_serialized_line(&line)
+        self.write_scratch_line()
     }
 
-    fn write_optional_line(&mut self, val: &serde_json::Value) -> Result<bool, DocsightError> {
-        let line = Self::serialized_line(val)?;
-        if !self.fits(line.len() + 1, 0)? {
+    fn write_optional_scratch(&mut self, line_bytes: usize) -> Result<bool, DocsightError> {
+        if !self.fits(line_bytes, 0)? {
             self.truncated = true;
             return Ok(false);
         }
-        self.write_serialized_line(&line)?;
+        self.write_scratch_line()?;
         Ok(true)
     }
 
     pub fn write_meta(&mut self, doc_ref: &DocumentReference) -> Result<(), DocsightError> {
         self.seq += 1;
-        let line = serde_json::json!({
-            "seq": self.seq,
-            "type": "meta",
-            "schema": AGENT_SCHEMA,
-            "engine": env!("CARGO_PKG_VERSION"),
-            "document": doc_ref,
-        });
-        self.write_required_line(&line)
+        let line = NdjsonMetaLine {
+            seq: self.seq,
+            kind: "meta",
+            schema: AGENT_SCHEMA,
+            engine: env!("CARGO_PKG_VERSION"),
+            document: doc_ref,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
+        self.write_required_scratch(line_bytes)
     }
 
     pub fn write_page_begin(&mut self, page: u32) -> Result<bool, DocsightError> {
@@ -1335,24 +2060,24 @@ impl<W: Write> NdjsonWriter<W> {
             });
         }
         let begin_seq = self.seq.saturating_add(1);
-        let line = serde_json::json!({
-            "seq": begin_seq,
-            "type": "page.begin",
-            "page": page,
-        });
-        let end = serde_json::json!({
-            "seq": u64::MAX,
-            "type": "page.end",
-            "page": page,
-        });
-        let begin_line = Self::serialized_line(&line)?;
-        let end_reserve = Self::serialized_line(&end)?.len() + 1;
-        if !self.fits(begin_line.len() + 1, end_reserve)? {
+        let line = NdjsonPageLine {
+            seq: begin_seq,
+            kind: "page.begin",
+            page,
+        };
+        let end = NdjsonPageLine {
+            seq: u64::MAX,
+            kind: "page.end",
+            page,
+        };
+        let begin_bytes = self.serialize_into_scratch(&line)?;
+        let end_reserve = serialized_json_len(&end)?.saturating_add(1);
+        if !self.fits(begin_bytes, end_reserve)? {
             self.truncated = true;
             return Ok(false);
         }
         self.seq = begin_seq;
-        self.write_serialized_line(&begin_line)?;
+        self.write_scratch_line()?;
         self.page_end_reserve = Some(end_reserve);
         Ok(true)
     }
@@ -1364,19 +2089,19 @@ impl<W: Write> NdjsonWriter<W> {
             });
         };
         self.seq += 1;
-        let line = serde_json::json!({
-            "seq": self.seq,
-            "type": "page.end",
-            "page": page,
-        });
-        let serialized = Self::serialized_line(&line)?;
-        if serialized.len() + 1 > reserved {
+        let line = NdjsonPageLine {
+            seq: self.seq,
+            kind: "page.end",
+            page,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
+        if line_bytes > reserved {
             return Err(DocsightError::ResourceLimit {
                 resource: "NDJSON page boundary bytes".to_owned(),
                 limit: reserved as u64,
             });
         }
-        self.write_serialized_line(&serialized)?;
+        self.write_scratch_line()?;
         Ok(true)
     }
 
@@ -1398,12 +2123,13 @@ impl<W: Write> NdjsonWriter<W> {
     fn write_formatted_warning(&mut self, diag: &serde_json::Value) -> Result<bool, DocsightError> {
         self.warnings_seen += 1;
         let seq = self.seq.saturating_add(1);
-        let line = serde_json::json!({
-            "seq": seq,
-            "type": "warning",
-            "diagnostic": diag,
-        });
-        if self.write_optional_line(&line)? {
+        let line = NdjsonWarningLine {
+            seq,
+            kind: "warning",
+            diagnostic: diag,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
+        if self.write_optional_scratch(line_bytes)? {
             self.seq = seq;
             self.warnings_emitted += 1;
             Ok(true)
@@ -1415,18 +2141,67 @@ impl<W: Write> NdjsonWriter<W> {
     pub fn write_warning(&mut self, diag: &Diagnostic) -> Result<bool, DocsightError> {
         self.warnings_seen += 1;
         let seq = self.seq.saturating_add(1);
-        let line = serde_json::json!({
-            "seq": seq,
-            "type": "warning",
-            "diagnostic": diag,
-        });
-        if self.write_optional_line(&line)? {
+        let line = NdjsonWarningLine {
+            seq,
+            kind: "warning",
+            diagnostic: diag,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
+        if self.write_optional_scratch(line_bytes)? {
             self.seq = seq;
             self.warnings_emitted += 1;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    pub fn write_serializable_item<T: Serialize>(
+        &mut self,
+        item_type: &str,
+        data: &T,
+    ) -> Result<bool, DocsightError> {
+        if self.truncated {
+            return Ok(false);
+        }
+        if let Some(max_items) = self.limits.max_items
+            && self.items_emitted >= max_items
+        {
+            self.truncated = true;
+            return Ok(false);
+        }
+        if self.skipped_items < self.continuation_start {
+            self.skipped_items += 1;
+            return Ok(true);
+        }
+        if self.next_item_offset >= self.total_items {
+            return Err(DocsightError::MalformedDocument {
+                message: "NDJSON item count exceeds the declared total".to_owned(),
+            });
+        }
+        if self.limits.select.is_some() || self.limits.text_limit.is_some() {
+            let value =
+                serde_json::to_value(data).map_err(|e| DocsightError::MalformedDocument {
+                    message: e.to_string(),
+                })?;
+            return self.write_item(item_type, &value);
+        }
+        let seq = self.seq.saturating_add(1);
+        let line = NdjsonItemLine {
+            seq,
+            kind: item_type,
+            payload: data,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
+        if !self.fits(line_bytes, 0)? {
+            self.truncated = true;
+            return Ok(false);
+        }
+        self.write_scratch_line()?;
+        self.seq = seq;
+        self.items_emitted += 1;
+        self.next_item_offset += 1;
+        Ok(true)
     }
 
     pub fn write_item(
@@ -1477,7 +2252,7 @@ impl<W: Write> NdjsonWriter<W> {
         };
 
         let seq = self.seq.saturating_add(1);
-        let mut ordered_obj = serde_json::Map::new();
+        let mut ordered_obj = serde_json::Map::with_capacity(obj.len() + 2);
         ordered_obj.insert("seq".to_owned(), serde_json::json!(seq));
         ordered_obj.insert("type".to_owned(), serde_json::json!(item_type));
         for (k, v) in obj {
@@ -1485,18 +2260,14 @@ impl<W: Write> NdjsonWriter<W> {
         }
 
         let line_val = serde_json::Value::Object(ordered_obj);
-        let line_str =
-            serde_json::to_string(&line_val).map_err(|e| DocsightError::MalformedDocument {
-                message: e.to_string(),
-            })?;
-        let line_bytes = line_str.len() + 1;
+        let line_bytes = self.serialize_into_scratch(&line_val)?;
 
         if !self.fits(line_bytes, 0)? {
             self.truncated = true;
             return Ok(false);
         }
 
-        self.write_serialized_line(&line_str)?;
+        self.write_scratch_line()?;
 
         self.seq = seq;
         self.items_emitted += 1;
@@ -1537,20 +2308,19 @@ impl<W: Write> NdjsonWriter<W> {
             projection: None,
             selected_fields: self.limits.select.clone(),
         };
-        let line = serde_json::json!({
-            "seq": self.seq,
-            "type": "done",
-            "limits": limits,
-        });
-        let serialized = Self::serialized_line(&line)?;
+        let line = NdjsonDoneLine {
+            seq: self.seq,
+            kind: "done",
+            limits: &limits,
+        };
+        let line_bytes = self.serialize_into_scratch(&line)?;
         if let Some(max_bytes) = self.limits.max_bytes {
-            let projected = self
-                .bytes_written
-                .checked_add(serialized.len() + 1)
-                .ok_or_else(|| DocsightError::ResourceLimit {
+            let projected = self.bytes_written.checked_add(line_bytes).ok_or_else(|| {
+                DocsightError::ResourceLimit {
                     resource: "NDJSON output bytes".to_owned(),
                     limit: max_bytes as u64,
-                })?;
+                }
+            })?;
             if projected > max_bytes {
                 return Err(DocsightError::ResourceLimit {
                     resource: "NDJSON output bytes".to_owned(),
@@ -1558,7 +2328,11 @@ impl<W: Write> NdjsonWriter<W> {
                 });
             }
         }
-        self.write_serialized_line(&serialized)?;
+        self.write_scratch_line()?;
+        self.writer.flush().map_err(|e| DocsightError::Io {
+            path: PathBuf::from("stdout"),
+            source: e,
+        })?;
         Ok(limits)
     }
 }
@@ -1577,7 +2351,7 @@ mod tests {
     ) -> Diagnostic {
         let mut diagnostic = Diagnostic::warning(code, message.to_owned(), "effect");
         diagnostic.page = page;
-        diagnostic.object = object.map(docsight_core::ObjectId::from_raw);
+        diagnostic.object = object.and_then(|value| docsight_core::ObjectId::from_raw(value).ok());
         diagnostic
     }
 
@@ -2064,5 +2838,621 @@ mod tests {
         let envelope = AgentErrorEnvelope::from_error(&err);
         assert_eq!(envelope.error.exit_code, 11);
         assert_eq!(envelope.error.location, err.error_location().cloned());
+    }
+
+    fn linear_bounded_oracle(
+        items: &[TestItem],
+        limits: &QueryLimits,
+        command: &str,
+        source: &DocumentSource,
+        warnings: &[Diagnostic],
+    ) -> Result<AgentEnvelope<serde_json::Value>, DocsightError> {
+        let warnings = consolidate_warnings(warnings.to_vec());
+        let start_offset = if let Some(ref token) = limits.continue_token {
+            ContinuationToken::decode(token, command, source.sha256())?
+        } else {
+            0
+        };
+        let total_items = items.len();
+        validate_continuation_offset(limits.continue_token.as_deref(), start_offset, total_items)?;
+        let available = if start_offset < total_items {
+            &items[start_offset..]
+        } else {
+            &[]
+        };
+        let mut count = limits
+            .max_items
+            .map_or(available.len(), |max_items| available.len().min(max_items));
+        'items: loop {
+            let val = serde_json::json!({ "items": available[..count].to_vec() });
+            let next_offset = start_offset + count;
+            let truncated = next_offset < total_items;
+            let continuation_token =
+                truncated.then(|| ContinuationToken::encode(command, next_offset, source.sha256()));
+            let mut selected_warnings = warnings.clone();
+            let mut warnings_truncated = false;
+            loop {
+                let output_limits = OutputLimits {
+                    truncated,
+                    text_truncated: false,
+                    warnings_truncated,
+                    continuation_token: continuation_token.clone(),
+                    total_items: Some(total_items),
+                    returned_items: Some(count),
+                    total_warnings: warnings_truncated.then_some(warnings.len()),
+                    returned_warnings: warnings_truncated.then_some(selected_warnings.len()),
+                    projection: None,
+                    selected_fields: limits.select.clone(),
+                };
+                let envelope = AgentEnvelope::with_limits(
+                    source,
+                    val.clone(),
+                    selected_warnings.clone(),
+                    output_limits,
+                );
+                if let Some(max_bytes) = limits.max_bytes {
+                    let encoded = serde_json::to_vec(&envelope).map_err(|error| {
+                        DocsightError::MalformedDocument {
+                            message: error.to_string(),
+                        }
+                    })?;
+                    if encoded.len().saturating_add(1) > max_bytes {
+                        if selected_warnings.pop().is_some() {
+                            warnings_truncated = true;
+                            continue;
+                        }
+                        if count > 0 {
+                            count -= 1;
+                            continue 'items;
+                        }
+                        return Err(DocsightError::InvalidArgument {
+                            message: format!(
+                                "--max-bytes {max_bytes} is smaller than the minimum agent envelope; increase the cap or use --select to reduce the payload"
+                            ),
+                        });
+                    }
+                }
+                return Ok(envelope);
+            }
+        }
+    }
+
+    #[test]
+    fn binary_search_max_bytes_matches_linear_oracle() -> Result<(), Box<dyn std::error::Error>> {
+        let source = DocumentSource::from_bytes(b"%PDF-1.7\n".to_vec())?;
+        let items: Vec<TestItem> = (0..200)
+            .map(|index| TestItem {
+                id: format!("item_{index}"),
+                text: format!("entry payload {index}"),
+            })
+            .collect();
+        let warnings: Vec<Diagnostic> = (0..8_u32)
+            .map(|index| {
+                diagnostic(
+                    "PDF_EXTGSTATE_IGNORED",
+                    &format!("warning entry {index}"),
+                    Some(index + 1),
+                    None,
+                )
+            })
+            .collect();
+
+        for len in [0_usize, 1, 2, 17, 200] {
+            let slice = &items[..len];
+            let full = apply_bounded_collection(
+                slice,
+                &QueryLimits::default(),
+                "items",
+                &source,
+                warnings.clone(),
+                |returned| Ok(serde_json::json!({ "items": returned })),
+            )?;
+            let full_bytes = serde_json::to_vec(&full)?.len() + 1;
+            let mut caps = vec![full_bytes.saturating_sub(1), full_bytes, full_bytes + 1];
+            if len >= 2 {
+                let half = apply_bounded_collection(
+                    slice,
+                    &QueryLimits {
+                        max_items: Some(len / 2),
+                        ..Default::default()
+                    },
+                    "items",
+                    &source,
+                    warnings.clone(),
+                    |returned| Ok(serde_json::json!({ "items": returned })),
+                )?;
+                let half_bytes = serde_json::to_vec(&half)?.len() + 1;
+                caps.extend([half_bytes.saturating_sub(1), half_bytes, half_bytes + 1]);
+            }
+            for cap in caps {
+                let limits = QueryLimits {
+                    max_bytes: Some(cap),
+                    ..Default::default()
+                };
+                let actual = apply_bounded_collection(
+                    slice,
+                    &limits,
+                    "items",
+                    &source,
+                    warnings.clone(),
+                    |returned| Ok(serde_json::json!({ "items": returned })),
+                );
+                let expected = linear_bounded_oracle(slice, &limits, "items", &source, &warnings);
+                match (actual, expected) {
+                    (Ok(actual), Ok(expected)) => {
+                        let actual_bytes = serde_json::to_vec(&actual)?;
+                        let expected_bytes = serde_json::to_vec(&expected)?;
+                        assert!(actual_bytes.len() < cap);
+                        assert_eq!(actual_bytes, expected_bytes);
+                    }
+                    (Err(_), Err(_)) => {}
+                    (actual, expected) => {
+                        return Err(format!(
+                            "len={len} cap={cap} mismatch: actual={} expected={}",
+                            actual.is_ok(),
+                            expected.is_ok()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ndjson_writer_streams_with_skip_and_exact_done_reserve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let doc_ref = DocumentReference {
+            id: "doc_123".into(),
+            sha256: digest.into(),
+        };
+        let mut full_buf = Vec::new();
+        let mut writer = NdjsonWriter::new(
+            &mut full_buf,
+            QueryLimits::default(),
+            "text".into(),
+            digest.into(),
+            3,
+        )?;
+        writer.write_meta(&doc_ref)?;
+        for index in 0..3 {
+            let item = TestItem {
+                id: format!("b_{index}"),
+                text: format!("block {index}"),
+            };
+            assert!(writer.write_serializable_item("block", &item)?);
+        }
+        let limits = writer.finish()?;
+        assert!(!limits.truncated);
+        let full_text = std::str::from_utf8(&full_buf)?;
+        let lines: Vec<&str> = full_text.lines().collect();
+        assert_eq!(lines.len(), 5);
+
+        let token = ContinuationToken::encode("ndjson-text", 1, digest);
+        let mut resumed_buf = Vec::new();
+        let mut resumed = NdjsonWriter::new(
+            &mut resumed_buf,
+            QueryLimits {
+                continue_token: Some(token),
+                max_items: Some(1),
+                ..Default::default()
+            },
+            "text".into(),
+            digest.into(),
+            3,
+        )?;
+        resumed.write_meta(&doc_ref)?;
+        resumed.skip_item()?;
+        let item1 = TestItem {
+            id: "b_1".into(),
+            text: "block 1".into(),
+        };
+        assert!(resumed.write_serializable_item("block", &item1)?);
+        let item2 = TestItem {
+            id: "b_2".into(),
+            text: "block 2".into(),
+        };
+        assert!(!resumed.write_serializable_item("block", &item2)?);
+        let resumed_limits = resumed.finish()?;
+        assert!(resumed_limits.truncated);
+        assert_eq!(resumed_limits.returned_items, Some(1));
+        let resumed_lines: Vec<serde_json::Value> = std::str::from_utf8(&resumed_buf)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(resumed_lines[1]["id"], "b_1");
+        assert_eq!(resumed_lines[2]["type"], "done");
+        assert_eq!(resumed_lines[2]["limits"]["total_items"], 3);
+        assert_eq!(resumed_lines[2]["limits"]["returned_items"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn single_envelope_binary_search_matches_linear_oracle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = DocumentSource::from_bytes(b"%PDF-1.7\n".to_vec())?;
+        let payload = serde_json::json!({ "ok": true, "label": "single-result" });
+        for warning_count in [0_usize, 1, 20] {
+            let warnings: Vec<Diagnostic> = (0..warning_count)
+                .map(|index| {
+                    diagnostic(
+                        "PDF_EXTGSTATE_IGNORED",
+                        &format!("single warning {index}"),
+                        Some(index as u32 + 1),
+                        None,
+                    )
+                })
+                .collect();
+            let full = build_single_envelope_bytes(
+                &source,
+                &payload,
+                &warnings,
+                false,
+                &QueryLimits::default(),
+            )?;
+            let mid_len = if warning_count > 1 {
+                let mut mid_warnings = warnings.clone();
+                mid_warnings.truncate(warning_count / 2);
+                let mid_limits = OutputLimits {
+                    warnings_truncated: true,
+                    total_warnings: Some(warning_count),
+                    returned_warnings: Some(warning_count / 2),
+                    ..OutputLimits::default()
+                };
+                let env =
+                    AgentEnvelope::with_limits(&source, payload.clone(), mid_warnings, mid_limits);
+                serde_json::to_vec(&env)?.len() + 1
+            } else {
+                full.len()
+            };
+            for cap in [
+                full.len().saturating_sub(1),
+                full.len(),
+                full.len() + 1,
+                mid_len.saturating_sub(1),
+                mid_len,
+                mid_len + 1,
+            ] {
+                let limits = QueryLimits {
+                    max_bytes: Some(cap),
+                    ..Default::default()
+                };
+                let actual =
+                    build_single_envelope_bytes(&source, &payload, &warnings, false, &limits);
+                let mut expected: Option<Vec<u8>> = None;
+                let mut selected = warnings.clone();
+                let mut warnings_truncated = false;
+                loop {
+                    let out_limits = OutputLimits {
+                        warnings_truncated,
+                        total_warnings: warnings_truncated.then_some(warning_count),
+                        returned_warnings: warnings_truncated.then_some(selected.len()),
+                        ..OutputLimits::default()
+                    };
+                    let env = AgentEnvelope::with_limits(
+                        &source,
+                        payload.clone(),
+                        selected.clone(),
+                        out_limits,
+                    );
+                    let mut bytes = serde_json::to_vec(&env)?;
+                    bytes.push(b'\n');
+                    if bytes.len() <= cap {
+                        expected = Some(bytes);
+                        break;
+                    }
+                    if selected.pop().is_some() {
+                        warnings_truncated = true;
+                        continue;
+                    }
+                    break;
+                }
+                match (actual, expected) {
+                    (Ok(actual), Some(expected)) => assert_eq!(actual, expected),
+                    (Err(_), None) => {}
+                    (actual, expected) => {
+                        return Err(format!(
+                            "warning_count={warning_count} cap={cap} mismatch: actual={} expected={}",
+                            actual.is_ok(),
+                            expected.is_some()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_and_smaller_max_bytes_matches_linear_oracle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source = DocumentSource::from_bytes(b"%PDF-1.7\n".to_vec())?;
+        let base = projection_fixture();
+        let warnings: Vec<Diagnostic> = (0..12_u32)
+            .map(|index| {
+                diagnostic(
+                    "PDF_EXTGSTATE_IGNORED",
+                    &format!("warning detail {index} {}", "z".repeat(40)),
+                    Some(index + 1),
+                    None,
+                )
+            })
+            .collect();
+        let rich_zero = build_single_envelope_bytes(
+            &source,
+            &base,
+            &[],
+            false,
+            &QueryLimits {
+                budget_profile: Some(ProjectionProfile::Rich),
+                ..Default::default()
+            },
+        )?;
+        let balanced_six = build_single_envelope_bytes(
+            &source,
+            &base,
+            &warnings[..6],
+            false,
+            &QueryLimits {
+                budget_profile: Some(ProjectionProfile::Balanced),
+                ..Default::default()
+            },
+        )?;
+        let budget_bytes = rich_zero.len() + 250;
+        let cap = balanced_six.len() + 120;
+        assert!(cap < budget_bytes);
+        assert!(rich_zero.len() > cap);
+        let limits = QueryLimits {
+            budget_bytes: Some(budget_bytes),
+            max_bytes: Some(cap),
+            ..Default::default()
+        };
+        let actual_single = build_single_envelope_bytes(&source, &base, &warnings, false, &limits)?;
+        assert!(actual_single.len() <= cap);
+        let actual_single_val: serde_json::Value = serde_json::from_slice(&actual_single)?;
+        assert_ne!(
+            actual_single_val["limits"]["projection"]["selected_profile"],
+            "rich"
+        );
+
+        let mut expected_single: Option<Vec<u8>> = None;
+        let mut selected = warnings.clone();
+        let mut warnings_truncated = false;
+        loop {
+            let out_limits = OutputLimits {
+                warnings_truncated,
+                total_warnings: warnings_truncated.then_some(warnings.len()),
+                returned_warnings: warnings_truncated.then_some(selected.len()),
+                ..OutputLimits::default()
+            };
+            let env = adaptive_agent_envelope(
+                &source,
+                base.clone(),
+                selected.clone(),
+                out_limits,
+                &limits,
+            )?;
+            let mut bytes = serde_json::to_vec(&env)?;
+            bytes.push(b'\n');
+            if bytes.len() <= cap {
+                expected_single = Some(bytes);
+                break;
+            }
+            if selected.pop().is_some() {
+                warnings_truncated = true;
+                continue;
+            }
+            break;
+        }
+        assert_eq!(Some(actual_single), expected_single);
+
+        let items: Vec<serde_json::Value> = (0..8_usize)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("obj_{index}"),
+                    "text_snippet": "x".repeat(1_000),
+                    "relationships": [
+                        {"role": "target", "id": format!("t_{index}")},
+                        {"role": "neighbor", "id": format!("n_{index}")}
+                    ]
+                })
+            })
+            .collect();
+        let collection_warnings = warnings[..4].to_vec();
+        let wrap = |slice: Vec<serde_json::Value>| {
+            Ok(serde_json::json!({
+                "target": {"id": "root"},
+                "scope_pages": [1],
+                "objects": slice,
+                "visual_references": [{"id": "vis_1"}]
+            }))
+        };
+        let rich_two = apply_bounded_collection(
+            &items[..2],
+            &QueryLimits {
+                budget_profile: Some(ProjectionProfile::Rich),
+                ..Default::default()
+            },
+            "viewport",
+            &source,
+            Vec::new(),
+            wrap,
+        )?;
+        let rich_two_len = serde_json::to_vec(&rich_two)?.len() + 1;
+        let compact_four = apply_bounded_collection(
+            &items[..4],
+            &QueryLimits {
+                budget_profile: Some(ProjectionProfile::Compact),
+                ..Default::default()
+            },
+            "viewport",
+            &source,
+            collection_warnings[..2].to_vec(),
+            wrap,
+        )?;
+        let collection_budget = rich_two_len + 200;
+        let collection_cap = serde_json::to_vec(&compact_four)?.len() + 150;
+        assert!(collection_cap < collection_budget);
+        let collection_limits = QueryLimits {
+            budget_bytes: Some(collection_budget),
+            max_bytes: Some(collection_cap),
+            ..Default::default()
+        };
+        let actual_collection = apply_bounded_collection(
+            &items,
+            &collection_limits,
+            "viewport",
+            &source,
+            collection_warnings.clone(),
+            wrap,
+        )?;
+        let actual_bytes = serde_json::to_vec(&actual_collection)?;
+        assert!(actual_bytes.len() < collection_cap);
+
+        let mut expected_collection = None;
+        let mut count = items.len();
+        'outer: loop {
+            let val = wrap(items[..count].to_vec())?;
+            let truncated = count < items.len();
+            let continuation_token =
+                truncated.then(|| ContinuationToken::encode("viewport", count, source.sha256()));
+            let mut selected_warnings = collection_warnings.clone();
+            let mut warnings_truncated = false;
+            loop {
+                let out_limits = OutputLimits {
+                    truncated,
+                    warnings_truncated,
+                    continuation_token: continuation_token.clone(),
+                    total_items: Some(items.len()),
+                    returned_items: Some(count),
+                    total_warnings: warnings_truncated.then_some(collection_warnings.len()),
+                    returned_warnings: warnings_truncated.then_some(selected_warnings.len()),
+                    ..OutputLimits::default()
+                };
+                let env = adaptive_agent_envelope(
+                    &source,
+                    val.clone(),
+                    selected_warnings.clone(),
+                    out_limits,
+                    &collection_limits,
+                )?;
+                let encoded = serde_json::to_vec(&env)?;
+                if encoded.len() < collection_cap {
+                    expected_collection = Some(encoded);
+                    break 'outer;
+                }
+                if selected_warnings.pop().is_some() {
+                    warnings_truncated = true;
+                    continue;
+                }
+                if count > 0 {
+                    count -= 1;
+                    continue 'outer;
+                }
+                break 'outer;
+            }
+        }
+        assert_eq!(Some(actual_bytes), expected_collection);
+        Ok(())
+    }
+
+    #[test]
+    fn ndjson_done_reserve_handles_warning_digit_rollover_and_zero_items()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let doc_ref = DocumentReference {
+            id: "doc_123".into(),
+            sha256: digest.into(),
+        };
+        let mut zero_buf = Vec::new();
+        let mut zero_writer = NdjsonWriter::new(
+            &mut zero_buf,
+            QueryLimits::default(),
+            "text".into(),
+            digest.into(),
+            0,
+        )?;
+        let zero_reserve = zero_writer.maximum_done_bytes()?;
+        zero_writer.write_meta(&doc_ref)?;
+        let zero_limits = zero_writer.finish()?;
+        assert!(!zero_limits.truncated);
+        let zero_done_line = std::str::from_utf8(&zero_buf)?
+            .lines()
+            .last()
+            .ok_or("missing zero done line")?;
+        assert!(zero_done_line.len() < zero_reserve);
+
+        let mut warn_buf = Vec::new();
+        let mut warn_writer = NdjsonWriter::new(
+            &mut warn_buf,
+            QueryLimits::default(),
+            "text".into(),
+            digest.into(),
+            1,
+        )?;
+        warn_writer.write_meta(&doc_ref)?;
+        for index in 0..10_u32 {
+            let warn = diagnostic(
+                "PDF_EXTGSTATE_IGNORED",
+                &format!("warn {index}"),
+                Some(index + 1),
+                None,
+            );
+            assert!(warn_writer.write_warning(&warn)?);
+            let reserve = warn_writer.maximum_done_bytes()?;
+            let actual_done = OutputLimits {
+                truncated: true,
+                text_truncated: false,
+                warnings_truncated: true,
+                continuation_token: Some(ContinuationToken::encode("ndjson-text", 0, digest)),
+                total_items: Some(1),
+                returned_items: Some(1),
+                total_warnings: Some(warn_writer.warnings_seen),
+                returned_warnings: Some(warn_writer.warnings_emitted),
+                projection: None,
+                selected_fields: None,
+            };
+            let actual_done_bytes = serialized_json_len(&NdjsonDoneLine {
+                seq: warn_writer.seq + 1,
+                kind: "done",
+                limits: &actual_done,
+            })? + 1;
+            assert!(actual_done_bytes <= reserve);
+        }
+        let tenth_before_emit_reserve = {
+            let mut probe = NdjsonWriter::new(
+                Vec::new(),
+                QueryLimits::default(),
+                "text".into(),
+                digest.into(),
+                1,
+            )?;
+            probe.warnings_seen = 10;
+            probe.warnings_emitted = 9;
+            probe.maximum_done_bytes()?
+        };
+        let worst_rollover_done = OutputLimits {
+            truncated: true,
+            text_truncated: false,
+            warnings_truncated: true,
+            continuation_token: Some(ContinuationToken::encode("ndjson-text", 0, digest)),
+            total_items: Some(1),
+            returned_items: Some(1),
+            total_warnings: Some(10),
+            returned_warnings: Some(10),
+            projection: None,
+            selected_fields: None,
+        };
+        let worst_rollover_len = serialized_json_len(&NdjsonDoneLine {
+            seq: u64::MAX,
+            kind: "done",
+            limits: &worst_rollover_done,
+        })? + 1;
+        assert_eq!(tenth_before_emit_reserve, worst_rollover_len);
+        warn_writer.finish()?;
+        Ok(())
     }
 }

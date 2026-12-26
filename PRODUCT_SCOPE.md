@@ -101,6 +101,11 @@ Behaviour in this section works, but is not source-faithful. Each item is report
 | Missing section geometry values use declared deterministic defaults | `DOCX_SECTION_GEOMETRY_DEFAULTED` |
 | Widow/orphan control is relaxed only when the declared constraint cannot fit on an empty page | `DOCX_WIDOW_CONTROL_RELAXED` |
 | A block taller than the content area overflows the page | `DOCX_BLOCK_TALLER_THAN_PAGE` |
+| Anchored footnotes exceed available page height and are clamped to the page margins | `DOCX_FOOTNOTE_OVERFLOW` |
+| Table cell content exceeds an exact `trHeight` row height and is clipped to the row bounds | `DOCX_ROW_CONTENT_CLIPPED` |
+| A floating DrawingML anchor places an image at its anchored offset, approximating text wrap around the figure | `DOCX_FLOATING_WRAP_APPROXIMATED` |
+| A body complex field starts with `begin` without a closing `end`; buffered instruction-phase text is preserved | `DOCX_COMPLEX_FIELD_UNCLOSED` |
+| A font family resolved through a declared `fontTable.xml` `altName` substitute instead of its primary name | `DOCX_FONT_ALT_NAME_USED` |
 | A header or footer reference cannot be resolved to an available package part | `DOCX_HEADER_FOOTER_UNRESOLVED` |
 | Unsupported header or footer fields retain their cached source result, which can be stale | `DOCX_HEADER_FOOTER_FIELD_CACHED` |
 | Recognized DrawingML lines are preserved as `Shape` blocks, but their floating position, extent, stroke, and pixels are not projected | `DOCX_SHAPE_VISUAL_OMITTED` |
@@ -120,15 +125,17 @@ Behaviour in this section works, but is not source-faithful. Each item is report
 
 DOCX layout never reads system/user font directories. Its normalized policy is selected before resolution, not after a missing-font error. Characters outside the declared face fail explicitly; no fonts are downloaded and no arbitrary glyphs are substituted. DOCX `text` reads semantic IR independently of layout and can extract unrenderable text. Static header/footer content controls are supported; bound controls fail explicitly without fetching external data.
 
-Advanced table row policies (repeated headers, `cantSplit`, exact row heights and vertical alignment), unequal/balanced columns, complex numbering overrides, theme-only formatting, positioned drawings in headers/cells and general floating objects are not covered by the verified DOCX layout profile. Real Word fidelity requires reviewed reference renders; internal golden agreement alone does not prove it.
+Balanced columns and non-wrapping text flow around floating anchors remain partial; real Word fidelity requires reviewed reference renders, and internal golden agreement alone does not prove it.
 
-Tracked changes are counted, not reconstructed: `tracked_changes` reports insertion and deletion counts without per-revision authorship or content.
+Tracked changes record per-revision kind (`insert`, `delete`, `move_from`, `move_to`), author, date, text and block attribution alongside summary insertion and deletion counts.
 
 ### PDF
 
 | Limitation | Diagnostic |
 | --- | --- |
 | A page paints only images and carries no text operators, so there is nothing to extract without OCR | `PDF_PAGE_HAS_NO_TEXT_LAYER` |
+| A page contains glyphs drawn with invisible text rendering mode (`Tr == 3`), typical of OCR text overlays | `PDF_INVISIBLE_TEXT_LAYER` |
+| A page combines high raster image coverage (`>= 70%`) with sparse visible text or invisible OCR text, advising visual inspection | `PDF_HYBRID_SCANNED_PAGE` |
 | A shading resource (`sh`) is not painted | `PDF_SHADING_UNSUPPORTED` |
 | Text whose font program provides no glyph outlines is still extracted, but rasterizing the page fails closed | `PDF_FONT_OUTLINE_MISSING` |
 | Codes the `ToUnicode` CMap does not map are extracted as the replacement character | `PDF_TEXT_CODE_UNMAPPED` |
@@ -160,6 +167,7 @@ These are not format limitations. They are the cases where a command can answer,
 | `context` cannot assign a page to one canonical DOCX section | `CONTEXT_SECTION_UNAVAILABLE` |
 | `context` has no object-level fidelity for an overlay | `CONTEXT_FIDELITY_UNAVAILABLE` |
 | A cache entry failed validation, was moved to quarantine and the document was parsed again | `CACHE_ENTRY_QUARANTINED` |
+| A cache sidecar index failed validation and was moved to quarantine; the query ran directly over the document IR | `CACHE_SIDECAR_QUARANTINED` |
 | The configured MCP policy denies a tool or filesystem access; the operation is not performed | `ACCESS_DENIED` |
 | The executable changed while a sandbox worker parsed the document, so its IR was not stored | `CACHE_RESULT_DISCARDED` |
 

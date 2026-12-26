@@ -1115,3 +1115,146 @@ fn repeated_diagnostics_are_reported_once_with_their_count_in_every_output()
     assert!(lines[0].ends_with("occurrences)"), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn ndjson_text_and_find_stream_losslessly_with_continuation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let headings = headings_fixture();
+    let headings_str = headings.to_str().ok_or("headings path")?;
+    let full_text = docsight()
+        .args(["--agent", "--ndjson", "text", headings_str])
+        .output()?;
+    assert!(full_text.status.success());
+    let full_records: Vec<serde_json::Value> = full_text
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<Result<_, _>>()?;
+    let full_blocks: Vec<serde_json::Value> = full_records
+        .iter()
+        .filter(|record| record["type"] == "block")
+        .map(|record| {
+            let mut value = record.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("seq");
+            }
+            value
+        })
+        .collect();
+    assert!(full_blocks.len() >= 3);
+
+    let mut collected_blocks = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "--agent",
+            "--ndjson",
+            "--max-items",
+            "2",
+            "text",
+            headings_str,
+        ];
+        if let Some(ref value) = token {
+            args.extend(["--continue", value.as_str()]);
+        }
+        let page = docsight().args(args).output()?;
+        assert!(page.status.success());
+        let records: Vec<serde_json::Value> = page
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice)
+            .collect::<Result<_, _>>()?;
+        for record in records.iter().filter(|record| record["type"] == "block") {
+            let mut value = record.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("seq");
+            }
+            collected_blocks.push(value);
+        }
+        let done = records.last().ok_or("missing done")?;
+        if done["limits"]["truncated"] == true {
+            token = done["limits"]["continuation_token"]
+                .as_str()
+                .map(str::to_owned);
+            assert!(token.is_some());
+        } else {
+            assert!(done["limits"]["continuation_token"].is_null());
+            break;
+        }
+    }
+    assert_eq!(collected_blocks, full_blocks);
+
+    let tables = tables_fixture();
+    let tables_str = tables.to_str().ok_or("tables path")?;
+    let full_find = docsight()
+        .args(["--agent", "--ndjson", "find", tables_str, "C1"])
+        .output()?;
+    assert!(full_find.status.success());
+    let full_find_records: Vec<serde_json::Value> = full_find
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<Result<_, _>>()?;
+    let full_matches: Vec<serde_json::Value> = full_find_records
+        .iter()
+        .filter(|record| record["type"] == "find.match")
+        .map(|record| {
+            let mut value = record.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("seq");
+            }
+            value
+        })
+        .collect();
+    assert!(full_matches.len() >= 2);
+
+    let mut streamed_matches = Vec::new();
+    let mut find_token: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "--agent",
+            "--ndjson",
+            "--max-items",
+            "1",
+            "find",
+            tables_str,
+            "C1",
+        ];
+        if let Some(ref value) = find_token {
+            args.extend(["--continue", value.as_str()]);
+        }
+        let page = docsight().args(args).output()?;
+        assert!(page.status.success());
+        let records: Vec<serde_json::Value> = page
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice)
+            .collect::<Result<_, _>>()?;
+        for record in records
+            .iter()
+            .filter(|record| record["type"] == "find.match")
+        {
+            let mut value = record.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("seq");
+            }
+            streamed_matches.push(value);
+        }
+        let done = records.last().ok_or("missing done")?;
+        if done["limits"]["truncated"] == true {
+            find_token = done["limits"]["continuation_token"]
+                .as_str()
+                .map(str::to_owned);
+            assert!(find_token.is_some());
+        } else {
+            assert!(done["limits"]["continuation_token"].is_null());
+            break;
+        }
+    }
+    assert_eq!(streamed_matches, full_matches);
+    Ok(())
+}

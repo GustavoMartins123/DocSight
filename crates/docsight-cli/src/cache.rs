@@ -2,9 +2,13 @@ use crate::{emit_warnings, output_serialization_error, stdout_error};
 use docsight_cache::{
     CacheClearReport, CacheConfig, CacheKey, CachePruneReport, CacheStats, CacheVerifyReport,
     DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DocumentCache, EngineIdentity, EntryLookup,
-    EntryProducer, Lookup, QuarantineRecord, decode_entry, encode_entry,
+    EntryProducer, Lookup, QuarantineRecord, SidecarLookup, cached_executable_sha256, decode_entry,
+    encode_entry,
 };
-use docsight_core::{Diagnostic, DocsightError, Document, DocumentSource};
+use docsight_core::{
+    Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
+    SearchSidecarIndex, SpatialSidecarIndex,
+};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -31,8 +35,8 @@ pub(crate) const CACHED_COMMANDS: &[&str] = &[
 ];
 
 const HANDOFF_KEY_FILE: &str = "key.json";
-const HANDOFF_ENTRY_FILE: &str = "entry.dsc";
-const HANDOFF_RESULT_FILE: &str = "result.dsc";
+const HANDOFF_ENTRY_FILE: &str = "entry.dscz";
+const HANDOFF_RESULT_FILE: &str = "result.dscz";
 const HANDOFF_REJECTED_FILE: &str = "rejected";
 const HANDOFF_PARTIAL_FILE: &str = "result.partial";
 const MAX_HANDOFF_KEY_BYTES: u64 = 64 * 1024;
@@ -82,6 +86,7 @@ pub(crate) struct DocumentLoader<'a> {
     cache: Option<LoaderCache>,
     reporting: Reporting,
     max_document_bytes: u64,
+    budget: ResourceBudget,
 }
 
 enum LoaderCache {
@@ -117,7 +122,21 @@ impl<'a> DocumentLoader<'a> {
             cache,
             reporting,
             max_document_bytes,
+            budget: ResourceBudget {
+                max_document_bytes,
+                ..ResourceBudget::default()
+            },
         })
+    }
+
+    pub(crate) fn with_budget(mut self, budget: ResourceBudget) -> Self {
+        self.max_document_bytes = budget.max_document_bytes;
+        self.budget = budget;
+        self
+    }
+
+    pub(crate) fn budget(&self) -> &ResourceBudget {
+        &self.budget
     }
 
     pub(crate) fn open_source(
@@ -137,17 +156,80 @@ impl<'a> DocumentLoader<'a> {
 
     pub(crate) fn load(&self, source: &DocumentSource) -> Result<Document, DocsightError> {
         let document = self.load_with(source, || {
-            docsight_ingest::ingest_semantic_with_media_policy(
+            docsight_ingest::ingest_semantic_with_media_policy_and_budget(
                 source,
                 self.password,
                 docsight_ingest::MediaPolicy::HashAndLoad,
+                &self.budget,
             )
         })?;
         match source.format() {
-            docsight_core::DocumentFormat::Docx => {
-                Ok(docsight_layout::layout_docx(document)?.document)
+            DocumentFormat::Docx => {
+                Ok(docsight_layout::layout_docx_with_budget(document, &self.budget)?.document)
             }
-            docsight_core::DocumentFormat::Pdf => Ok(document),
+            DocumentFormat::Pdf => Ok(document),
+        }
+    }
+
+    pub(crate) fn load_with_search_index(
+        &self,
+        source: &DocumentSource,
+    ) -> Result<(Document, Option<SearchSidecarIndex>), DocsightError> {
+        let document = self.load(source)?;
+        let index = if source.format() == DocumentFormat::Pdf {
+            self.load_search_sidecar(source)?
+        } else {
+            None
+        };
+        Ok((document, index))
+    }
+
+    pub(crate) fn load_with_spatial_index(
+        &self,
+        source: &DocumentSource,
+    ) -> Result<(Document, Option<SpatialSidecarIndex>), DocsightError> {
+        let document = self.load(source)?;
+        let index = if source.format() == DocumentFormat::Pdf {
+            self.load_spatial_sidecar(source)?
+        } else {
+            None
+        };
+        Ok((document, index))
+    }
+
+    fn load_search_sidecar(
+        &self,
+        source: &DocumentSource,
+    ) -> Result<Option<SearchSidecarIndex>, DocsightError> {
+        let Some(LoaderCache::Store(cache)) = &self.cache else {
+            return Ok(None);
+        };
+        let key = cache.key_for(source);
+        match cache.get_search_index(&key)? {
+            SidecarLookup::Hit(index) => Ok(Some(index)),
+            SidecarLookup::Miss => Ok(None),
+            SidecarLookup::Quarantined(record) => {
+                warn_sidecar_quarantined(&record, "search", self.reporting)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn load_spatial_sidecar(
+        &self,
+        source: &DocumentSource,
+    ) -> Result<Option<SpatialSidecarIndex>, DocsightError> {
+        let Some(LoaderCache::Store(cache)) = &self.cache else {
+            return Ok(None);
+        };
+        let key = cache.key_for(source);
+        match cache.get_spatial_index(&key)? {
+            SidecarLookup::Hit(index) => Ok(Some(index)),
+            SidecarLookup::Miss => Ok(None),
+            SidecarLookup::Quarantined(record) => {
+                warn_sidecar_quarantined(&record, "spatial", self.reporting)?;
+                Ok(None)
+            }
         }
     }
 
@@ -158,7 +240,12 @@ impl<'a> DocumentLoader<'a> {
             docsight_ingest::MediaPolicy::Skip
         };
         self.load_with(source, || {
-            docsight_ingest::ingest_semantic_with_media_policy(source, self.password, media_policy)
+            docsight_ingest::ingest_semantic_with_media_policy_and_budget(
+                source,
+                self.password,
+                media_policy,
+                &self.budget,
+            )
         })
     }
 
@@ -195,6 +282,10 @@ pub(crate) fn request_scoped_loader<'a>(
         cache: None,
         reporting,
         max_document_bytes,
+        budget: ResourceBudget {
+            max_document_bytes,
+            ..ResourceBudget::default()
+        },
     }
 }
 
@@ -588,8 +679,28 @@ fn warn_quarantined(record: &QuarantineRecord, reporting: Reporting) -> Result<(
     )
 }
 
+fn warn_sidecar_quarantined(
+    record: &QuarantineRecord,
+    label: &str,
+    reporting: Reporting,
+) -> Result<(), DocsightError> {
+    emit_warnings(
+        &[Diagnostic::warning(
+            "CACHE_SIDECAR_QUARANTINED",
+            format!(
+                "cache {label} sidecar index {} failed validation ({}) and was moved to quarantine",
+                record.key_sha256,
+                record.reason.code()
+            ),
+            "the sidecar index was not used; the query ran directly over the document IR",
+        )],
+        reporting.quiet,
+        reporting.json_errors,
+    )
+}
+
 fn engine_identity(executable: &Path) -> Result<EngineIdentity, DocsightError> {
-    EngineIdentity::for_executable(
+    EngineIdentity::for_cached_executable(
         executable,
         LAYOUT_PROFILE,
         &docsight_layout::font_fingerprint()?,
@@ -611,7 +722,7 @@ pub(crate) fn running_executable() -> Result<PathBuf, DocsightError> {
 }
 
 pub(crate) fn running_executable_sha256() -> Result<String, DocsightError> {
-    Ok(engine_identity(&running_executable()?)?.executable_sha256)
+    cached_executable_sha256(&running_executable()?)
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, DocsightError> {

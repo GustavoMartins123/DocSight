@@ -267,7 +267,7 @@ fn fuzz_numbering_rejects_broken_definitions() -> Result<(), Box<dyn std::error:
         let mut zip = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("[Content_Types].xml", options)?;
-        zip.write_all(b"<Types/>")?;
+        zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#)?;
         zip.start_file("word/document.xml", options)?;
         zip.write_all(doc_xml.as_bytes())?;
         zip.start_file("word/numbering.xml", options)?;
@@ -295,7 +295,7 @@ fn fuzz_table_grid_rejects_invalid_spans() -> Result<(), Box<dyn std::error::Err
             let mut zip = zip::ZipWriter::new(&mut cursor);
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", options)?;
-            zip.write_all(b"<Types/>")?;
+            zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
             zip.start_file("word/document.xml", options)?;
             zip.write_all(doc_xml.as_bytes())?;
             zip.finish()?;
@@ -335,7 +335,7 @@ fn fuzz_layout_paragraph_never_panics_on_random_text() -> Result<(), Box<dyn std
             let mut zip = zip::ZipWriter::new(&mut cursor);
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", options)?;
-            zip.write_all(b"<Types/>")?;
+            zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
             zip.start_file("word/document.xml", options)?;
             zip.write_all(doc_xml.as_bytes())?;
             zip.finish()?;
@@ -884,5 +884,271 @@ fn cli_enforces_opc_ratio_path_and_xml_declaration_checks() -> Result<(), Box<dy
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    Ok(())
+}
+
+fn synthetic_font_bytes(family: &str, total_bytes: usize) -> Vec<u8> {
+    let mut head = vec![0_u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    let mut hhea = vec![0_u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1_u16.to_be_bytes());
+    let maxp = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+    let hmtx = vec![0x01, 0xf4, 0x00, 0x00];
+    let encoded: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name_table = Vec::new();
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&18_u16.to_be_bytes());
+    name_table.extend_from_slice(&3_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&0x0409_u16.to_be_bytes());
+    name_table.extend_from_slice(&16_u16.to_be_bytes());
+    name_table.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&encoded);
+    let tables: [([u8; 4], Vec<u8>); 5] = [
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"maxp", maxp),
+        (*b"name", name_table),
+    ];
+    let mut output = Vec::new();
+    output.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    output.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    output.extend_from_slice(&64_u16.to_be_bytes());
+    output.extend_from_slice(&2_u16.to_be_bytes());
+    output.extend_from_slice(&16_u16.to_be_bytes());
+    let mut offset = 12_u32 + (tables.len() as u32) * 16;
+    for (tag, data) in &tables {
+        output.extend_from_slice(tag);
+        output.extend_from_slice(&0_u32.to_be_bytes());
+        output.extend_from_slice(&offset.to_be_bytes());
+        output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += data.len() as u32;
+        while !offset.is_multiple_of(4) {
+            offset += 1;
+        }
+    }
+    for (_, data) in &tables {
+        output.extend_from_slice(data);
+        while !output.len().is_multiple_of(4) {
+            output.push(0);
+        }
+    }
+    output.resize(total_bytes, 0);
+    output
+}
+
+fn two_page_pdf() -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0_usize];
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n",
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n",
+    ];
+    for object in objects {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(object.as_bytes());
+    }
+    let xref_offset = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for offset in &offsets[1..] {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
+#[test]
+fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let pdf_path = temp.path().join("two_page.pdf");
+    std::fs::write(&pdf_path, two_page_pdf())?;
+    let pdf_str = pdf_path.to_str().ok_or("pdf path")?;
+
+    let ok_pages = docsight()
+        .args(["--agent", "--max-pages", "2", "inspect", pdf_str])
+        .output()?;
+    assert!(
+        ok_pages.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_pages.stderr)
+    );
+
+    let fail_pages = docsight()
+        .args(["--agent", "--max-pages", "1", "inspect", pdf_str])
+        .output()?;
+    assert_eq!(fail_pages.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&fail_pages.stderr).contains("RESOURCE_LIMIT"));
+
+    let font_dir = temp.path().join("fonts");
+    std::fs::create_dir(&font_dir)?;
+    let font_size = 20 * 1024 * 1024;
+    std::fs::write(
+        font_dir.join("wide.ttf"),
+        synthetic_font_bytes("Wide Synthetic", font_size),
+    )?;
+    let docx_path = fixture("sample_headings.docx");
+    let docx_str = docx_path.to_str().ok_or("docx path")?;
+    let font_dir_str = font_dir.to_str().ok_or("font dir")?;
+
+    let default_font_fail = docsight()
+        .args(["--agent", "--font-dir", font_dir_str, "inspect", docx_str])
+        .output()?;
+    assert_eq!(default_font_fail.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&default_font_fail.stderr).contains("RESOURCE_LIMIT"));
+
+    let below_font_fail = docsight()
+        .args([
+            "--agent",
+            "--font-dir",
+            font_dir_str,
+            "--max-font-bytes",
+            &(font_size - 1).to_string(),
+            "inspect",
+            docx_str,
+        ])
+        .output()?;
+    assert_eq!(below_font_fail.status.code(), Some(13));
+
+    let expanded_font_ok = docsight()
+        .args([
+            "--agent",
+            "--font-dir",
+            font_dir_str,
+            "--max-font-bytes",
+            "24mb",
+            "inspect",
+            docx_str,
+        ])
+        .output()?;
+    assert!(
+        expanded_font_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&expanded_font_ok.stderr)
+    );
+
+    let sandbox_ok = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "--max-memory",
+            "256mb",
+            "--max-cpu-secs",
+            "15",
+            "--max-wall-secs",
+            "45",
+            "--max-output-bytes",
+            "16mb",
+            "--max-pages",
+            "2",
+            "inspect",
+            pdf_str,
+        ])
+        .output()?;
+    assert!(
+        sandbox_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sandbox_ok.stderr)
+    );
+
+    let sandbox_page_limit = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "--max-pages",
+            "1",
+            "inspect",
+            pdf_str,
+        ])
+        .output()?;
+    assert_eq!(sandbox_page_limit.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&sandbox_page_limit.stderr).contains("RESOURCE_LIMIT"));
+
+    let sandbox_output_limit = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "--max-output-bytes",
+            "16",
+            "inspect",
+            pdf_str,
+        ])
+        .output()?;
+    assert_eq!(sandbox_output_limit.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&sandbox_output_limit.stderr).contains("RESOURCE_LIMIT"));
+
+    let zero_mem = docsight()
+        .args([
+            "--agent",
+            "--sandbox",
+            "--max-memory",
+            "0",
+            "inspect",
+            pdf_str,
+        ])
+        .output()?;
+    assert_eq!(zero_mem.status.code(), Some(2));
+
+    let corrupt_env = docsight()
+        .env(docsight_core::RESOURCE_BUDGET_ENV, "{not-json")
+        .args(["--agent", "inspect", pdf_str])
+        .output()?;
+    assert_eq!(corrupt_env.status.code(), Some(2));
+
+    let contact_pages = (1..=65)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let contact_out = temp.path().join("sheet.png");
+    let contact_out_str = contact_out.to_str().ok_or("sheet path")?;
+    let default_sheet = docsight()
+        .args([
+            "--agent",
+            "contact-sheet",
+            pdf_str,
+            "--pages",
+            &contact_pages,
+            "--out",
+            contact_out_str,
+        ])
+        .output()?;
+    assert_eq!(default_sheet.status.code(), Some(2));
+
+    let expanded_sheet = docsight()
+        .env(
+            docsight_core::RESOURCE_BUDGET_ENV,
+            r#"{"max_contact_sheet_pages": 100}"#,
+        )
+        .args([
+            "--agent",
+            "contact-sheet",
+            pdf_str,
+            "--pages",
+            &contact_pages,
+            "--out",
+            contact_out_str,
+        ])
+        .output()?;
+    assert_ne!(
+        expanded_sheet.status.code(),
+        Some(2),
+        "expected parser to honor max_contact_sheet_pages: {}",
+        String::from_utf8_lossy(&expanded_sheet.stderr)
+    );
     Ok(())
 }

@@ -30,7 +30,7 @@ fn write_docx(path: &Path, paragraphs: &[&str]) -> Result<(), Box<dyn std::error
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     let bytes = writer.finish()?.into_inner();
@@ -1026,7 +1026,7 @@ fn diff_detects_crc32_colliding_package_part_change() -> Result<(), Box<dyn std:
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         writer.start_file("[Content_Types].xml", options)?;
-        writer.write_all(b"<Types/>")?;
+        writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
         writer.start_file("word/document.xml", options)?;
         writer.write_all(document.as_bytes())?;
         writer.start_file("custom/note.bin", options)?;
@@ -1068,7 +1068,7 @@ fn diff_visual_reports_page_size_changed_without_white_fill()
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default();
         writer.start_file("[Content_Types].xml", options)?;
-        writer.write_all(b"<Types/>")?;
+        writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
         writer.start_file("word/document.xml", options)?;
         writer.write_all(document.as_bytes())?;
         std::fs::write(path, writer.finish()?.into_inner())?;

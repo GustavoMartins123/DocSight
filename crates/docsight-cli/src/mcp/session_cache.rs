@@ -1,4 +1,6 @@
-use docsight_core::{BlockContent, DocsightError, Document, DocumentFormat, DocumentSource};
+use docsight_core::{
+    BlockContent, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
+};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,7 @@ pub(crate) struct SessionCache {
     misses: u64,
     external_font_dir: bool,
     cached_font_fingerprint: Option<String>,
+    budget: ResourceBudget,
 }
 
 impl SessionCache {
@@ -60,6 +63,19 @@ impl SessionCache {
             misses: 0,
             external_font_dir,
             cached_font_fingerprint: None,
+            budget: ResourceBudget::default(),
+        }
+    }
+
+    pub(crate) fn with_budget(mut self, budget: ResourceBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    pub(crate) fn set_budget(&mut self, budget: ResourceBudget) {
+        if self.budget != budget {
+            self.clear();
+            self.budget = budget;
         }
     }
 
@@ -193,11 +209,14 @@ impl SessionCache {
             return Ok(doc);
         }
         self.misses = self.misses.saturating_add(1);
-        let parsed = Arc::new(docsight_ingest::ingest_semantic_with_media_policy(
-            source,
-            b"",
-            docsight_ingest::MediaPolicy::Skip,
-        )?);
+        let parsed = Arc::new(
+            docsight_ingest::ingest_semantic_with_media_policy_and_budget(
+                source,
+                b"",
+                docsight_ingest::MediaPolicy::Skip,
+                &self.budget,
+            )?,
+        );
         self.upsert_slot(
             key.clone(),
             Arc::clone(source),
@@ -233,16 +252,20 @@ impl SessionCache {
                     .existing_semantic_hashed(key)
                     .map(|doc| Ok((*doc).clone()))
                     .unwrap_or_else(|| {
-                        docsight_ingest::ingest_semantic_with_media_policy(
+                        docsight_ingest::ingest_semantic_with_media_policy_and_budget(
                             source,
                             b"",
                             docsight_ingest::MediaPolicy::HashAndLoad,
+                            &self.budget,
                         )
                     })?;
                 let semantic_arc = self
                     .existing_semantic_hashed(key)
                     .unwrap_or_else(|| Arc::new(semantic.clone()));
-                let laid_out_docx = Arc::new(docsight_layout::layout_docx(semantic)?);
+                let laid_out_docx = Arc::new(docsight_layout::layout_docx_with_budget(
+                    semantic,
+                    &self.budget,
+                )?);
                 let doc = Arc::new(laid_out_docx.document.clone());
                 self.upsert_slot(
                     key.clone(),
@@ -256,7 +279,12 @@ impl SessionCache {
             }
             DocumentFormat::Pdf => {
                 let doc = Arc::new(
-                    docsight_pdf::PdfDocument::open_with_password(source, b"")?.to_document()?,
+                    docsight_pdf::PdfDocument::open_with_password_and_budget(
+                        source,
+                        b"",
+                        &self.budget,
+                    )?
+                    .to_document()?,
                 );
                 self.upsert_slot(
                     key.clone(),
@@ -293,16 +321,20 @@ impl SessionCache {
             .existing_semantic_hashed(key)
             .map(|doc| Ok((*doc).clone()))
             .unwrap_or_else(|| {
-                docsight_ingest::ingest_semantic_with_media_policy(
+                docsight_ingest::ingest_semantic_with_media_policy_and_budget(
                     source,
                     b"",
                     docsight_ingest::MediaPolicy::HashAndLoad,
+                    &self.budget,
                 )
             })?;
         let semantic_arc = self
             .existing_semantic_hashed(key)
             .unwrap_or_else(|| Arc::new(semantic.clone()));
-        let laid_out_docx = Arc::new(docsight_layout::layout_docx(semantic)?);
+        let laid_out_docx = Arc::new(docsight_layout::layout_docx_with_budget(
+            semantic,
+            &self.budget,
+        )?);
         let doc = Arc::new(laid_out_docx.document.clone());
         self.upsert_slot(
             key.clone(),

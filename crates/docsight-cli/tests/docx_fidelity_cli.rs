@@ -19,7 +19,10 @@ fn package(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}</w:body></w:document>"#
         );
         for (name, bytes) in [
-            ("[Content_Types].xml", "<Types/>"),
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#,
+            ),
             ("word/document.xml", document.as_str()),
             ("word/styles.xml", styles),
         ] {
@@ -49,10 +52,27 @@ fn add_part(
     let mut output = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut output);
+        let extra_override = if name == "word/numbering.xml" {
+            Some(
+                r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#,
+            )
+        } else {
+            None
+        };
         for index in 0..existing.len() {
             let mut entry = existing.by_index(index)?;
-            writer.start_file(entry.name(), zip::write::SimpleFileOptions::default())?;
-            std::io::copy(&mut entry, &mut writer)?;
+            let entry_name = entry.name().to_owned();
+            writer.start_file(&entry_name, zip::write::SimpleFileOptions::default())?;
+            if entry_name == "[Content_Types].xml"
+                && let Some(ov) = extra_override
+            {
+                let mut xml = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut xml)?;
+                let updated = xml.replace("</Types>", &format!("{ov}</Types>"));
+                writer.write_all(updated.as_bytes())?;
+            } else {
+                std::io::copy(&mut entry, &mut writer)?;
+            }
         }
         writer.start_file(name, zip::write::SimpleFileOptions::default())?;
         writer.write_all(contents.as_bytes())?;
@@ -118,7 +138,7 @@ fn runs_use_real_metrics_faces_colors_and_antialiased_pixels() -> TestResult {
     );
     let source = package(&body, STYLES, None)?;
     let laid = ingest_docx(&source)?;
-    assert_eq!(laid.document.version.schema_version, "1.5");
+    assert_eq!(laid.document.version.schema_version, "1.6");
     let run = laid.pages[0].runs.first().ok_or("missing glyph run")?;
     assert_eq!(run.font_family, "DejaVu Sans");
     assert_eq!(run.font_size, 20.0);
@@ -843,5 +863,46 @@ fn external_font_dir_updates_fingerprint_and_fails_closed() -> TestResult {
         bundled_stats_json["result"]["stats"]["other_engine_entries"],
         1
     );
+    Ok(())
+}
+
+#[test]
+fn table_cell_footnote_anchors_and_lands_on_table_page() -> TestResult {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut archive = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#;
+        let root_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rMain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#;
+        let document = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>CellText</w:t><w:footnoteReference w:id="1"/></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:br w:type="page"/><w:t>PageTwo</w:t></w:r></w:p>{SECTION}</w:body></w:document>"#
+        );
+        let footnotes = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>FromCell</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+        for (name, bytes) in [
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            ("word/_rels/document.xml.rels", doc_rels),
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", STYLES),
+            ("word/footnotes.xml", footnotes),
+        ] {
+            archive.start_file(name, options)?;
+            archive.write_all(bytes.as_bytes())?;
+        }
+        archive.finish()?;
+    }
+    let source = DocumentSource::from_bytes(cursor.into_inner())?;
+    let doc = ingest_docx(&source)?.document;
+    assert!(canonical_violations(&doc).is_empty());
+    let (tbl_block, _) = doc.tables().next().ok_or("missing table")?;
+    let (fn_block, fn_note) = doc.notes().next().ok_or("missing footnote")?;
+    assert_eq!(
+        fn_note.anchor_path.as_deref(),
+        Some("/word/document.xml::body/tbl[1]/tr[1]/tc[1]/p[1]")
+    );
+    assert_eq!(fn_block.page, tbl_block.page);
+    assert_eq!(fn_block.page, Some(1));
+    assert!(doc.pages.len() >= 2);
     Ok(())
 }

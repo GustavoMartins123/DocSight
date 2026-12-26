@@ -3,11 +3,15 @@ use docsight_agent::{
     AgentErrorEnvelope, ProjectionProfile, QueryLimits, WarningMode, apply_bounded_collection,
     format_warnings_json,
 };
-use docsight_core::{Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource};
-use docsight_diff::{DiffOptions, diff_documents_with_passwords};
+use docsight_core::{
+    Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
+};
+use docsight_diff::{DiffOptions, diff_documents_with_passwords_and_budget};
 use docsight_render::{PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget};
 use docsight_search::{FindMode, FindObjectKind, FindRequest, PageRange, SemanticKind};
-use docsight_tables::{table_to_csv, table_to_html, table_to_markdown, table_to_tsv};
+use docsight_tables::{
+    table_to_csv, table_to_html, table_to_json, table_to_markdown, table_to_tsv,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -23,6 +27,7 @@ struct BatchContext {
     before_password: Vec<u8>,
     after_password: Vec<u8>,
     max_document_bytes: u64,
+    budget: ResourceBudget,
     default_warning_mode: WarningMode,
 }
 
@@ -71,15 +76,16 @@ impl BatchContext {
         if let (Some(cache), Some(key)) = (self.cache.as_mut(), key) {
             cache.get_or_load_document(key, source)
         } else {
-            let semantic = docsight_ingest::ingest_semantic_with_media_policy(
+            let semantic = docsight_ingest::ingest_semantic_with_media_policy_and_budget(
                 source,
                 &self.password,
                 docsight_ingest::MediaPolicy::HashAndLoad,
+                &self.budget,
             )?;
             match source.format() {
-                DocumentFormat::Docx => {
-                    Ok(Arc::new(docsight_layout::layout_docx(semantic)?.document))
-                }
+                DocumentFormat::Docx => Ok(Arc::new(
+                    docsight_layout::layout_docx_with_budget(semantic, &self.budget)?.document,
+                )),
                 DocumentFormat::Pdf => Ok(Arc::new(semantic)),
             }
         }
@@ -94,10 +100,11 @@ impl BatchContext {
             cache.get_or_load_semantic(key, source)
         } else {
             Ok(Arc::new(
-                docsight_ingest::ingest_semantic_with_media_policy(
+                docsight_ingest::ingest_semantic_with_media_policy_and_budget(
                     source,
                     &self.password,
                     docsight_ingest::MediaPolicy::Skip,
+                    &self.budget,
                 )?,
             ))
         }
@@ -113,14 +120,16 @@ impl BatchContext {
             && let (Some(cache), Some(key)) = (self.cache.as_mut(), key)
         {
             let layout = cache.get_or_load_docx_layout(key, source)?;
-            let prepared = PreparedDocument::from_laid_out_docx(source, layout)?;
+            let prepared =
+                PreparedDocument::from_laid_out_docx_with_budget(source, layout, &self.budget)?;
             return docsight_render::render_prepared(
                 &prepared,
                 request,
                 RenderOutputMode::PngAndPixels,
             );
         }
-        let prepared = PreparedDocument::open_with_password(source, &self.password)?;
+        let prepared =
+            PreparedDocument::open_with_password_and_budget(source, &self.password, &self.budget)?;
         docsight_render::render_prepared(&prepared, request, RenderOutputMode::PngAndPixels)
     }
 }
@@ -166,15 +175,17 @@ pub(crate) fn run_batch(cli: &crate::Cli) -> Result<(), DocsightError> {
         .map_or_else(Vec::new, |p| p.as_bytes().to_vec());
     let external_font_dir =
         cli.font_dir.is_some() || std::env::var_os(docsight_layout::FONT_DIR_ENV).is_some();
-    let cache = password
-        .is_empty()
-        .then(|| SessionCache::new(cache_budget_bytes(), external_font_dir));
+    let budget = cli.resource_budget()?;
+    let cache = password.is_empty().then(|| {
+        SessionCache::new(cache_budget_bytes(), external_font_dir).with_budget(budget.clone())
+    });
     let mut ctx = BatchContext {
         cache,
         password,
         before_password,
         after_password,
-        max_document_bytes: cli.max_document_bytes(),
+        max_document_bytes: budget.max_document_bytes,
+        budget,
         default_warning_mode: cli.warning_mode.into(),
     };
 
@@ -417,17 +428,10 @@ fn op_table(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightE
             object: object_id.to_owned(),
         })?;
     let value = match format {
-        "json" => {
-            let mut value =
-                serde_json::to_value(target).map_err(crate::output_serialization_error)?;
-            if use_semantic
-                && source.format() == DocumentFormat::Docx
-                && let Some(map) = value.as_object_mut()
-            {
-                map.insert("geometry_status".to_owned(), json!("semantic_only"));
-            }
-            value
-        }
+        "json" => table_to_json(
+            target,
+            use_semantic && source.format() == DocumentFormat::Docx,
+        )?,
         "markdown" => json!({
             "format": "markdown",
             "object_id": object_id,
@@ -569,7 +573,11 @@ fn op_find(
         pages: pages.map(|p| (p.start, p.end)),
         region: bbox,
     };
-    let result = docsight_search::find(&document, &request)?;
+    let result = docsight_search::find_with_limit(
+        &document,
+        &request,
+        Some(ctx.budget.bounded_find_matches()),
+    )?;
     let base_val = serde_json::to_value(&result).map_err(crate::output_serialization_error)?;
     let value = apply_op_collection(&result.matches, limits, "find", &source, |slice| {
         let mut obj = base_val.clone();
@@ -807,12 +815,13 @@ fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightEr
         threshold,
         emit_visual_artifacts: false,
     };
-    let result = diff_documents_with_passwords(
+    let result = diff_documents_with_passwords_and_budget(
         &before_source,
         &after_source,
         &options,
         &ctx.before_password,
         &ctx.after_password,
+        &ctx.budget,
     )?;
     let warnings = result.warnings.clone();
     let value = if summary_only {
@@ -1248,7 +1257,8 @@ pub(crate) fn run_sandboxed(cli: &crate::Cli) -> ExitCode {
 }
 
 fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
-    let policy = docsight_worker::SandboxPolicy::default();
+    let budget = cli.resource_budget()?;
+    let policy = docsight_worker::SandboxPolicy::from_budget(&budget);
     let lines = {
         let stdin = io::stdin();
         let mut reader = stdin.lock();
@@ -1283,10 +1293,16 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
                 })?,
         )
     };
-    let mut environment = vec![(
-        docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
-        "1".to_owned(),
-    )];
+    let mut environment = vec![
+        (
+            docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            docsight_core::RESOURCE_BUDGET_ENV.to_owned(),
+            serde_json::to_string(&budget).map_err(crate::output_serialization_error)?,
+        ),
+    ];
     let mut read_grants = path_strings(&prepared.read_paths)?;
     if let Some(stage_dir) = &stage {
         let stage_text = stage_dir

@@ -30,6 +30,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 docsight-ooxml = { path = "../docsight-ooxml" }
+flate2.workspace = true
 md-5.workspace = true
 rc4.workspace = true
 zip.workspace = true

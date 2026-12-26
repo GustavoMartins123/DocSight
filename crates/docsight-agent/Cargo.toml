@@ -9,6 +9,7 @@ license.workspace = true
 docsight-core = { path = "../docsight-core" }
 serde.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 
 [lints]
 workspace = true

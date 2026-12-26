@@ -13,7 +13,9 @@ use docsight_core::{
 };
 use docsight_render::HitQuery;
 use docsight_search::{FindMode, FindRequest, PageRange, SemanticKind, execute_spatial_query};
-use docsight_tables::{table_to_csv, table_to_html, table_to_markdown, table_to_tsv};
+use docsight_tables::{
+    table_to_csv, table_to_html, table_to_json, table_to_markdown, table_to_tsv,
+};
 use ipc::{FrameLimits, WorkerReply, WorkerRequest, WorkerResponseHeader, WorkerStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,6 +93,7 @@ struct WorkerAffinity {
     grant_write_root_read: bool,
     font_dir: Option<PathBuf>,
     sandbox_policy: docsight_worker::SandboxPolicy,
+    budget: docsight_core::ResourceBudget,
     credential_flags: Vec<(String, PathBuf)>,
     executable: PathBuf,
 }
@@ -294,6 +297,10 @@ impl WorkerPool {
         environment.push((
             docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(),
             serde_json::to_string(&roots).map_err(serialization_error)?,
+        ));
+        environment.push((
+            docsight_core::RESOURCE_BUDGET_ENV.to_owned(),
+            serde_json::to_string(&affinity.budget).map_err(serialization_error)?,
         ));
 
         let mut session = docsight_worker::spawn_isolated_session(
@@ -889,19 +896,15 @@ fn build_worker_affinity(
     } else if let Some(path) = &cli.password_file {
         credential_flags.push(("--password-file".to_owned(), path.clone()));
     }
-    let sandbox_policy = docsight_worker::SandboxPolicy {
-        max_memory_bytes: policy.limits.max_memory_bytes,
-        cpu_timeout_secs: policy.limits.cpu_timeout_secs,
-        wall_timeout_secs: policy.limits.wall_timeout_secs,
-        max_output_bytes: policy.limits.job_output_bytes()?,
-        isolated_temp_dir: true,
-    };
+    let budget = policy.limits.to_resource_budget()?;
+    let sandbox_policy = docsight_worker::SandboxPolicy::from_budget(&budget);
     Ok(WorkerAffinity {
         read_roots: policy.read_roots.clone(),
         write_root: policy.write_root.clone(),
         grant_write_root_read: tool_name == "replay_bundle" && policy.write_root.is_some(),
         font_dir,
         sandbox_policy,
+        budget,
         credential_flags,
         executable,
     })
@@ -1050,18 +1053,20 @@ fn worker_cache_budget_bytes() -> usize {
 }
 
 fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightError> {
+    let worker_budget = docsight_core::ResourceBudget::from_env()?.unwrap_or_default();
     let external_font_dir =
         cli.font_dir.is_some() || std::env::var_os(docsight_layout::FONT_DIR_ENV).is_some();
-    let cache = RefCell::new(SessionCache::new(
-        worker_cache_budget_bytes(),
-        external_font_dir,
-    ));
+    let cache = RefCell::new(
+        SessionCache::new(worker_cache_budget_bytes(), external_font_dir)
+            .with_budget(worker_budget.clone()),
+    );
     let worker_pid = std::process::id();
     let mut request_count = 0_u64;
+    let bootstrap_output = usize::try_from(worker_budget.max_output_bytes).unwrap_or(usize::MAX);
     let bootstrap_limits = FrameLimits {
-        max_request_bytes: 1_048_576,
-        max_response_bytes: 8_388_608,
-        max_artifact_bytes: 64 * 1024 * 1024,
+        max_request_bytes: bootstrap_output.max(1_048_576),
+        max_response_bytes: bootstrap_output.max(8_388_608),
+        max_artifact_bytes: worker_budget.max_output_bytes.max(64 * 1024 * 1024),
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1234,11 +1239,16 @@ fn run_worker_request(
         .as_ref()
         .map_or(&[][..], crate::PdfPassword::as_bytes);
     let after_password = after.as_ref().map_or(&[][..], crate::PdfPassword::as_bytes);
+    let budget = request.limits.to_resource_budget()?;
+    if let Some(cache) = cache {
+        cache.borrow_mut().set_budget(budget.clone());
+    }
     let bounded_loader = crate::cache::request_scoped_loader(
         password,
         cli.reporting(),
         request.limits.max_document_bytes,
-    );
+    )
+    .with_budget(budget);
     let context = ToolContext {
         loader: &bounded_loader,
         cache,
@@ -1317,9 +1327,17 @@ impl<'a> ToolContext<'a> {
             && let (Some(cache), Some(key)) = (self.cache, key)
         {
             let layout = cache.borrow_mut().get_or_load_docx_layout(key, source)?;
-            return docsight_render::PreparedDocument::from_laid_out_docx(source, layout);
+            return docsight_render::PreparedDocument::from_laid_out_docx_with_budget(
+                source,
+                layout,
+                self.loader.budget(),
+            );
         }
-        docsight_render::PreparedDocument::open_with_password(source, self.loader.password())
+        docsight_render::PreparedDocument::open_with_password_and_budget(
+            source,
+            self.loader.password(),
+            self.loader.budget(),
+        )
     }
 }
 
@@ -1799,7 +1817,11 @@ fn tool_search(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
             pages: pages.map(|p| (p.start, p.end)),
             region: None,
         };
-        let result = docsight_search::find(&document, &request)?;
+        let result = docsight_search::find_with_limit(
+            &document,
+            &request,
+            Some(ctx.loader.budget().bounded_find_matches()),
+        )?;
         let base_val = serde_json::to_value(&result).map_err(serialization_error)?;
         let val = apply_mcp_collection(
             &result.matches,
@@ -1944,12 +1966,13 @@ fn tool_compare(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
         threshold: 8,
         emit_visual_artifacts: false,
     };
-    let diff = docsight_diff::diff_documents_with_passwords(
+    let diff = docsight_diff::diff_documents_with_passwords_and_budget(
         &before_source,
         &after_source,
         &options,
         ctx.before_password,
         ctx.after_password,
+        ctx.loader.budget(),
     )?;
     let diagnostics = diff.warnings.clone();
     let val = if has_limit_controls(&limits) {
@@ -2077,7 +2100,10 @@ fn tool_evidence(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
     let path = PathBuf::from(path_str);
     let (key, source) = ctx.open_source(&path)?;
     let document = ctx.load_document(key.as_ref(), &source)?;
-    let object_id = ObjectId::from_raw(object_id_raw);
+    let object_id =
+        ObjectId::from_raw(object_id_raw).map_err(|_| DocsightError::ObjectNotFound {
+            object: object_id_raw.to_owned(),
+        })?;
     let mut warnings = document.warnings.clone();
     let request = docsight_render::RenderRequest {
         target: docsight_render::RenderTarget::Object {
@@ -2104,7 +2130,7 @@ fn tool_evidence(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
                     "render fingerprint was not computed for {object_id_raw} ({error_code}): {error}"
                 ),
                 effect: "visual provenance for this object is missing".to_owned(),
-                object: Some(object_id.clone()),
+                object: Some(object_id),
                 page: None,
                 occurrences: None,
             });
@@ -2142,10 +2168,11 @@ fn tool_replay_bundle(
         max_document_bytes: loader.max_document_bytes(),
     };
     let bundle = docsight_render::trace::read_proof_bundle_with_limits(&bundle_path, limits)?;
-    let verification = docsight_render::trace::verify_proof_bundle_with_password(
+    let verification = docsight_render::trace::verify_proof_bundle_with_password_and_budget(
         &bundle,
         loader.password(),
         limits,
+        loader.budget(),
     )?;
     let result = crate::VerifyResult {
         bundle_name: crate::proof_bundle_name(&bundle_path)?,
@@ -2451,16 +2478,10 @@ fn tool_get_table(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput
         })?;
 
     let value = match format_str {
-        "json" => {
-            let mut value = serde_json::to_value(target).map_err(serialization_error)?;
-            if use_semantic
-                && source.format() == DocumentFormat::Docx
-                && let Some(map) = value.as_object_mut()
-            {
-                map.insert("geometry_status".to_owned(), json!("semantic_only"));
-            }
-            value
-        }
+        "json" => table_to_json(
+            target,
+            use_semantic && source.format() == DocumentFormat::Docx,
+        )?,
         "markdown" => {
             let md = table_to_markdown(target)?;
             json!({
@@ -2528,8 +2549,16 @@ fn tool_context(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
     let (key, source) = ctx.open_source(&path)?;
     let document = ctx.load_document(key.as_ref(), &source)?;
 
-    let (context_result, warnings) =
-        crate::evaluate_context(&document, &source, object_id, find_str, kind, &includes)?;
+    let (context_result, warnings) = crate::evaluate_context(
+        &document,
+        &source,
+        object_id,
+        find_str,
+        kind,
+        &includes,
+        ctx.loader.password(),
+        ctx.loader.budget(),
+    )?;
     let base_val = serde_json::to_value(&context_result).map_err(serialization_error)?;
     let val = if has_limit_controls(&limits) {
         apply_mcp_collection(

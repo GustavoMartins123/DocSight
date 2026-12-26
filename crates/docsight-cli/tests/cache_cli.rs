@@ -302,7 +302,7 @@ fn corrupted_entries_are_quarantined_in_direct_and_sandboxed_runs() -> TestResul
             .map(|item| item.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(quarantine.len(), 1);
-        assert!(quarantine[0].ends_with(".payload_digest.dsc"));
+        assert!(quarantine[0].ends_with(".payload_digest.dscz"));
 
         let repaired = invoke(&["--agent"])?;
         assert_same_output("hit after reparse", &plain, &repaired);
@@ -329,7 +329,7 @@ fn verify_reports_structured_quarantine_records() -> TestResult {
         .next()
         .ok_or("cache entry")??
         .path();
-    std::fs::write(&entry, b"{}\n")?;
+    std::fs::write(&entry, b"invalid-binary-header")?;
 
     let verify = cache_json(&cache_dir, "verify")?;
     let records = verify["result"]["verify"]["quarantined"]
@@ -744,25 +744,38 @@ fn entry_file(cache_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// Rewrites the payload of an entry and repairs the header digest, so the entry passes the
 /// parent's integrity check and is only rejected when the worker decodes it.
 fn forge_entry_payload(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use sha2::Digest;
+    use flate2::Compression;
+    use flate2::read::ZlibDecoder;
+    use flate2::write::ZlibEncoder;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
     let bytes = std::fs::read(path)?;
-    let newline = bytes
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .ok_or("entry header")?;
-    let mut header: serde_json::Value = serde_json::from_slice(&bytes[..newline])?;
-    let mut payload: serde_json::Value = serde_json::from_slice(&bytes[newline + 1..])?;
+    let header_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let header_end = 12 + header_len;
+    let mut header = bytes[12..header_end].to_vec();
+    let mut decoder = ZlibDecoder::new(&bytes[header_end..]);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw)?;
+    let mut payload: serde_json::Value = serde_json::from_slice(&raw)?;
     payload["sha256"] = serde_json::json!("0".repeat(64));
-    let payload = serde_json::to_vec(&payload)?;
-    let digest: String = sha2::Sha256::digest(&payload)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    header["payload_sha256"] = serde_json::json!(digest);
-    header["payload_bytes"] = serde_json::json!(payload.len());
-    let mut forged = serde_json::to_vec(&header)?;
-    forged.push(b'\n');
-    forged.extend_from_slice(&payload);
+    let new_raw = serde_json::to_vec(&payload)?;
+    let new_raw_sha: [u8; 32] = Sha256::digest(&new_raw).into();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(3));
+    encoder.write_all(&new_raw)?;
+    let new_compressed = encoder.finish()?;
+    let new_compressed_sha: [u8; 32] = Sha256::digest(&new_compressed).into();
+
+    let tail = header.len() - (8 + 8 + 32 + 32);
+    header[tail..tail + 8].copy_from_slice(&(new_raw.len() as u64).to_be_bytes());
+    header[tail + 8..tail + 16].copy_from_slice(&(new_compressed.len() as u64).to_be_bytes());
+    header[tail + 16..tail + 48].copy_from_slice(&new_raw_sha);
+    header[tail + 48..tail + 80].copy_from_slice(&new_compressed_sha);
+
+    let mut forged = Vec::new();
+    forged.extend_from_slice(&bytes[..12]);
+    forged.extend_from_slice(&header);
+    forged.extend_from_slice(&new_compressed);
     std::fs::write(path, forged)?;
     Ok(())
 }
@@ -798,7 +811,7 @@ fn an_entry_the_worker_rejects_is_revalidated_by_the_parent() -> TestResult {
         .map(|item| item.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        quarantined[0].ends_with(".document_identity.dsc"),
+        quarantined[0].ends_with(".document_identity.dscz"),
         "{quarantined:?}"
     );
     assert_same_output("hit after reparse", &plain, &sandboxed()?);

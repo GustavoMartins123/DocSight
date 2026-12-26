@@ -2577,3 +2577,160 @@ fn mcp_rejects_unisolated_worker_mode_and_enforces_exact_artifact_limit()
     assert!(!fail_png.exists());
     Ok(())
 }
+
+fn synthetic_mcp_font_bytes(family: &str, total_bytes: usize) -> Vec<u8> {
+    let mut head = vec![0_u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    let mut hhea = vec![0_u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1_u16.to_be_bytes());
+    let maxp = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+    let hmtx = vec![0x01, 0xf4, 0x00, 0x00];
+    let encoded: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name_table = Vec::new();
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&18_u16.to_be_bytes());
+    name_table.extend_from_slice(&3_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&0x0409_u16.to_be_bytes());
+    name_table.extend_from_slice(&16_u16.to_be_bytes());
+    name_table.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&encoded);
+    let tables: [([u8; 4], Vec<u8>); 5] = [
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"maxp", maxp),
+        (*b"name", name_table),
+    ];
+    let mut output = Vec::new();
+    output.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    output.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    output.extend_from_slice(&64_u16.to_be_bytes());
+    output.extend_from_slice(&2_u16.to_be_bytes());
+    output.extend_from_slice(&16_u16.to_be_bytes());
+    let mut offset = 12_u32 + (tables.len() as u32) * 16;
+    for (tag, data) in &tables {
+        output.extend_from_slice(tag);
+        output.extend_from_slice(&0_u32.to_be_bytes());
+        output.extend_from_slice(&offset.to_be_bytes());
+        output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += data.len() as u32;
+        while !offset.is_multiple_of(4) {
+            offset += 1;
+        }
+    }
+    for (_, data) in &tables {
+        output.extend_from_slice(data);
+        while !output.len().is_multiple_of(4) {
+            output.push(0);
+        }
+    }
+    output.resize(total_bytes, 0);
+    output
+}
+
+fn two_page_mcp_pdf() -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0_usize];
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n",
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n",
+    ];
+    for object in objects {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(object.as_bytes());
+    }
+    let xref_offset = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for offset in &offsets[1..] {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
+#[test]
+fn mcp_policy_accepts_expanded_limits_and_propagates_page_and_font_budgets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let pdf_path = temp.path().join("two_page.pdf");
+    std::fs::write(&pdf_path, two_page_mcp_pdf())?;
+    let font_dir = temp.path().join("fonts");
+    std::fs::create_dir(&font_dir)?;
+    std::fs::write(
+        font_dir.join("wide.ttf"),
+        synthetic_mcp_font_bytes("Wide Mcp", 20 * 1024 * 1024),
+    )?;
+    let font_dir_str = font_dir.to_str().ok_or("font dir")?;
+
+    let mut expanded = McpClient::configured(
+        &["--font-dir", font_dir_str],
+        &[temp.path()],
+        Some(serde_json::json!({
+            "max_memory_bytes": 2_u64 * 1024 * 1024 * 1024,
+            "cpu_timeout_secs": 600,
+            "wall_timeout_secs": 1800,
+            "max_output_bytes": 128_u64 * 1024 * 1024,
+            "max_font_bytes": 24_u64 * 1024 * 1024,
+            "max_pages": 2
+        })),
+    )?;
+    let pdf_ok = call_tool(
+        &mut expanded,
+        "inspect_document",
+        serde_json::json!({"path": pdf_path}),
+    )?;
+    assert_eq!(pdf_ok["result"]["isError"], false, "{pdf_ok}");
+    let docx_ok = call_tool(
+        &mut expanded,
+        "inspect_document",
+        serde_json::json!({"path": sample_fixture()}),
+    )?;
+    assert_eq!(docx_ok["result"]["isError"], false, "{docx_ok}");
+
+    let mut tight_pages = McpClient::configured(
+        &[],
+        &[temp.path()],
+        Some(serde_json::json!({
+            "max_pages": 1
+        })),
+    )?;
+    let pdf_fail = call_tool(
+        &mut tight_pages,
+        "inspect_document",
+        serde_json::json!({"path": pdf_path}),
+    )?;
+    assert_eq!(pdf_fail["result"]["isError"], true, "{pdf_fail}");
+    assert!(
+        pdf_fail.to_string().contains("RESOURCE_LIMIT"),
+        "{pdf_fail}"
+    );
+
+    let mut default_font = McpClient::configured(&["--font-dir", font_dir_str], &[], None)?;
+    let docx_fail = call_tool(
+        &mut default_font,
+        "inspect_document",
+        serde_json::json!({"path": sample_fixture()}),
+    )?;
+    assert_eq!(docx_fail["result"]["isError"], true, "{docx_fail}");
+    assert!(
+        docx_fail.to_string().contains("RESOURCE_LIMIT"),
+        "{docx_fail}"
+    );
+    Ok(())
+}

@@ -1,4 +1,4 @@
-use docsight_core::DocsightError;
+use docsight_core::{DocsightError, ResourceBudget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -19,6 +19,11 @@ pub(super) struct Limits {
     pub max_memory_bytes: u64,
     pub cpu_timeout_secs: u64,
     pub wall_timeout_secs: u64,
+    pub max_output_bytes: Option<u64>,
+    pub max_font_bytes: Option<u64>,
+    pub max_pages: Option<u32>,
+    pub max_raster_pixels: Option<u64>,
+    pub max_contact_sheet_pages: Option<usize>,
 }
 
 impl Default for Limits {
@@ -26,11 +31,16 @@ impl Default for Limits {
         Self {
             max_request_bytes: 65_536,
             max_response_bytes: 1_048_576,
-            max_document_bytes: 64 * 1024 * 1024,
+            max_document_bytes: docsight_core::DEFAULT_MAX_DOCUMENT_BYTES,
             max_artifact_bytes: 16 * 1024 * 1024,
-            max_memory_bytes: 768 * 1024 * 1024,
-            cpu_timeout_secs: 30,
-            wall_timeout_secs: 120,
+            max_memory_bytes: docsight_core::DEFAULT_MAX_MEMORY_BYTES,
+            cpu_timeout_secs: docsight_core::DEFAULT_MAX_CPU_SECS,
+            wall_timeout_secs: docsight_core::DEFAULT_MAX_WALL_SECS,
+            max_output_bytes: None,
+            max_font_bytes: None,
+            max_pages: None,
+            max_raster_pixels: None,
+            max_contact_sheet_pages: None,
         }
     }
 }
@@ -38,26 +48,56 @@ impl Default for Limits {
 impl Limits {
     pub fn validate(&self) -> Result<(), DocsightError> {
         let l = self;
-        if !(1024..=1_048_576).contains(&l.max_request_bytes)
-            || !(32_768..=8_388_608).contains(&l.max_response_bytes)
-            || !(1..=docsight_core::MAX_INSPECT_BYTES).contains(&l.max_document_bytes)
-            || !(1..=64 * 1024 * 1024).contains(&l.max_artifact_bytes)
-            || !(64 * 1024 * 1024..=768 * 1024 * 1024).contains(&l.max_memory_bytes)
-            || !(1..=30).contains(&l.cpu_timeout_secs)
-            || !(1..=120).contains(&l.wall_timeout_secs)
+        if l.max_request_bytes < 1024
+            || u32::try_from(l.max_request_bytes).is_err()
+            || l.max_response_bytes < 32_768
+            || u32::try_from(l.max_response_bytes).is_err()
+            || l.max_artifact_bytes == 0
+            || l.max_artifact_bytes.checked_add(1).is_none()
         {
             return Err(usage(
                 "MCP policy resource limits are outside the supported ranges",
             ));
         }
+        let _ = l.job_output_bytes()?;
+        l.to_resource_budget()?.validate()?;
         Ok(())
     }
 
     pub fn job_output_bytes(&self) -> Result<u64, DocsightError> {
+        if let Some(explicit) = self.max_output_bytes {
+            if explicit == 0 || explicit.checked_add(1).is_none() {
+                return Err(usage(
+                    "MCP max_output_bytes must be positive and non-overflowing",
+                ));
+            }
+            return Ok(explicit);
+        }
         self.max_artifact_bytes
             .checked_add(self.max_response_bytes as u64)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(|| usage("MCP worker output limit overflows"))
+    }
+
+    pub fn to_resource_budget(&self) -> Result<ResourceBudget, DocsightError> {
+        let defaults = ResourceBudget::default();
+        let output_bytes = self.job_output_bytes()?;
+        let budget = ResourceBudget {
+            max_memory_bytes: self.max_memory_bytes,
+            max_cpu_secs: self.cpu_timeout_secs,
+            max_wall_secs: self.wall_timeout_secs,
+            max_output_bytes: output_bytes,
+            max_document_bytes: self.max_document_bytes,
+            max_font_bytes: self.max_font_bytes.unwrap_or(defaults.max_font_bytes),
+            max_pages: self.max_pages.unwrap_or(defaults.max_pages),
+            max_raster_pixels: self.max_raster_pixels.unwrap_or(defaults.max_raster_pixels),
+            max_contact_sheet_pages: self
+                .max_contact_sheet_pages
+                .unwrap_or(defaults.max_contact_sheet_pages),
+            ..defaults
+        };
+        budget.validate()?;
+        Ok(budget)
     }
 }
 
@@ -514,25 +554,56 @@ mod tests {
         for (key, value) in values.as_object().ok_or("limits object")? {
             let contract = &schema["properties"]["limits"]["properties"][key];
             assert_eq!(contract["default"], *value, "{key}");
-            for boundary in ["minimum", "maximum"] {
-                let mut candidate = values.clone();
-                candidate[key] = contract[boundary].clone();
-                serde_json::from_value::<Limits>(candidate)?.validate()?;
-            }
+            let mut min_candidate = values.clone();
+            min_candidate[key] = contract["minimum"].clone();
+            serde_json::from_value::<Limits>(min_candidate)?.validate()?;
             let minimum = contract["minimum"].as_u64().ok_or("minimum")?;
-            let maximum = contract["maximum"].as_u64().ok_or("maximum")?;
-            for invalid in [minimum - 1, maximum + 1] {
-                let mut candidate = values.clone();
-                candidate[key] = json!(invalid);
+            let mut below_candidate = values.clone();
+            below_candidate[key] = json!(minimum - 1);
+            assert!(
+                matches!(
+                    serde_json::from_value::<Limits>(below_candidate)?.validate(),
+                    Err(DocsightError::InvalidArgument { .. })
+                ),
+                "{key}={}",
+                minimum - 1
+            );
+            if let Some(maximum) = contract.get("maximum").and_then(Value::as_u64) {
+                let mut max_candidate = values.clone();
+                max_candidate[key] = json!(maximum);
+                serde_json::from_value::<Limits>(max_candidate)?.validate()?;
+                let mut above_candidate = values.clone();
+                above_candidate[key] = json!(maximum + 1);
                 assert!(
                     matches!(
-                        serde_json::from_value::<Limits>(candidate)?.validate(),
+                        serde_json::from_value::<Limits>(above_candidate)?.validate(),
                         Err(DocsightError::InvalidArgument { .. })
                     ),
-                    "{key}={invalid}"
+                    "{key}={}",
+                    maximum + 1
                 );
             }
         }
+        let expanded: Limits = serde_json::from_value(json!({
+            "max_memory_bytes": 2_u64 * 1024 * 1024 * 1024,
+            "cpu_timeout_secs": 600,
+            "wall_timeout_secs": 1800,
+            "max_output_bytes": 256_u64 * 1024 * 1024,
+            "max_font_bytes": 64_u64 * 1024 * 1024,
+            "max_pages": 50_000,
+            "max_raster_pixels": 100_000_000_u64,
+            "max_contact_sheet_pages": 256
+        }))?;
+        expanded.validate()?;
+        let budget = expanded.to_resource_budget()?;
+        assert_eq!(budget.max_memory_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(budget.max_cpu_secs, 600);
+        assert_eq!(budget.max_wall_secs, 1800);
+        assert_eq!(budget.max_output_bytes, 256 * 1024 * 1024);
+        assert_eq!(budget.max_font_bytes, 64 * 1024 * 1024);
+        assert_eq!(budget.max_pages, 50_000);
+        assert_eq!(budget.max_raster_pixels, 100_000_000);
+        assert_eq!(budget.max_contact_sheet_pages, 256);
         Ok(())
     }
 

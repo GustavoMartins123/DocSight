@@ -161,7 +161,7 @@ fn read_merged_cells() -> Result<ScenarioRun, Box<dyn std::error::Error>> {
         "--agent",
         "context",
         path,
-        "tbl_b7118b68835396a4eca6331ea218e9ce",
+        "tbl_c668afbd03d3bd2a2ab3ba154bb8c17d",
         "--include",
         "content",
         "--budget",
