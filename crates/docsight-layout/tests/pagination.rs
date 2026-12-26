@@ -15,7 +15,7 @@ const FILLER_HEIGHT: f32 = LINE_HEIGHT + PARAGRAPH_AFTER;
 
 fn section(index: u32, width: f32, height: f32) -> Section {
     Section {
-        id: ObjectId::new("sect", DIGEST, &format!("section[{index}]")),
+        id: ObjectId::new("sect", DIGEST, &format!("section[{index}]")).unwrap_or(ObjectId::EMPTY),
         section_index: index,
         page_width_pt: Some(width),
         page_height_pt: Some(height),
@@ -32,6 +32,8 @@ fn section(index: u32, width: f32, height: f32) -> Section {
         footer_distance_pt: Some(36.0),
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
@@ -54,7 +56,7 @@ fn entry(kind: HeaderFooterKind, variant: HeaderFooterVariant, text: &str) -> Se
 fn paragraph(index: u32, text: &str, flags: LayoutFlags) -> Block {
     let path = format!("/word/document.xml::body/p[{index}]");
     Block {
-        id: ObjectId::new("p", DIGEST, &path),
+        id: ObjectId::new("p", DIGEST, &path).unwrap_or(ObjectId::EMPTY),
         kind: BlockKind::Paragraph,
         page: None,
         bbox: None,
@@ -98,7 +100,7 @@ fn document(blocks: Vec<Block>, mut sections: Vec<Section>) -> Document {
         for entry in &mut section.headers_footers {
             let mut block = paragraph(1, &entry.text, LayoutFlags::default());
             block.source = SourceSpan::new(entry.part.clone());
-            block.id = ObjectId::new("hp", DIGEST, &entry.part);
+            block.id = ObjectId::new("hp", DIGEST, &entry.part).unwrap_or(ObjectId::EMPTY);
             block.format.line_height_pt = Some(12.0);
             block.format.exact_line_height = true;
             block.format.space_after_pt = Some(0.0);
@@ -121,6 +123,15 @@ fn document(blocks: Vec<Block>, mut sections: Vec<Section>) -> Document {
         comments: Vec::new(),
         tracked_changes: TrackedChanges::default(),
         warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
     }
 }
 
@@ -155,7 +166,7 @@ fn has_warning(laid_out: &LaidOutDocument, code: &str) -> bool {
 fn long_paragraph_is_split_by_lines_with_indexed_continuations() -> TestResult {
     let text = lines(30);
     let block = paragraph(1, &text, widow(true));
-    let id = block.id.clone();
+    let id = block.id;
     let laid_out = laid(
         vec![block],
         vec![section(1, 612.0, page_height_for(11.0 * LINE_HEIGHT + 1.0))],
@@ -173,11 +184,8 @@ fn long_paragraph_is_split_by_lines_with_indexed_continuations() -> TestResult {
         placed.continuations[1].text_start_char,
         char_start(&text, "line 23").ok_or("line 23")?
     );
-    assert_eq!(laid_out.document.pages[0].block_ids, vec![id.clone()]);
-    assert_eq!(
-        laid_out.document.pages[1].continued_block_ids,
-        vec![id.clone()]
-    );
+    assert_eq!(laid_out.document.pages[0].block_ids, vec![id]);
+    assert_eq!(laid_out.document.pages[1].continued_block_ids, vec![id]);
     assert_eq!(laid_out.document.pages[2].continued_block_ids, vec![id]);
     let runs: usize = laid_out.pages.iter().map(|page| page.runs.len()).sum();
     assert_eq!(runs, 30);
@@ -317,7 +325,7 @@ fn two_section_document(second: Section) -> Result<LaidOutDocument, DocsightErro
         paragraph(3, "second section body", LayoutFlags::default()),
     ];
     let mut first = section(1, 612.0, 792.0);
-    first.last_block_id = Some(blocks[1].id.clone());
+    first.last_block_id = Some(blocks[1].id);
     laid(blocks, vec![first, second])
 }
 
@@ -477,7 +485,7 @@ fn page_fields_resolve_restarts_formats_and_totals_per_page() -> TestResult {
         ),
     ];
     let mut front = section(1, 612.0, 792.0);
-    front.last_block_id = Some(blocks[0].id.clone());
+    front.last_block_id = Some(blocks[0].id);
     front.page_number_format = Some("upperRoman".to_owned());
     front.headers_footers.push(entry(
         HeaderFooterKind::Footer,
@@ -527,7 +535,7 @@ fn section_page_totals_include_a_shared_continuous_page() -> TestResult {
         ),
     ];
     let mut first = section(1, 612.0, 792.0);
-    first.last_block_id = Some(blocks[0].id.clone());
+    first.last_block_id = Some(blocks[0].id);
     let mut second = section(2, 612.0, 792.0);
     second.start = SectionStart::Continuous;
     second.headers_footers.push(entry(
@@ -684,7 +692,7 @@ fn header_distance_positions_overlays_and_reserves_body_space() -> TestResult {
 fn inconsistent_section_boundaries_fail_closed() {
     let blocks = vec![paragraph(1, "only", LayoutFlags::default())];
     let mut first = section(1, 612.0, 792.0);
-    first.last_block_id = Some(ObjectId::new("p", DIGEST, "missing"));
+    first.last_block_id = Some(ObjectId::new("p", DIGEST, "missing").unwrap_or(ObjectId::EMPTY));
     let result = layout_docx(document(
         blocks.clone(),
         vec![first, section(2, 612.0, 792.0)],
@@ -705,7 +713,7 @@ fn repeated_layout_is_identical() -> TestResult {
         let mut blocks = fillers(3);
         blocks.push(paragraph(4, &lines(40), widow(true)));
         let mut first = section(1, 612.0, 400.0);
-        first.last_block_id = Some(blocks[1].id.clone());
+        first.last_block_id = Some(blocks[1].id);
         first.headers_footers.push(entry(
             HeaderFooterKind::Footer,
             HeaderFooterVariant::Default,
@@ -729,13 +737,13 @@ fn continuous_section_resets_column_when_narrowing_columns() -> TestResult {
     let mut first = section(1, 612.0, 792.0);
     first.columns = 2;
     first.column_spacing_pt = Some(24.0);
-    first.last_block_id = Some(blocks[0].id.clone());
+    first.last_block_id = Some(blocks[0].id);
 
     let mut second = section(2, 612.0, 792.0);
     second.columns = 2;
     second.column_spacing_pt = Some(24.0);
     second.start = SectionStart::NextColumn;
-    second.last_block_id = Some(blocks[1].id.clone());
+    second.last_block_id = Some(blocks[1].id);
 
     let mut third = section(3, 612.0, 792.0);
     third.columns = 1;

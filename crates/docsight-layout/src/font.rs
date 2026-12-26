@@ -82,11 +82,13 @@ pub(crate) fn wrap_with_face(
                 if measured_width + advances[end] > limit && end > start {
                     break;
                 }
-                if characters[end].is_whitespace() && characters[end] != '\u{a0}' {
-                    last_break = Some(end + 1);
-                }
                 measured_width += advances[end];
                 end += 1;
+                if end < characters.len()
+                    && crate::bidi::can_break_after(characters[end - 1], characters[end])
+                {
+                    last_break = Some(end);
+                }
             }
             if end < characters.len()
                 && let Some(boundary) = last_break

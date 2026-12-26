@@ -53,6 +53,9 @@ pub(crate) struct SectionSpec {
     title_page: bool,
     columns: u32,
     column_spacing_pt: Option<f32>,
+    column_widths_pt: Option<Vec<f32>>,
+    column_spacings_pt: Option<Vec<f32>>,
+    equal_width_columns: bool,
     page_width_pt: Option<f32>,
     page_height_pt: Option<f32>,
     margin_top_raw: Option<f32>,
@@ -174,6 +177,9 @@ impl Default for SectionSpec {
             title_page: false,
             columns: 1,
             column_spacing_pt: None,
+            column_widths_pt: None,
+            column_spacings_pt: None,
+            equal_width_columns: true,
             page_width_pt: None,
             page_height_pt: None,
             margin_top_raw: None,
@@ -196,13 +202,36 @@ pub(crate) fn stream_section_spec(
 ) -> Result<SectionSpec, DocsightError> {
     let mut spec = SectionSpec::default();
     let mut depth = 1_usize;
+    let mut in_cols = false;
+    let mut raw_col_widths = Vec::new();
+    let mut raw_col_spacings = Vec::new();
     loop {
         let (el, is_empty) = match reader.next_event()? {
             XmlEvent::Start(el) => (el, false),
             XmlEvent::Empty(el) => (el, true),
-            XmlEvent::End { .. } => {
+            XmlEvent::End { name, .. } => {
+                if depth == 2 && name.has_name(W_NS, "cols") {
+                    in_cols = false;
+                }
                 depth -= 1;
                 if depth == 0 {
+                    if !raw_col_widths.is_empty() && !spec.equal_width_columns {
+                        spec.columns = u32::try_from(raw_col_widths.len()).map_err(|_| {
+                            DocsightError::ResourceLimit {
+                                resource: "section column count".to_owned(),
+                                limit: u64::from(MAX_SECTION_COLUMNS),
+                            }
+                        })?;
+                        spec.column_widths_pt = Some(raw_col_widths);
+                        if !raw_col_spacings.is_empty() {
+                            spec.column_spacings_pt = Some(raw_col_spacings);
+                        }
+                    } else if !raw_col_widths.is_empty() {
+                        spec.column_widths_pt = Some(raw_col_widths);
+                        if !raw_col_spacings.is_empty() {
+                            spec.column_spacings_pt = Some(raw_col_spacings);
+                        }
+                    }
                     return Ok(spec);
                 }
                 continue;
@@ -216,7 +245,41 @@ pub(crate) fn stream_section_spec(
         };
         *rounded_measures += count_element_rounded_measures(&el);
         if depth == 1 {
+            if el.has_name(W_NS, "cols") && !is_empty {
+                in_cols = true;
+            }
             apply_section_child(&mut spec, &el)?;
+        } else if depth == 2 && in_cols && el.has_name(W_NS, "col") {
+            let width = el
+                .attr(W_NS, "w")
+                .map(|value| twips_to_points(value, "section column width"))
+                .transpose()?
+                .ok_or_else(|| DocsightError::MalformedDocument {
+                    message: "section column definition has no width".to_owned(),
+                })?;
+            if width <= 0.0 {
+                return Err(DocsightError::MalformedDocument {
+                    message: "section column width must be positive".to_owned(),
+                });
+            }
+            let space = el
+                .attr(W_NS, "space")
+                .map(|value| twips_to_points(value, "section column spacing"))
+                .transpose()?
+                .unwrap_or(0.0);
+            if space < 0.0 {
+                return Err(DocsightError::MalformedDocument {
+                    message: "section column spacing must not be negative".to_owned(),
+                });
+            }
+            if raw_col_widths.len() >= MAX_SECTION_COLUMNS as usize {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "section column count".to_owned(),
+                    limit: u64::from(MAX_SECTION_COLUMNS),
+                });
+            }
+            raw_col_widths.push(width);
+            raw_col_spacings.push(space);
         }
         if !is_empty {
             depth += 1;
@@ -263,6 +326,9 @@ fn apply_section_child(spec: &mut SectionSpec, el: &StartElement<'_>) -> Result<
             }
             if let Some(value) = el.attr(W_NS, "space") {
                 spec.column_spacing_pt = Some(twips_to_points(value, "section column spacing")?);
+            }
+            if let Some(value) = el.attr(W_NS, "equalWidth") {
+                spec.equal_width_columns = on_off_value(Some(value));
             }
         }
         "pgSz" => {
@@ -346,14 +412,15 @@ pub(crate) fn build_section(
     location: SectionLocation<'_>,
     previous: Option<&Section>,
     source: &DocumentSource,
+    doc_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
     even_and_odd: bool,
     resolve_part: &mut impl FnMut(&str) -> Result<Option<Arc<ParsedHeaderFooter>>, DocsightError>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Section, DocsightError> {
-    let id = source.object_id("sect", location.source_path);
+    let id = source.object_id("sect", location.source_path)?;
     let mut section = Section {
-        id: id.clone(),
+        id,
         section_index: location.index,
         page_width_pt: spec.page_width_pt,
         page_height_pt: spec.page_height_pt,
@@ -394,6 +461,8 @@ pub(crate) fn build_section(
         ),
         columns: spec.columns,
         column_spacing_pt: spec.column_spacing_pt,
+        column_widths_pt: spec.column_widths_pt,
+        column_spacings_pt: spec.column_spacings_pt,
         gutter_pt: spec.gutter_pt,
         page_number_start: spec.page_number_start,
         page_number_format: spec.page_number_format,
@@ -421,6 +490,7 @@ pub(crate) fn build_section(
         &spec.references,
         &id,
         previous,
+        doc_dir,
         rels,
         resolve_part,
         warnings,
@@ -456,9 +526,9 @@ pub(crate) fn defaulted_section(
     source_path: &str,
     last_block_id: Option<ObjectId>,
     even_and_odd: bool,
-) -> Section {
-    Section {
-        id: source.object_id("sect", source_path),
+) -> Result<Section, DocsightError> {
+    Ok(Section {
+        id: source.object_id("sect", source_path)?,
         section_index: index,
         page_width_pt: Some(612.0),
         page_height_pt: Some(792.0),
@@ -475,12 +545,14 @@ pub(crate) fn defaulted_section(
         footer_distance_pt: None,
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
         headers_footers: Vec::new(),
         last_block_id,
-    }
+    })
 }
 
 fn normalize_vertical_measure(
@@ -512,6 +584,7 @@ fn section_headers_footers(
     references: &[HeaderFooterRef],
     section_id: &ObjectId,
     previous: Option<&Section>,
+    doc_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
     resolve_part: &mut impl FnMut(&str) -> Result<Option<Arc<ParsedHeaderFooter>>, DocsightError>,
     warnings: &mut Vec<Diagnostic>,
@@ -523,7 +596,7 @@ fn section_headers_footers(
             .rel_id
             .as_deref()
             .and_then(|rel_id| rels.get(rel_id))
-            .and_then(|(_, target)| normalize_internal_target("word", target));
+            .and_then(|(_, target)| normalize_internal_target(doc_dir, target));
         let resolved_part = match resolved_name.as_deref() {
             Some(part_name) => resolve_part(part_name)?.map(|parsed| (part_name, parsed)),
             None => None,
@@ -630,7 +703,7 @@ fn section_warning(code: &str, section_id: &ObjectId, message: String, effect: &
         severity: DiagnosticSeverity::Warning,
         message,
         effect: effect.to_owned(),
-        object: Some(section_id.clone()),
+        object: Some(*section_id),
         page: None,
         occurrences: None,
     }

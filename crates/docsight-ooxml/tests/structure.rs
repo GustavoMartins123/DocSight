@@ -15,10 +15,18 @@ fn package(
     let cursor = Cursor::new(Vec::new());
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
+    let mut ct = String::from(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+    );
+    if styles.is_some() {
+        ct.push_str(r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#);
+    }
+    if numbering.is_some() {
+        ct.push_str(r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#);
+    }
+    ct.push_str("</Types>");
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(
-        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
-    )?;
+    writer.write_all(ct.as_bytes())?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     if let Some(styles) = styles {
@@ -38,7 +46,7 @@ fn package_with_extra_part(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Er
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file(name, options)?;
@@ -51,7 +59,7 @@ fn stored_package(document: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     Ok(writer.finish()?.into_inner())
@@ -63,7 +71,7 @@ fn package_with_entry_count(entries: usize) -> Result<Vec<u8>, Box<dyn std::erro
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     for index in 2..entries {
@@ -328,7 +336,7 @@ fn rejects_excessive_compression_ratio() -> Result<(), Box<dyn std::error::Error
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(b"<w:document>")?;
     writer.write_all(&vec![b'a'; 2 * 1024 * 1024])?;
@@ -363,9 +371,7 @@ fn package_full(
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(
-        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
-    )?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/><Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     if let Some(rels) = rels {
@@ -628,7 +634,7 @@ fn header_without_reference_is_not_assigned() -> Result<(), Box<dyn std::error::
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/header1.xml", options)?;
@@ -656,7 +662,7 @@ fn resolves_package_absolute_image_targets() -> Result<(), Box<dyn std::error::E
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/_rels/document.xml.rels", options)?;
@@ -693,7 +699,7 @@ fn preserves_document_with_unresolved_image_as_warning() -> Result<(), Box<dyn s
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/_rels/document.xml.rels", options)?;
@@ -724,7 +730,7 @@ fn package_with_properties(
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     if let Some(core) = core {
@@ -786,7 +792,7 @@ fn reads_direct_paragraph_alignment_spacing_and_indentation()
     );
     let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
     let parsed = parse_docx(&source)?;
-    let format = parsed.blocks[0].format;
+    let format = &parsed.blocks[0].format;
 
     assert_eq!(format.alignment, Some(docsight_core::TextAlignment::Center));
     assert_eq!(format.space_before_pt, Some(12.0));
@@ -821,7 +827,7 @@ fn paragraph_formatting_follows_the_style_cascade() -> Result<(), Box<dyn std::e
     );
     let source = DocumentSource::from_bytes(package(&document, Some(&styles), None)?)?;
     let parsed = parse_docx(&source)?;
-    let format = parsed.blocks[0].format;
+    let format = &parsed.blocks[0].format;
 
     assert_eq!(format.alignment, Some(docsight_core::TextAlignment::Right));
     assert_eq!(format.space_after_pt, Some(10.0));
@@ -890,7 +896,7 @@ fn package_with_image(name: &str, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/_rels/document.xml.rels", options)?;
@@ -1195,7 +1201,7 @@ fn rejects_case_collision_and_combining_and_encoded_paths() -> Result<(), Box<dy
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/strasse.xml", options)?;
@@ -1378,9 +1384,7 @@ fn multi_image_package(
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(
-        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
-    )?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/styles.xml", options)?;
@@ -1613,7 +1617,7 @@ fn footnote_and_endnote_with_same_id_anchor_separately() -> Result<(), Box<dyn s
     for (name, content) in [
         (
             "[Content_Types].xml",
-            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/></Types>"#,
         ),
         ("word/document.xml", &document),
         ("word/_rels/document.xml.rels", &rels),
@@ -1767,5 +1771,270 @@ fn cell_tbl_header_honors_false_values() -> Result<(), Box<dyn std::error::Error
     let parsed = parse_docx(&source)?;
     let (_, table) = parsed.tables().next().ok_or("table missing")?;
     assert_eq!(table.header_rows, 1);
+    Ok(())
+}
+
+fn deflate_raw_entry(raw: &[u8]) -> Result<(Vec<u8>, u32), Box<dyn std::error::Error>> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        writer.start_file(
+            "x",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )?;
+        writer.write_all(raw)?;
+        writer.finish()?;
+    }
+    let zip_bytes = cursor.into_inner();
+    let crc = u32::from_le_bytes([zip_bytes[14], zip_bytes[15], zip_bytes[16], zip_bytes[17]]);
+    let comp_len =
+        u32::from_le_bytes([zip_bytes[18], zip_bytes[19], zip_bytes[20], zip_bytes[21]]) as usize;
+    let name_len = u16::from_le_bytes([zip_bytes[26], zip_bytes[27]]) as usize;
+    let extra_len = u16::from_le_bytes([zip_bytes[28], zip_bytes[29]]) as usize;
+    let start = 30 + name_len + extra_len;
+    Ok((zip_bytes[start..start + comp_len].to_vec(), crc))
+}
+
+#[derive(Default)]
+struct Zip64TestOptions {
+    truncate_eocd64: bool,
+    mismatch_local_size: bool,
+    multi_disk: bool,
+    omit_cd_extra: bool,
+    spoof_local_uncompressed: Option<u64>,
+}
+
+fn build_zip64_docx_bytes(
+    entries: &[(&str, &[u8])],
+    options: &Zip64TestOptions,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (index, (name, raw)) in entries.iter().enumerate() {
+        let (compressed, crc) = deflate_raw_entry(raw)?;
+        let local_offset = out.len() as u64;
+        let uncompressed_len = raw.len() as u64;
+        let compressed_len = compressed.len() as u64;
+        let local_uncompressed_extra = options
+            .spoof_local_uncompressed
+            .filter(|_| index == 0)
+            .unwrap_or(if options.mismatch_local_size && index == 0 {
+                uncompressed_len + 7
+            } else {
+                uncompressed_len
+            });
+
+        let mut local_extra = Vec::new();
+        local_extra.extend_from_slice(&0x0001_u16.to_le_bytes());
+        local_extra.extend_from_slice(&16_u16.to_le_bytes());
+        local_extra.extend_from_slice(&local_uncompressed_extra.to_le_bytes());
+        local_extra.extend_from_slice(&compressed_len.to_le_bytes());
+
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&45_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&8_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&local_extra);
+        out.extend_from_slice(&compressed);
+
+        let mut cd_extra = Vec::new();
+        if !(options.omit_cd_extra && index == 0) {
+            cd_extra.extend_from_slice(&0x0001_u16.to_le_bytes());
+            cd_extra.extend_from_slice(&24_u16.to_le_bytes());
+            cd_extra.extend_from_slice(&uncompressed_len.to_le_bytes());
+            cd_extra.extend_from_slice(&compressed_len.to_le_bytes());
+            cd_extra.extend_from_slice(&local_offset.to_le_bytes());
+        }
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&45_u16.to_le_bytes());
+        central.extend_from_slice(&45_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&8_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+        central.extend_from_slice(&cd_extra);
+    }
+
+    let cd_offset = out.len() as u64;
+    let cd_size = central.len() as u64;
+    out.extend_from_slice(&central);
+
+    let eocd64_offset = out.len() as u64;
+    let total_entries = entries.len() as u64;
+    let disk = u32::from(options.multi_disk);
+    let total_disks = if options.multi_disk { 2_u32 } else { 1_u32 };
+
+    let mut eocd64 = Vec::new();
+    eocd64.extend_from_slice(b"PK\x06\x06");
+    eocd64.extend_from_slice(&44_u64.to_le_bytes());
+    eocd64.extend_from_slice(&45_u16.to_le_bytes());
+    eocd64.extend_from_slice(&45_u16.to_le_bytes());
+    eocd64.extend_from_slice(&disk.to_le_bytes());
+    eocd64.extend_from_slice(&0_u32.to_le_bytes());
+    eocd64.extend_from_slice(&total_entries.to_le_bytes());
+    eocd64.extend_from_slice(&total_entries.to_le_bytes());
+    eocd64.extend_from_slice(&cd_size.to_le_bytes());
+    eocd64.extend_from_slice(&cd_offset.to_le_bytes());
+    if options.truncate_eocd64 {
+        eocd64.truncate(20);
+    }
+    out.extend_from_slice(&eocd64);
+
+    out.extend_from_slice(b"PK\x06\x07");
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&eocd64_offset.to_le_bytes());
+    out.extend_from_slice(&total_disks.to_le_bytes());
+
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    Ok(out)
+}
+
+#[test]
+fn valid_zip64_docx_parses_and_inspects_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>ZIP64 valid body</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let entries: [(&str, &[u8]); 3] = [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("word/document.xml", document.as_bytes()),
+    ];
+    let bytes = build_zip64_docx_bytes(&entries, &Zip64TestOptions::default())?;
+    let source = DocumentSource::from_bytes(bytes.clone())?;
+    let parsed = parse_docx(&source)?;
+    assert_eq!(parsed.blocks.len(), 1);
+    assert_eq!(parsed.blocks[0].text(), "ZIP64 valid body");
+
+    let parts = docsight_ooxml::inspect_opc_parts(&bytes)?;
+    assert_eq!(parts.len(), 3);
+    assert!(parts.contains_key("word/document.xml"));
+
+    let tight_budget = docsight_core::ResourceBudget {
+        max_package_entries: 2,
+        ..docsight_core::ResourceBudget::default()
+    };
+    assert!(matches!(
+        docsight_ooxml::parse_docx_with_budget(&source, &tight_budget),
+        Err(DocsightError::ResourceLimit { resource, limit: 2 })
+            if resource == "package entry count"
+    ));
+
+    let tight_xml = docsight_core::ResourceBudget {
+        max_xml_part_bytes: 16,
+        ..docsight_core::ResourceBudget::default()
+    };
+    assert!(matches!(
+        docsight_ooxml::parse_docx_with_budget(&source, &tight_xml),
+        Err(DocsightError::ResourceLimit { resource, limit: 16 })
+            if resource == "XML part size"
+    ));
+    Ok(())
+}
+
+#[test]
+fn adversarial_zip64_archives_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let entries: [(&str, &[u8]); 3] = [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("word/document.xml", document.as_bytes()),
+    ];
+
+    for (label, options) in [
+        (
+            "truncated eocd64",
+            Zip64TestOptions {
+                truncate_eocd64: true,
+                ..Zip64TestOptions::default()
+            },
+        ),
+        (
+            "mismatched local size",
+            Zip64TestOptions {
+                mismatch_local_size: true,
+                ..Zip64TestOptions::default()
+            },
+        ),
+        (
+            "multi disk",
+            Zip64TestOptions {
+                multi_disk: true,
+                ..Zip64TestOptions::default()
+            },
+        ),
+        (
+            "missing cd extra",
+            Zip64TestOptions {
+                omit_cd_extra: true,
+                ..Zip64TestOptions::default()
+            },
+        ),
+    ] {
+        let bytes = build_zip64_docx_bytes(&entries, &options)?;
+        let source = DocumentSource::from_bytes(bytes)?;
+        assert!(
+            matches!(
+                parse_docx(&source),
+                Err(DocsightError::MalformedDocument { .. })
+            ),
+            "expected malformed error for {label}"
+        );
+    }
+
+    let bomb_payload = vec![b'A'; 128 * 1024];
+    let bomb_entries: [(&str, &[u8]); 4] = [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("word/document.xml", document.as_bytes()),
+        ("word/bomb.xml", &bomb_payload),
+    ];
+    let bomb_bytes = build_zip64_docx_bytes(&bomb_entries, &Zip64TestOptions::default())?;
+    let bomb_source = DocumentSource::from_bytes(bomb_bytes)?;
+    assert!(matches!(
+        parse_docx(&bomb_source),
+        Err(DocsightError::ResourceLimit { resource, .. })
+            if resource == "package compression ratio"
+    ));
+
+    let mut flag_mismatch = build_zip64_docx_bytes(&entries, &Zip64TestOptions::default())?;
+    flag_mismatch[6] |= 0x08;
+    let flag_source = DocumentSource::from_bytes(flag_mismatch)?;
+    assert!(matches!(
+        parse_docx(&flag_source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
     Ok(())
 }

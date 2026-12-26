@@ -40,10 +40,34 @@ fn part(root: &str, paragraphs: &str) -> String {
 fn package(parts: &[(&str, String)]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
+    let mut overrides = String::new();
+    for (name, _) in parts {
+        let ct = match *name {
+            "word/document.xml" => Some(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            ),
+            "word/styles.xml" => {
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml")
+            }
+            "word/settings.xml" => {
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml")
+            }
+            "word/numbering.xml" => {
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml")
+            }
+            _ => None,
+        };
+        if let Some(ct) = ct {
+            overrides.push_str(&format!(
+                r#"<Override PartName="/{name}" ContentType="{ct}"/>"#
+            ));
+        }
+    }
+    let content_types = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{overrides}</Types>"#
+    );
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(
-        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
-    )?;
+    writer.write_all(content_types.as_bytes())?;
     for (name, content) in parts {
         writer.start_file(*name, options)?;
         writer.write_all(content.as_bytes())?;
@@ -83,12 +107,12 @@ fn paragraph_section_breaks_produce_ordered_sections_with_block_boundaries() -> 
     let second = &parsed.sections[1];
     assert_eq!(
         first.id,
-        source.object_id("sect", "/word/document.xml::body/p[2]/pPr/sectPr")
+        source.object_id("sect", "/word/document.xml::body/p[2]/pPr/sectPr")?
     );
     assert_eq!(first.section_index, 1);
     assert_eq!(
         first.last_block_id,
-        Some(source.object_id("p", "/word/document.xml::body/p[2]"))
+        Some(source.object_id("p", "/word/document.xml::body/p[2]")?)
     );
     assert_eq!(
         (first.page_width_pt, first.page_height_pt),
@@ -103,12 +127,12 @@ fn paragraph_section_breaks_produce_ordered_sections_with_block_boundaries() -> 
 
     assert_eq!(
         second.id,
-        source.object_id("sect", "/word/document.xml::body/sectPr[1]")
+        source.object_id("sect", "/word/document.xml::body/sectPr[1]")?
     );
     assert_eq!(second.section_index, 2);
     assert_eq!(
         second.last_block_id,
-        Some(source.object_id("p", "/word/document.xml::body/p[3]"))
+        Some(source.object_id("p", "/word/document.xml::body/p[3]")?)
     );
     assert_eq!(second.start, SectionStart::Continuous);
     assert_eq!(second.columns, 2);
@@ -133,7 +157,7 @@ fn single_section_documents_keep_their_section_identity() -> TestResult {
     let section = &parsed.sections[0];
     assert_eq!(
         section.id,
-        source.object_id("sect", "/word/document.xml::body/sectPr[1]")
+        source.object_id("sect", "/word/document.xml::body/sectPr[1]")?
     );
     assert_eq!(section.section_index, 1);
     assert_eq!(section.start, SectionStart::NextPage);
@@ -288,7 +312,7 @@ fn documents_without_a_final_section_synthesize_one_for_trailing_blocks() -> Tes
     assert_eq!(trailing.section_index, 2);
     assert_eq!(
         trailing.last_block_id,
-        Some(source.object_id("p", "/word/document.xml::body/p[2]"))
+        Some(source.object_id("p", "/word/document.xml::body/p[2]")?)
     );
     assert!(codes(&parsed).contains(&"DOCX_SECTION_DEFAULTED"));
     Ok(())

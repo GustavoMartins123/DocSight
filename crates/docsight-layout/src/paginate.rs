@@ -1,14 +1,17 @@
 use crate::geometry::{SectionGeometry, SectionRange};
+#[cfg(test)]
 use crate::layout::MAX_LAYOUT_PAGES;
 use crate::measure::{Measured, TextMetrics};
 use docsight_core::{
-    Diagnostic, DiagnosticSeverity, DocsightError, Document, ObjectId, SectionStart,
+    BlockContent, Diagnostic, DiagnosticSeverity, DocsightError, Document, NoteKind, ObjectId,
+    SectionStart,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 const MINIMUM_SPLIT_LINES: usize = 2;
 const KEEP_CHAIN_FAST_GUARD: f64 = 0.01;
+pub(crate) const FOOTNOTE_SEPARATOR_GAP: f32 = 10.0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PageRecord {
@@ -18,6 +21,8 @@ pub(crate) struct PageRecord {
     pub sections: BTreeSet<usize>,
     pub geometry: SectionGeometry,
     pub first_of_section: bool,
+    pub footnote_area_height: f32,
+    pub footnote_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +31,7 @@ pub(crate) struct Fragment {
     pub top: f32,
     pub lines: Range<usize>,
     pub table_slice: Option<(f32, f32)>,
+    pub table_is_continuation: bool,
     pub column: u32,
 }
 
@@ -37,8 +43,32 @@ pub(crate) struct Placement {
 
 pub(crate) struct Pagination {
     pub pages: Vec<PageRecord>,
-    pub placements: Vec<Placement>,
+    pub placements: Vec<Option<Placement>>,
+    pub block_remeasured: HashMap<usize, Measured>,
+    pub footnote_measured: HashMap<usize, Measured>,
     pub warnings: Vec<Diagnostic>,
+}
+
+fn index_block_paths(block: &docsight_core::Block, owner: usize, map: &mut HashMap<String, usize>) {
+    map.entry(block.source.path.clone()).or_insert(owner);
+    if let BlockContent::Table(table) = &block.content {
+        for cell in &table.cells {
+            for child in &cell.blocks {
+                index_block_paths(child, owner, map);
+            }
+        }
+    }
+}
+
+fn single_column_geometry(geometry: &SectionGeometry, width: f32) -> SectionGeometry {
+    let extra_w = geometry.full_content_width() - width;
+    SectionGeometry {
+        columns: 1,
+        column_widths: None,
+        column_spacings: None,
+        margin_right: (geometry.margin_right + extra_w).max(0.0),
+        ..geometry.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -53,8 +83,12 @@ struct Paginator<'a> {
     geometries: &'a [SectionGeometry],
     measured: &'a [Measured],
     keep_chains: &'a [KeepChainInfo],
+    footnotes_by_anchor: HashMap<usize, Vec<usize>>,
+    anchored_footnotes: BTreeSet<usize>,
+    block_remeasured: HashMap<usize, Measured>,
+    footnote_measured: HashMap<usize, Measured>,
     pages: Vec<PageRecord>,
-    placements: Vec<Placement>,
+    placements: Vec<Option<Placement>>,
     warnings: Vec<Diagnostic>,
     cursor: f32,
     top: f32,
@@ -65,6 +99,7 @@ struct Paginator<'a> {
     fonts: &'a docsight_fonts::FontBook,
     hints: &'a crate::headers::LayoutHints,
     header_cache: &'a mut crate::headers::HeaderFooterCache,
+    max_pages: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -77,14 +112,40 @@ pub(crate) fn paginate(
     fonts: &docsight_fonts::FontBook,
     hints: &crate::headers::LayoutHints,
     header_cache: &mut crate::headers::HeaderFooterCache,
+    max_pages: u32,
 ) -> Result<Pagination, DocsightError> {
+    let mut path_to_index: HashMap<String, usize> = HashMap::with_capacity(document.blocks.len());
+    for (index, block) in document.blocks.iter().enumerate() {
+        if !matches!(block.content, BlockContent::Note(_)) {
+            index_block_paths(block, index, &mut path_to_index);
+        }
+    }
+    let mut footnotes_by_anchor: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut anchored_footnotes: BTreeSet<usize> = BTreeSet::new();
+    for (index, block) in document.blocks.iter().enumerate() {
+        if let BlockContent::Note(note) = &block.content
+            && note.kind == NoteKind::Footnote
+            && let Some(anchor_path) = note.anchor_path.as_deref()
+            && let Some(&anchor_index) = path_to_index.get(anchor_path)
+        {
+            footnotes_by_anchor
+                .entry(anchor_index)
+                .or_default()
+                .push(index);
+            anchored_footnotes.insert(index);
+        }
+    }
     let mut paginator = Paginator {
         document,
         geometries,
         measured,
         keep_chains,
+        footnotes_by_anchor,
+        anchored_footnotes,
+        block_remeasured: HashMap::new(),
+        footnote_measured: HashMap::new(),
         pages: Vec::new(),
-        placements: Vec::with_capacity(measured.len()),
+        placements: vec![None; measured.len()],
         warnings: Vec::new(),
         cursor: 0.0,
         top: 0.0,
@@ -95,6 +156,7 @@ pub(crate) fn paginate(
         fonts,
         hints,
         header_cache,
+        max_pages,
     };
     let last_range = ranges.len().saturating_sub(1);
     for (position, range) in ranges.iter().enumerate() {
@@ -103,12 +165,17 @@ pub(crate) fn paginate(
         }
         paginator.start_section(range.section)?;
         for index in range.blocks.clone() {
+            if paginator.anchored_footnotes.contains(&index) {
+                continue;
+            }
             paginator.place_block(index, range)?;
         }
     }
     Ok(Pagination {
         pages: paginator.pages,
         placements: paginator.placements,
+        block_remeasured: paginator.block_remeasured,
+        footnote_measured: paginator.footnote_measured,
         warnings: paginator.warnings,
     })
 }
@@ -173,27 +240,27 @@ pub(crate) fn build_keep_chains(
 
 impl Paginator<'_> {
     fn start_section(&mut self, section: usize) -> Result<(), DocsightError> {
-        let geometry = self.geometries[section];
+        let geometry = &self.geometries[section];
         let start = self.document.sections[section].start;
         let Some(current) = self.pages.last() else {
             return self.open_page(section, true);
         };
         let current_section = current.section;
         let current_columns = current.geometry.columns;
-        let same_page_size = current.geometry.same_page_size(&geometry);
+        let same_page_size = current.geometry.same_page_size(geometry);
         match start {
             SectionStart::Continuous if !self.pending_break && same_page_size => {
-                self.pages
-                    .last_mut()
-                    .ok_or_else(|| DocsightError::BackendFailure {
-                        backend: "docsight-layout".to_owned(),
-                        message: "continuous section transition has no current page".to_owned(),
-                    })?
-                    .sections
-                    .insert(section);
+                let page_record =
+                    self.pages
+                        .last_mut()
+                        .ok_or_else(|| DocsightError::BackendFailure {
+                            backend: "docsight-layout".to_owned(),
+                            message: "continuous section transition has no current page".to_owned(),
+                        })?;
+                page_record.sections.insert(section);
                 self.cursor = self.cursor.max(geometry.margin_top);
                 self.top = geometry.margin_top;
-                self.bottom = geometry.content_bottom();
+                self.bottom = geometry.content_bottom() - page_record.footnote_area_height;
                 if geometry.columns < current_columns || self.column >= geometry.columns {
                     self.column = 0;
                 }
@@ -204,7 +271,7 @@ impl Paginator<'_> {
                 let next_physical = u32::try_from(self.pages.len())
                     .ok()
                     .and_then(|count| count.checked_add(1))
-                    .ok_or_else(page_limit)?;
+                    .ok_or_else(|| page_limit(self.max_pages))?;
                 if next_physical.is_multiple_of(2) != wants_even {
                     self.open_page(current_section, false)?;
                 }
@@ -236,7 +303,7 @@ impl Paginator<'_> {
             Some(previous) => previous
                 .display_number
                 .checked_add(1)
-                .ok_or_else(page_limit),
+                .ok_or_else(|| page_limit(self.max_pages)),
             None => Ok(1),
         }
     }
@@ -245,9 +312,9 @@ impl Paginator<'_> {
         let number = u32::try_from(self.pages.len())
             .ok()
             .and_then(|count| count.checked_add(1))
-            .filter(|number| *number <= MAX_LAYOUT_PAGES)
-            .ok_or_else(page_limit)?;
-        let geometry = self.geometries[section];
+            .filter(|number| *number <= self.max_pages)
+            .ok_or_else(|| page_limit(self.max_pages))?;
+        let geometry = self.geometries[section].clone();
         let display_number = self.next_display_number(section, first_of_section)?;
         let mut record = PageRecord {
             number,
@@ -256,6 +323,8 @@ impl Paginator<'_> {
             sections: BTreeSet::from([section]),
             geometry,
             first_of_section,
+            footnote_area_height: 0.0,
+            footnote_indices: Vec::new(),
         };
         record.geometry = crate::headers::content_geometry(
             &self.document.sections[section],
@@ -265,11 +334,12 @@ impl Paginator<'_> {
             self.hints,
             self.header_cache,
         )?;
-        let geometry = record.geometry;
+        let top = record.geometry.margin_top;
+        let bottom = record.geometry.content_bottom();
         self.pages.push(record);
-        self.cursor = geometry.margin_top;
-        self.top = geometry.margin_top;
-        self.bottom = geometry.content_bottom();
+        self.cursor = top;
+        self.top = top;
+        self.bottom = bottom;
         self.has_content = false;
         self.pending_break = false;
         self.column = 0;
@@ -277,8 +347,8 @@ impl Paginator<'_> {
     }
 
     fn continue_on_new_page(&mut self, section: usize) -> Result<(), DocsightError> {
-        let geometry = self.geometries[section];
-        if self.column + 1 < geometry.columns {
+        let columns = self.geometries[section].columns;
+        if self.column + 1 < columns {
             self.column += 1;
             self.cursor = self.top;
             self.has_content = false;
@@ -316,7 +386,119 @@ impl Paginator<'_> {
         if flags.keep_with_next {
             self.apply_keep_chain(index, range)?;
         }
-        let fragments = match &measured[index] {
+        let fn_indices = self.footnotes_by_anchor.get(&index).cloned();
+        let col0_w = self.geometries[range.section].column_width(0);
+        let current_col_w = self.geometries[range.section].column_width(self.column);
+        let remeasured_block = if self.column > 0 && (current_col_w - col0_w).abs() > 0.001 {
+            let col_geom = single_column_geometry(&self.geometries[range.section], current_col_w);
+            Some(crate::measure::measure_block(
+                block,
+                &col_geom,
+                &document.styles,
+                &document.resources,
+                self.fonts,
+                &document.font_table,
+            )?)
+        } else {
+            None
+        };
+        let active_measured = remeasured_block.as_ref().unwrap_or(&measured[index]);
+        let anchor_min = match active_measured {
+            Measured::Text(metrics) => metrics.leading_height(if flags.widow_control {
+                MINIMUM_SPLIT_LINES.min(metrics.line_count())
+            } else {
+                1
+            }),
+            Measured::Table(table) => table.rows.get(1).copied().unwrap_or(table.height),
+            Measured::Atomic { height } => *height,
+        };
+        let mut fn_overflow = false;
+        let mut pending_fn_entries: Vec<(usize, Measured)> = Vec::new();
+        let mut reserve_delta = 0.0_f32;
+        struct FootnotePlan {
+            entries: Vec<(usize, Measured)>,
+            delta: f32,
+            overflow: bool,
+        }
+        let measure_footnotes_for_current_page =
+            |paginator: &Paginator<'_>, indices: &[usize]| -> Result<FootnotePlan, DocsightError> {
+                let target_geom = paginator
+                    .pages
+                    .last()
+                    .map_or(&paginator.geometries[range.section], |page| &page.geometry);
+                let fn_geom = single_column_geometry(target_geom, target_geom.full_content_width());
+                let current_has_fn = paginator
+                    .pages
+                    .last()
+                    .is_some_and(|page| !page.footnote_indices.is_empty());
+                let mut sum = if current_has_fn {
+                    0.0
+                } else {
+                    FOOTNOTE_SEPARATOR_GAP
+                };
+                let mut entries = Vec::with_capacity(indices.len());
+                for &fn_idx in indices {
+                    let rm = crate::measure::measure_block(
+                        &document.blocks[fn_idx],
+                        &fn_geom,
+                        &document.styles,
+                        &document.resources,
+                        paginator.fonts,
+                        &document.font_table,
+                    )?;
+                    sum += rm.full_height();
+                    entries.push((fn_idx, rm));
+                }
+                let max_page_h = target_geom.content_height().max(0.0);
+                let existing_fn_h = paginator
+                    .pages
+                    .last()
+                    .map_or(0.0, |page| page.footnote_area_height);
+                let allowed_for_fn = (max_page_h - existing_fn_h).max(0.0);
+                let allowed_with_body = (allowed_for_fn - anchor_min).max(0.0);
+                let overflow = sum > allowed_for_fn + 0.001 || sum > allowed_with_body + 0.001;
+                Ok(FootnotePlan {
+                    entries,
+                    delta: sum.min(allowed_with_body),
+                    overflow,
+                })
+            };
+        if let Some(indices) = &fn_indices {
+            let plan = measure_footnotes_for_current_page(self, indices)?;
+            pending_fn_entries = plan.entries;
+            reserve_delta = plan.delta;
+            fn_overflow = plan.overflow;
+            if reserve_delta > 0.0 && self.has_content {
+                let needed = if flags.keep_lines {
+                    active_measured.full_height()
+                } else {
+                    anchor_min
+                };
+                if self.remaining() < anchor_min + reserve_delta
+                    || (flags.keep_lines
+                        && self.remaining() < needed + reserve_delta
+                        && needed + reserve_delta <= self.content_height())
+                {
+                    self.continue_on_new_page(range.section)?;
+                    let plan = measure_footnotes_for_current_page(self, indices)?;
+                    pending_fn_entries = plan.entries;
+                    reserve_delta = plan.delta;
+                    fn_overflow = plan.overflow;
+                }
+            }
+        }
+        let pre_reserve_page = self.current_page()?;
+        let saved_bottom = self.bottom;
+        let saved_cursor = self.cursor;
+        let saved_top = self.top;
+        let saved_has_content = self.has_content;
+        let saved_pending_break = self.pending_break;
+        let saved_column = self.column;
+        let saved_warnings_len = self.warnings.len();
+        if reserve_delta > 0.0 {
+            self.bottom = (self.bottom - reserve_delta).max(self.top);
+        }
+        let mut fragments = match active_measured {
             Measured::Text(metrics) => self.place_text(
                 metrics,
                 flags.keep_lines,
@@ -324,10 +506,90 @@ impl Paginator<'_> {
                 &block.id,
                 range,
             )?,
-            Measured::Table(table) => self.place_table(table, range)?,
+            Measured::Table(table) => self.place_table(table, &block.id, range)?,
             Measured::Atomic { height } => self.place_atomic(*height, &block.id, range)?,
         };
-        self.placements.push(Placement {
+        if let Some(indices) = &fn_indices
+            && let Some(first_fragment) = fragments.first()
+            && first_fragment.page != pre_reserve_page
+        {
+            self.warnings.truncate(saved_warnings_len);
+            self.cursor = saved_cursor;
+            self.top = saved_top;
+            self.bottom = saved_bottom;
+            self.has_content = saved_has_content;
+            self.pending_break = saved_pending_break;
+            self.column = saved_column;
+            if self.pages.len() > pre_reserve_page as usize {
+                self.pages.truncate(pre_reserve_page as usize);
+            }
+            self.continue_on_new_page(range.section)?;
+            let plan = measure_footnotes_for_current_page(self, indices)?;
+            pending_fn_entries = plan.entries;
+            reserve_delta = plan.delta;
+            fn_overflow = plan.overflow;
+            if reserve_delta > 0.0 {
+                self.bottom = (self.bottom - reserve_delta).max(self.top);
+            }
+            fragments = match active_measured {
+                Measured::Text(metrics) => self.place_text(
+                    metrics,
+                    flags.keep_lines,
+                    flags.widow_control,
+                    &block.id,
+                    range,
+                )?,
+                Measured::Table(table) => self.place_table(table, &block.id, range)?,
+                Measured::Atomic { height } => self.place_atomic(*height, &block.id, range)?,
+            };
+        }
+        if let Some(rm) = remeasured_block {
+            self.block_remeasured.insert(index, rm);
+        }
+        if let (Some(_indices), Some(first_fragment)) = (fn_indices, fragments.first()) {
+            let target_page_idx = first_fragment.page.saturating_sub(1) as usize;
+            let page_count = self.pages.len();
+            if let Some(page_record) = self.pages.get_mut(target_page_idx) {
+                let mut raw_reserve = if page_record.footnote_indices.is_empty() {
+                    FOOTNOTE_SEPARATOR_GAP
+                } else {
+                    0.0
+                };
+                for (fn_idx, rm) in pending_fn_entries {
+                    raw_reserve += rm.full_height();
+                    page_record.footnote_indices.push(fn_idx);
+                    self.footnote_measured.insert(fn_idx, rm);
+                }
+                let max_h = page_record.geometry.content_height().max(0.0);
+                let next_total = page_record.footnote_area_height + raw_reserve;
+                if next_total > max_h + 0.001 {
+                    fn_overflow = true;
+                }
+                page_record.footnote_area_height = next_total.min(max_h);
+                if target_page_idx + 1 == page_count {
+                    self.bottom = (page_record.geometry.content_bottom()
+                        - page_record.footnote_area_height)
+                        .max(self.top);
+                }
+            } else {
+                self.bottom = saved_bottom;
+            }
+            if fn_overflow {
+                self.warnings.push(object_warning(
+                    "DOCX_FOOTNOTE_OVERFLOW",
+                    &block.id,
+                    first_fragment.page,
+                    format!(
+                        "footnotes anchored to block {} exceed available page height on page {}",
+                        block.id, first_fragment.page
+                    ),
+                    "footnote placement was clamped to the page margins",
+                ));
+            }
+        } else if reserve_delta > 0.0 && self.current_page()? == pre_reserve_page {
+            self.bottom = saved_bottom;
+        }
+        self.placements[index] = Some(Placement {
             section: range.section,
             fragments,
         });
@@ -420,6 +682,7 @@ impl Paginator<'_> {
                     top: self.cursor,
                     lines: start..total,
                     table_slice: None,
+                    table_is_continuation: false,
                     column: self.column,
                 });
                 self.cursor += metrics.fragment_height(&(start..total));
@@ -465,6 +728,7 @@ impl Paginator<'_> {
                         top: self.cursor,
                         lines: start..total,
                         table_slice: None,
+                        table_is_continuation: false,
                         column: self.column,
                     });
                     self.cursor += metrics.fragment_height(&(start..total));
@@ -478,6 +742,7 @@ impl Paginator<'_> {
                 top: self.cursor,
                 lines: start..end,
                 table_slice: None,
+                table_is_continuation: false,
                 column: self.column,
             });
             start = end;
@@ -488,12 +753,22 @@ impl Paginator<'_> {
     fn place_table(
         &mut self,
         table: &crate::tables::TableMetrics,
+        id: &ObjectId,
         range: &SectionRange,
     ) -> Result<Vec<Fragment>, DocsightError> {
         let mut start = 0.0_f32;
         let mut fragments = Vec::new();
         while start < table.height - 0.001 {
-            let limit = start + self.remaining();
+            let is_continuation = start > 0.001
+                && table.header_height > 0.0
+                && self.content_height() > table.header_height + 0.001;
+            let repeat_h = if is_continuation {
+                table.header_height
+            } else {
+                0.0
+            };
+            let avail = (self.remaining() - repeat_h).max(0.0);
+            let limit = start + avail;
             let mut end = table
                 .rows
                 .iter()
@@ -508,22 +783,42 @@ impl Paginator<'_> {
             }
             let end = match end {
                 Some(end) => end,
-                None => table.max_legal_cut(start, limit).ok_or_else(|| {
-                    DocsightError::UnsupportedFeature {
-                        feature:
-                            "DOCX table row has no legal line boundary within the page content area"
-                                .to_owned(),
+                None => {
+                    let row_idx = table
+                        .rows
+                        .partition_point(|boundary| *boundary <= start + 0.001)
+                        .saturating_sub(1);
+                    if table.cant_split_rows.contains(&(row_idx as u32)) {
+                        let page = self.current_page()?;
+                        self.warnings.push(object_warning(
+                            "DOCX_BLOCK_TALLER_THAN_PAGE",
+                            id,
+                            page,
+                            format!(
+                                "table {id} row {} has cantSplit but exceeds page content height",
+                                row_idx + 1
+                            ),
+                            "the oversized row was split at a legal line boundary to stay bounded",
+                        ));
                     }
-                })?,
+                    table.max_legal_cut(start, limit).ok_or_else(|| {
+                        DocsightError::UnsupportedFeature {
+                            feature:
+                                "DOCX table row has no legal line boundary within the page content area"
+                                    .to_owned(),
+                        }
+                    })?
+                }
             };
             fragments.push(Fragment {
                 page: self.current_page()?,
                 top: self.cursor,
                 lines: 0..0,
                 table_slice: Some((start, end)),
+                table_is_continuation: is_continuation,
                 column: self.column,
             });
-            self.cursor += end - start;
+            self.cursor += repeat_h + (end - start);
             self.has_content = true;
             start = end;
             if start < table.height - 0.001 {
@@ -557,6 +852,7 @@ impl Paginator<'_> {
             top: self.cursor,
             lines: 0..0,
             table_slice: None,
+            table_is_continuation: false,
             column: self.column,
         };
         self.cursor += height;
@@ -577,16 +873,16 @@ fn object_warning(
         severity: DiagnosticSeverity::Warning,
         message,
         effect: effect.to_owned(),
-        object: Some(id.clone()),
+        object: Some(*id),
         page: Some(page),
         occurrences: None,
     }
 }
 
-fn page_limit() -> DocsightError {
+fn page_limit(max_pages: u32) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "layout page count".to_owned(),
-        limit: u64::from(MAX_LAYOUT_PAGES),
+        limit: u64::from(max_pages),
     }
 }
 
@@ -601,10 +897,10 @@ mod tests {
     #[test]
     fn keep_chain_math_uses_f64_without_f32_rounding_drift() -> Result<(), DocsightError> {
         let digest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let make_block = |index: u32, keep_with_next: bool| {
+        let make_block = |index: u32, keep_with_next: bool| -> Result<Block, DocsightError> {
             let path = format!("/word/document.xml::body/p[{index}]");
-            Block {
-                id: ObjectId::new("p", digest, &path),
+            Ok(Block {
+                id: ObjectId::new("p", digest, &path)?,
                 kind: BlockKind::Paragraph,
                 page: None,
                 bbox: None,
@@ -623,7 +919,7 @@ mod tests {
                     text: "Sample".to_owned(),
                     style_id: None,
                 }),
-            }
+            })
         };
         let document = Document {
             version: IrVersion::current(),
@@ -634,7 +930,7 @@ mod tests {
             metadata: DocumentMetadata::default(),
             styles: Vec::new(),
             sections: vec![Section {
-                id: ObjectId::new("sect", digest, "section[1]"),
+                id: ObjectId::new("sect", digest, "section[1]")?,
                 section_index: 1,
                 page_width_pt: Some(612.0),
                 page_height_pt: Some(792.0),
@@ -651,6 +947,8 @@ mod tests {
                 footer_distance_pt: Some(36.0),
                 columns: 1,
                 column_spacing_pt: None,
+                column_widths_pt: None,
+                column_spacings_pt: None,
                 gutter_pt: 0.0,
                 page_number_start: None,
                 page_number_format: None,
@@ -659,15 +957,24 @@ mod tests {
             }],
             pages: Vec::new(),
             blocks: vec![
-                make_block(1, true),
-                make_block(2, true),
-                make_block(3, false),
+                make_block(1, true)?,
+                make_block(2, true)?,
+                make_block(3, false)?,
             ],
             resources: Vec::new(),
             links: Vec::new(),
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         };
         let measured = vec![
             Measured::Atomic {
@@ -693,6 +1000,10 @@ mod tests {
             geometries: &[],
             measured: &measured,
             keep_chains: &keep_chains,
+            footnotes_by_anchor: HashMap::new(),
+            anchored_footnotes: BTreeSet::new(),
+            block_remeasured: HashMap::new(),
+            footnote_measured: HashMap::new(),
             pages: Vec::new(),
             placements: Vec::new(),
             warnings: Vec::new(),
@@ -705,6 +1016,7 @@ mod tests {
             fonts: &fonts,
             hints: &hints,
             header_cache: &mut header_cache,
+            max_pages: MAX_LAYOUT_PAGES,
         };
         assert_eq!(paginator.exact_keep_height(0, &ranges[0]), 16_777_218.0_f64);
         Ok(())

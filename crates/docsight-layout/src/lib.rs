@@ -1,3 +1,4 @@
+mod bidi;
 pub mod font;
 mod geometry;
 mod headers;
@@ -12,6 +13,7 @@ pub use font::{
 };
 pub use layout::{
     BorderLayout, LaidOutDocument, LaidOutPage, MAX_LAYOUT_PAGES, MAX_LAYOUT_STABILIZATION_PASSES,
-    TextRunLayout, layout_docx,
+    TextRunLayout, layout_docx, layout_docx_with_budget, layout_docx_with_fonts,
+    layout_docx_with_fonts_and_budget,
 };
 pub use tables::{MAX_TABLE_COLUMNS, MAX_TABLE_ROWS};

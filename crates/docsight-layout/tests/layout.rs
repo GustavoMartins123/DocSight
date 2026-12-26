@@ -12,7 +12,8 @@ fn dummy_document(mut blocks: Vec<Block>, section: Option<Section>) -> Document 
             for cell in &mut table.cells {
                 let mut paragraph = paragraph_block(1, &cell.text, LayoutFlags::default());
                 paragraph.source = SourceSpan::new(format!("{}/p[1]", cell.source.path));
-                paragraph.id = ObjectId::new("p", DIGEST, &paragraph.source.path);
+                paragraph.id =
+                    ObjectId::new("p", DIGEST, &paragraph.source.path).unwrap_or(ObjectId::EMPTY);
                 cell.blocks = vec![paragraph];
             }
         }
@@ -21,7 +22,7 @@ fn dummy_document(mut blocks: Vec<Block>, section: Option<Section>) -> Document 
     for entry in &mut section.headers_footers {
         let mut block = paragraph_block(1, &entry.text, LayoutFlags::default());
         block.source = SourceSpan::new(entry.part.clone());
-        block.id = ObjectId::new("hp", DIGEST, &entry.part);
+        block.id = ObjectId::new("hp", DIGEST, &entry.part).unwrap_or(ObjectId::EMPTY);
         entry.blocks = vec![block];
     }
     Document {
@@ -40,12 +41,22 @@ fn dummy_document(mut blocks: Vec<Block>, section: Option<Section>) -> Document 
         comments: Vec::new(),
         tracked_changes: docsight_core::TrackedChanges::default(),
         warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
     }
 }
 
 fn letter_section() -> Section {
     Section {
-        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]"),
+        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]")
+            .unwrap_or(ObjectId::EMPTY),
         section_index: 1,
         page_width_pt: Some(612.0),
         page_height_pt: Some(792.0),
@@ -62,6 +73,8 @@ fn letter_section() -> Section {
         footer_distance_pt: None,
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
@@ -88,7 +101,7 @@ fn wraps_text_deterministically() -> Result<(), Box<dyn std::error::Error>> {
 fn paginates_paragraphs_and_computes_deterministic_geometry()
 -> Result<(), Box<dyn std::error::Error>> {
     let b1 = Block {
-        id: ObjectId::new("h", DIGEST, "/word/document.xml::body/p[1]"),
+        id: ObjectId::new("h", DIGEST, "/word/document.xml::body/p[1]").unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Heading,
         page: None,
         bbox: None,
@@ -107,7 +120,7 @@ fn paginates_paragraphs_and_computes_deterministic_geometry()
         }),
     };
     let b2 = Block {
-        id: ObjectId::new("p", DIGEST, "/word/document.xml::body/p[2]"),
+        id: ObjectId::new("p", DIGEST, "/word/document.xml::body/p[2]").unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Paragraph,
         page: None,
         bbox: None,
@@ -126,7 +139,8 @@ fn paginates_paragraphs_and_computes_deterministic_geometry()
         }),
     };
     let section = Section {
-        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]"),
+        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]")
+            .unwrap_or(ObjectId::EMPTY),
         section_index: 1,
         page_width_pt: Some(612.0),
         page_height_pt: Some(792.0),
@@ -143,6 +157,8 @@ fn paginates_paragraphs_and_computes_deterministic_geometry()
         footer_distance_pt: None,
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
@@ -184,7 +200,7 @@ fn paginates_large_content_into_multiple_pages() -> Result<(), Box<dyn std::erro
     let mut blocks = Vec::new();
     for i in 1..=50 {
         blocks.push(Block {
-            id: ObjectId::new("p", DIGEST, &format!("/word/document.xml::body/p[{i}]")),
+            id: ObjectId::new("p", DIGEST, &format!("/word/document.xml::body/p[{i}]")).unwrap_or(ObjectId::EMPTY),
             kind: docsight_core::BlockKind::Paragraph,
             page: None,
             bbox: None,
@@ -204,7 +220,8 @@ fn paginates_large_content_into_multiple_pages() -> Result<(), Box<dyn std::erro
     }
 
     let section = Section {
-        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]"),
+        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]")
+            .unwrap_or(ObjectId::EMPTY),
         section_index: 1,
         page_width_pt: Some(612.0),
         page_height_pt: Some(400.0),
@@ -221,6 +238,8 @@ fn paginates_large_content_into_multiple_pages() -> Result<(), Box<dyn std::erro
         footer_distance_pt: None,
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
@@ -244,7 +263,7 @@ fn paginates_large_content_into_multiple_pages() -> Result<(), Box<dyn std::erro
 fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Error>> {
     let mut cells = vec![
         TableCell {
-            id: ObjectId::new("c", DIGEST, "c1"),
+            id: ObjectId::new("c", DIGEST, "c1").unwrap_or(ObjectId::EMPTY),
             row: 0,
             column: 0,
             row_span: 1,
@@ -258,7 +277,7 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
             source: SourceSpan::new("c1"),
         },
         TableCell {
-            id: ObjectId::new("c", DIGEST, "c2"),
+            id: ObjectId::new("c", DIGEST, "c2").unwrap_or(ObjectId::EMPTY),
             row: 0,
             column: 1,
             row_span: 1,
@@ -272,7 +291,7 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
             source: SourceSpan::new("c2"),
         },
         TableCell {
-            id: ObjectId::new("c", DIGEST, "c3"),
+            id: ObjectId::new("c", DIGEST, "c3").unwrap_or(ObjectId::EMPTY),
             row: 1,
             column: 0,
             row_span: 1,
@@ -286,7 +305,7 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
             source: SourceSpan::new("c3"),
         },
         TableCell {
-            id: ObjectId::new("c", DIGEST, "c4"),
+            id: ObjectId::new("c", DIGEST, "c4").unwrap_or(ObjectId::EMPTY),
             row: 1,
             column: 1,
             row_span: 1,
@@ -307,7 +326,8 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
         }); 4];
     }
     let tbl_block = Block {
-        id: ObjectId::new("tbl", DIGEST, "/word/document.xml::body/tbl[1]"),
+        id: ObjectId::new("tbl", DIGEST, "/word/document.xml::body/tbl[1]")
+            .unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Table,
         page: None,
         bbox: None,
@@ -325,6 +345,8 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
             header_rows: 1,
             cells,
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         }),
     };
@@ -347,7 +369,7 @@ fn lays_out_tables_with_cells_and_borders() -> Result<(), Box<dyn std::error::Er
 #[test]
 fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error::Error>> {
     let fig_block = Block {
-        id: ObjectId::new("fig", DIGEST, "/word/document.xml::fig[1]"),
+        id: ObjectId::new("fig", DIGEST, "/word/document.xml::fig[1]").unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Figure,
         page: None,
         bbox: None,
@@ -365,11 +387,12 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
             resource_id: Some("rId1".to_owned()),
             width_pt: Some(300.0),
             height_pt: Some(150.0),
+            floating: None,
         }),
     };
 
     let note_block = Block {
-        id: ObjectId::new("fn", DIGEST, "/word/footnotes.xml::fn[1]"),
+        id: ObjectId::new("fn", DIGEST, "/word/footnotes.xml::fn[1]").unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Note,
         page: None,
         bbox: None,
@@ -390,7 +413,8 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
     };
 
     let section = Section {
-        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]"),
+        id: ObjectId::new("sect", DIGEST, "/word/document.xml::body/sectPr[1]")
+            .unwrap_or(ObjectId::EMPTY),
         section_index: 1,
         page_width_pt: Some(612.0),
         page_height_pt: Some(792.0),
@@ -407,6 +431,8 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
         footer_distance_pt: None,
         columns: 1,
         column_spacing_pt: None,
+        column_widths_pt: None,
+        column_spacings_pt: None,
         gutter_pt: 0.0,
         page_number_start: None,
         page_number_format: None,
@@ -433,7 +459,7 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
 
     let mut doc = dummy_document(vec![fig_block, note_block], Some(section));
     doc.resources.push(docsight_core::Resource {
-        id: ObjectId::new("img", DIGEST, "media/figure.png"),
+        id: ObjectId::new("img", DIGEST, "media/figure.png").unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::ResourceKind::Image,
         name: "rId1".to_owned(),
         target: "media/figure.png".to_owned(),
@@ -441,7 +467,7 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
         content_sha256: None,
     });
     doc.links.push(docsight_core::Hyperlink {
-        id: ObjectId::new("lnk", DIGEST, "link[1]"),
+        id: ObjectId::new("lnk", DIGEST, "link[1]").unwrap_or(ObjectId::EMPTY),
         text: "Footnote explanation".to_owned(),
         target: "https://example.com".to_owned(),
         is_external: true,
@@ -479,7 +505,7 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
 fn paragraph_block(index: u32, text: &str, flags: LayoutFlags) -> Block {
     let source_path = format!("/word/document.xml::body/p[{index}]");
     Block {
-        id: ObjectId::new("p", DIGEST, &source_path),
+        id: ObjectId::new("p", DIGEST, &source_path).unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Paragraph,
         page: None,
         bbox: None,
@@ -693,7 +719,8 @@ fn table_block(index: u32, rows: u32) -> Block {
     let source_path = format!("/word/document.xml::body/tbl[{index}]");
     let cells = (0..rows)
         .map(|row| TableCell {
-            id: ObjectId::new("cell", DIGEST, &format!("{source_path}/tr[{row}]/tc[1]")),
+            id: ObjectId::new("cell", DIGEST, &format!("{source_path}/tr[{row}]/tc[1]"))
+                .unwrap_or(ObjectId::EMPTY),
             row,
             column: 0,
             row_span: 1,
@@ -708,7 +735,7 @@ fn table_block(index: u32, rows: u32) -> Block {
         })
         .collect();
     Block {
-        id: ObjectId::new("tbl", DIGEST, &source_path),
+        id: ObjectId::new("tbl", DIGEST, &source_path).unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Table,
         page: None,
         bbox: None,
@@ -726,6 +753,8 @@ fn table_block(index: u32, rows: u32) -> Block {
             header_rows: 0,
             cells,
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         }),
     }
@@ -779,7 +808,7 @@ fn right_aligns_a_paragraph_against_the_right_margin() -> Result<(), Box<dyn std
         ..Default::default()
     };
     let short = single_run(dummy_document(
-        vec![formatted_paragraph(1, "Right", right_format)],
+        vec![formatted_paragraph(1, "Right", right_format.clone())],
         None,
     ))?;
     let long = single_run(dummy_document(
@@ -894,7 +923,7 @@ fn layout_of_formatted_paragraphs_is_deterministic() -> Result<(), Box<dyn std::
         ..Default::default()
     };
     let first = layout_docx(dummy_document(
-        vec![formatted_paragraph(1, "Stable", format)],
+        vec![formatted_paragraph(1, "Stable", format.clone())],
         None,
     ))?;
     let second = layout_docx(dummy_document(
@@ -915,7 +944,7 @@ fn rich_text_inherits_heading_and_paragraph_styles_and_list_font_metrics()
 -> Result<(), Box<dyn std::error::Error>> {
     let heading_path = "/word/document.xml::body/p[1]";
     let heading = Block {
-        id: ObjectId::new("h", DIGEST, heading_path),
+        id: ObjectId::new("h", DIGEST, heading_path).unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Heading,
         page: None,
         bbox: None,
@@ -939,7 +968,7 @@ fn rich_text_inherits_heading_and_paragraph_styles_and_list_font_metrics()
     };
     let styled_path = "/word/document.xml::body/p[2]";
     let styled_para = Block {
-        id: ObjectId::new("p", DIGEST, styled_path),
+        id: ObjectId::new("p", DIGEST, styled_path).unwrap_or(ObjectId::EMPTY),
         kind: docsight_core::BlockKind::Paragraph,
         page: None,
         bbox: None,
@@ -966,7 +995,7 @@ fn rich_text_inherits_heading_and_paragraph_styles_and_list_font_metrics()
     let list_item = |style_id: &str| {
         let path = "/word/document.xml::body/p[3]";
         Block {
-            id: ObjectId::new("li", DIGEST, path),
+            id: ObjectId::new("li", DIGEST, path).unwrap_or(ObjectId::EMPTY),
             kind: docsight_core::BlockKind::ListItem,
             page: None,
             bbox: None,

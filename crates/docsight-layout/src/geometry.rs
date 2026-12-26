@@ -6,7 +6,7 @@ const DEFAULT_PAGE_HEIGHT_PT: f32 = 792.0;
 const DEFAULT_MARGIN_PT: f32 = 72.0;
 const DEFAULT_HEADER_FOOTER_DISTANCE_PT: f32 = 36.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SectionGeometry {
     pub page_width: f32,
     pub page_height: f32,
@@ -18,6 +18,8 @@ pub(crate) struct SectionGeometry {
     pub footer_distance: f32,
     pub columns: u32,
     pub column_gap: f32,
+    pub column_widths: Option<Vec<f32>>,
+    pub column_spacings: Option<Vec<f32>>,
 }
 
 impl SectionGeometry {
@@ -39,7 +41,7 @@ impl SectionGeometry {
                         section.section_index
                     ),
                     effect: "the negative vertical margin or header/footer distance was normalized to its absolute value".to_owned(),
-                    object: Some(section.id.clone()),
+                    object: Some(section.id),
                     page: None,
                     occurrences: None,
                 });
@@ -79,6 +81,8 @@ impl SectionGeometry {
             ),
             columns: section.columns,
             column_gap: section.column_spacing_pt.unwrap_or(36.0),
+            column_widths: section.column_widths_pt.clone(),
+            column_spacings: section.column_spacings_pt.clone(),
         };
         let values = [
             geometry.page_width,
@@ -105,8 +109,38 @@ impl SectionGeometry {
     }
 
     pub fn content_width(&self) -> f32 {
+        self.column_width(0)
+    }
+
+    pub fn column_width(&self, column: u32) -> f32 {
+        if let Some(widths) = &self.column_widths
+            && let Some(width) = widths.get(column as usize)
+            && width.is_finite()
+            && *width > 0.0
+        {
+            return *width;
+        }
         (self.full_content_width() - self.column_gap * self.columns.saturating_sub(1) as f32)
             / self.columns.max(1) as f32
+    }
+
+    pub fn column_offset_x(&self, column: u32) -> f32 {
+        if let Some(widths) = &self.column_widths
+            && (column as usize) < widths.len()
+        {
+            let mut offset = 0.0_f32;
+            for index in 0..column as usize {
+                let width = widths.get(index).copied().unwrap_or(0.0);
+                let gap = self
+                    .column_spacings
+                    .as_ref()
+                    .and_then(|gaps| gaps.get(index).copied())
+                    .unwrap_or(self.column_gap);
+                offset += width + gap;
+            }
+            return offset;
+        }
+        column as f32 * (self.content_width() + self.column_gap)
     }
 
     pub fn full_content_width(&self) -> f32 {

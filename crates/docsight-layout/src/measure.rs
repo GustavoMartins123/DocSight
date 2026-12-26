@@ -2,8 +2,8 @@ use crate::font::WrappedLine;
 use crate::geometry::SectionGeometry;
 use crate::layout::{BorderLayout, ImageLayout, TextRunLayout};
 use docsight_core::{
-    Block, BlockContent, DocsightError, NoteKind, ParagraphFormat, Rect, Resource, Style,
-    TextAlignment,
+    Block, BlockContent, DocsightError, FontDeclaration, InlineRun, NoteKind, ParagraphFormat,
+    Rect, Resource, Style, TabAlignment, TabStop, TextAlignment,
 };
 use docsight_fonts::{DEFAULT_FAMILY, FontBook};
 use std::ops::Range;
@@ -19,6 +19,12 @@ pub(crate) struct TextLine {
     pub start_char: usize,
     pub runs: Vec<docsight_core::InlineRun>,
     pub height: f32,
+    pub justify: bool,
+    pub line_limit: f32,
+    pub ends_with_hard_break: bool,
+    pub base_rtl: bool,
+    pub tab_stops: Vec<TabStop>,
+    pub line_origin_x: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +103,7 @@ impl TextMetrics {
         lines: &Range<usize>,
         top: f32,
         fonts: &FontBook,
+        font_table: &[FontDeclaration],
     ) -> Result<Vec<TextRunLayout>, DocsightError> {
         let before = if lines.start == 0 {
             self.space_before
@@ -130,90 +137,778 @@ impl TextMetrics {
                 color_argb: self.color_argb,
                 baseline: top + before + fonts.resolve(family, bold, italic)?.ascent(size)?,
                 underline: None,
+                strike: None,
+                highlight_argb: None,
+                rtl: false,
             });
         }
         let mut y = top + before;
-        for line in &self.lines[lines.clone()] {
+        let total_lines = self.lines.len();
+        for (line_offset, line) in self.lines[lines.clone()].iter().enumerate() {
+            let line_index = lines.start + line_offset;
             if line.text.is_empty() {
                 y += line.height;
                 continue;
             }
+            let apply_justify =
+                line.justify && !line.ends_with_hard_break && line_index + 1 < total_lines;
             if !line.runs.is_empty() {
-                let book = fonts;
-                let ascent = line.runs.iter().try_fold(0.0_f32, |ascent, run| {
-                    Ok::<_, DocsightError>(
-                        ascent.max(
-                            book.resolve(
-                                run.format
-                                    .font_family
-                                    .as_deref()
-                                    .unwrap_or(&self.font_family),
-                                run.format.bold.unwrap_or(self.bold),
-                                run.format.italic.unwrap_or(self.italic),
-                            )?
-                            .ascent(run.format.font_size_pt.unwrap_or(self.font_size))?,
-                        ),
-                    )
-                })?;
-                let mut x = line.x;
-                for run in &line.runs {
-                    let family = run
-                        .format
-                        .font_family
-                        .as_deref()
-                        .unwrap_or(&self.font_family);
-                    let size = run.format.font_size_pt.unwrap_or(self.font_size);
-                    let bold = run.format.bold.unwrap_or(self.bold);
-                    let italic = run.format.italic.unwrap_or(self.italic);
-                    let width = book
-                        .resolve(family, bold, italic)?
-                        .shape_cached(&run.text, size)?
-                        .width;
-                    runs.push(TextRunLayout {
-                        text: run.text.clone(),
-                        font_size: size,
-                        bold,
-                        italic,
-                        font_family: family.to_owned(),
-                        bbox: Rect::new(x, y, x + width.max(0.01), y + line.height)?,
-                        color_argb: run.format.color_argb.unwrap_or(self.color_argb),
-                        baseline: y + ascent,
-                        underline: if run.format.underline == Some(true) {
-                            let (offset, thickness) = book
-                                .resolve(family, bold, italic)?
-                                .underline_metrics(size)?;
-                            Some(Rect::new(
-                                x,
-                                y + ascent + offset,
-                                x + width.max(0.01),
-                                y + ascent + offset + thickness,
-                            )?)
-                        } else {
-                            None
-                        },
-                    });
-                    x += width;
-                }
+                let emitted = emit_rich_line(self, line, y, apply_justify, fonts, font_table)?;
+                runs.extend(emitted);
                 y += line.height;
                 continue;
             }
-            runs.push(TextRunLayout {
-                text: line.text.clone(),
-                font_size: self.font_size,
-                bold: self.bold,
-                italic: self.italic,
-                font_family: self.font_family.clone(),
-                bbox: Rect::new(line.x, y, line.x + line.width, y + line.height)?,
-                color_argb: self.color_argb,
-                baseline: y + fonts
-                    .resolve(&self.font_family, self.bold, self.italic)?
-                    .ascent(self.font_size)?,
-                underline: None,
-            });
+            let emitted = emit_plain_line(self, line, y, apply_justify, fonts)?;
+            runs.extend(emitted);
             y += line.height;
         }
         Ok(runs)
     }
+}
+
+fn transform_text_pieces_mapped(
+    text: &str,
+    size: f32,
+    caps: Option<bool>,
+    small_caps: Option<bool>,
+) -> Vec<(String, f32, Vec<usize>)> {
+    if caps == Some(true) {
+        let mut out = String::new();
+        let mut char_to_orig = Vec::new();
+        for (orig_idx, ch) in text.chars().enumerate() {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+                char_to_orig.push(orig_idx);
+            }
+        }
+        return vec![(out, size, char_to_orig)];
+    }
+    if small_caps == Some(true) {
+        let mut pieces: Vec<(String, f32, Vec<usize>)> = Vec::new();
+        let mut buf = String::new();
+        let mut orig_map = Vec::new();
+        let mut current_size = size;
+        for (orig_idx, ch) in text.chars().enumerate() {
+            let (piece_str, piece_size) = if ch.is_lowercase() {
+                (ch.to_uppercase().to_string(), (size * 0.8).max(1.0))
+            } else {
+                (ch.to_string(), size)
+            };
+            if !buf.is_empty() && (piece_size - current_size).abs() > 0.001 {
+                pieces.push((
+                    std::mem::take(&mut buf),
+                    current_size,
+                    std::mem::take(&mut orig_map),
+                ));
+            }
+            current_size = piece_size;
+            for mapped in piece_str.chars() {
+                buf.push(mapped);
+                orig_map.push(orig_idx);
+            }
+        }
+        if !buf.is_empty() {
+            pieces.push((buf, current_size, orig_map));
+        }
+        return pieces;
+    }
+    let orig_map: Vec<usize> = (0..text.chars().count()).collect();
+    vec![(text.to_owned(), size, orig_map)]
+}
+
+fn transform_text_pieces(
+    text: &str,
+    size: f32,
+    caps: Option<bool>,
+    small_caps: Option<bool>,
+) -> Vec<(String, f32)> {
+    transform_text_pieces_mapped(text, size, caps, small_caps)
+        .into_iter()
+        .map(|(piece, sz, _)| (piece, sz))
+        .collect()
+}
+
+struct RichLineChunk<'a> {
+    run: &'a InlineRun,
+    text: String,
+    rtl: bool,
+    char_start: usize,
+}
+
+fn compute_rich_line_chunks<'a>(
+    visible_runs: &[&'a InlineRun],
+    base_rtl: bool,
+) -> Vec<RichLineChunk<'a>> {
+    let mut flat_chars: Vec<(char, &'a InlineRun)> = Vec::new();
+    let mut full_text = String::new();
+    for run in visible_runs {
+        for ch in run.text.chars() {
+            flat_chars.push((ch, *run));
+            full_text.push(ch);
+        }
+    }
+    if crate::bidi::line_has_rtl(&full_text) {
+        let mut out = Vec::new();
+        for bidi_run in crate::bidi::resolve_bidi_runs(&full_text, base_rtl) {
+            let mut idx = bidi_run.char_start;
+            while idx < bidi_run.char_end {
+                let owner = flat_chars[idx].1;
+                let seg_start = idx;
+                let mut seg = String::new();
+                while idx < bidi_run.char_end && std::ptr::eq(flat_chars[idx].1, owner) {
+                    seg.push(flat_chars[idx].0);
+                    idx += 1;
+                }
+                out.push(RichLineChunk {
+                    run: owner,
+                    text: seg,
+                    rtl: bidi_run.rtl,
+                    char_start: seg_start,
+                });
+            }
+        }
+        out
+    } else {
+        let mut cursor = 0_usize;
+        visible_runs
+            .iter()
+            .map(|run| {
+                let char_start = cursor;
+                cursor += run.text.chars().count();
+                RichLineChunk {
+                    run,
+                    text: run.text.clone(),
+                    rtl: false,
+                    char_start,
+                }
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effective_run_props<'a>(
+    run: &'a InlineRun,
+    text: &str,
+    default_family: &'a str,
+    default_size: f32,
+    default_bold: bool,
+    default_italic: bool,
+    book: &FontBook,
+    font_table: &'a [FontDeclaration],
+) -> (&'a str, f32, bool, bool) {
+    let has_cs = text
+        .chars()
+        .any(|ch| crate::bidi::is_rtl_char(ch) || crate::bidi::is_indic_char(ch));
+    let size = if has_cs {
+        run.format
+            .font_size_cs_pt
+            .or(run.format.font_size_pt)
+            .unwrap_or(default_size)
+    } else {
+        run.format.font_size_pt.unwrap_or(default_size)
+    };
+    let bold = if has_cs {
+        run.format
+            .bold_cs
+            .or(run.format.bold)
+            .unwrap_or(default_bold)
+    } else {
+        run.format.bold.unwrap_or(default_bold)
+    };
+    let italic = if has_cs {
+        run.format
+            .italic_cs
+            .or(run.format.italic)
+            .unwrap_or(default_italic)
+    } else {
+        run.format.italic.unwrap_or(default_italic)
+    };
+    let base = run.format.font_family.as_deref().unwrap_or(default_family);
+    let (resolved_base, _) =
+        crate::bidi::resolve_font_with_alt(base, font_table, bold, italic, book);
+    let resolved_ea = run
+        .format
+        .font_family_ea
+        .as_deref()
+        .map(|name| crate::bidi::resolve_font_with_alt(name, font_table, bold, italic, book).0);
+    let resolved_cs = run
+        .format
+        .font_family_cs
+        .as_deref()
+        .map(|name| crate::bidi::resolve_font_with_alt(name, font_table, bold, italic, book).0);
+    let family = crate::bidi::select_script_font(
+        text,
+        resolved_base,
+        resolved_ea,
+        resolved_cs,
+        bold,
+        italic,
+        book,
+    );
+    (family, size, bold, italic)
+}
+
+fn next_tab_position(
+    relative_x: f32,
+    tab_stops: &[TabStop],
+    seg_width: f32,
+    seg_text: &str,
+) -> f32 {
+    let mut stops: Vec<&TabStop> = tab_stops
+        .iter()
+        .filter(|stop| stop.alignment != TabAlignment::Clear && stop.position_pt.is_finite())
+        .collect();
+    stops.sort_by(|a, b| a.position_pt.total_cmp(&b.position_pt));
+    if let Some(stop) = stops
+        .into_iter()
+        .find(|stop| stop.position_pt > relative_x + 0.01)
+    {
+        return match stop.alignment {
+            TabAlignment::Left | TabAlignment::Clear => stop.position_pt,
+            TabAlignment::Center => (stop.position_pt - seg_width / 2.0).max(relative_x),
+            TabAlignment::Right => (stop.position_pt - seg_width).max(relative_x),
+            TabAlignment::Decimal => {
+                let prefix_w = if let Some((whole, _)) = seg_text.split_once('.') {
+                    let total_chars = seg_text.chars().count().max(1) as f32;
+                    seg_width * (whole.chars().count() as f32 / total_chars)
+                } else {
+                    seg_width
+                };
+                (stop.position_pt - prefix_w).max(relative_x)
+            }
+        };
+    }
+    ((relative_x / 36.0).floor() + 1.0) * 36.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_text_run_layout(
+    text: String,
+    family: &str,
+    size: f32,
+    bold: bool,
+    italic: bool,
+    color_argb: u32,
+    x: f32,
+    y: f32,
+    height: f32,
+    width: f32,
+    ascent: f32,
+    underline: bool,
+    strike: bool,
+    highlight_argb: Option<u32>,
+    rtl: bool,
+    face: &docsight_fonts::FontFace,
+) -> Result<TextRunLayout, DocsightError> {
+    let w = width.max(0.01);
+    let underline_rect = if underline {
+        let (offset, thickness) = face.underline_metrics(size)?;
+        Some(Rect::new(
+            x,
+            y + ascent + offset,
+            x + w,
+            y + ascent + offset + thickness,
+        )?)
+    } else {
+        None
+    };
+    let strike_rect = if strike {
+        let sy = y + ascent * 0.65;
+        let thick = (size * 0.06).max(0.5);
+        Some(Rect::new(x, sy, x + w, sy + thick)?)
+    } else {
+        None
+    };
+    Ok(TextRunLayout {
+        text,
+        font_size: size,
+        bold,
+        italic,
+        font_family: family.to_owned(),
+        bbox: Rect::new(x, y, x + w, y + height)?,
+        color_argb,
+        baseline: y + ascent,
+        underline: underline_rect,
+        strike: strike_rect,
+        highlight_argb,
+        rtl,
+    })
+}
+
+fn emit_rich_line(
+    metrics: &TextMetrics,
+    line: &TextLine,
+    y: f32,
+    apply_justify: bool,
+    book: &FontBook,
+    font_table: &[FontDeclaration],
+) -> Result<Vec<TextRunLayout>, DocsightError> {
+    let visible_runs: Vec<&InlineRun> = line
+        .runs
+        .iter()
+        .filter(|run| run.format.vanish != Some(true) && !run.text.is_empty())
+        .collect();
+    if visible_runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ordered_chunks = compute_rich_line_chunks(&visible_runs, line.base_rtl);
+    let ascent = ordered_chunks.iter().try_fold(0.0_f32, |ascent, chunk| {
+        let (family, size, bold, italic) = effective_run_props(
+            chunk.run,
+            &chunk.text,
+            &metrics.font_family,
+            metrics.font_size,
+            metrics.bold,
+            metrics.italic,
+            book,
+            font_table,
+        );
+        Ok::<_, DocsightError>(ascent.max(book.resolve(family, bold, italic)?.ascent(size)?))
+    })?;
+
+    if apply_justify {
+        struct JustifySegment<'a> {
+            run: &'a InlineRun,
+            text: String,
+            family: &'a str,
+            size: f32,
+            bold: bool,
+            italic: bool,
+            is_space: bool,
+            rtl: bool,
+        }
+        let mut segments: Vec<JustifySegment<'_>> = Vec::new();
+        let mut natural_width = 0.0_f32;
+        let mut space_gaps = 0_usize;
+        for chunk in ordered_chunks {
+            let (family, base_size, bold, italic) = effective_run_props(
+                chunk.run,
+                &chunk.text,
+                &metrics.font_family,
+                metrics.font_size,
+                metrics.bold,
+                metrics.italic,
+                book,
+                font_table,
+            );
+            let face = book.resolve(family, bold, italic)?;
+            for (piece, size) in transform_text_pieces(
+                &chunk.text,
+                base_size,
+                chunk.run.format.caps,
+                chunk.run.format.small_caps,
+            ) {
+                let chars: Vec<char> = piece.chars().collect();
+                let mut idx = 0_usize;
+                while idx < chars.len() {
+                    if chars[idx] == ' ' {
+                        let w = face
+                            .shape_cached_with_direction(" ", size, chunk.rtl)?
+                            .width;
+                        natural_width += w;
+                        segments.push(JustifySegment {
+                            run: chunk.run,
+                            text: " ".to_owned(),
+                            family,
+                            size,
+                            bold,
+                            italic,
+                            is_space: true,
+                            rtl: chunk.rtl,
+                        });
+                        idx += 1;
+                    } else {
+                        let start = idx;
+                        while idx < chars.len() && chars[idx] != ' ' {
+                            idx += 1;
+                        }
+                        let word: String = chars[start..idx].iter().collect();
+                        let w = face
+                            .shape_cached_with_direction(&word, size, chunk.rtl)?
+                            .width;
+                        natural_width += w;
+                        segments.push(JustifySegment {
+                            run: chunk.run,
+                            text: word,
+                            family,
+                            size,
+                            bold,
+                            italic,
+                            is_space: false,
+                            rtl: chunk.rtl,
+                        });
+                    }
+                }
+            }
+        }
+        while segments.last().is_some_and(|seg| seg.is_space) {
+            if let Some(seg) = segments.pop() {
+                natural_width -= book
+                    .resolve(seg.family, seg.bold, seg.italic)?
+                    .shape_cached_with_direction(&seg.text, seg.size, seg.rtl)?
+                    .width;
+            }
+        }
+        for seg in &segments {
+            if seg.is_space {
+                space_gaps += 1;
+            }
+        }
+        let extra = if space_gaps > 0 && line.line_limit > natural_width + 0.001 {
+            (line.line_limit - natural_width) / space_gaps as f32
+        } else {
+            0.0
+        };
+        let mut x = line.x;
+        let mut runs = Vec::new();
+        for seg in segments {
+            let face = book.resolve(seg.family, seg.bold, seg.italic)?;
+            let width = face
+                .shape_cached_with_direction(&seg.text, seg.size, seg.rtl)?
+                .width;
+            if seg.is_space {
+                x += width + extra;
+            } else {
+                runs.push(build_text_run_layout(
+                    seg.text,
+                    seg.family,
+                    seg.size,
+                    seg.bold,
+                    seg.italic,
+                    seg.run.format.color_argb.unwrap_or(metrics.color_argb),
+                    x,
+                    y,
+                    line.height,
+                    width,
+                    ascent,
+                    seg.run.format.underline == Some(true),
+                    seg.run.format.strike == Some(true),
+                    seg.run
+                        .format
+                        .highlight
+                        .as_deref()
+                        .and_then(crate::bidi::highlight_color_argb),
+                    seg.rtl,
+                    &face,
+                )?);
+                x += width;
+            }
+        }
+        return Ok(runs);
+    }
+
+    let mut x = line.x;
+    let mut runs = Vec::new();
+    for chunk in ordered_chunks {
+        let (run, seg_text, rtl) = (chunk.run, chunk.text, chunk.rtl);
+        let (family, base_size, bold, italic) = effective_run_props(
+            run,
+            &seg_text,
+            &metrics.font_family,
+            metrics.font_size,
+            metrics.bold,
+            metrics.italic,
+            book,
+            font_table,
+        );
+        let face = book.resolve(family, bold, italic)?;
+        let highlight = run
+            .format
+            .highlight
+            .as_deref()
+            .and_then(crate::bidi::highlight_color_argb);
+        for (piece, size) in
+            transform_text_pieces(&seg_text, base_size, run.format.caps, run.format.small_caps)
+        {
+            if !rtl && piece.contains('\t') {
+                let mut parts = piece.split('\t').peekable();
+                while let Some(part) = parts.next() {
+                    if !part.is_empty() {
+                        let width = face.shape_cached(part, size)?.width;
+                        runs.push(build_text_run_layout(
+                            part.to_owned(),
+                            family,
+                            size,
+                            bold,
+                            italic,
+                            run.format.color_argb.unwrap_or(metrics.color_argb),
+                            x,
+                            y,
+                            line.height,
+                            width,
+                            ascent,
+                            run.format.underline == Some(true),
+                            run.format.strike == Some(true),
+                            highlight,
+                            false,
+                            &face,
+                        )?);
+                        x += width;
+                    }
+                    if parts.peek().is_some() {
+                        let next_text = parts.peek().copied().unwrap_or("");
+                        let next_w = if next_text.is_empty() {
+                            0.0
+                        } else {
+                            face.shape_cached(next_text, size)?.width
+                        };
+                        let rel_x = (x - line.line_origin_x).max(0.0);
+                        let target_rel =
+                            next_tab_position(rel_x, &line.tab_stops, next_w, next_text);
+                        x = line.line_origin_x + target_rel.max(rel_x);
+                    }
+                }
+                continue;
+            }
+            let width = face.shape_cached_with_direction(&piece, size, rtl)?.width;
+            runs.push(build_text_run_layout(
+                piece,
+                family,
+                size,
+                bold,
+                italic,
+                run.format.color_argb.unwrap_or(metrics.color_argb),
+                x,
+                y,
+                line.height,
+                width,
+                ascent,
+                run.format.underline == Some(true),
+                run.format.strike == Some(true),
+                highlight,
+                rtl,
+                &face,
+            )?);
+            x += width;
+        }
+    }
+    Ok(runs)
+}
+
+fn emit_plain_line(
+    metrics: &TextMetrics,
+    line: &TextLine,
+    y: f32,
+    apply_justify: bool,
+    fonts: &FontBook,
+) -> Result<Vec<TextRunLayout>, DocsightError> {
+    let face = fonts.resolve(&metrics.font_family, metrics.bold, metrics.italic)?;
+    let ascent = face.ascent(metrics.font_size)?;
+    let has_rtl = crate::bidi::line_has_rtl(&line.text);
+    let mut runs = Vec::new();
+    if has_rtl {
+        let chars: Vec<char> = line.text.chars().collect();
+        let bidi_runs = crate::bidi::resolve_bidi_runs(&line.text, line.base_rtl);
+        if apply_justify {
+            let mut segments: Vec<(String, bool, bool)> = Vec::new();
+            let mut natural_width = 0.0_f32;
+            let mut space_gaps = 0_usize;
+            for bidi_run in bidi_runs {
+                let seg_chars = &chars[bidi_run.char_start..bidi_run.char_end];
+                let mut idx = 0_usize;
+                while idx < seg_chars.len() {
+                    if seg_chars[idx] == ' ' {
+                        natural_width += face
+                            .shape_cached_with_direction(" ", metrics.font_size, bidi_run.rtl)?
+                            .width;
+                        segments.push((" ".to_owned(), true, bidi_run.rtl));
+                        idx += 1;
+                    } else {
+                        let start = idx;
+                        while idx < seg_chars.len() && seg_chars[idx] != ' ' {
+                            idx += 1;
+                        }
+                        let word: String = seg_chars[start..idx].iter().collect();
+                        natural_width += face
+                            .shape_cached_with_direction(&word, metrics.font_size, bidi_run.rtl)?
+                            .width;
+                        segments.push((word, false, bidi_run.rtl));
+                    }
+                }
+            }
+            while segments.last().is_some_and(|(_, is_space, _)| *is_space) {
+                if let Some((text, _, rtl)) = segments.pop() {
+                    natural_width -= face
+                        .shape_cached_with_direction(&text, metrics.font_size, rtl)?
+                        .width;
+                }
+            }
+            for (_, is_space, _) in &segments {
+                if *is_space {
+                    space_gaps += 1;
+                }
+            }
+            let extra = if space_gaps > 0 && line.line_limit > natural_width + 0.001 {
+                (line.line_limit - natural_width) / space_gaps as f32
+            } else {
+                0.0
+            };
+            let mut x = line.x;
+            for (text, is_space, rtl) in segments {
+                let w = face
+                    .shape_cached_with_direction(&text, metrics.font_size, rtl)?
+                    .width;
+                if is_space {
+                    x += w + extra;
+                } else {
+                    runs.push(build_text_run_layout(
+                        text,
+                        &metrics.font_family,
+                        metrics.font_size,
+                        metrics.bold,
+                        metrics.italic,
+                        metrics.color_argb,
+                        x,
+                        y,
+                        line.height,
+                        w,
+                        ascent,
+                        false,
+                        false,
+                        None,
+                        rtl,
+                        &face,
+                    )?);
+                    x += w;
+                }
+            }
+            return Ok(runs);
+        }
+        let mut x = line.x;
+        for bidi_run in bidi_runs {
+            let seg: String = chars[bidi_run.char_start..bidi_run.char_end]
+                .iter()
+                .collect();
+            let width = face
+                .shape_cached_with_direction(&seg, metrics.font_size, bidi_run.rtl)?
+                .width;
+            runs.push(build_text_run_layout(
+                seg,
+                &metrics.font_family,
+                metrics.font_size,
+                metrics.bold,
+                metrics.italic,
+                metrics.color_argb,
+                x,
+                y,
+                line.height,
+                width,
+                ascent,
+                false,
+                false,
+                None,
+                bidi_run.rtl,
+                &face,
+            )?);
+            x += width;
+        }
+        return Ok(runs);
+    }
+    if apply_justify {
+        let trimmed = line.text.trim_end_matches(' ');
+        let words: Vec<&str> = trimmed.split(' ').collect();
+        let gaps = words.len().saturating_sub(1);
+        if gaps > 0 {
+            let space_w = face.shape_cached(" ", metrics.font_size)?.width;
+            let mut word_widths = Vec::with_capacity(words.len());
+            let mut natural_width = space_w * gaps as f32;
+            for word in &words {
+                let w = face.shape_cached(word, metrics.font_size)?.width;
+                natural_width += w;
+                word_widths.push(w);
+            }
+            let extra = if line.line_limit > natural_width + 0.001 {
+                (line.line_limit - natural_width) / gaps as f32
+            } else {
+                0.0
+            };
+            let mut x = line.x;
+            for (word, w) in words.into_iter().zip(word_widths) {
+                if !word.is_empty() {
+                    runs.push(build_text_run_layout(
+                        word.to_owned(),
+                        &metrics.font_family,
+                        metrics.font_size,
+                        metrics.bold,
+                        metrics.italic,
+                        metrics.color_argb,
+                        x,
+                        y,
+                        line.height,
+                        w,
+                        ascent,
+                        false,
+                        false,
+                        None,
+                        false,
+                        &face,
+                    )?);
+                }
+                x += w + space_w + extra;
+            }
+            return Ok(runs);
+        }
+    }
+    if line.text.contains('\t') {
+        let mut x = line.x;
+        let mut parts = line.text.split('\t').peekable();
+        while let Some(part) = parts.next() {
+            if !part.is_empty() {
+                let w = face.shape_cached(part, metrics.font_size)?.width;
+                runs.push(build_text_run_layout(
+                    part.to_owned(),
+                    &metrics.font_family,
+                    metrics.font_size,
+                    metrics.bold,
+                    metrics.italic,
+                    metrics.color_argb,
+                    x,
+                    y,
+                    line.height,
+                    w,
+                    ascent,
+                    false,
+                    false,
+                    None,
+                    false,
+                    &face,
+                )?);
+                x += w;
+            }
+            if parts.peek().is_some() {
+                let next_text = parts.peek().copied().unwrap_or("");
+                let next_w = if next_text.is_empty() {
+                    0.0
+                } else {
+                    face.shape_cached(next_text, metrics.font_size)?.width
+                };
+                let rel_x = (x - line.line_origin_x).max(0.0);
+                let target_rel = next_tab_position(rel_x, &line.tab_stops, next_w, next_text);
+                x = line.line_origin_x + target_rel.max(rel_x);
+            }
+        }
+        return Ok(runs);
+    }
+    runs.push(build_text_run_layout(
+        line.text.clone(),
+        &metrics.font_family,
+        metrics.font_size,
+        metrics.bold,
+        metrics.italic,
+        metrics.color_argb,
+        line.x,
+        y,
+        line.height,
+        line.width,
+        ascent,
+        false,
+        false,
+        None,
+        false,
+        &face,
+    )?);
+    Ok(runs)
 }
 
 #[derive(Clone, Debug)]
@@ -248,11 +943,14 @@ pub(crate) fn measure_block(
     styles: &[Style],
     resources: &[Resource],
     fonts: &FontBook,
+    font_table: &[FontDeclaration],
 ) -> Result<Measured, DocsightError> {
     let content_width = geometry.content_width();
     let margin_left = geometry.margin_left;
     if !block.inline_runs.is_empty() {
-        return Ok(Measured::Text(rich_text(block, geometry, styles, fonts)?));
+        return Ok(Measured::Text(rich_text(
+            block, geometry, styles, fonts, font_table,
+        )?));
     }
     match &block.content {
         BlockContent::Paragraph(paragraph) => {
@@ -411,11 +1109,18 @@ pub(crate) fn measure_block(
             }))
         }
         BlockContent::Table(_) => Ok(Measured::Table(crate::tables::measure(
-            block, geometry, styles, resources, fonts,
+            block, geometry, styles, resources, fonts, font_table,
         )?)),
-        BlockContent::Figure(figure) => Ok(Measured::Atomic {
-            height: figure_dimensions(figure)?.1 + 12.0,
-        }),
+        BlockContent::Figure(figure) => {
+            if figure.floating.is_some() {
+                let _ = figure_dimensions(figure)?;
+                Ok(Measured::Atomic { height: 0.0 })
+            } else {
+                Ok(Measured::Atomic {
+                    height: figure_dimensions(figure)?.1 + 12.0,
+                })
+            }
+        }
         BlockContent::Shape(_) => Ok(Measured::Atomic { height: 1.0 }),
         BlockContent::Unknown(_) => Ok(Measured::Atomic { height: 24.0 }),
     }
@@ -527,6 +1232,8 @@ fn formatted_text(
     let text_area = (content_width - indent_left - indent_right).max(1.0);
     let first_line_area = (text_area - indent_first_line.max(0.0)).max(1.0);
     let alignment = format.alignment.unwrap_or(TextAlignment::Left);
+    let base_rtl = crate::bidi::paragraph_base_rtl(text);
+    let justify = alignment == TextAlignment::Justify;
     let book = fonts;
     let face = book.resolve(&style.font_family, style.bold, style.italic)?;
     let wrapped =
@@ -547,8 +1254,17 @@ fn formatted_text(
         },
         &face,
     )?;
-    for line in &mut lines {
+    for (index, line) in lines.iter_mut().enumerate() {
         line.height = line_height;
+        line.justify = justify;
+        line.line_limit = if index == 0 {
+            first_line_area
+        } else {
+            text_area
+        };
+        line.base_rtl = base_rtl;
+        line.tab_stops = format.tab_stops.clone();
+        line.line_origin_x = margin_left + indent_left;
     }
     Ok(TextMetrics {
         font_size: style.font_size,
@@ -589,6 +1305,12 @@ fn positioned_lines(
                 text: line.text,
                 runs: Vec::new(),
                 height: font_size * 1.27,
+                justify: false,
+                line_limit: 0.0,
+                ends_with_hard_break: false,
+                base_rtl: false,
+                tab_stops: Vec::new(),
+                line_origin_x: 0.0,
             })
         })
         .collect()
@@ -599,6 +1321,7 @@ fn rich_text(
     geometry: &SectionGeometry,
     styles: &[Style],
     fonts: &FontBook,
+    font_table: &[FontDeclaration],
 ) -> Result<TextMetrics, DocsightError> {
     let text = block.text();
     if block
@@ -620,32 +1343,51 @@ fn rich_text(
     let mut start = 0_usize;
     let mut line_height = 0.0_f32;
     let mut largest_size = 0.0_f32;
+    let base_rtl = crate::bidi::paragraph_base_rtl(&text);
     for run in &block.inline_runs {
-        let family = run
-            .format
-            .font_family
-            .as_deref()
-            .unwrap_or(&base_style.font_family);
-        let size = run.format.font_size_pt.unwrap_or(base_style.font_size);
-        let shaped = book
-            .resolve(
-                family,
-                run.format.bold.unwrap_or(base_style.bold),
-                run.format.italic.unwrap_or(base_style.italic),
-            )?
-            .shape_cached(&run.text, size)?;
-        line_height = line_height.max(shaped.ascent + shaped.descent + shaped.line_gap);
-        largest_size = largest_size.max(size);
         let offsets: Vec<usize> = run.text.char_indices().map(|(offset, _)| offset).collect();
-        for glyph in shaped.glyphs.iter() {
-            let index = offsets
-                .partition_point(|offset| *offset <= glyph.cluster as usize)
-                .saturating_sub(1);
-            if let Some(width) = widths.get_mut(start + index) {
-                *width += glyph.advance;
+        let end = start + offsets.len();
+        if run.format.vanish == Some(true) {
+            ranges.push((start..end, run));
+            start = end;
+            continue;
+        }
+        for chunk in compute_rich_line_chunks(&[run], base_rtl) {
+            let seg_offset = start + chunk.char_start;
+            let (family, size, bold, italic) = effective_run_props(
+                run,
+                &chunk.text,
+                &base_style.font_family,
+                base_style.font_size,
+                base_style.bold,
+                base_style.italic,
+                book,
+                font_table,
+            );
+            let face = book.resolve(family, bold, italic)?;
+            for (piece, piece_size, orig_map) in transform_text_pieces_mapped(
+                &chunk.text,
+                size,
+                run.format.caps,
+                run.format.small_caps,
+            ) {
+                let shaped = face.shape_cached_with_direction(&piece, piece_size, chunk.rtl)?;
+                line_height = line_height.max(shaped.ascent + shaped.descent + shaped.line_gap);
+                largest_size = largest_size.max(piece_size);
+                let piece_offsets: Vec<usize> =
+                    piece.char_indices().map(|(offset, _)| offset).collect();
+                for glyph in shaped.glyphs.iter() {
+                    let piece_char_idx = piece_offsets
+                        .partition_point(|offset| *offset <= glyph.cluster as usize)
+                        .saturating_sub(1);
+                    if let Some(&orig_idx) = orig_map.get(piece_char_idx)
+                        && let Some(width) = widths.get_mut(seg_offset + orig_idx)
+                    {
+                        *width += glyph.advance;
+                    }
+                }
             }
         }
-        let end = start + offsets.len();
         ranges.push((start..end, run));
         start = end;
     }
@@ -671,6 +1413,7 @@ fn rich_text(
         });
     }
     let mut lines = Vec::new();
+    let justify = format.alignment == Some(TextAlignment::Justify);
     let mut start = 0_usize;
     while start < characters.len() {
         let indent = if lines.is_empty() { first_indent } else { 0.0 };
@@ -684,10 +1427,14 @@ fn rich_text(
             }
             width += widths[end];
             end += 1;
-            if characters[end - 1].is_whitespace() && characters[end - 1] != '\u{a0}' {
+            if end < characters.len()
+                && characters[end] != '\n'
+                && crate::bidi::can_break_after(characters[end - 1], characters[end])
+            {
                 last_break = Some(end);
             }
         }
+        let ends_with_hard_break = end < characters.len() && characters[end] == '\n';
         if end < characters.len()
             && characters[end] != '\n'
             && let Some(boundary) = last_break
@@ -698,30 +1445,44 @@ fn rich_text(
         let mut runs = Vec::new();
         let mut width = 0.0;
         let mut height = 0.0_f32;
+        let mut saw_vanished = false;
         for (range, run) in &ranges {
             let a = start.max(range.start);
             let b = end.min(range.end);
             if a >= b {
                 continue;
             }
+            if run.format.vanish == Some(true) {
+                saw_vanished = true;
+                continue;
+            }
             let mut fragment = (*run).clone();
             fragment.text = characters[a..b].iter().collect();
-            let face = book.resolve(
-                fragment
-                    .format
-                    .font_family
-                    .as_deref()
-                    .unwrap_or(&base_style.font_family),
-                fragment.format.bold.unwrap_or(base_style.bold),
-                fragment.format.italic.unwrap_or(base_style.italic),
-            )?;
-            let shaped = face.shape_cached(
-                &fragment.text,
-                fragment.format.font_size_pt.unwrap_or(base_style.font_size),
-            )?;
-            width += shaped.width;
-            height = height.max(shaped.ascent + shaped.descent + shaped.line_gap);
             runs.push(fragment);
+        }
+        let visible_refs: Vec<&InlineRun> = runs.iter().collect();
+        for chunk in compute_rich_line_chunks(&visible_refs, base_rtl) {
+            let (family, base_size, bold, italic) = effective_run_props(
+                chunk.run,
+                &chunk.text,
+                &base_style.font_family,
+                base_style.font_size,
+                base_style.bold,
+                base_style.italic,
+                book,
+                font_table,
+            );
+            let face = book.resolve(family, bold, italic)?;
+            for (piece, piece_size) in transform_text_pieces(
+                &chunk.text,
+                base_size,
+                chunk.run.format.caps,
+                chunk.run.format.small_caps,
+            ) {
+                let shaped = face.shape_cached_with_direction(&piece, piece_size, chunk.rtl)?;
+                width += shaped.width;
+                height = height.max(shaped.ascent + shaped.descent + shaped.line_gap);
+            }
         }
         let x = geometry.margin_left
             + left
@@ -731,13 +1492,24 @@ fn rich_text(
                 TextAlignment::Right => (limit - width).max(0.0),
                 _ => 0.0,
             };
+        let displayed_text = if runs.is_empty() && saw_vanished {
+            String::new()
+        } else {
+            displayed
+        };
         lines.push(TextLine {
-            text: displayed,
+            text: displayed_text,
             x,
             width: width.max(0.01),
             start_char: start,
             runs,
             height: resolved_line_height(format, height),
+            justify,
+            line_limit: limit,
+            ends_with_hard_break,
+            base_rtl,
+            tab_stops: format.tab_stops.clone(),
+            line_origin_x: geometry.margin_left + left,
         });
         start = end;
         if start < characters.len() && characters[start] == '\n' {
@@ -752,6 +1524,12 @@ fn rich_text(
             start_char: 0,
             runs: Vec::new(),
             height: line_height,
+            justify: false,
+            line_limit: available,
+            ends_with_hard_break: false,
+            base_rtl: false,
+            tab_stops: Vec::new(),
+            line_origin_x: geometry.margin_left + left,
         });
     }
     let marker = if let Some(list) = list {
@@ -818,7 +1596,7 @@ pub(crate) fn emit_atomic(
     resources: &[Resource],
 ) -> Result<EmittedBlock, DocsightError> {
     let margin_left = geometry.margin_left;
-    let block_id = block.id.clone();
+    let block_id = block.id;
     match &block.content {
         BlockContent::Table(_) => Err(DocsightError::BackendFailure {
             backend: "docsight-layout".to_owned(),
@@ -826,13 +1604,30 @@ pub(crate) fn emit_atomic(
         }),
         BlockContent::Figure(figure) => {
             let (width, height) = figure_dimensions(figure)?;
-            let total_height = height + 12.0;
-            let figure_rect = Rect::new(
-                margin_left,
-                base_y + 6.0,
-                margin_left + width,
-                base_y + 6.0 + height,
-            )?;
+            let (total_height, figure_rect) = if let Some(anchor) = &figure.floating {
+                let anchor_x = match anchor.horizontal_from.as_deref() {
+                    Some("page") => 0.0,
+                    _ => margin_left,
+                };
+                let anchor_y = match anchor.vertical_from.as_deref() {
+                    Some("page") => 0.0,
+                    Some("margin") => geometry.margin_top,
+                    _ => base_y,
+                };
+                let x0 = anchor_x + anchor.offset_x_pt;
+                let y0 = anchor_y + anchor.offset_y_pt;
+                (0.0, Rect::new(x0, y0, x0 + width, y0 + height)?)
+            } else {
+                (
+                    height + 12.0,
+                    Rect::new(
+                        margin_left,
+                        base_y + 6.0,
+                        margin_left + width,
+                        base_y + 6.0 + height,
+                    )?,
+                )
+            };
             let target = figure.resource_id.as_deref().and_then(|id| {
                 resources
                     .iter()

@@ -80,6 +80,7 @@ pub(crate) struct HeaderFooterContext<'a> {
     pub styles: &'a [docsight_core::Style],
     pub resources: &'a [docsight_core::Resource],
     pub fonts: &'a docsight_fonts::FontBook,
+    pub font_table: &'a [docsight_core::FontDeclaration],
 }
 
 pub(crate) fn project_headers_footers(
@@ -185,6 +186,7 @@ fn entry_layout(
     styles: &[docsight_core::Style],
     resources: &[docsight_core::Resource],
     fonts: &docsight_fonts::FontBook,
+    font_table: &[docsight_core::FontDeclaration],
     cache: &mut HeaderFooterCache,
 ) -> Result<Arc<EmittedBlock>, DocsightError> {
     if entry.blocks.is_empty() && !entry.text.is_empty() {
@@ -246,7 +248,9 @@ fn entry_layout(
     let geometry = SectionGeometry {
         columns: 1,
         column_gap: 0.0,
-        ..record.geometry
+        column_widths: None,
+        column_spacings: None,
+        ..record.geometry.clone()
     };
     for block in &entry.blocks {
         let mut owned;
@@ -257,11 +261,18 @@ fn entry_layout(
         } else {
             block
         };
-        let measured = measure_block(target_block, &geometry, styles, resources, fonts)?;
+        let measured = measure_block(
+            target_block,
+            &geometry,
+            styles,
+            resources,
+            fonts,
+            font_table,
+        )?;
         let emitted = match measured {
             Measured::Text(text) => EmittedBlock {
                 height: text.full_height(),
-                runs: text.emit(&(0..text.line_count()), output.height, fonts)?,
+                runs: text.emit(&(0..text.line_count()), output.height, fonts, font_table)?,
                 borders: Vec::new(),
                 images: Vec::new(),
                 fills: Vec::new(),
@@ -325,7 +336,7 @@ pub(crate) fn content_geometry(
     hints: &LayoutHints,
     cache: &mut HeaderFooterCache,
 ) -> Result<SectionGeometry, DocsightError> {
-    let mut geometry = record.geometry;
+    let mut geometry = record.geometry.clone();
     for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
         if let Some(entry) = select_entry(section, record, kind) {
             let measured = entry_layout(
@@ -337,6 +348,7 @@ pub(crate) fn content_geometry(
                 &document.styles,
                 &document.resources,
                 fonts,
+                &document.font_table,
                 cache,
             )?;
             if kind == HeaderFooterKind::Header {
@@ -384,9 +396,10 @@ fn project_entry(
         context.styles,
         context.resources,
         context.fonts,
+        context.font_table,
         cache,
     )?;
-    let geometry = record.geometry;
+    let geometry = &record.geometry;
     let height = measured.height;
     let (top, overlay_kind, label) = match kind {
         HeaderFooterKind::Header => (geometry.header_distance, OverlayKind::Header, "header"),
@@ -436,12 +449,18 @@ fn project_entry(
             },
             document_digest,
             &format!("page[{}]/{label}", record.number),
-        ),
+        )?,
         kind: overlay_kind,
         page: record.number,
         bbox: Some(bbox),
         text,
         source: SourceSpan::new(entry.part.clone()),
+        subtype: None,
+        author: None,
+        subject: None,
+        modified: None,
+        in_reply_to: None,
+        quad_points: Vec::new(),
     });
     Ok(())
 }

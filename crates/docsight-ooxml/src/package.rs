@@ -1,18 +1,42 @@
-use docsight_core::DocsightError;
+use docsight_core::{DocsightError, ResourceBudget};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use zip::ZipArchive;
 
-pub const MAX_PACKAGE_ENTRIES: usize = 2_048;
-pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_XML_PART_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_BINARY_PART_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_PACKAGE_ENTRIES: usize = docsight_core::DEFAULT_PACKAGE_ENTRIES;
+pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = docsight_core::DEFAULT_PACKAGE_UNCOMPRESSED_BYTES;
+pub const MAX_XML_PART_BYTES: u64 = docsight_core::DEFAULT_XML_PART_BYTES;
+pub const MAX_BINARY_PART_BYTES: u64 = docsight_core::DEFAULT_BINARY_PART_BYTES;
 pub const MAX_COMPRESSION_RATIO: u64 = 200;
 const CENTRAL_DIRECTORY_HEADER_BYTES: usize = 46;
 const LOCAL_FILE_HEADER_BYTES: usize = 30;
 const END_OF_CENTRAL_DIRECTORY_BYTES: usize = 22;
+const ZIP64_EOCD_FIXED_BYTES: usize = 56;
+const ZIP64_EOCD_LOCATOR_BYTES: usize = 20;
+const ZIP64_EOCD_SIGNATURE: &[u8; 4] = b"PK\x06\x06";
+const ZIP64_EOCD_LOCATOR_SIGNATURE: &[u8; 4] = b"PK\x06\x07";
+const ZIP64_EXTRA_FIELD_ID: u16 = 0x0001;
 const DATA_DESCRIPTOR_FLAG: u16 = 0x0008;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArchiveLimits {
+    max_package_entries: usize,
+    max_total_uncompressed_bytes: u64,
+    max_xml_part_bytes: u64,
+    max_binary_part_bytes: u64,
+}
+
+impl ArchiveLimits {
+    fn from_budget(budget: &ResourceBudget) -> Self {
+        Self {
+            max_package_entries: budget.max_package_entries,
+            max_total_uncompressed_bytes: budget.max_package_uncompressed_bytes,
+            max_xml_part_bytes: budget.max_xml_part_bytes,
+            max_binary_part_bytes: budget.max_binary_part_bytes,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpcPartDigest {
@@ -32,6 +56,7 @@ struct RatioCheckedReader<R> {
     part_resource: &'static str,
     part_limit: u64,
     remaining_archive: u64,
+    archive_limit: u64,
     inflated_bytes: u64,
     limit_error: Option<DocsightError>,
 }
@@ -43,6 +68,7 @@ impl<R> RatioCheckedReader<R> {
         part_resource: &'static str,
         part_limit: u64,
         remaining_archive: u64,
+        archive_limit: u64,
     ) -> Result<Self, DocsightError> {
         let ratio_limit = compressed_size
             .checked_mul(MAX_COMPRESSION_RATIO)
@@ -53,6 +79,7 @@ impl<R> RatioCheckedReader<R> {
             part_resource,
             part_limit,
             remaining_archive,
+            archive_limit,
             inflated_bytes: 0,
             limit_error: None,
         })
@@ -75,7 +102,7 @@ impl<R> RatioCheckedReader<R> {
         } else if attempted > self.remaining_archive {
             Some(resource_limit(
                 "package uncompressed size",
-                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                self.archive_limit,
             ))
         } else {
             None
@@ -143,19 +170,30 @@ pub struct ArchiveStats {
 
 pub struct DocxArchive<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
+    limits: ArchiveLimits,
     remaining_archive: u64,
     stats: ArchiveStats,
 }
 
 impl<'a> DocxArchive<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, DocsightError> {
-        preflight_archive(bytes)?;
+        Self::open_with_budget(bytes, &ResourceBudget::default())
+    }
+
+    pub fn open_with_budget(
+        bytes: &'a [u8],
+        budget: &ResourceBudget,
+    ) -> Result<Self, DocsightError> {
+        budget.validate()?;
+        let limits = ArchiveLimits::from_budget(budget);
+        preflight_archive(bytes, limits)?;
         let cursor = Cursor::new(bytes);
         let mut archive = ZipArchive::new(cursor).map_err(zip_error)?;
-        validate_archive(&mut archive)?;
+        validate_archive(&mut archive, limits)?;
         Ok(Self {
             archive,
-            remaining_archive: MAX_TOTAL_UNCOMPRESSED_BYTES,
+            limits,
+            remaining_archive: limits.max_total_uncompressed_bytes,
             stats: ArchiveStats {
                 preflight_count: 1,
                 archive_open_count: 1,
@@ -171,98 +209,327 @@ impl<'a> DocxArchive<'a> {
     }
 
     pub fn read_parts(&mut self, media_policy: MediaPolicy) -> Result<DocxParts, DocsightError> {
-        require_part(&mut self.archive, "[Content_Types].xml")?;
-        let document = read_xml_part(
+        let content_types_xml = read_xml_part(
             &mut self.archive,
-            "word/document.xml",
+            "[Content_Types].xml",
+            self.limits,
             &mut self.remaining_archive,
         )?
         .ok_or_else(|| DocsightError::MalformedDocument {
-            message: "required OOXML part is missing: word/document.xml".to_owned(),
+            message: "required OOXML part is missing: [Content_Types].xml".to_owned(),
         })?;
-        let styles = read_xml_part(
+        let content_types = parse_content_types(&content_types_xml)?;
+
+        let package_rels_xml = read_xml_part(
             &mut self.archive,
-            "word/styles.xml",
+            "_rels/.rels",
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let numbering = read_xml_part(
+        let package_rels = parse_rel_targets(package_rels_xml.as_deref(), "")?;
+
+        let document_path = select_single_part(
+            &package_rels,
+            &content_types,
+            &["/officeDocument"],
+            &[
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.ms-word.document.macroEnabled.main+xml",
+            ],
+        )
+        .ok_or_else(|| DocsightError::MalformedDocument {
+            message: "required OOXML part is missing: main document relationship or content-type override".to_owned(),
+        })?;
+        let document = read_xml_part(
             &mut self.archive,
-            "word/numbering.xml",
+            &document_path,
+            self.limits,
             &mut self.remaining_archive,
-        )?;
-        let settings = read_xml_part(
-            &mut self.archive,
-            "word/settings.xml",
-            &mut self.remaining_archive,
-        )?;
+        )?
+        .ok_or_else(|| DocsightError::MalformedDocument {
+            message: format!("required OOXML part is missing: {document_path}"),
+        })?;
+
+        let doc_dir = part_dir(&document_path);
+        let doc_rels_path = part_rels_path(&document_path);
         let rels = read_xml_part(
             &mut self.archive,
-            "word/_rels/document.xml.rels",
+            &doc_rels_path,
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let footnotes = read_xml_part(
+        let doc_rels = parse_rel_targets(rels.as_deref(), doc_dir)?;
+
+        let styles_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/styles"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"],
+        );
+        let numbering_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/numbering"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"],
+        );
+        let settings_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/settings"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"],
+        );
+        let theme_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/theme"],
+            &["application/vnd.openxmlformats-officedocument.theme+xml"],
+        );
+        let font_table_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/fontTable"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"],
+        );
+        let footnotes_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/footnotes"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"],
+        );
+        let endnotes_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/endnotes"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"],
+        );
+        let comments_path = select_single_part(
+            &doc_rels,
+            &content_types,
+            &["/comments"],
+            &["application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"],
+        );
+        let core_path = select_single_part(
+            &package_rels,
+            &content_types,
+            &["/metadata/core-properties"],
+            &["application/vnd.openxmlformats-package.core-properties+xml"],
+        );
+        let extended_path = select_single_part(
+            &package_rels,
+            &content_types,
+            &["/extended-properties"],
+            &["application/vnd.openxmlformats-officedocument.extended-properties+xml"],
+        );
+        let custom_path = select_single_part(
+            &package_rels,
+            &content_types,
+            &["/custom-properties"],
+            &["application/vnd.openxmlformats-officedocument.custom-properties+xml"],
+        );
+
+        let styles = read_optional_xml(
             &mut self.archive,
-            "word/footnotes.xml",
+            styles_path.as_deref(),
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let endnotes = read_xml_part(
+        let numbering = read_optional_xml(
             &mut self.archive,
-            "word/endnotes.xml",
+            numbering_path.as_deref(),
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let comments = read_xml_part(
+        let settings = read_optional_xml(
             &mut self.archive,
-            "word/comments.xml",
+            settings_path.as_deref(),
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let core_properties = read_xml_part(
+        let theme = read_optional_xml(
             &mut self.archive,
-            "docProps/core.xml",
+            theme_path.as_deref(),
+            self.limits,
             &mut self.remaining_archive,
         )?;
-        let extended_properties = read_xml_part(
+        let font_table = read_optional_xml(
             &mut self.archive,
-            "docProps/app.xml",
+            font_table_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let footnotes = read_optional_xml(
+            &mut self.archive,
+            footnotes_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let endnotes = read_optional_xml(
+            &mut self.archive,
+            endnotes_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let comments = read_optional_xml(
+            &mut self.archive,
+            comments_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let core_properties = read_optional_xml(
+            &mut self.archive,
+            core_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let extended_properties = read_optional_xml(
+            &mut self.archive,
+            extended_path.as_deref(),
+            self.limits,
+            &mut self.remaining_archive,
+        )?;
+        let custom_properties = read_optional_xml(
+            &mut self.archive,
+            custom_path.as_deref(),
+            self.limits,
             &mut self.remaining_archive,
         )?;
 
-        let mut header_names = Vec::new();
-        let mut footer_names = Vec::new();
-        let mut binary_entries = Vec::new();
-        let mut inert_names = Vec::new();
-        for index in 0..self.archive.len() {
-            let file = self.archive.by_index(index).map_err(zip_error)?;
-            let name = file.name();
-            if name.starts_with("word/header") && name.ends_with(".xml") {
-                header_names.push(name.to_owned());
-            } else if name.starts_with("word/footer") && name.ends_with(".xml") {
-                footer_names.push(name.to_owned());
-            }
-            if !file.is_dir() {
-                if name.starts_with("word/media/") || name.starts_with("media/") {
-                    binary_entries.push((name.to_owned(), file.compressed_size(), file.size()));
-                }
-                if is_inert_part(name) {
-                    inert_names.push(name.to_owned());
-                }
-            }
-        }
+        let header_names = collect_parts(
+            &doc_rels,
+            &content_types,
+            "/header",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+        );
+        let footer_names = collect_parts(
+            &doc_rels,
+            &content_types,
+            "/footer",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+        );
 
         let mut headers = Vec::new();
+        let mut part_rels = BTreeMap::new();
         for name in header_names {
-            if let Some(text) =
-                read_xml_part(&mut self.archive, &name, &mut self.remaining_archive)?
-            {
+            if let Some(text) = read_xml_part(
+                &mut self.archive,
+                &name,
+                self.limits,
+                &mut self.remaining_archive,
+            )? {
+                let rel_path = part_rels_path(&name);
+                if let Some(rel_xml) = read_xml_part(
+                    &mut self.archive,
+                    &rel_path,
+                    self.limits,
+                    &mut self.remaining_archive,
+                )? {
+                    part_rels.insert(name.clone(), rel_xml);
+                }
                 headers.push((name, text));
             }
         }
 
         let mut footers = Vec::new();
         for name in footer_names {
-            if let Some(text) =
-                read_xml_part(&mut self.archive, &name, &mut self.remaining_archive)?
-            {
+            if let Some(text) = read_xml_part(
+                &mut self.archive,
+                &name,
+                self.limits,
+                &mut self.remaining_archive,
+            )? {
+                let rel_path = part_rels_path(&name);
+                if let Some(rel_xml) = read_xml_part(
+                    &mut self.archive,
+                    &rel_path,
+                    self.limits,
+                    &mut self.remaining_archive,
+                )? {
+                    part_rels.insert(name.clone(), rel_xml);
+                }
                 footers.push((name, text));
+            }
+        }
+
+        for extra_part in [
+            footnotes_path.as_deref(),
+            endnotes_path.as_deref(),
+            comments_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let rel_path = part_rels_path(extra_part);
+            if let Some(rel_xml) = read_xml_part(
+                &mut self.archive,
+                &rel_path,
+                self.limits,
+                &mut self.remaining_archive,
+            )? {
+                part_rels.insert(extra_part.to_owned(), rel_xml);
+            }
+        }
+
+        let mut custom_xml_names = BTreeSet::new();
+        for (rel_type, target) in &doc_rels {
+            if rel_type.ends_with("/customXml") {
+                custom_xml_names.insert(target.clone());
+            }
+        }
+        for part in content_types.overrides.keys() {
+            if part.starts_with("customXml/") && part.to_ascii_lowercase().ends_with(".xml") {
+                custom_xml_names.insert(part.clone());
+            }
+        }
+        let mut custom_xml_digests = BTreeMap::new();
+        for name in custom_xml_names {
+            if let Some(xml) = read_xml_part(
+                &mut self.archive,
+                &name,
+                self.limits,
+                &mut self.remaining_archive,
+            )? {
+                let sha256 = Sha256::digest(xml.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                custom_xml_digests.insert(name, sha256);
+            }
+        }
+
+        let mut referenced_images = BTreeSet::new();
+        for (rel_type, target) in &doc_rels {
+            if rel_type.ends_with("/image") {
+                referenced_images.insert(target.clone());
+            }
+        }
+        for (owner_part, rel_xml) in &part_rels {
+            let owner_dir = part_dir(owner_part);
+            for (rel_type, target) in parse_rel_targets(Some(rel_xml.as_str()), owner_dir)? {
+                if rel_type.ends_with("/image") {
+                    referenced_images.insert(target);
+                }
+            }
+        }
+
+        let mut binary_entries = Vec::new();
+        let mut inert_names = Vec::new();
+        for index in 0..self.archive.len() {
+            let file = self.archive.by_index(index).map_err(zip_error)?;
+            let name = file.name();
+            if !file.is_dir() {
+                let declared_image = content_types
+                    .content_type_for(name)
+                    .is_some_and(|ct| ct.starts_with("image/"));
+                if name.starts_with("word/media/")
+                    || name.starts_with("media/")
+                    || declared_image
+                    || referenced_images.contains(name)
+                {
+                    binary_entries.push((name.to_owned(), file.compressed_size(), file.size()));
+                }
+                if is_inert_part(name) {
+                    inert_names.push(name.to_owned());
+                }
             }
         }
 
@@ -276,10 +543,10 @@ impl<'a> DocxArchive<'a> {
             match media_policy {
                 MediaPolicy::Skip => {}
                 MediaPolicy::MetadataOnly => {
-                    if declared_size_bytes > MAX_BINARY_PART_BYTES {
+                    if declared_size_bytes > self.limits.max_binary_part_bytes {
                         return Err(resource_limit(
                             "binary OOXML part size",
-                            MAX_BINARY_PART_BYTES,
+                            self.limits.max_binary_part_bytes,
                         ));
                     }
                     let format = detect_image_format_from_name(&name).to_owned();
@@ -298,7 +565,8 @@ impl<'a> DocxArchive<'a> {
                         &mut self.archive,
                         &name,
                         "binary OOXML part size",
-                        MAX_BINARY_PART_BYTES,
+                        self.limits.max_binary_part_bytes,
+                        self.limits.max_total_uncompressed_bytes,
                         &mut self.remaining_archive,
                         true,
                     )?;
@@ -327,24 +595,37 @@ impl<'a> DocxArchive<'a> {
         inert_names.sort();
         let mut inert_part_digests = BTreeMap::new();
         for name in inert_names {
-            let (digest, _) =
-                hash_binary_part(&mut self.archive, &name, &mut self.remaining_archive)?;
+            let (digest, _) = hash_binary_part(
+                &mut self.archive,
+                &name,
+                self.limits,
+                &mut self.remaining_archive,
+            )?;
             inert_part_digests.insert(name, digest);
         }
 
         Ok(DocxParts {
+            document_path,
             document,
             styles,
             numbering,
             settings,
+            theme,
+            font_table,
             rels,
             headers,
             footers,
+            footnotes_path,
             footnotes,
+            endnotes_path,
             endnotes,
+            comments_path,
             comments,
+            part_rels,
             core_properties,
             extended_properties,
+            custom_properties,
+            custom_xml_digests,
             media_paths,
             media_metadata,
             binary_part_digests,
@@ -361,18 +642,19 @@ impl<'a> DocxArchive<'a> {
         };
         let declared_size = file.size();
         let compressed_size = file.compressed_size();
-        if declared_size > MAX_BINARY_PART_BYTES {
+        if declared_size > self.limits.max_binary_part_bytes {
             return Err(resource_limit(
                 "binary OOXML part size",
-                MAX_BINARY_PART_BYTES,
+                self.limits.max_binary_part_bytes,
             ));
         }
         let mut reader = RatioCheckedReader::new(
             file,
             compressed_size,
             "binary OOXML part size",
-            MAX_BINARY_PART_BYTES,
-            MAX_TOTAL_UNCOMPRESSED_BYTES,
+            self.limits.max_binary_part_bytes,
+            self.limits.max_total_uncompressed_bytes,
+            self.limits.max_total_uncompressed_bytes,
         )?;
         let mut content = Vec::new();
         if let Err(error) = reader.read_to_end(&mut content) {
@@ -398,18 +680,27 @@ impl<'a> DocxArchive<'a> {
 }
 
 pub struct DocxParts {
+    pub document_path: String,
     pub document: String,
     pub styles: Option<String>,
     pub numbering: Option<String>,
     pub settings: Option<String>,
+    pub theme: Option<String>,
+    pub font_table: Option<String>,
     pub rels: Option<String>,
     pub headers: Vec<(String, String)>,
     pub footers: Vec<(String, String)>,
+    pub footnotes_path: Option<String>,
     pub footnotes: Option<String>,
+    pub endnotes_path: Option<String>,
     pub endnotes: Option<String>,
+    pub comments_path: Option<String>,
     pub comments: Option<String>,
+    pub part_rels: BTreeMap<String, String>,
     pub core_properties: Option<String>,
     pub extended_properties: Option<String>,
+    pub custom_properties: Option<String>,
+    pub custom_xml_digests: BTreeMap<String, String>,
     pub media_paths: BTreeSet<String>,
     pub media_metadata: BTreeMap<String, MediaPartMetadata>,
     pub binary_part_digests: BTreeMap<String, String>,
@@ -418,7 +709,14 @@ pub struct DocxParts {
 }
 
 pub fn inspect_opc_parts(bytes: &[u8]) -> Result<BTreeMap<String, OpcPartDigest>, DocsightError> {
-    let mut docx = DocxArchive::open(bytes)?;
+    inspect_opc_parts_with_budget(bytes, &ResourceBudget::default())
+}
+
+pub fn inspect_opc_parts_with_budget(
+    bytes: &[u8],
+    budget: &ResourceBudget,
+) -> Result<BTreeMap<String, OpcPartDigest>, DocsightError> {
+    let mut docx = DocxArchive::open_with_budget(bytes, budget)?;
     let mut names = Vec::with_capacity(docx.archive.len());
     for index in 0..docx.archive.len() {
         let file = docx.archive.by_index(index).map_err(zip_error)?;
@@ -430,15 +728,16 @@ pub fn inspect_opc_parts(bytes: &[u8]) -> Result<BTreeMap<String, OpcPartDigest>
     let mut parts = BTreeMap::new();
     for name in names {
         let (part_resource, part_limit) = if is_xml_part_name(&name) {
-            ("XML part size", MAX_XML_PART_BYTES)
+            ("XML part size", docx.limits.max_xml_part_bytes)
         } else {
-            ("binary OOXML part size", MAX_BINARY_PART_BYTES)
+            ("binary OOXML part size", docx.limits.max_binary_part_bytes)
         };
         let streamed = stream_hash_part(
             &mut docx.archive,
             &name,
             part_resource,
             part_limit,
+            docx.limits.max_total_uncompressed_bytes,
             &mut docx.remaining_archive,
             false,
         )?;
@@ -453,35 +752,10 @@ pub fn inspect_opc_parts(bytes: &[u8]) -> Result<BTreeMap<String, OpcPartDigest>
     Ok(parts)
 }
 
-fn preflight_archive(bytes: &[u8]) -> Result<(), DocsightError> {
+fn preflight_archive(bytes: &[u8], limits: ArchiveLimits) -> Result<(), DocsightError> {
     let end_record = find_end_of_central_directory(bytes)?;
-    let disk = read_u16(bytes, end_record + 4)?;
-    let central_disk = read_u16(bytes, end_record + 6)?;
-    let disk_entries = read_u16(bytes, end_record + 8)?;
-    let total_entries = read_u16(bytes, end_record + 10)?;
-    if disk != 0 || central_disk != 0 || disk_entries != total_entries {
-        return Err(archive_metadata_error(
-            "multi-disk OPC packages are unsupported",
-        ));
-    }
-    if usize::from(total_entries) > MAX_PACKAGE_ENTRIES {
-        return Err(resource_limit(
-            "package entry count",
-            MAX_PACKAGE_ENTRIES as u64,
-        ));
-    }
-    let central_size = usize::try_from(read_u32(bytes, end_record + 12)?)
-        .map_err(|_| archive_metadata_error("central directory size overflow"))?;
-    let central_offset = usize::try_from(read_u32(bytes, end_record + 16)?)
-        .map_err(|_| archive_metadata_error("central directory offset overflow"))?;
-    let central_end = central_offset
-        .checked_add(central_size)
-        .ok_or_else(|| archive_metadata_error("central directory range overflow"))?;
-    if central_end != end_record {
-        return Err(archive_metadata_error(
-            "central directory range does not end at its terminal record",
-        ));
-    }
+    let (central_offset, central_end, total_entries) =
+        resolve_central_directory(bytes, end_record, limits.max_package_entries)?;
 
     let mut cursor = central_offset;
     let mut total_uncompressed = 0_u64;
@@ -498,21 +772,37 @@ fn preflight_archive(bytes: &[u8]) -> Result<(), DocsightError> {
             ));
         }
         let flags = read_u16(bytes, cursor + 8)?;
-        let compressed = u64::from(read_u32(bytes, cursor + 20)?);
-        let uncompressed = u64::from(read_u32(bytes, cursor + 24)?);
+        let compressed_32 = read_u32(bytes, cursor + 20)?;
+        let uncompressed_32 = read_u32(bytes, cursor + 24)?;
         let name_length = usize::from(read_u16(bytes, cursor + 28)?);
         let extra_length = usize::from(read_u16(bytes, cursor + 30)?);
         let comment_length = usize::from(read_u16(bytes, cursor + 32)?);
-        let start_disk = read_u16(bytes, cursor + 34)?;
-        let local_offset = read_u32(bytes, cursor + 42)?;
-        if compressed == u64::from(u32::MAX)
-            || uncompressed == u64::from(u32::MAX)
-            || local_offset == u32::MAX
-        {
+        let start_disk_16 = read_u16(bytes, cursor + 34)?;
+        let local_offset_32 = read_u32(bytes, cursor + 42)?;
+        let extra_start = fixed_end
+            .checked_add(name_length)
+            .ok_or_else(|| archive_metadata_error("central directory entry range overflow"))?;
+        let extra_end = extra_start.checked_add(extra_length).ok_or_else(|| {
+            archive_metadata_error("central directory extra field range overflow")
+        })?;
+        let entry_end = extra_end
+            .checked_add(comment_length)
+            .ok_or_else(|| archive_metadata_error("central directory entry range overflow"))?;
+        if entry_end > central_end {
             return Err(archive_metadata_error(
-                "ZIP64 OPC package metadata is unsupported",
+                "central directory entry exceeds its declared range",
             ));
         }
+        let extra = bytes
+            .get(extra_start..extra_end)
+            .ok_or_else(|| archive_metadata_error("truncated central directory extra field"))?;
+        let (compressed, uncompressed, local_offset, start_disk) = parse_central_zip64_fields(
+            extra,
+            compressed_32,
+            uncompressed_32,
+            local_offset_32,
+            start_disk_16,
+        )?;
         if start_disk != 0 {
             return Err(archive_metadata_error(
                 "multi-disk OPC package entry is unsupported",
@@ -538,24 +828,18 @@ fn preflight_archive(bytes: &[u8]) -> Result<(), DocsightError> {
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed)
             .ok_or_else(|| {
-                resource_limit("package uncompressed size", MAX_TOTAL_UNCOMPRESSED_BYTES)
+                resource_limit(
+                    "package uncompressed size",
+                    limits.max_total_uncompressed_bytes,
+                )
             })?;
-        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+        if total_uncompressed > limits.max_total_uncompressed_bytes {
             return Err(resource_limit(
                 "package uncompressed size",
-                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                limits.max_total_uncompressed_bytes,
             ));
         }
-        cursor = fixed_end
-            .checked_add(name_length)
-            .and_then(|value| value.checked_add(extra_length))
-            .and_then(|value| value.checked_add(comment_length))
-            .ok_or_else(|| archive_metadata_error("central directory entry range overflow"))?;
-        if cursor > central_end {
-            return Err(archive_metadata_error(
-                "central directory entry exceeds its declared range",
-            ));
-        }
+        cursor = entry_end;
     }
     if cursor != central_end {
         return Err(archive_metadata_error(
@@ -563,6 +847,261 @@ fn preflight_archive(bytes: &[u8]) -> Result<(), DocsightError> {
         ));
     }
     Ok(())
+}
+
+fn resolve_central_directory(
+    bytes: &[u8],
+    end_record: usize,
+    max_entries: usize,
+) -> Result<(usize, usize, u64), DocsightError> {
+    let disk = read_u16(bytes, end_record + 4)?;
+    let central_disk = read_u16(bytes, end_record + 6)?;
+    let disk_entries = read_u16(bytes, end_record + 8)?;
+    let total_entries = read_u16(bytes, end_record + 10)?;
+    let central_size_32 = read_u32(bytes, end_record + 12)?;
+    let central_offset_32 = read_u32(bytes, end_record + 16)?;
+    let has_locator = end_record >= ZIP64_EOCD_LOCATOR_BYTES
+        && bytes
+            .get(end_record - ZIP64_EOCD_LOCATOR_BYTES..end_record - ZIP64_EOCD_LOCATOR_BYTES + 4)
+            == Some(ZIP64_EOCD_LOCATOR_SIGNATURE);
+    let has_sentinel = disk == u16::MAX
+        || central_disk == u16::MAX
+        || disk_entries == u16::MAX
+        || total_entries == u16::MAX
+        || central_size_32 == u32::MAX
+        || central_offset_32 == u32::MAX;
+    if has_sentinel && !has_locator {
+        return Err(archive_metadata_error(
+            "ZIP64 end of central directory locator is missing",
+        ));
+    }
+    if !has_locator {
+        if disk != 0 || central_disk != 0 || disk_entries != total_entries {
+            return Err(archive_metadata_error(
+                "multi-disk OPC packages are unsupported",
+            ));
+        }
+        if usize::from(total_entries) > max_entries {
+            return Err(resource_limit("package entry count", max_entries as u64));
+        }
+        let central_size = usize::try_from(central_size_32)
+            .map_err(|_| archive_metadata_error("central directory size overflow"))?;
+        let central_offset = usize::try_from(central_offset_32)
+            .map_err(|_| archive_metadata_error("central directory offset overflow"))?;
+        let central_end = central_offset
+            .checked_add(central_size)
+            .ok_or_else(|| archive_metadata_error("central directory range overflow"))?;
+        if central_end != end_record {
+            return Err(archive_metadata_error(
+                "central directory range does not end at its terminal record",
+            ));
+        }
+        return Ok((central_offset, central_end, u64::from(total_entries)));
+    }
+    let locator_offset = end_record - ZIP64_EOCD_LOCATOR_BYTES;
+    let locator_disk = read_u32(bytes, locator_offset + 4)?;
+    let eocd64_offset_u64 = read_u64(bytes, locator_offset + 8)?;
+    let total_disks = read_u32(bytes, locator_offset + 16)?;
+    if locator_disk != 0 || total_disks != 1 {
+        return Err(archive_metadata_error(
+            "multi-disk ZIP64 OPC packages are unsupported",
+        ));
+    }
+    let eocd64_offset = usize::try_from(eocd64_offset_u64)
+        .map_err(|_| archive_metadata_error("ZIP64 EOCD offset overflow"))?;
+    let eocd64_fixed_end = eocd64_offset
+        .checked_add(ZIP64_EOCD_FIXED_BYTES)
+        .ok_or_else(|| archive_metadata_error("ZIP64 EOCD range overflow"))?;
+    if eocd64_fixed_end > locator_offset {
+        return Err(archive_metadata_error("truncated ZIP64 EOCD record"));
+    }
+    if bytes.get(eocd64_offset..eocd64_offset + 4) != Some(ZIP64_EOCD_SIGNATURE) {
+        return Err(archive_metadata_error("invalid ZIP64 EOCD signature"));
+    }
+    let remaining_size = read_u64(bytes, eocd64_offset + 4)?;
+    if remaining_size < 44 {
+        return Err(archive_metadata_error(
+            "ZIP64 EOCD record size is too small",
+        ));
+    }
+    let remaining_usize = usize::try_from(remaining_size)
+        .map_err(|_| archive_metadata_error("ZIP64 EOCD record size overflow"))?;
+    let eocd64_end = eocd64_offset
+        .checked_add(12)
+        .and_then(|value| value.checked_add(remaining_usize))
+        .ok_or_else(|| archive_metadata_error("ZIP64 EOCD record end overflow"))?;
+    if eocd64_end != locator_offset {
+        return Err(archive_metadata_error(
+            "ZIP64 EOCD record does not end at its locator",
+        ));
+    }
+    let disk_64 = read_u32(bytes, eocd64_offset + 16)?;
+    let central_disk_64 = read_u32(bytes, eocd64_offset + 20)?;
+    let disk_entries_64 = read_u64(bytes, eocd64_offset + 24)?;
+    let total_entries_64 = read_u64(bytes, eocd64_offset + 32)?;
+    let central_size_64 = read_u64(bytes, eocd64_offset + 40)?;
+    let central_offset_64 = read_u64(bytes, eocd64_offset + 48)?;
+    if disk_64 != 0 || central_disk_64 != 0 || disk_entries_64 != total_entries_64 {
+        return Err(archive_metadata_error(
+            "multi-disk ZIP64 OPC packages are unsupported",
+        ));
+    }
+    if (disk != u16::MAX && u32::from(disk) != disk_64)
+        || (central_disk != u16::MAX && u32::from(central_disk) != central_disk_64)
+        || (disk_entries != u16::MAX && u64::from(disk_entries) != disk_entries_64)
+        || (total_entries != u16::MAX && u64::from(total_entries) != total_entries_64)
+        || (central_size_32 != u32::MAX && u64::from(central_size_32) != central_size_64)
+        || (central_offset_32 != u32::MAX && u64::from(central_offset_32) != central_offset_64)
+    {
+        return Err(archive_metadata_error(
+            "ZIP64 EOCD disagrees with standard EOCD fields",
+        ));
+    }
+    if total_entries_64 > max_entries as u64 {
+        return Err(resource_limit("package entry count", max_entries as u64));
+    }
+    let central_size = usize::try_from(central_size_64)
+        .map_err(|_| archive_metadata_error("ZIP64 central directory size overflow"))?;
+    let central_offset = usize::try_from(central_offset_64)
+        .map_err(|_| archive_metadata_error("ZIP64 central directory offset overflow"))?;
+    let central_end = central_offset
+        .checked_add(central_size)
+        .ok_or_else(|| archive_metadata_error("ZIP64 central directory range overflow"))?;
+    if central_end != eocd64_offset {
+        return Err(archive_metadata_error(
+            "ZIP64 central directory range does not end at its EOCD64 record",
+        ));
+    }
+    Ok((central_offset, central_end, total_entries_64))
+}
+
+fn find_zip64_extra_field(extra: &[u8]) -> Result<Option<&[u8]>, DocsightError> {
+    let mut cursor = 0_usize;
+    let mut found = None;
+    while cursor < extra.len() {
+        let header_end = cursor
+            .checked_add(4)
+            .ok_or_else(|| archive_metadata_error("ZIP extra field offset overflow"))?;
+        let header = extra
+            .get(cursor..header_end)
+            .ok_or_else(|| archive_metadata_error("truncated ZIP extra field header"))?;
+        let id = u16::from_le_bytes([header[0], header[1]]);
+        let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let payload_end = header_end
+            .checked_add(size)
+            .ok_or_else(|| archive_metadata_error("ZIP extra field size overflow"))?;
+        let payload = extra
+            .get(header_end..payload_end)
+            .ok_or_else(|| archive_metadata_error("truncated ZIP extra field payload"))?;
+        if id == ZIP64_EXTRA_FIELD_ID {
+            if found.is_some() {
+                return Err(archive_metadata_error("duplicate ZIP64 extra field"));
+            }
+            found = Some(payload);
+        }
+        cursor = payload_end;
+    }
+    Ok(found)
+}
+
+fn parse_central_zip64_fields(
+    extra: &[u8],
+    compressed_32: u32,
+    uncompressed_32: u32,
+    local_offset_32: u32,
+    start_disk_16: u16,
+) -> Result<(u64, u64, u64, u32), DocsightError> {
+    let need_uncompressed = uncompressed_32 == u32::MAX;
+    let need_compressed = compressed_32 == u32::MAX;
+    let need_offset = local_offset_32 == u32::MAX;
+    let need_disk = start_disk_16 == u16::MAX;
+    let expected_len = usize::from(need_uncompressed) * 8
+        + usize::from(need_compressed) * 8
+        + usize::from(need_offset) * 8
+        + usize::from(need_disk) * 4;
+    let zip64 = find_zip64_extra_field(extra)?;
+    if expected_len == 0 {
+        if let Some(payload) = zip64
+            && !payload.is_empty()
+        {
+            return Err(archive_metadata_error(
+                "unexpected central directory ZIP64 extra field without sentinels",
+            ));
+        }
+        return Ok((
+            u64::from(compressed_32),
+            u64::from(uncompressed_32),
+            u64::from(local_offset_32),
+            u32::from(start_disk_16),
+        ));
+    }
+    let payload = zip64
+        .ok_or_else(|| archive_metadata_error("missing ZIP64 extra field in central directory"))?;
+    if payload.len() != expected_len {
+        return Err(archive_metadata_error(
+            "invalid central directory ZIP64 extra field length",
+        ));
+    }
+    let mut cursor = 0_usize;
+    let uncompressed = if need_uncompressed {
+        let value = read_u64(payload, cursor)?;
+        cursor += 8;
+        value
+    } else {
+        u64::from(uncompressed_32)
+    };
+    let compressed = if need_compressed {
+        let value = read_u64(payload, cursor)?;
+        cursor += 8;
+        value
+    } else {
+        u64::from(compressed_32)
+    };
+    let local_offset = if need_offset {
+        let value = read_u64(payload, cursor)?;
+        cursor += 8;
+        value
+    } else {
+        u64::from(local_offset_32)
+    };
+    let start_disk = if need_disk {
+        read_u32(payload, cursor)?
+    } else {
+        u32::from(start_disk_16)
+    };
+    Ok((compressed, uncompressed, local_offset, start_disk))
+}
+
+fn parse_local_zip64_sizes(
+    extra: &[u8],
+    compressed_32: u32,
+    uncompressed_32: u32,
+) -> Result<(u64, u64), DocsightError> {
+    let needs_zip64 = compressed_32 == u32::MAX || uncompressed_32 == u32::MAX;
+    let zip64 = find_zip64_extra_field(extra)?;
+    let Some(payload) = zip64 else {
+        if needs_zip64 {
+            return Err(archive_metadata_error(
+                "missing ZIP64 extra field in local file header",
+            ));
+        }
+        return Ok((u64::from(compressed_32), u64::from(uncompressed_32)));
+    };
+    if payload.len() != 16 {
+        return Err(archive_metadata_error(
+            "invalid local file header ZIP64 extra field length",
+        ));
+    }
+    let uncompressed = read_u64(payload, 0)?;
+    let compressed = read_u64(payload, 8)?;
+    if (uncompressed_32 != u32::MAX && u64::from(uncompressed_32) != uncompressed)
+        || (compressed_32 != u32::MAX && u64::from(compressed_32) != compressed)
+    {
+        return Err(archive_metadata_error(
+            "local file header ZIP64 extra field disagrees with fixed header",
+        ));
+    }
+    Ok((compressed, uncompressed))
 }
 
 fn find_end_of_central_directory(bytes: &[u8]) -> Result<usize, DocsightError> {
@@ -613,6 +1152,18 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, DocsightError> {
     Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
+fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, DocsightError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| archive_metadata_error("ZIP metadata offset overflow"))?;
+    let value = bytes
+        .get(offset..end)
+        .ok_or_else(|| archive_metadata_error("truncated ZIP metadata"))?;
+    Ok(u64::from_le_bytes([
+        value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+    ]))
+}
+
 fn archive_metadata_error(message: &str) -> DocsightError {
     DocsightError::MalformedDocument {
         message: format!("invalid OPC package: {message}"),
@@ -622,7 +1173,7 @@ fn archive_metadata_error(message: &str) -> DocsightError {
 fn validate_local_file_header(
     bytes: &[u8],
     central_offset: usize,
-    local_offset: u32,
+    local_offset: u64,
     central_flags: u16,
     central_compressed: u64,
     central_uncompressed: u64,
@@ -646,13 +1197,15 @@ fn validate_local_file_header(
         ));
     }
     let local_flags = read_u16(bytes, offset + 6)?;
-    let local_compressed = u64::from(read_u32(bytes, offset + 18)?);
-    let local_uncompressed = u64::from(read_u32(bytes, offset + 22)?);
+    let local_compressed_32 = read_u32(bytes, offset + 18)?;
+    let local_uncompressed_32 = read_u32(bytes, offset + 22)?;
     let name_length = usize::from(read_u16(bytes, offset + 26)?);
     let extra_length = usize::from(read_u16(bytes, offset + 28)?);
-    let data_start = fixed_end
+    let extra_start = fixed_end
         .checked_add(name_length)
-        .and_then(|value| value.checked_add(extra_length))
+        .ok_or_else(|| archive_metadata_error("local file header range overflow"))?;
+    let data_start = extra_start
+        .checked_add(extra_length)
         .ok_or_else(|| archive_metadata_error("local file header range overflow"))?;
     let compressed_usize = usize::try_from(central_compressed)
         .map_err(|_| archive_metadata_error("compressed entry size overflow"))?;
@@ -664,8 +1217,17 @@ fn validate_local_file_header(
             "compressed entry data exceeds central directory offset",
         ));
     }
+    let extra = bytes
+        .get(extra_start..data_start)
+        .ok_or_else(|| archive_metadata_error("truncated local file header extra field"))?;
+    let (local_compressed, local_uncompressed) =
+        parse_local_zip64_sizes(extra, local_compressed_32, local_uncompressed_32)?;
+    if (central_flags & DATA_DESCRIPTOR_FLAG) != (local_flags & DATA_DESCRIPTOR_FLAG) {
+        return Err(archive_metadata_error(
+            "local and central directory data descriptor flags disagree",
+        ));
+    }
     if (central_flags & DATA_DESCRIPTOR_FLAG) == 0
-        && (local_flags & DATA_DESCRIPTOR_FLAG) == 0
         && (local_compressed != central_compressed || local_uncompressed != central_uncompressed)
     {
         return Err(archive_metadata_error(
@@ -742,13 +1304,15 @@ fn detect_image_format(bytes: &[u8]) -> &'static str {
 fn hash_binary_part(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
+    limits: ArchiveLimits,
     remaining_archive: &mut u64,
 ) -> Result<(String, String), DocsightError> {
     let streamed = stream_hash_part(
         archive,
         name,
         "binary OOXML part size",
-        MAX_BINARY_PART_BYTES,
+        limits.max_binary_part_bytes,
+        limits.max_total_uncompressed_bytes,
         remaining_archive,
         true,
     )?;
@@ -760,6 +1324,7 @@ fn stream_hash_part(
     name: &str,
     part_resource: &'static str,
     part_limit: u64,
+    archive_limit: u64,
     remaining_archive: &mut u64,
     detect_format: bool,
 ) -> Result<StreamedPartDigest, DocsightError> {
@@ -770,10 +1335,7 @@ fn stream_hash_part(
         return Err(resource_limit(part_resource, part_limit));
     }
     if declared_size > *remaining_archive {
-        return Err(resource_limit(
-            "package uncompressed size",
-            MAX_TOTAL_UNCOMPRESSED_BYTES,
-        ));
+        return Err(resource_limit("package uncompressed size", archive_limit));
     }
     let mut reader = RatioCheckedReader::new(
         file,
@@ -781,6 +1343,7 @@ fn stream_hash_part(
         part_resource,
         part_limit,
         *remaining_archive,
+        archive_limit,
     )?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -814,7 +1377,7 @@ fn stream_hash_part(
     }
     *remaining_archive = remaining_archive
         .checked_sub(reader.inflated_bytes)
-        .ok_or_else(|| resource_limit("package uncompressed size", MAX_TOTAL_UNCOMPRESSED_BYTES))?;
+        .ok_or_else(|| resource_limit("package uncompressed size", archive_limit))?;
     let sha256 = hasher
         .finalize()
         .iter()
@@ -827,11 +1390,14 @@ fn stream_hash_part(
     })
 }
 
-fn validate_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<(), DocsightError> {
-    if archive.len() > MAX_PACKAGE_ENTRIES {
+fn validate_archive(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    limits: ArchiveLimits,
+) -> Result<(), DocsightError> {
+    if archive.len() > limits.max_package_entries {
         return Err(resource_limit(
             "package entry count",
-            MAX_PACKAGE_ENTRIES as u64,
+            limits.max_package_entries as u64,
         ));
     }
     let mut names = BTreeSet::new();
@@ -865,12 +1431,15 @@ fn validate_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<(), Docsi
             ));
         }
         total = total.checked_add(size).ok_or_else(|| {
-            resource_limit("package uncompressed size", MAX_TOTAL_UNCOMPRESSED_BYTES)
+            resource_limit(
+                "package uncompressed size",
+                limits.max_total_uncompressed_bytes,
+            )
         })?;
-        if total > MAX_TOTAL_UNCOMPRESSED_BYTES {
+        if total > limits.max_total_uncompressed_bytes {
             return Err(resource_limit(
                 "package uncompressed size",
-                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                limits.max_total_uncompressed_bytes,
             ));
         }
     }
@@ -1002,18 +1571,177 @@ fn path_segment_invalid(segment: &str) -> bool {
     segment.is_empty() || segment == "." || segment == ".."
 }
 
-fn require_part(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<(), DocsightError> {
-    if archive.by_name(name).is_err() {
-        return Err(DocsightError::MalformedDocument {
-            message: format!("required OOXML part is missing: {name}"),
-        });
+struct ContentTypes {
+    defaults: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+}
+
+impl ContentTypes {
+    fn content_type_for(&self, part_name: &str) -> Option<&str> {
+        let normalized = part_name.trim_start_matches('/');
+        if let Some(ct) = self.overrides.get(normalized) {
+            return Some(ct.as_str());
+        }
+        let ext = normalized.rsplit_once('.')?.1.to_ascii_lowercase();
+        self.defaults.get(&ext).map(String::as_str)
     }
-    Ok(())
+
+    fn overrides_with_type(&self, content_type: &str) -> Vec<String> {
+        self.overrides
+            .iter()
+            .filter(|(_, ct)| ct.as_str() == content_type)
+            .map(|(part, _)| part.clone())
+            .collect()
+    }
+}
+
+fn parse_content_types(xml: &str) -> Result<ContentTypes, DocsightError> {
+    let mut defaults = BTreeMap::new();
+    let mut overrides = BTreeMap::new();
+    let mut reader = crate::xml_stream::XmlReader::new(xml);
+    loop {
+        let el = match reader.next_event()? {
+            crate::xml_stream::XmlEvent::Start(el) | crate::xml_stream::XmlEvent::Empty(el) => el,
+            crate::xml_stream::XmlEvent::End { .. } | crate::xml_stream::XmlEvent::Text(_) => {
+                continue;
+            }
+            crate::xml_stream::XmlEvent::Eof => {
+                return Ok(ContentTypes {
+                    defaults,
+                    overrides,
+                });
+            }
+        };
+        match el.name.local {
+            "Default" => {
+                if let (Some(ext), Some(ct)) =
+                    (el.attr_local("Extension"), el.attr_local("ContentType"))
+                {
+                    defaults.insert(ext.to_ascii_lowercase(), ct.to_owned());
+                }
+            }
+            "Override" => {
+                if let (Some(part), Some(ct)) =
+                    (el.attr_local("PartName"), el.attr_local("ContentType"))
+                {
+                    let Some(normalized) = crate::parser::normalize_internal_target("", part)
+                    else {
+                        return Err(DocsightError::MalformedDocument {
+                            message: format!(
+                                "invalid [Content_Types].xml Override PartName: {part}"
+                            ),
+                        });
+                    };
+                    overrides.insert(normalized, ct.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_rel_targets(
+    xml_opt: Option<&str>,
+    source_dir: &str,
+) -> Result<Vec<(String, String)>, DocsightError> {
+    let mut targets = Vec::new();
+    let Some(xml) = xml_opt else {
+        return Ok(targets);
+    };
+    let mut reader = crate::xml_stream::XmlReader::new(xml);
+    loop {
+        let el = match reader.next_event()? {
+            crate::xml_stream::XmlEvent::Start(el) | crate::xml_stream::XmlEvent::Empty(el) => el,
+            crate::xml_stream::XmlEvent::End { .. } | crate::xml_stream::XmlEvent::Text(_) => {
+                continue;
+            }
+            crate::xml_stream::XmlEvent::Eof => return Ok(targets),
+        };
+        if el.name.local != "Relationship" {
+            continue;
+        }
+        if el.attr_local("TargetMode") == Some("External") {
+            continue;
+        }
+        if let (Some(rel_type), Some(target)) = (el.attr_local("Type"), el.attr_local("Target")) {
+            let Some(normalized) = crate::parser::normalize_internal_target(source_dir, target)
+            else {
+                return Err(DocsightError::MalformedDocument {
+                    message: format!("invalid internal relationship target: {target}"),
+                });
+            };
+            targets.push((rel_type.to_owned(), normalized));
+        }
+    }
+}
+
+fn select_single_part(
+    rels: &[(String, String)],
+    content_types: &ContentTypes,
+    rel_suffixes: &[&str],
+    mime_types: &[&str],
+) -> Option<String> {
+    for suffix in rel_suffixes {
+        if let Some((_, target)) = rels.iter().find(|(rel_type, _)| rel_type.ends_with(suffix)) {
+            return Some(target.clone());
+        }
+    }
+    for mime in mime_types {
+        if let Some(part) = content_types.overrides_with_type(mime).into_iter().next() {
+            return Some(part);
+        }
+    }
+    None
+}
+
+fn collect_parts(
+    rels: &[(String, String)],
+    content_types: &ContentTypes,
+    rel_suffix: &str,
+    mime_type: &str,
+) -> Vec<String> {
+    let mut parts = BTreeSet::new();
+    for (rel_type, target) in rels {
+        if rel_type.ends_with(rel_suffix) {
+            parts.insert(target.clone());
+        }
+    }
+    for part in content_types.overrides_with_type(mime_type) {
+        parts.insert(part);
+    }
+    parts.into_iter().collect()
+}
+
+pub(crate) fn part_dir(part_path: &str) -> &str {
+    match part_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn part_rels_path(part_path: &str) -> String {
+    match part_path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+fn read_optional_xml(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: Option<&str>,
+    limits: ArchiveLimits,
+    remaining_archive: &mut u64,
+) -> Result<Option<String>, DocsightError> {
+    match name {
+        Some(path) => read_xml_part(archive, path, limits, remaining_archive),
+        None => Ok(None),
+    }
 }
 
 fn read_xml_part(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
+    limits: ArchiveLimits,
     remaining_archive: &mut u64,
 ) -> Result<Option<String>, DocsightError> {
     let file = match archive.by_name(name) {
@@ -1023,21 +1751,22 @@ fn read_xml_part(
     };
     let declared_size = file.size();
     let compressed_size = file.compressed_size();
-    if declared_size > MAX_XML_PART_BYTES {
-        return Err(resource_limit("XML part size", MAX_XML_PART_BYTES));
+    if declared_size > limits.max_xml_part_bytes {
+        return Err(resource_limit("XML part size", limits.max_xml_part_bytes));
     }
     if declared_size > *remaining_archive {
         return Err(resource_limit(
             "package uncompressed size",
-            MAX_TOTAL_UNCOMPRESSED_BYTES,
+            limits.max_total_uncompressed_bytes,
         ));
     }
     let mut reader = RatioCheckedReader::new(
         file,
         compressed_size,
         "XML part size",
-        MAX_XML_PART_BYTES,
+        limits.max_xml_part_bytes,
         *remaining_archive,
+        limits.max_total_uncompressed_bytes,
     )?;
     let mut bytes = Vec::new();
     if let Err(error) = reader.read_to_end(&mut bytes) {
@@ -1055,7 +1784,12 @@ fn read_xml_part(
     }
     *remaining_archive = remaining_archive
         .checked_sub(reader.inflated_bytes)
-        .ok_or_else(|| resource_limit("package uncompressed size", MAX_TOTAL_UNCOMPRESSED_BYTES))?;
+        .ok_or_else(|| {
+            resource_limit(
+                "package uncompressed size",
+                limits.max_total_uncompressed_bytes,
+            )
+        })?;
     let text = String::from_utf8(bytes).map_err(|error| DocsightError::MalformedDocument {
         message: format!("OOXML part is not UTF-8: {name}: {error}"),
     })?;
@@ -1093,6 +1827,7 @@ mod ratio_reader_tests {
             "XML part size",
             MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
         )?;
         let mut out = Vec::new();
         exact_reader.read_to_end(&mut out)?;
@@ -1103,6 +1838,7 @@ mod ratio_reader_tests {
             Cursor::new(&over_data),
             1,
             "XML part size",
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
         )?;
@@ -1120,6 +1856,7 @@ mod ratio_reader_tests {
             "XML part size",
             MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
         )?;
         let mut empty_out = Vec::new();
         empty_zero_reader.read_to_end(&mut empty_out)?;
@@ -1129,6 +1866,7 @@ mod ratio_reader_tests {
             Cursor::new(b"x"),
             0,
             "XML part size",
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
             MAX_TOTAL_UNCOMPRESSED_BYTES,
         )?;
