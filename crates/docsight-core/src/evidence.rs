@@ -1,11 +1,15 @@
+use crate::hash::{FxHashMap, FxHashSet};
 use crate::{
     Block, BlockKind, Diagnostic, DocsightError, Document, DocumentFormat, DocumentObject,
     DocumentSource, ObjectId, OverlayKind, Rect,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use smallvec::SmallVec;
 
-const TEXT_LOSS_CODES: &[&str] = &["DOCX_RUN_ELEMENT_UNSUPPORTED"];
+const TEXT_LOSS_CODES: &[&str] = &[
+    "DOCX_RUN_ELEMENT_UNSUPPORTED",
+    "DOCX_COMPLEX_FIELD_UNCLOSED",
+];
 
 const GLOBAL_TEXT_LOSS_CODES: &[&str] = &["PDF_TEXT_CODE_UNMAPPED"];
 
@@ -18,6 +22,9 @@ const RESOURCE_LOSS_CODES: &[&str] = &[
 
 const GEOMETRY_WARNING_CODES: &[&str] = &[
     "DOCX_BLOCK_TALLER_THAN_PAGE",
+    "DOCX_FLOATING_WRAP_APPROXIMATED",
+    "DOCX_FOOTNOTE_OVERFLOW",
+    "DOCX_ROW_CONTENT_CLIPPED",
     "DOCX_WIDOW_CONTROL_RELAXED",
     "DOCX_SHAPE_VISUAL_OMITTED",
 ];
@@ -47,9 +54,13 @@ const PAGE_APPROXIMATION_CODES: &[&str] = &["DOCX_LAYOUT_PAGINATED", "DOCX_FONT_
 
 const DOCX_RENDER_APPROXIMATION_CODES: &[&str] = &[
     "DOCX_FONT_NORMALIZED",
+    "DOCX_FONT_ALT_NAME_USED",
     "DOCX_LAYOUT_PAGINATED",
     "DOCX_IMAGE_RASTER_UNAVAILABLE",
     "DOCX_BLOCK_TALLER_THAN_PAGE",
+    "DOCX_FLOATING_WRAP_APPROXIMATED",
+    "DOCX_FOOTNOTE_OVERFLOW",
+    "DOCX_ROW_CONTENT_CLIPPED",
     "DOCX_SECTION_DEFAULTED",
     "DOCX_SECTION_GEOMETRY_DEFAULTED",
     "DOCX_HEADER_FOOTER_UNRESOLVED",
@@ -105,7 +116,7 @@ fn warning_applies_to_page(
 }
 
 pub fn page_fidelity(document: &Document, page_number: Option<u32>) -> PageFidelity {
-    let codes: BTreeSet<&str> = document
+    let codes: FxHashSet<&str> = document
         .warnings
         .iter()
         .filter(|warning| warning_applies_to_page(document, warning, page_number))
@@ -119,7 +130,7 @@ pub fn page_fidelity(document: &Document, page_number: Option<u32>) -> PageFidel
     } else {
         Pagination::Native
     };
-    let reason_codes: Vec<String> = codes
+    let mut reason_codes: Vec<String> = codes
         .into_iter()
         .filter(|code| {
             PAGE_APPROXIMATION_CODES.contains(code)
@@ -128,6 +139,7 @@ pub fn page_fidelity(document: &Document, page_number: Option<u32>) -> PageFidel
         })
         .map(str::to_owned)
         .collect();
+    reason_codes.sort_unstable();
     let authoritative = reason_codes.is_empty();
     PageFidelity {
         pagination,
@@ -171,27 +183,27 @@ enum WarningScope {
 
 struct WarningIndex<'a> {
     warnings: Vec<&'a Diagnostic>,
-    by_object: BTreeMap<ObjectId, Vec<usize>>,
-    by_page: BTreeMap<u32, Vec<usize>>,
+    by_object: FxHashMap<ObjectId, SmallVec<[usize; 2]>>,
+    by_page: FxHashMap<u32, SmallVec<[usize; 4]>>,
     objectless: Vec<usize>,
-    text_loss_objects: BTreeSet<&'a ObjectId>,
-    geometry_warning_objects: BTreeSet<&'a ObjectId>,
-    resource_loss_objects: BTreeSet<&'a ObjectId>,
-    resource_reason_codes: BTreeSet<String>,
+    text_loss_objects: FxHashSet<ObjectId>,
+    geometry_warning_objects: FxHashSet<ObjectId>,
+    resource_loss_objects: FxHashSet<ObjectId>,
+    resource_reason_codes: FxHashSet<String>,
 }
 
 impl<'a> WarningIndex<'a> {
     fn new(doc: &'a Document) -> Self {
-        let mut by_object: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
-        let mut by_page: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut by_object: FxHashMap<ObjectId, SmallVec<[usize; 2]>> = FxHashMap::default();
+        let mut by_page: FxHashMap<u32, SmallVec<[usize; 4]>> = FxHashMap::default();
         let mut objectless = Vec::new();
-        let mut text_loss_objects = BTreeSet::new();
-        let mut geometry_warning_objects = BTreeSet::new();
-        let mut resource_loss_objects = BTreeSet::new();
-        let mut resource_reason_codes = BTreeSet::new();
+        let mut text_loss_objects = FxHashSet::default();
+        let mut geometry_warning_objects = FxHashSet::default();
+        let mut resource_loss_objects = FxHashSet::default();
+        let mut resource_reason_codes = FxHashSet::default();
         for (index, warning) in doc.warnings.iter().enumerate() {
-            if let Some(object) = &warning.object {
-                by_object.entry(object.clone()).or_default().push(index);
+            if let Some(object) = warning.object {
+                by_object.entry(object).or_default().push(index);
                 if TEXT_LOSS_CODES.contains(&warning.code.as_str()) {
                     text_loss_objects.insert(object);
                 }
@@ -223,9 +235,9 @@ impl<'a> WarningIndex<'a> {
         }
     }
 
-    fn object_warnings(&self, object: &ObjectId) -> impl Iterator<Item = &Diagnostic> + '_ {
+    fn object_warnings(&self, object: ObjectId) -> impl Iterator<Item = &Diagnostic> + '_ {
         self.by_object
-            .get(object)
+            .get(&object)
             .into_iter()
             .flatten()
             .copied()
@@ -234,18 +246,18 @@ impl<'a> WarningIndex<'a> {
 
     fn relevant(
         &self,
-        block_ids: &BTreeSet<&ObjectId>,
-        section_ids: &BTreeSet<&ObjectId>,
-        pages: &BTreeSet<u32>,
+        block_ids: &FxHashSet<ObjectId>,
+        section_ids: &FxHashSet<ObjectId>,
+        pages: &[u32],
         scope: WarningScope,
     ) -> Vec<&Diagnostic> {
         if matches!(scope, WarningScope::Document) {
             return self.warnings.clone();
         }
-        let mut indexes = BTreeSet::new();
+        let mut indexes = FxHashSet::default();
         indexes.extend(self.objectless.iter().copied());
         for object in block_ids.iter().chain(section_ids.iter()) {
-            if let Some(entries) = self.by_object.get(*object) {
+            if let Some(entries) = self.by_object.get(object) {
                 indexes.extend(entries.iter().copied());
             }
         }
@@ -254,12 +266,14 @@ impl<'a> WarningIndex<'a> {
                 indexes.extend(entries.iter().copied());
             }
         }
-        indexes
+        let mut ordered: Vec<usize> = indexes.into_iter().collect();
+        ordered.sort_unstable();
+        ordered
             .into_iter()
             .filter(|index| {
                 self.warnings[*index]
                     .page
-                    .is_none_or(|page| pages.contains(&page))
+                    .is_none_or(|page| pages.binary_search(&page).is_ok())
             })
             .filter_map(|index| self.warnings.get(index).copied())
             .collect()
@@ -268,16 +282,16 @@ impl<'a> WarningIndex<'a> {
 
 struct FidelityContext<'a> {
     warnings: WarningIndex<'a>,
-    section_by_block: BTreeMap<ObjectId, ObjectId>,
+    section_by_block: FxHashMap<ObjectId, ObjectId>,
 }
 
 impl<'a> FidelityContext<'a> {
     fn new(doc: &'a Document) -> Self {
-        let mut section_by_block = BTreeMap::new();
+        let mut section_by_block = FxHashMap::default();
         if let Ok(ranges) = doc.section_block_ranges() {
             for (section, range) in doc.sections.iter().zip(ranges) {
                 for block in &doc.blocks[range] {
-                    section_by_block.insert(block.id.clone(), section.id.clone());
+                    section_by_block.insert(block.id, section.id);
                 }
             }
         }
@@ -287,10 +301,10 @@ impl<'a> FidelityContext<'a> {
         }
     }
 
-    fn section_ids(&self, blocks: &[&Block]) -> BTreeSet<&ObjectId> {
+    fn section_ids(&self, blocks: &[&Block]) -> FxHashSet<ObjectId> {
         blocks
             .iter()
-            .filter_map(|block| self.section_by_block.get(&block.id))
+            .filter_map(|block| self.section_by_block.get(&block.id).copied())
             .collect()
     }
 }
@@ -307,20 +321,22 @@ fn measured_fidelity_with_context(
     scope: WarningScope,
 ) -> FidelityProfile {
     let total = inputs.blocks.len();
-    let block_ids: BTreeSet<&ObjectId> = inputs.blocks.iter().map(|block| &block.id).collect();
-    let pages: BTreeSet<u32> = match scope {
-        WarningScope::Page(page) => BTreeSet::from([page]),
+    let block_ids: FxHashSet<ObjectId> = inputs.blocks.iter().map(|block| block.id).collect();
+    let mut pages: SmallVec<[u32; 4]> = match scope {
+        WarningScope::Page(page) => smallvec::smallvec![page],
         WarningScope::Object | WarningScope::Document => inputs
             .blocks
             .iter()
             .flat_map(|block| block.fragments().map(|(page, _)| page))
             .collect(),
     };
+    pages.sort_unstable();
+    pages.dedup();
     let section_ids = context.section_ids(inputs.blocks);
     let relevant_warnings = context
         .warnings
         .relevant(&block_ids, &section_ids, &pages, scope);
-    let reasons: BTreeSet<String> = relevant_warnings
+    let reasons: FxHashSet<String> = relevant_warnings
         .iter()
         .map(|warning| warning.code.clone())
         .collect();
@@ -427,7 +443,7 @@ fn measured_fidelity_with_context(
         .filter(|block| {
             context
                 .warnings
-                .object_warnings(&block.id)
+                .object_warnings(block.id)
                 .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
         })
         .count();
@@ -445,12 +461,14 @@ fn measured_fidelity_with_context(
         inputs.glyph_coverage * (1.0 - placeholder_share)
     };
 
+    let mut ordered_reasons: Vec<String> = reasons.into_iter().collect();
+    ordered_reasons.sort_unstable();
     FidelityProfile {
         text,
         structure,
         geometry,
         visual,
-        reasons: reasons.into_iter().collect(),
+        reasons: ordered_reasons,
     }
 }
 
@@ -632,9 +650,9 @@ pub fn compute_evidence(
 
     Ok(EvidenceRecord {
         document_digest: source.sha256().to_owned(),
-        object_id: object.id().clone(),
+        object_id: *object.id(),
         kind: EvidenceKind::of(&object),
-        container_id: object.container().map(|container| container.id.clone()),
+        container_id: object.container().map(|container| container.id),
         source_path: source_span.path.clone(),
         source_offset: source_span.offset,
         page: object.page(),
@@ -713,8 +731,8 @@ fn coverage_metric(
 }
 
 struct CoverageAccumulator<'a> {
-    affected_ids: &'a mut BTreeSet<String>,
-    reason_codes: &'a mut BTreeSet<String>,
+    affected_ids: &'a mut FxHashSet<ObjectId>,
+    reason_codes: &'a mut FxHashSet<String>,
 }
 
 struct PageCoverageInput<'a> {
@@ -769,7 +787,7 @@ fn page_coverage(
     {
         if fidelity.reasons.iter().any(|reason| reason == code) {
             for block in page_blocks {
-                affected_ids.insert(block.id.to_string());
+                affected_ids.insert(block.id);
             }
             if include_regions
                 && !regions
@@ -791,12 +809,12 @@ fn page_coverage(
 
     for block in page_blocks {
         if block.kind == BlockKind::Unknown {
-            affected_ids.insert(block.id.to_string());
+            affected_ids.insert(block.id);
             all_reason_codes.insert("DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned());
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
-                    object_id: Some(block.id.clone()),
+                    object_id: Some(block.id),
                     bbox: region_bbox(block, page, is_global),
                     status: CoverageStatus::Unsupported,
                     reason_code: "DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned(),
@@ -809,15 +827,15 @@ fn page_coverage(
         if block.kind == BlockKind::Figure
             && context
                 .warnings
-                .object_warnings(&block.id)
+                .object_warnings(block.id)
                 .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
         {
-            affected_ids.insert(block.id.to_string());
+            affected_ids.insert(block.id);
             all_reason_codes.insert("DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned());
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
-                    object_id: Some(block.id.clone()),
+                    object_id: Some(block.id),
                     bbox: region_bbox(block, page, is_global),
                     status: CoverageStatus::Unsupported,
                     reason_code: "DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned(),
@@ -828,14 +846,14 @@ fn page_coverage(
         }
         if context
             .warnings
-            .object_warnings(&block.id)
+            .object_warnings(block.id)
             .any(|warning| TEXT_LOSS_CODES.contains(&warning.code.as_str()))
         {
-            affected_ids.insert(block.id.to_string());
+            affected_ids.insert(block.id);
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
-                    object_id: Some(block.id.clone()),
+                    object_id: Some(block.id),
                     bbox: region_bbox(block, page, is_global),
                     status: CoverageStatus::Approximated,
                     reason_code: "DOCX_RUN_ELEMENT_UNSUPPORTED".to_owned(),
@@ -847,15 +865,15 @@ fn page_coverage(
         }
         for warning in context
             .warnings
-            .object_warnings(&block.id)
+            .object_warnings(block.id)
             .filter(|warning| GEOMETRY_WARNING_CODES.contains(&warning.code.as_str()))
         {
-            affected_ids.insert(block.id.to_string());
+            affected_ids.insert(block.id);
             all_reason_codes.insert(warning.code.clone());
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
-                    object_id: Some(block.id.clone()),
+                    object_id: Some(block.id),
                     bbox: region_bbox(block, page, is_global),
                     status: CoverageStatus::Approximated,
                     reason_code: warning.code.clone(),
@@ -864,7 +882,7 @@ fn page_coverage(
             }
         }
         if doc.format == DocumentFormat::Pdf && block.confidence < 0.95 {
-            affected_ids.insert(block.id.to_string());
+            affected_ids.insert(block.id);
             let reason = if block.kind == BlockKind::Table {
                 "INFERRED_TABLE"
             } else {
@@ -874,7 +892,7 @@ fn page_coverage(
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
-                    object_id: Some(block.id.clone()),
+                    object_id: Some(block.id),
                     bbox: region_bbox(block, page, is_global),
                     status: CoverageStatus::Inferred,
                     reason_code: reason.to_owned(),
@@ -984,7 +1002,7 @@ fn resource_coverage(
         }
     }
 
-    let reasons: Vec<String> = if is_global {
+    let mut reasons: Vec<String> = if is_global {
         context
             .warnings
             .resource_reason_codes
@@ -1001,10 +1019,11 @@ fn resource_coverage(
                 (None, None) => true,
             })
             .map(|warning| warning.code.clone())
-            .collect::<BTreeSet<_>>()
+            .collect::<FxHashSet<_>>()
             .into_iter()
             .collect()
     };
+    reasons.sort_unstable();
 
     if total == 0 {
         return CoverageMetric {
@@ -1048,14 +1067,15 @@ pub fn compute_coverage(
     include_regions: bool,
     glyph_coverage: f32,
 ) -> Result<CoverageReport, DocsightError> {
-    let mut affected_ids = BTreeSet::new();
-    let mut all_reason_codes = BTreeSet::new();
+    let mut affected_ids = FxHashSet::default();
+    let mut all_reason_codes = FxHashSet::default();
     let context = FidelityContext::new(doc);
-    let mut blocks_by_page: BTreeMap<u32, Vec<&Block>> = BTreeMap::new();
+    let mut blocks_by_page: FxHashMap<u32, Vec<&Block>> = FxHashMap::default();
     for block in &doc.blocks {
-        let mut occupied = BTreeSet::new();
+        let mut occupied: SmallVec<[u32; 4]> = SmallVec::new();
         for (page, _) in block.fragments() {
-            if occupied.insert(page) {
+            if !occupied.contains(&page) {
+                occupied.push(page);
                 blocks_by_page.entry(page).or_default().push(block);
             }
         }
@@ -1119,7 +1139,8 @@ pub fn compute_coverage(
         },
     );
 
-    let reason_codes: Vec<String> = all_reason_codes.into_iter().collect();
+    let mut reason_codes: Vec<String> = all_reason_codes.into_iter().collect();
+    reason_codes.sort_unstable();
 
     Ok(CoverageReport {
         document_sha256: source.sha256().to_owned(),
@@ -1140,7 +1161,7 @@ pub struct DocumentCapabilities {
 }
 
 pub fn document_capabilities(document: &Document) -> DocumentCapabilities {
-    let codes: BTreeSet<&str> = document
+    let codes: FxHashSet<&str> = document
         .warnings
         .iter()
         .map(|warning| warning.code.as_str())
@@ -1223,6 +1244,15 @@ mod tests {
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: vec![warning],
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         };
 
         assert!(page_fidelity(&document, Some(1)).authoritative);
@@ -1231,32 +1261,35 @@ mod tests {
     }
 
     #[test]
-    fn resource_reasons_and_indexed_warnings_stay_on_their_page() {
-        let figure = |page| Block {
-            id: ObjectId::from_raw(format!("figure_{page}")),
-            kind: BlockKind::Figure,
-            page: Some(page),
-            bbox: Some(Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 10.0,
-                y1: 10.0,
-            }),
-            z_index: 0,
-            reading_order: 0,
-            source: SourceSpan::new(format!("figure_{page}")),
-            confidence: 1.0,
-            flags: LayoutFlags::default(),
-            format: ParagraphFormat::default(),
-            continuations: Vec::new(),
-            inline_runs: Vec::new(),
-            content: BlockContent::Figure(FigureBlock {
-                alt_text: None,
-                caption: None,
-                resource_id: None,
-                width_pt: None,
-                height_pt: None,
-            }),
+    fn resource_reasons_and_indexed_warnings_stay_on_their_page() -> Result<(), DocsightError> {
+        let figure = |page| -> Result<Block, DocsightError> {
+            Ok(Block {
+                id: ObjectId::from_raw(format!("figure_{page}"))?,
+                kind: BlockKind::Figure,
+                page: Some(page),
+                bbox: Some(Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 10.0,
+                    y1: 10.0,
+                }),
+                z_index: 0,
+                reading_order: 0,
+                source: SourceSpan::new(format!("figure_{page}")),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: ParagraphFormat::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Figure(FigureBlock {
+                    alt_text: None,
+                    caption: None,
+                    resource_id: None,
+                    width_pt: None,
+                    height_pt: None,
+                    floating: None,
+                }),
+            })
         };
         let mut warning = Diagnostic::warning(
             "DOCX_IMAGE_RASTER_UNAVAILABLE",
@@ -1264,7 +1297,7 @@ mod tests {
             "page 2 visual evidence is incomplete",
         );
         warning.page = Some(2);
-        warning.object = Some(ObjectId::from_raw("figure_2"));
+        warning.object = Some(ObjectId::from_raw("figure_2")?);
         let document = Document {
             version: IrVersion::default(),
             id: "doc_test".to_owned(),
@@ -1275,12 +1308,21 @@ mod tests {
             styles: Vec::new(),
             sections: Vec::new(),
             pages: Vec::new(),
-            blocks: vec![figure(1), figure(2)],
+            blocks: vec![figure(1)?, figure(2)?],
             resources: Vec::new(),
             links: Vec::new(),
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: vec![warning],
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         };
         let context = FidelityContext::new(&document);
         let page_one = resource_coverage(&document, &context, 1, &[&document.blocks[0]], false);
@@ -1289,13 +1331,11 @@ mod tests {
         assert_eq!(page_one.score, 1.0);
         assert_eq!(page_two.reason_codes, ["DOCX_IMAGE_RASTER_UNAVAILABLE"]);
         assert_eq!(page_two.score, 0.0);
-        let ids = BTreeSet::from([&document.blocks[0].id]);
-        let indexed = context.warnings.relevant(
-            &ids,
-            &BTreeSet::new(),
-            &BTreeSet::from([1]),
-            WarningScope::Page(1),
-        );
+        let ids = FxHashSet::from_iter([document.blocks[0].id]);
+        let indexed =
+            context
+                .warnings
+                .relevant(&ids, &FxHashSet::default(), &[1], WarningScope::Page(1));
         assert!(indexed.is_empty());
         let empty_blocks: [&Block; 0] = [];
         let inputs = FidelityInputs {
@@ -1321,5 +1361,6 @@ mod tests {
         let global =
             measured_fidelity_with_context(&document, &inputs, &context, WarningScope::Document);
         assert_eq!(global.reasons, ["DOCX_IMAGE_RASTER_UNAVAILABLE"]);
+        Ok(())
     }
 }

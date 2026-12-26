@@ -1,6 +1,6 @@
+use crate::hash::{FxHashMap, FxHashSet};
 use crate::{Block, BlockContent, DocsightError, Document, ObjectId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -160,15 +160,219 @@ impl Display for CanonicalViolation {
 }
 
 pub fn canonical_violations(document: &Document) -> Vec<CanonicalViolation> {
-    let mut violations = Vec::new();
-    collect_duplicate_ids(document, &mut violations);
-    collect_page_order(document, &mut violations);
-    collect_block_order(document, &mut violations);
-    collect_page_index(document, &mut violations);
-    collect_overlay_pages(document, &mut violations);
-    collect_continuations(document, &mut violations);
-    collect_continuation_index(document, &mut violations);
-    collect_page_sections(document, &mut violations);
+    let mut seen_ids: FxHashSet<ObjectId> = FxHashSet::default();
+    let mut duplicates: FxHashSet<ObjectId> = FxHashSet::default();
+    let mut page_numbers: FxHashSet<u32> = FxHashSet::default();
+    let mut page_order_violations = Vec::new();
+    let mut previous_page: Option<u32> = None;
+    for page in &document.pages {
+        if let Some(previous_number) = previous_page
+            && page.number <= previous_number
+        {
+            page_order_violations.push(CanonicalViolation::PageOutOfOrder {
+                previous: previous_number,
+                current: page.number,
+            });
+        }
+        previous_page = Some(page.number);
+        page_numbers.insert(page.number);
+        for overlay in &page.overlays {
+            record_id(overlay.id, &mut seen_ids, &mut duplicates);
+        }
+    }
+
+    let mut blocks_by_id: FxHashMap<ObjectId, &Block> = FxHashMap::default();
+    let mut blocks_by_page: FxHashMap<u32, Vec<&Block>> = FxHashMap::default();
+    let mut expected_continuations: FxHashMap<u32, Vec<ObjectId>> = FxHashMap::default();
+    let mut block_order_violations = Vec::new();
+    let mut continuation_violations = Vec::new();
+    let mut previous_block: Option<&Block> = None;
+    for block in &document.blocks {
+        if let Some(prev) = previous_block
+            && block_sort_key(block) <= block_sort_key(prev)
+        {
+            block_order_violations.push(CanonicalViolation::BlockOutOfOrder {
+                previous: prev.id,
+                current: block.id,
+            });
+        }
+        previous_block = Some(block);
+        blocks_by_id.insert(block.id, block);
+        if let Some(page) = block.page {
+            blocks_by_page.entry(page).or_default().push(block);
+        }
+        for continuation in &block.continuations {
+            expected_continuations
+                .entry(continuation.page)
+                .or_default()
+                .push(block.id);
+        }
+        scan_block(
+            block,
+            &page_numbers,
+            &mut seen_ids,
+            &mut duplicates,
+            &mut continuation_violations,
+        );
+    }
+
+    for link in &document.links {
+        record_id(link.id, &mut seen_ids, &mut duplicates);
+    }
+    for comment in &document.comments {
+        record_id(comment.id, &mut seen_ids, &mut duplicates);
+    }
+    let mut section_indexes: FxHashSet<u32> = FxHashSet::default();
+    for section in &document.sections {
+        record_id(section.id, &mut seen_ids, &mut duplicates);
+        section_indexes.insert(section.section_index);
+    }
+    for resource in &document.resources {
+        record_id(resource.id, &mut seen_ids, &mut duplicates);
+    }
+
+    let mut page_index_violations = Vec::new();
+    let mut overlay_violations = Vec::new();
+    let mut continuation_index_violations = Vec::new();
+    let mut continuation_missing_violations = Vec::new();
+    let mut section_violations = Vec::new();
+    for page in &document.pages {
+        let mut indexed: FxHashSet<ObjectId> = FxHashSet::default();
+        let mut previous: Option<&Block> = None;
+        for &id in &page.block_ids {
+            indexed.insert(id);
+            let Some(block) = blocks_by_id.get(&id) else {
+                page_index_violations.push(CanonicalViolation::PageIndexUnknownBlock {
+                    page: page.number,
+                    id,
+                });
+                continue;
+            };
+            if block.page != Some(page.number) {
+                page_index_violations.push(CanonicalViolation::PageIndexForeignBlock {
+                    page: page.number,
+                    id,
+                    block_page: block.page,
+                });
+            }
+            if let Some(prev) = previous
+                && block.reading_order <= prev.reading_order
+            {
+                page_index_violations.push(CanonicalViolation::PageIndexOutOfOrder {
+                    page: page.number,
+                    previous: prev.id,
+                    current: block.id,
+                });
+            }
+            previous = Some(block);
+        }
+        for block in blocks_by_page.get(&page.number).into_iter().flatten() {
+            if !indexed.contains(&block.id) {
+                page_index_violations.push(CanonicalViolation::PageIndexMissingBlock {
+                    page: page.number,
+                    id: block.id,
+                });
+            }
+        }
+
+        for overlay in &page.overlays {
+            if !page_numbers.contains(&overlay.page) {
+                overlay_violations.push(CanonicalViolation::OverlayPageUnknown {
+                    page: overlay.page,
+                    id: overlay.id,
+                });
+            }
+        }
+
+        let mut indexed_continuations: FxHashSet<ObjectId> = FxHashSet::default();
+        let mut previous_continued: Option<&Block> = None;
+        for &id in &page.continued_block_ids {
+            indexed_continuations.insert(id);
+            let Some(block) = blocks_by_id.get(&id) else {
+                continuation_index_violations.push(
+                    CanonicalViolation::ContinuationIndexUnknownBlock {
+                        page: page.number,
+                        id,
+                    },
+                );
+                continue;
+            };
+            if !block
+                .continuations
+                .iter()
+                .any(|continuation| continuation.page == page.number)
+            {
+                continuation_index_violations.push(
+                    CanonicalViolation::ContinuationIndexForeignBlock {
+                        page: page.number,
+                        id,
+                    },
+                );
+            }
+            if let Some(prev) = previous_continued
+                && block.reading_order <= prev.reading_order
+            {
+                continuation_index_violations.push(
+                    CanonicalViolation::ContinuationIndexOutOfOrder {
+                        page: page.number,
+                        previous: prev.id,
+                        current: block.id,
+                    },
+                );
+            }
+            previous_continued = Some(block);
+        }
+        for id in expected_continuations
+            .get(&page.number)
+            .into_iter()
+            .flatten()
+        {
+            if !indexed_continuations.contains(id) {
+                continuation_missing_violations.push(
+                    CanonicalViolation::ContinuationIndexMissingBlock {
+                        page: page.number,
+                        id: *id,
+                    },
+                );
+            }
+        }
+
+        if let Some(section_index) = page.section_index
+            && !section_indexes.contains(&section_index)
+        {
+            section_violations.push(CanonicalViolation::PageSectionUnknown {
+                page: page.number,
+                section_index,
+            });
+        }
+    }
+
+    let mut duplicate_list: Vec<ObjectId> = duplicates.into_iter().collect();
+    duplicate_list.sort_unstable();
+    let mut violations = Vec::with_capacity(
+        duplicate_list.len()
+            + page_order_violations.len()
+            + block_order_violations.len()
+            + page_index_violations.len()
+            + overlay_violations.len()
+            + continuation_violations.len()
+            + continuation_index_violations.len()
+            + continuation_missing_violations.len()
+            + section_violations.len(),
+    );
+    violations.extend(
+        duplicate_list
+            .into_iter()
+            .map(|id| CanonicalViolation::DuplicateObjectId { id }),
+    );
+    violations.extend(page_order_violations);
+    violations.extend(block_order_violations);
+    violations.extend(page_index_violations);
+    violations.extend(overlay_violations);
+    violations.extend(continuation_violations);
+    violations.extend(continuation_index_violations);
+    violations.extend(continuation_missing_violations);
+    violations.extend(section_violations);
     violations
 }
 
@@ -188,65 +392,9 @@ pub fn validate_canonical(document: &Document) -> Result<(), DocsightError> {
     })
 }
 
-fn visit_block_ids(block: &Block, visit: &mut impl FnMut(&ObjectId)) {
-    visit(&block.id);
-    if let BlockContent::Table(table) = &block.content {
-        for cell in &table.cells {
-            visit(&cell.id);
-            for nested in &cell.blocks {
-                visit_block_ids(nested, visit);
-            }
-        }
-    }
-}
-
-fn collect_duplicate_ids(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut duplicates: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut record = |id: &ObjectId| {
-        if !seen.insert(id.clone()) {
-            duplicates.insert(id.clone());
-        }
-    };
-    for block in &document.blocks {
-        visit_block_ids(block, &mut record);
-    }
-    for page in &document.pages {
-        for overlay in &page.overlays {
-            record(&overlay.id);
-        }
-    }
-    for link in &document.links {
-        record(&link.id);
-    }
-    for comment in &document.comments {
-        record(&comment.id);
-    }
-    for section in &document.sections {
-        record(&section.id);
-    }
-    for resource in &document.resources {
-        record(&resource.id);
-    }
-    violations.extend(
-        duplicates
-            .into_iter()
-            .map(|id| CanonicalViolation::DuplicateObjectId { id }),
-    );
-}
-
-fn collect_page_order(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let mut previous: Option<u32> = None;
-    for page in &document.pages {
-        if let Some(previous_number) = previous
-            && page.number <= previous_number
-        {
-            violations.push(CanonicalViolation::PageOutOfOrder {
-                previous: previous_number,
-                current: page.number,
-            });
-        }
-        previous = Some(page.number);
+fn record_id(id: ObjectId, seen: &mut FxHashSet<ObjectId>, duplicates: &mut FxHashSet<ObjectId>) {
+    if !seen.insert(id) {
+        duplicates.insert(id);
     }
 }
 
@@ -254,106 +402,20 @@ fn block_sort_key(block: &Block) -> (u32, u32) {
     (block.page.unwrap_or(0), block.reading_order)
 }
 
-fn collect_block_order(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let mut previous: Option<&Block> = None;
-    for block in &document.blocks {
-        if let Some(previous_block) = previous
-            && block_sort_key(block) <= block_sort_key(previous_block)
-        {
-            violations.push(CanonicalViolation::BlockOutOfOrder {
-                previous: previous_block.id.clone(),
-                current: block.id.clone(),
-            });
-        }
-        previous = Some(block);
-    }
-}
-
-fn collect_page_index(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let blocks_by_id: BTreeMap<&ObjectId, &Block> = document
-        .blocks
-        .iter()
-        .map(|block| (&block.id, block))
-        .collect();
-    let mut blocks_by_page: BTreeMap<u32, Vec<&Block>> = BTreeMap::new();
-    for block in &document.blocks {
-        if let Some(page) = block.page {
-            blocks_by_page.entry(page).or_default().push(block);
-        }
-    }
-    for page in &document.pages {
-        let mut indexed: BTreeSet<&ObjectId> = BTreeSet::new();
-        let mut previous: Option<&Block> = None;
-        for id in &page.block_ids {
-            indexed.insert(id);
-            let Some(block) = blocks_by_id.get(id) else {
-                violations.push(CanonicalViolation::PageIndexUnknownBlock {
-                    page: page.number,
-                    id: id.clone(),
-                });
-                continue;
-            };
-            if block.page != Some(page.number) {
-                violations.push(CanonicalViolation::PageIndexForeignBlock {
-                    page: page.number,
-                    id: id.clone(),
-                    block_page: block.page,
-                });
-            }
-            if let Some(previous_block) = previous
-                && block.reading_order <= previous_block.reading_order
-            {
-                violations.push(CanonicalViolation::PageIndexOutOfOrder {
-                    page: page.number,
-                    previous: previous_block.id.clone(),
-                    current: block.id.clone(),
-                });
-            }
-            previous = Some(block);
-        }
-        for block in blocks_by_page.get(&page.number).into_iter().flatten() {
-            if !indexed.contains(&block.id) {
-                violations.push(CanonicalViolation::PageIndexMissingBlock {
-                    page: page.number,
-                    id: block.id.clone(),
-                });
-            }
-        }
-    }
-}
-
-fn collect_overlay_pages(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let page_numbers: BTreeSet<u32> = document.pages.iter().map(|page| page.number).collect();
-    for page in &document.pages {
-        for overlay in &page.overlays {
-            if !page_numbers.contains(&overlay.page) {
-                violations.push(CanonicalViolation::OverlayPageUnknown {
-                    page: overlay.page,
-                    id: overlay.id.clone(),
-                });
-            }
-        }
-    }
-}
-
-fn collect_continuations(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let page_numbers: BTreeSet<u32> = document.pages.iter().map(|page| page.number).collect();
-    for block in &document.blocks {
-        collect_block_fragments(block, &page_numbers, violations);
-    }
-}
-
-fn collect_block_fragments(
+fn scan_block(
     block: &Block,
-    pages: &BTreeSet<u32>,
+    pages: &FxHashSet<u32>,
+    seen_ids: &mut FxHashSet<ObjectId>,
+    duplicates: &mut FxHashSet<ObjectId>,
     violations: &mut Vec<CanonicalViolation>,
 ) {
+    record_id(block.id, seen_ids, duplicates);
     collect_fragment_violations(
-        &block.id,
+        block.id,
         (block.page, block.bbox),
         &block.continuations,
         (
-            block.text().chars().count(),
+            block.text_len_chars(),
             matches!(block.content, BlockContent::Table(_)),
         ),
         pages,
@@ -361,8 +423,9 @@ fn collect_block_fragments(
     );
     if let BlockContent::Table(table) = &block.content {
         for cell in &table.cells {
+            record_id(cell.id, seen_ids, duplicates);
             collect_fragment_violations(
-                &cell.id,
+                cell.id,
                 (cell.page, cell.bbox),
                 &cell.continuations,
                 (cell.text.chars().count(), true),
@@ -370,25 +433,25 @@ fn collect_block_fragments(
                 violations,
             );
             for child in &cell.blocks {
-                collect_block_fragments(child, pages, violations);
+                scan_block(child, pages, seen_ids, duplicates, violations);
             }
         }
     }
 }
 
 fn collect_fragment_violations(
-    id: &ObjectId,
+    id: ObjectId,
     placement: (Option<u32>, Option<crate::Rect>),
     continuations: &[crate::BlockContinuation],
     text: (usize, bool),
-    pages: &BTreeSet<u32>,
+    pages: &FxHashSet<u32>,
     violations: &mut Vec<CanonicalViolation>,
 ) {
     if continuations.is_empty() {
         return;
     }
     let Some(primary) = placement.0.filter(|_| placement.1.is_some()) else {
-        violations.push(CanonicalViolation::ContinuationWithoutPlacement { id: id.clone() });
+        violations.push(CanonicalViolation::ContinuationWithoutPlacement { id });
         return;
     };
     let mut previous_page = primary;
@@ -405,89 +468,11 @@ fn collect_fragment_violations(
             || !pages.contains(&continuation.page)
         {
             violations.push(CanonicalViolation::ContinuationOutOfOrder {
-                id: id.clone(),
+                id,
                 page: continuation.page,
             });
         }
         previous_page = continuation.page;
         previous_char = continuation.text_start_char;
-    }
-}
-
-fn collect_continuation_index(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let blocks_by_id: BTreeMap<&ObjectId, &Block> = document
-        .blocks
-        .iter()
-        .map(|block| (&block.id, block))
-        .collect();
-    for page in &document.pages {
-        let mut previous: Option<&Block> = None;
-        for id in &page.continued_block_ids {
-            let Some(block) = blocks_by_id.get(id) else {
-                violations.push(CanonicalViolation::ContinuationIndexUnknownBlock {
-                    page: page.number,
-                    id: id.clone(),
-                });
-                continue;
-            };
-            if !block
-                .continuations
-                .iter()
-                .any(|continuation| continuation.page == page.number)
-            {
-                violations.push(CanonicalViolation::ContinuationIndexForeignBlock {
-                    page: page.number,
-                    id: id.clone(),
-                });
-            }
-            if let Some(previous_block) = previous
-                && block.reading_order <= previous_block.reading_order
-            {
-                violations.push(CanonicalViolation::ContinuationIndexOutOfOrder {
-                    page: page.number,
-                    previous: previous_block.id.clone(),
-                    current: block.id.clone(),
-                });
-            }
-            previous = Some(block);
-        }
-    }
-    let mut expected: BTreeMap<u32, Vec<&ObjectId>> = BTreeMap::new();
-    for block in &document.blocks {
-        for continuation in &block.continuations {
-            expected
-                .entry(continuation.page)
-                .or_default()
-                .push(&block.id);
-        }
-    }
-    for page in &document.pages {
-        let indexed: BTreeSet<&ObjectId> = page.continued_block_ids.iter().collect();
-        for id in expected.get(&page.number).into_iter().flatten() {
-            if !indexed.contains(id) {
-                violations.push(CanonicalViolation::ContinuationIndexMissingBlock {
-                    page: page.number,
-                    id: (*id).clone(),
-                });
-            }
-        }
-    }
-}
-
-fn collect_page_sections(document: &Document, violations: &mut Vec<CanonicalViolation>) {
-    let section_indexes: BTreeSet<u32> = document
-        .sections
-        .iter()
-        .map(|section| section.section_index)
-        .collect();
-    for page in &document.pages {
-        if let Some(section_index) = page.section_index
-            && !section_indexes.contains(&section_index)
-        {
-            violations.push(CanonicalViolation::PageSectionUnknown {
-                page: page.number,
-                section_index,
-            });
-        }
     }
 }

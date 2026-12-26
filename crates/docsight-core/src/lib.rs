@@ -1,26 +1,40 @@
 pub mod artifacts;
+pub mod budget;
 pub mod canonical;
 pub mod evidence;
 mod glyph;
+pub mod hash;
+pub mod index;
+pub mod intern;
 pub mod ir;
 pub mod jpeg;
+pub mod lru;
 mod numbering;
 pub mod object;
 pub mod png;
 
 pub use artifacts::*;
+pub use budget::*;
 pub use canonical::*;
 pub use evidence::*;
 pub use glyph::*;
+pub use hash::*;
+pub use index::*;
+pub use intern::*;
 pub use ir::*;
 pub use jpeg::*;
+pub use lru::*;
 pub use numbering::format_ooxml_number;
 pub use object::*;
 pub use png::*;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as DeError, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -364,7 +378,30 @@ impl DocumentSource {
             path: path.to_path_buf(),
             source,
         })?;
+        let metadata = file.metadata().map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if metadata.is_file() && metadata.len() > limit {
+            return Err(DocsightError::ResourceLimit {
+                resource: "document bytes".to_owned(),
+                limit,
+            });
+        }
         let mut bytes = Vec::new();
+        if metadata.is_file() && metadata.len() > 0 {
+            let expected =
+                usize::try_from(metadata.len()).map_err(|_| DocsightError::ResourceLimit {
+                    resource: "document bytes".to_owned(),
+                    limit,
+                })?;
+            bytes
+                .try_reserve_exact(expected)
+                .map_err(|_| DocsightError::ResourceLimit {
+                    resource: "document bytes".to_owned(),
+                    limit,
+                })?;
+        }
         file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|source| DocsightError::Io {
@@ -410,41 +447,167 @@ impl DocumentSource {
         self.bytes.len() as u64
     }
 
-    pub fn object_id(&self, prefix: &str, source_path: &str) -> ObjectId {
+    pub fn object_id(&self, prefix: &str, source_path: &str) -> Result<ObjectId, DocsightError> {
         ObjectId::new(prefix, &self.digest, source_path)
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ObjectId(String);
+pub const MAX_OBJECT_ID_BYTES: usize = 47;
+pub const MAX_OBJECT_ID_PREFIX_BYTES: usize = MAX_OBJECT_ID_BYTES - 33;
+const LOWER_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Copy)]
+pub struct ObjectId {
+    bytes: [u8; MAX_OBJECT_ID_BYTES],
+    len: u8,
+}
 
 impl ObjectId {
-    pub fn new(prefix: &str, document_digest: &str, source_path: &str) -> Self {
+    pub const EMPTY: Self = Self {
+        bytes: [0; MAX_OBJECT_ID_BYTES],
+        len: 0,
+    };
+
+    pub fn new(
+        prefix: &str,
+        document_digest: &str,
+        source_path: &str,
+    ) -> Result<Self, DocsightError> {
+        if prefix.is_empty() {
+            return Err(DocsightError::InvalidArgument {
+                message: "object id prefix must not be empty".to_owned(),
+            });
+        }
+        if prefix.len() > MAX_OBJECT_ID_PREFIX_BYTES {
+            return Err(DocsightError::InvalidArgument {
+                message: format!(
+                    "object id prefix exceeds {MAX_OBJECT_ID_PREFIX_BYTES} bytes: {prefix}"
+                ),
+            });
+        }
         let mut hasher = Sha256::new();
         hasher.update(document_digest.as_bytes());
         hasher.update([0]);
         hasher.update(source_path.as_bytes());
         let digest = hasher.finalize();
-        let suffix: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Self(format!("{prefix}_{suffix}"))
+        let mut bytes = [0_u8; MAX_OBJECT_ID_BYTES];
+        let prefix_bytes = prefix.as_bytes();
+        bytes[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        bytes[prefix_bytes.len()] = b'_';
+        let mut cursor = prefix_bytes.len() + 1;
+        for &byte in &digest[..16] {
+            bytes[cursor] = LOWER_HEX_DIGITS[usize::from(byte >> 4)];
+            bytes[cursor + 1] = LOWER_HEX_DIGITS[usize::from(byte & 0x0f)];
+            cursor += 2;
+        }
+        Ok(Self {
+            bytes,
+            len: cursor as u8,
+        })
     }
 
-    pub fn from_raw(raw: impl Into<String>) -> Self {
-        Self(raw.into())
+    pub fn from_raw(raw: impl AsRef<str>) -> Result<Self, DocsightError> {
+        let text = raw.as_ref();
+        if text.is_empty() {
+            return Err(DocsightError::InvalidArgument {
+                message: "object id must not be empty".to_owned(),
+            });
+        }
+        if text.len() > MAX_OBJECT_ID_BYTES {
+            return Err(DocsightError::InvalidArgument {
+                message: format!(
+                    "object id exceeds {MAX_OBJECT_ID_BYTES} bytes: {} bytes supplied",
+                    text.len()
+                ),
+            });
+        }
+        let mut bytes = [0_u8; MAX_OBJECT_ID_BYTES];
+        let raw_bytes = text.as_bytes();
+        bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
+        Ok(Self {
+            bytes,
+            len: raw_bytes.len() as u8,
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.bytes
+            .get(..usize::from(self.len))
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+            .unwrap_or("")
+    }
+}
+
+impl PartialEq for ObjectId {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for ObjectId {}
+
+impl PartialOrd for ObjectId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ObjectId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for ObjectId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for ObjectId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Debug for ObjectId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("ObjectId")
+            .field(&self.as_str())
+            .finish()
     }
 }
 
 impl Display for ObjectId {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ObjectId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectIdVisitor;
+
+        impl Visitor<'_> for ObjectIdVisitor {
+            type Value = ObjectId;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object identifier string")
+            }
+
+            fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+                ObjectId::from_raw(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ObjectIdVisitor)
     }
 }
 
@@ -514,6 +677,12 @@ pub fn pdf_header_offset(bytes: &[u8]) -> Option<usize> {
     bytes[offset..].starts_with(b"%PDF-").then_some(offset)
 }
 
+const SNIFF_WINDOW_BYTES: usize = 64 * 1024;
+const ENCRYPTED_PACKAGE_UTF16LE: &[u8] = &[
+    b'E', 0, b'n', 0, b'c', 0, b'r', 0, b'y', 0, b'p', 0, b't', 0, b'e', 0, b'd', 0, b'P', 0, b'a',
+    0, b'c', 0, b'k', 0, b'a', 0, b'g', 0, b'e', 0,
+];
+
 fn sniff_format(bytes: &[u8]) -> Result<DocumentFormat, DocsightError> {
     if pdf_header_offset(bytes).is_some() {
         return Ok(DocumentFormat::Pdf);
@@ -522,13 +691,13 @@ fn sniff_format(bytes: &[u8]) -> Result<DocumentFormat, DocsightError> {
         || bytes.starts_with(b"PK\x05\x06")
         || bytes.starts_with(b"PK\x07\x08");
     if is_zip
-        && contains_bytes(bytes, b"[Content_Types].xml")
-        && contains_bytes(bytes, b"word/document.xml")
+        && window_contains(bytes, b"[Content_Types].xml")
+        && window_contains(bytes, b"word/document.xml")
     {
         return Ok(DocumentFormat::Docx);
     }
     if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        if contains_utf16le(bytes, "EncryptedPackage") {
+        if window_contains(bytes, ENCRYPTED_PACKAGE_UTF16LE) {
             return Err(DocsightError::EncryptedPackage);
         }
         return Err(DocsightError::UnsupportedFormat);
@@ -536,26 +705,23 @@ fn sniff_format(bytes: &[u8]) -> Result<DocumentFormat, DocsightError> {
     Err(DocsightError::UnsupportedFormat)
 }
 
-fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
-    let encoded: Vec<u8> = needle
-        .chars()
-        .flat_map(|character| {
-            let code = character as u32;
-            vec![(code & 0xFF) as u8, ((code >> 8) & 0xFF) as u8]
-        })
-        .collect();
-    contains_bytes(haystack, &encoded)
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn window_contains(bytes: &[u8], needle: &[u8]) -> bool {
+    if bytes.len() <= SNIFF_WINDOW_BYTES * 2 {
+        return memchr::memmem::find(bytes, needle).is_some();
+    }
+    let header = &bytes[..SNIFF_WINDOW_BYTES];
+    let footer = &bytes[bytes.len() - SNIFF_WINDOW_BYTES..];
+    memchr::memmem::find(header, needle).is_some() || memchr::memmem::find(footer, needle).is_some()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut encoded = [0_u8; 64];
+    for (idx, &byte) in digest.iter().enumerate() {
+        encoded[idx * 2] = LOWER_HEX_DIGITS[usize::from(byte >> 4)];
+        encoded[idx * 2 + 1] = LOWER_HEX_DIGITS[usize::from(byte & 0x0f)];
+    }
+    String::from_utf8(encoded.to_vec()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -731,6 +897,35 @@ mod tests {
     }
 
     #[test]
+    fn sniffs_only_bounded_header_and_footer_windows() -> Result<(), DocsightError> {
+        let mut split_docx = b"PK\x03\x04".to_vec();
+        split_docx.extend_from_slice(b"[Content_Types].xml");
+        split_docx.resize(300 * 1024, b'x');
+        split_docx.extend_from_slice(b"word/document.xml");
+        let source = DocumentSource::from_bytes(split_docx)?;
+        assert_eq!(source.format(), DocumentFormat::Docx);
+
+        let mut interior_only = b"PK\x03\x04".to_vec();
+        interior_only.resize(150 * 1024, b'x');
+        interior_only.extend_from_slice(b"[Content_Types].xml");
+        interior_only.extend_from_slice(b"word/document.xml");
+        interior_only.resize(300 * 1024, b'x');
+        assert!(matches!(
+            DocumentSource::from_bytes(interior_only),
+            Err(DocsightError::UnsupportedFormat)
+        ));
+
+        let mut footer_encrypted = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        footer_encrypted.resize(250 * 1024, 0);
+        footer_encrypted.extend_from_slice(super::ENCRYPTED_PACKAGE_UTF16LE);
+        assert!(matches!(
+            DocumentSource::from_bytes(footer_encrypted),
+            Err(DocsightError::EncryptedPackage)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_extension_like_content_without_magic_bytes() {
         let error = DocumentSource::from_bytes(b"report.docx".to_vec());
         assert!(matches!(error, Err(DocsightError::UnsupportedFormat)));
@@ -791,7 +986,60 @@ mod tests {
         assert_eq!(first.id(), second.id());
         assert_eq!(first.sha256(), second.sha256());
         assert_eq!(first.id().len(), 36);
-        assert_eq!(first.object_id("p", "page[1]").as_str().len(), 34);
+        assert_eq!(first.object_id("p", "page[1]")?.as_str().len(), 34);
+        Ok(())
+    }
+
+    #[test]
+    fn object_id_is_copy_ordered_hashed_and_json_round_trips() -> Result<(), DocsightError> {
+        use super::{MAX_OBJECT_ID_BYTES, MAX_OBJECT_ID_PREFIX_BYTES, ObjectId};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ObjectId>();
+        assert_eq!(std::mem::size_of::<ObjectId>(), 48);
+
+        let a = ObjectId::new("p", "abc", "node[1]")?;
+        let a_copy = a;
+        let b = ObjectId::new("tbl", "abc", "node[2]")?;
+        let c = ObjectId::from_raw("before-1")?;
+        let mut ids = [b, a, c];
+        ids.sort();
+        let mut expected = [b.as_str(), a.as_str(), c.as_str()];
+        expected.sort();
+        let actual = [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()];
+        assert_eq!(actual, expected);
+        assert_eq!(a, a_copy);
+
+        let mut id_hasher = DefaultHasher::new();
+        a.hash(&mut id_hasher);
+        let mut str_hasher = DefaultHasher::new();
+        a.as_str().hash(&mut str_hasher);
+        assert_eq!(id_hasher.finish(), str_hasher.finish());
+
+        let json = serde_json::to_string(&a).map_err(|error| DocsightError::InvalidArgument {
+            message: error.to_string(),
+        })?;
+        assert_eq!(json, format!("\"{}\"", a.as_str()));
+        let decoded: ObjectId =
+            serde_json::from_str(&json).map_err(|error| DocsightError::InvalidArgument {
+                message: error.to_string(),
+            })?;
+        assert_eq!(decoded, a);
+
+        let max_prefix = "a".repeat(MAX_OBJECT_ID_PREFIX_BYTES);
+        let at_limit = ObjectId::new(&max_prefix, "abc", "node[1]")?;
+        assert_eq!(at_limit.as_str().len(), MAX_OBJECT_ID_BYTES);
+        let over_prefix = "a".repeat(MAX_OBJECT_ID_PREFIX_BYTES + 1);
+        assert!(ObjectId::new(&over_prefix, "abc", "node[1]").is_err());
+        let over_raw = "x".repeat(MAX_OBJECT_ID_BYTES + 1);
+        assert!(ObjectId::from_raw(&over_raw).is_err());
+        let over_json = format!("\"{over_raw}\"");
+        assert!(serde_json::from_str::<ObjectId>(&over_json).is_err());
+        assert!(ObjectId::new("", "abc", "node[1]").is_err());
+        assert!(ObjectId::from_raw("").is_err());
+        assert!(serde_json::from_str::<ObjectId>("\"\"").is_err());
         Ok(())
     }
 

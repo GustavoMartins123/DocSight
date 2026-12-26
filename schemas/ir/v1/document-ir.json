@@ -3,7 +3,7 @@
   "$id": "https://docsight.dev/schemas/ir/v1/document-ir.json",
   "title": "DocSight Document IR",
   "description": "Normalized, format-independent representation produced by DOCX and PDF ingestion. Every high-level operation reads this contract instead of parser-specific structures.",
-  "x-ir-schema-version": "1.5",
+  "x-ir-schema-version": "1.6",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -97,6 +97,57 @@
       "items": {
         "$ref": "#/$defs/diagnostic"
       }
+    },
+    "outlines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/outlineItem"
+      }
+    },
+    "page_labels": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pageLabelEntry"
+      }
+    },
+    "structure_tree": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/structureNode"
+      }
+    },
+    "form_fields": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/formField"
+      }
+    },
+    "xmp_metadata": {
+      "$ref": "#/$defs/xmpMetadata"
+    },
+    "attachments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/attachmentRecord"
+      }
+    },
+    "bookmarks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/bookmark"
+      }
+    },
+    "font_table": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/fontDeclaration"
+      }
+    },
+    "custom_xml_parts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/customXmlPart"
+      }
     }
   },
   "$defs": {
@@ -138,7 +189,7 @@
       ],
       "properties": {
         "schema_version": {
-          "const": "1.5"
+          "const": "1.6"
         },
         "engine_version": {
           "type": "string",
@@ -229,6 +280,12 @@
         },
         "producer": {
           "$ref": "#/$defs/nullableString"
+        },
+        "custom_properties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     },
@@ -375,6 +432,20 @@
         "column_spacing_pt": {
           "$ref": "#/$defs/nullableNumber"
         },
+        "column_widths_pt": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "column_spacings_pt": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
         "gutter_pt": {
           "type": "number",
           "minimum": 0
@@ -401,6 +472,18 @@
           "exclusiveMinimum": 0
         },
         "height_pt": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "rotation": {
+          "enum": [
+            0,
+            90,
+            180,
+            270
+          ]
+        },
+        "user_unit": {
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -464,6 +547,27 @@
         },
         "source": {
           "$ref": "#/$defs/sourceSpan"
+        },
+        "subtype": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "modified": {
+          "type": "string"
+        },
+        "in_reply_to": {
+          "type": "string"
+        },
+        "quad_points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/quadPoint"
+          }
         }
       }
     },
@@ -721,6 +825,26 @@
             "type": "number"
           }
         },
+        "row_heights_pt": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/rowHeight"
+              }
+            ]
+          }
+        },
+        "cant_split_rows": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
         "detector": {
           "type": "string"
         }
@@ -820,6 +944,9 @@
         },
         "height_pt": {
           "$ref": "#/$defs/nullableNumber"
+        },
+        "floating": {
+          "$ref": "#/$defs/floatingAnchor"
         }
       }
     },
@@ -1021,6 +1148,12 @@
         "deletions": {
           "type": "integer",
           "minimum": 0
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/trackedChangeRecord"
+          }
         }
       }
     },
@@ -1104,6 +1237,27 @@
         },
         "exact_line_height": {
           "type": "boolean"
+        },
+        "borders": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/cellBorder"
+              }
+            ]
+          }
+        },
+        "tab_stops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tabStop"
+          }
         }
       }
     },
@@ -1222,6 +1376,36 @@
         },
         "underline": {
           "$ref": "#/$defs/nullableBoolean"
+        },
+        "font_family_ea": {
+          "type": "string"
+        },
+        "font_family_cs": {
+          "type": "string"
+        },
+        "font_size_cs_pt": {
+          "type": "number"
+        },
+        "bold_cs": {
+          "type": "boolean"
+        },
+        "italic_cs": {
+          "type": "boolean"
+        },
+        "strike": {
+          "type": "boolean"
+        },
+        "caps": {
+          "type": "boolean"
+        },
+        "small_caps": {
+          "type": "boolean"
+        },
+        "vanish": {
+          "type": "boolean"
+        },
+        "highlight": {
+          "type": "string"
         }
       }
     },
@@ -1304,6 +1488,406 @@
               }
             ]
           }
+        },
+        "vertical_alignment": {
+          "enum": [
+            "top",
+            "center",
+            "bottom"
+          ]
+        }
+      }
+    },
+    "quadPoint": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "number"
+        }
+      }
+    },
+    "origin": {
+      "enum": [
+        "structural",
+        "inferred"
+      ]
+    },
+    "outlineItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "level"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "destination": {
+          "type": "string"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/outlineItem"
+          }
+        }
+      }
+    },
+    "pageLabelEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "page",
+        "label"
+      ],
+      "properties": {
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "structureNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "origin"
+      ],
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/origin"
+        },
+        "alt_text": {
+          "type": "string"
+        },
+        "actual_text": {
+          "type": "string"
+        },
+        "lang": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mcids": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/structureNode"
+          }
+        }
+      }
+    },
+    "formFieldKind": {
+      "enum": [
+        "text",
+        "checkbox",
+        "radio",
+        "choice",
+        "signature",
+        "pushbutton"
+      ]
+    },
+    "formField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "field_type",
+        "read_only",
+        "required"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "field_type": {
+          "$ref": "#/$defs/formFieldKind"
+        },
+        "value": {
+          "type": "string"
+        },
+        "default_value": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "bbox": {
+          "$ref": "#/$defs/rect"
+        }
+      }
+    },
+    "xmpMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "creators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "description": {
+          "type": "string"
+        },
+        "creator_tool": {
+          "type": "string"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "create_date": {
+          "type": "string"
+        },
+        "modify_date": {
+          "type": "string"
+        },
+        "subjects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "attachmentRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "rowHeight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "height_pt",
+        "exact"
+      ],
+      "properties": {
+        "height_pt": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "exact": {
+          "type": "boolean"
+        }
+      }
+    },
+    "floatingAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "offset_x_pt",
+        "offset_y_pt",
+        "wrap"
+      ],
+      "properties": {
+        "offset_x_pt": {
+          "type": "number"
+        },
+        "offset_y_pt": {
+          "type": "number"
+        },
+        "wrap": {
+          "enum": [
+            "none",
+            "square",
+            "tight",
+            "through",
+            "top_and_bottom"
+          ]
+        },
+        "horizontal_from": {
+          "type": "string"
+        },
+        "vertical_from": {
+          "type": "string"
+        }
+      }
+    },
+    "tabStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "position_pt",
+        "alignment"
+      ],
+      "properties": {
+        "position_pt": {
+          "type": "number"
+        },
+        "alignment": {
+          "enum": [
+            "left",
+            "center",
+            "right",
+            "decimal",
+            "clear"
+          ]
+        },
+        "leader": {
+          "type": "string"
+        }
+      }
+    },
+    "trackedChangeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "insert",
+            "delete",
+            "move_from",
+            "move_to"
+          ]
+        },
+        "author": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "block_id": {
+          "$ref": "#/$defs/objectId"
+        }
+      }
+    },
+    "bookmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "block_id": {
+          "$ref": "#/$defs/objectId"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "fontDeclaration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "alt_name": {
+          "type": "string"
+        },
+        "panose1": {
+          "type": "string"
+        },
+        "charset": {
+          "type": "string"
+        },
+        "family": {
+          "type": "string"
+        },
+        "pitch": {
+          "type": "string"
+        }
+      }
+    },
+    "customXmlPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     }

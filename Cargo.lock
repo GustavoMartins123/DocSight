@@ -269,6 +269,7 @@ dependencies = [
  "docsight-core",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -277,6 +278,7 @@ version = "0.0.1"
 dependencies = [
  "docsight-core",
  "docsight-ingest",
+ "flate2",
  "serde",
  "serde_json",
  "sha2",
@@ -301,6 +303,7 @@ dependencies = [
  "docsight-search",
  "docsight-tables",
  "docsight-worker",
+ "flate2",
  "md-5",
  "rc4",
  "serde",
@@ -314,12 +317,15 @@ dependencies = [
 name = "docsight-core"
 version = "0.0.1"
 dependencies = [
+ "crc32fast",
  "flate2",
  "libc",
+ "memchr",
  "same-file",
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "tempfile",
  "thiserror",
  "zune-jpeg",
@@ -402,6 +408,7 @@ dependencies = [
  "rc4",
  "serde",
  "sha2",
+ "smallvec",
  "tempfile",
 ]
 
@@ -426,6 +433,7 @@ name = "docsight-search"
 version = "0.0.1"
 dependencies = [
  "docsight-core",
+ "memchr",
  "regex",
  "serde",
  "serde_json",

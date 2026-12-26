@@ -18,79 +18,100 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, Doc
     }
     let mut raw = Vec::with_capacity(expected.saturating_add(height as usize));
     let mut previous = vec![0_u8; row_bytes];
-    let mut candidates: [Vec<u8>; 5] = Default::default();
     for row in pixels.chunks_exact(row_bytes) {
-        let mut best = 0_u8;
-        let mut best_index = 0_usize;
-        let mut best_score = u64::MAX;
-        for (index, candidate) in candidates.iter_mut().enumerate() {
-            candidate.clear();
-            filter_row(index as u8, row, &previous, candidate);
-            let score = filter_score(candidate);
-            if score < best_score {
-                best_score = score;
-                best = index as u8;
-                best_index = index;
-            }
-        }
+        let best = select_best_filter(row, &previous);
         raw.push(best);
-        raw.extend_from_slice(&candidates[best_index][..]);
+        filter_row(best, row, &previous, &mut raw);
         previous.copy_from_slice(row);
     }
     let compressed = deflate(&raw)?;
-    let mut png = SIGNATURE.to_vec();
-    let mut header = Vec::with_capacity(13);
-    header.extend_from_slice(&width.to_be_bytes());
-    header.extend_from_slice(&height.to_be_bytes());
-    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut png = Vec::with_capacity(SIGNATURE.len() + 25 + 12 + compressed.len() + 12);
+    png.extend_from_slice(&SIGNATURE);
+    let mut header = [0_u8; 13];
+    header[0..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8..13].copy_from_slice(&[8, 2, 0, 0, 0]);
     append_chunk(&mut png, b"IHDR", &header)?;
     append_chunk(&mut png, b"IDAT", &compressed)?;
     append_chunk(&mut png, b"IEND", &[])?;
     Ok(png)
 }
 
+fn select_best_filter(row: &[u8], previous: &[u8]) -> u8 {
+    let mut scores = [0_u64; 5];
+    let head = CHANNELS.min(row.len());
+    for index in 0..head {
+        let byte = row[index];
+        let upper = previous[index];
+        let average = upper / 2;
+        let predicted = paeth(0, upper, 0);
+        scores[0] += abs_signed_byte(byte);
+        scores[1] += abs_signed_byte(byte);
+        scores[2] += abs_signed_byte(byte.wrapping_sub(upper));
+        scores[3] += abs_signed_byte(byte.wrapping_sub(average));
+        scores[4] += abs_signed_byte(byte.wrapping_sub(predicted));
+    }
+    for index in head..row.len() {
+        let byte = row[index];
+        let left = row[index - CHANNELS];
+        let upper = previous[index];
+        let upper_left = previous[index - CHANNELS];
+        let average = ((u16::from(left) + u16::from(upper)) / 2) as u8;
+        let predicted = paeth(left, upper, upper_left);
+        scores[0] += abs_signed_byte(byte);
+        scores[1] += abs_signed_byte(byte.wrapping_sub(left));
+        scores[2] += abs_signed_byte(byte.wrapping_sub(upper));
+        scores[3] += abs_signed_byte(byte.wrapping_sub(average));
+        scores[4] += abs_signed_byte(byte.wrapping_sub(predicted));
+    }
+    let mut best = 0_u8;
+    let mut best_score = scores[0];
+    for (index, &score) in scores.iter().enumerate().skip(1) {
+        if score < best_score {
+            best_score = score;
+            best = index as u8;
+        }
+    }
+    best
+}
+
+fn abs_signed_byte(byte: u8) -> u64 {
+    u64::from((byte as i8 as i16).unsigned_abs())
+}
+
 fn filter_row(filter: u8, row: &[u8], previous: &[u8], output: &mut Vec<u8>) {
+    let head = CHANNELS.min(row.len());
     match filter {
         1 => {
-            for (index, byte) in row.iter().enumerate() {
-                let left = if index >= CHANNELS {
-                    row[index - CHANNELS]
-                } else {
-                    0
-                };
-                output.push(byte.wrapping_sub(left));
+            output.extend_from_slice(&row[..head]);
+            for index in head..row.len() {
+                output.push(row[index].wrapping_sub(row[index - CHANNELS]));
             }
         }
         2 => {
-            for (index, byte) in row.iter().enumerate() {
-                output.push(byte.wrapping_sub(previous[index]));
+            for (byte, &upper) in row.iter().zip(previous.iter()) {
+                output.push(byte.wrapping_sub(upper));
             }
         }
         3 => {
-            for (index, byte) in row.iter().enumerate() {
-                let left = if index >= CHANNELS {
-                    row[index - CHANNELS]
-                } else {
-                    0
-                };
+            for index in 0..head {
+                output.push(row[index].wrapping_sub(previous[index] / 2));
+            }
+            for index in head..row.len() {
+                let left = row[index - CHANNELS];
                 let average = ((u16::from(left) + u16::from(previous[index])) / 2) as u8;
-                output.push(byte.wrapping_sub(average));
+                output.push(row[index].wrapping_sub(average));
             }
         }
         4 => {
-            for (index, byte) in row.iter().enumerate() {
-                let left = if index >= CHANNELS {
-                    row[index - CHANNELS]
-                } else {
-                    0
-                };
+            for index in 0..head {
+                output.push(row[index].wrapping_sub(paeth(0, previous[index], 0)));
+            }
+            for index in head..row.len() {
+                let left = row[index - CHANNELS];
                 let upper = previous[index];
-                let upper_left = if index >= CHANNELS {
-                    previous[index - CHANNELS]
-                } else {
-                    0
-                };
-                output.push(byte.wrapping_sub(paeth(left, upper, upper_left)));
+                let upper_left = previous[index - CHANNELS];
+                output.push(row[index].wrapping_sub(paeth(left, upper, upper_left)));
             }
         }
         _ => output.extend_from_slice(row),
@@ -114,13 +135,6 @@ fn paeth(left: u8, upper: u8, upper_left: u8) -> u8 {
     }
 }
 
-fn filter_score(filtered: &[u8]) -> u64 {
-    filtered
-        .iter()
-        .map(|byte| u64::from((*byte as i8 as i16).unsigned_abs()))
-        .sum()
-}
-
 fn deflate(bytes: &[u8]) -> Result<Vec<u8>, DocsightError> {
     let mut encoder =
         flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(DEFLATE_LEVEL));
@@ -142,36 +156,11 @@ fn append_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(),
     Ok(())
 }
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut index = 0_usize;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0_u8;
-        while bit < 8 {
-            let mask = 0_u32.wrapping_sub(value & 1);
-            value = (value >> 1) ^ (0xedb8_8320 & mask);
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-}
-
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
-
-fn crc32_update(mut value: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        let entry = usize::from((value as u8) ^ byte);
-        value = (value >> 8) ^ CRC32_TABLE[entry];
-    }
-    value
-}
-
 fn chunk_crc32(kind: &[u8], data: &[u8]) -> u32 {
-    let value = crc32_update(0xffff_ffff_u32, kind);
-    !crc32_update(value, data)
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(kind);
+    hasher.update(data);
+    hasher.finalize()
 }
 
 fn png_limit() -> DocsightError {
@@ -1233,6 +1222,80 @@ mod tests {
                 super::decode_png(&png),
                 Err(crate::DocsightError::MalformedDocument { .. })
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_tiny_gradient_opaque_wide_and_alpha_pngs_with_streaming_crc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(super::chunk_crc32(b"1234", b"56789"), 0xcbf4_3926);
+
+        let cases: Vec<(u32, u32, Vec<u8>)> = vec![
+            (1, 1, vec![12, 34, 56]),
+            (8, 8, vec![255; 8 * 8 * 3]),
+            (
+                64,
+                32,
+                (0..32_u32)
+                    .flat_map(|y| {
+                        (0..64_u32)
+                            .flat_map(move |x| [(x * 4) as u8, (y * 8) as u8, ((x + y) * 3) as u8])
+                    })
+                    .collect(),
+            ),
+            (
+                1024,
+                3,
+                (0..1024_u32 * 3)
+                    .flat_map(|i| {
+                        [
+                            (i % 251) as u8,
+                            ((i * 7) % 256) as u8,
+                            ((i * 13) % 256) as u8,
+                        ]
+                    })
+                    .collect(),
+            ),
+        ];
+        for (width, height, pixels) in cases {
+            let encoded = encode_png(width, height, &pixels)?;
+            let decoded = super::decode_png(&encoded)?;
+            assert_eq!(decoded.width, width);
+            assert_eq!(decoded.height, height);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = (y * width + x) as usize * 3;
+                    assert_eq!(
+                        decoded.pixel(x, y),
+                        Some([pixels[index], pixels[index + 1], pixels[index + 2], 255])
+                    );
+                }
+            }
+        }
+
+        let rgba_rows: Vec<Vec<u8>> = (0..6_u32)
+            .map(|y| {
+                (0..16_u32)
+                    .flat_map(|x| [((x * 15) as u8), ((y * 40) as u8), 128, ((x * 17) as u8)])
+                    .collect()
+            })
+            .collect();
+        let filters = [0, 1, 2, 3, 4, 3];
+        let rgba_png = build_split_idat_png(
+            &build_ihdr(16, 6, 8, 6),
+            &[],
+            &filtered_rows(&rgba_rows, &filters, 4),
+            19,
+        )?;
+        let decoded_rgba = super::decode_png(&rgba_png)?;
+        for (y, row) in rgba_rows.iter().enumerate() {
+            for x in 0..16 {
+                assert_eq!(
+                    decoded_rgba.pixel(x as u32, y as u32),
+                    Some([row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]])
+                );
+            }
         }
         Ok(())
     }

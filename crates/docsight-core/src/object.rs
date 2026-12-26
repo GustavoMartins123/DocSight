@@ -307,9 +307,9 @@ mod tests {
     use super::*;
     use crate::{DocumentFormat, IrVersion, TableBlock, TrackedChanges};
 
-    fn nested_table_document(levels: usize) -> Document {
+    fn nested_table_document(levels: usize) -> Result<Document, DocsightError> {
         let mut current = Block {
-            id: ObjectId::from_raw("p_leaf"),
+            id: ObjectId::from_raw("p_leaf")?,
             kind: BlockKind::Paragraph,
             page: None,
             bbox: None,
@@ -328,7 +328,7 @@ mod tests {
         };
         for level in 0..levels {
             let cell = TableCell {
-                id: ObjectId::from_raw(format!("cell_{level}")),
+                id: ObjectId::from_raw(format!("cell_{level}"))?,
                 row: 0,
                 column: 0,
                 row_span: 1,
@@ -342,7 +342,7 @@ mod tests {
                 source: SourceSpan::new(format!("cell_{level}")),
             };
             current = Block {
-                id: ObjectId::from_raw(format!("tbl_{level}")),
+                id: ObjectId::from_raw(format!("tbl_{level}"))?,
                 kind: BlockKind::Table,
                 page: None,
                 bbox: None,
@@ -360,11 +360,13 @@ mod tests {
                     header_rows: 0,
                     cells: vec![cell],
                     column_widths_pt: None,
+                    row_heights_pt: Vec::new(),
+                    cant_split_rows: Vec::new(),
                     detector: None,
                 }),
             };
         }
-        Document {
+        Ok(Document {
             version: IrVersion::current(),
             id: "doc_test".to_owned(),
             sha256: "0".repeat(64),
@@ -380,16 +382,25 @@ mod tests {
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: Vec::new(),
-        }
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
+        })
     }
 
     #[test]
-    fn object_traversal_rejects_nesting_beyond_limit() {
-        let within_limit = nested_table_document(MAX_OBJECT_NESTING);
+    fn object_traversal_rejects_nesting_beyond_limit() -> Result<(), DocsightError> {
+        let within_limit = nested_table_document(MAX_OBJECT_NESTING)?;
         assert!(matches!(within_limit.resolve_object("p_leaf"), Ok(Some(_))));
         assert!(within_limit.object_ids().is_ok());
 
-        let too_deep = nested_table_document(MAX_OBJECT_NESTING + 1);
+        let too_deep = nested_table_document(MAX_OBJECT_NESTING + 1)?;
         assert!(matches!(
             too_deep.resolve_object("p_leaf"),
             Err(DocsightError::ResourceLimit { limit: 64, .. })
@@ -398,5 +409,6 @@ mod tests {
             too_deep.object_ids(),
             Err(DocsightError::ResourceLimit { limit: 64, .. })
         ));
+        Ok(())
     }
 }

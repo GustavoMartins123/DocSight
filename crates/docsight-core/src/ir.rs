@@ -1,8 +1,9 @@
+use crate::hash::FxHashMap;
 use crate::{Diagnostic, DocsightError, DocumentFormat, ObjectId, Rect};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const IR_SCHEMA_VERSION: &str = "1.5";
+pub const IR_SCHEMA_VERSION: &str = "1.6";
 pub const IR_ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -121,11 +122,21 @@ pub struct CellBorder {
     pub color_argb: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalAlignment {
+    Top,
+    Center,
+    Bottom,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CellFormat {
     pub padding_pt: [f32; 4],
     pub fill_argb: Option<u32>,
     pub borders: [Option<CellBorder>; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_alignment: Option<VerticalAlignment>,
 }
 
 impl Default for CellFormat {
@@ -134,6 +145,7 @@ impl Default for CellFormat {
             padding_pt: [0.0, 5.4, 0.0, 5.4],
             fill_argb: None,
             borders: [None; 4],
+            vertical_alignment: None,
         }
     }
 }
@@ -190,6 +202,12 @@ impl TableCell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RowHeight {
+    pub height_pt: f32,
+    pub exact: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TableBlock {
     pub rows: u32,
@@ -198,8 +216,33 @@ pub struct TableBlock {
     pub cells: Vec<TableCell>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_widths_pt: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights_pt: Vec<Option<RowHeight>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cant_split_rows: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingWrap {
+    None,
+    Square,
+    Tight,
+    Through,
+    TopAndBottom,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingAnchor {
+    pub offset_x_pt: f32,
+    pub offset_y_pt: f32,
+    pub wrap: FloatingWrap,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -209,6 +252,8 @@ pub struct FigureBlock {
     pub resource_id: Option<String>,
     pub width_pt: Option<f32>,
     pub height_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<FloatingAnchor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -261,7 +306,25 @@ pub enum TextAlignment {
     Justify,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAlignment {
+    Left,
+    Center,
+    Right,
+    Decimal,
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabStop {
+    pub position_pt: f32,
+    pub alignment: TabAlignment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParagraphFormat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contextual_spacing: Option<bool>,
@@ -283,6 +346,10 @@ pub struct ParagraphFormat {
     pub indent_right_pt: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indent_first_line_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borders: Option<[Option<CellBorder>; 4]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_stops: Vec<TabStop>,
 }
 
 impl ParagraphFormat {
@@ -338,7 +405,7 @@ impl Block {
         let page = self.page?;
         let bbox_pt = self.bbox?;
         Some(BlockRef {
-            id: self.id.clone(),
+            id: self.id,
             kind: self.kind,
             page,
             bbox_pt,
@@ -459,6 +526,44 @@ impl Block {
             BlockContent::Unknown(block) => block.details.clone().unwrap_or_default(),
         }
     }
+
+    pub fn visit_text(&self, mut visit: impl FnMut(&str)) {
+        match &self.content {
+            BlockContent::Paragraph(block) => visit(&block.text),
+            BlockContent::Heading(block) => visit(&block.text),
+            BlockContent::ListItem(block) => visit(&block.text),
+            BlockContent::Table(block) => visit_table_text(block, &mut visit),
+            BlockContent::Figure(block) => {
+                if let Some(text) = block.caption.as_deref().or(block.alt_text.as_deref()) {
+                    visit(text);
+                }
+            }
+            BlockContent::Shape(block) => {
+                if let Some(label) = block.label.as_deref() {
+                    visit(label);
+                }
+            }
+            BlockContent::Note(block) => visit(&block.text),
+            BlockContent::Unknown(block) => {
+                if let Some(details) = block.details.as_deref() {
+                    visit(details);
+                }
+            }
+        }
+    }
+
+    pub fn text_len_chars(&self) -> usize {
+        match &self.content {
+            BlockContent::Table(table) => table_text_len_chars(table),
+            _ => {
+                let mut total = 0_usize;
+                self.visit_text(|chunk| {
+                    total = total.saturating_add(chunk.chars().count());
+                });
+                total
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -490,6 +595,18 @@ pub enum OverlayKind {
     Annotation,
 }
 
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+fn default_user_unit() -> f32 {
+    1.0
+}
+
+fn is_default_user_unit(value: &f32) -> bool {
+    *value == 1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Overlay {
     pub id: ObjectId,
@@ -498,6 +615,18 @@ pub struct Overlay {
     pub bbox: Option<Rect>,
     pub text: String,
     pub source: SourceSpan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quad_points: Vec<[[f32; 2]; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -505,6 +634,13 @@ pub struct Page {
     pub number: u32,
     pub width_pt: f32,
     pub height_pt: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub rotation: u16,
+    #[serde(
+        default = "default_user_unit",
+        skip_serializing_if = "is_default_user_unit"
+    )]
+    pub user_unit: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_index: Option<u32>,
     pub block_ids: Vec<ObjectId>,
@@ -576,6 +712,10 @@ pub struct Section {
     pub columns: u32,
     #[serde(default)]
     pub column_spacing_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_widths_pt: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_spacings_pt: Option<Vec<f32>>,
     #[serde(default)]
     pub gutter_pt: f32,
     #[serde(default)]
@@ -624,6 +764,26 @@ pub struct RunFormat {
     pub color_argb: Option<u32>,
     #[serde(default)]
     pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family_ea: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family_cs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_cs_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold_cs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic_cs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_caps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vanish: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -659,6 +819,8 @@ pub struct DocumentMetadata {
     pub author: Option<String>,
     pub subject: Option<String>,
     pub producer: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_properties: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -687,10 +849,168 @@ pub struct Comment {
     pub source: SourceSpan,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackedChangeKind {
+    Insert,
+    Delete,
+    MoveFrom,
+    MoveTo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrackedChangeRecord {
+    pub id: String,
+    pub kind: TrackedChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<ObjectId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrackedChanges {
     pub insertions: usize,
     pub deletions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<TrackedChangeRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<ObjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FontDeclaration {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panose1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustomXmlPart {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Structural,
+    Inferred,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutlineItem {
+    pub title: String,
+    pub level: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<OutlineItem>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PageLabelEntry {
+    pub page: u32,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StructureNode {
+    pub role: String,
+    pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<StructureNode>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormFieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    Choice,
+    Signature,
+    Pushbutton,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FormField {
+    pub name: String,
+    pub field_type: FormFieldKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<Rect>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct XmpMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modify_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentRecord {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub size_bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -710,6 +1030,24 @@ pub struct Document {
     pub comments: Vec<Comment>,
     pub tracked_changes: TrackedChanges,
     pub warnings: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<OutlineItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_labels: Vec<PageLabelEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structure_tree: Vec<StructureNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_fields: Vec<FormField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmp_metadata: Option<XmpMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_table: Vec<FontDeclaration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_xml_parts: Vec<CustomXmlPart>,
 }
 
 impl Document {
@@ -785,11 +1123,11 @@ impl Document {
                 message: "DOCX layout requires at least one section".to_owned(),
             });
         }
-        let positions: std::collections::BTreeMap<&ObjectId, usize> = self
+        let positions: FxHashMap<ObjectId, usize> = self
             .blocks
             .iter()
             .enumerate()
-            .map(|(index, block)| (&block.id, index))
+            .map(|(index, block)| (block.id, index))
             .collect();
         let last_section = self.sections.len() - 1;
         let mut ranges = Vec::with_capacity(self.sections.len());
@@ -868,4 +1206,277 @@ fn table_text(table: &TableBlock) -> String {
         .map(|row| row.join("\t"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn visit_table_text(table: &TableBlock, visit: &mut impl FnMut(&str)) {
+    let rows = table.rows;
+    if rows == 0 {
+        return;
+    }
+    let mut previous_row: Option<u32> = None;
+    let mut non_decreasing = true;
+    for cell in &table.cells {
+        if cell.row >= rows {
+            continue;
+        }
+        if let Some(prev) = previous_row
+            && cell.row < prev
+        {
+            non_decreasing = false;
+            break;
+        }
+        previous_row = Some(cell.row);
+    }
+    if non_decreasing {
+        let mut current_row = 0_u32;
+        let mut emitted_in_row = false;
+        for cell in &table.cells {
+            if cell.row >= rows {
+                continue;
+            }
+            while current_row < cell.row {
+                visit("\n");
+                current_row += 1;
+                emitted_in_row = false;
+            }
+            if emitted_in_row {
+                visit("\t");
+            }
+            visit(&cell.text);
+            emitted_in_row = true;
+        }
+        while current_row + 1 < rows {
+            visit("\n");
+            current_row += 1;
+        }
+        return;
+    }
+    let mut grid: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+    for cell in &table.cells {
+        if cell.row < rows {
+            grid.entry(cell.row).or_default().push(&cell.text);
+        }
+    }
+    for row in 0..rows {
+        if row > 0 {
+            visit("\n");
+        }
+        if let Some(cells) = grid.get(&row) {
+            for (index, text) in cells.iter().enumerate() {
+                if index > 0 {
+                    visit("\t");
+                }
+                visit(text);
+            }
+        }
+    }
+}
+
+fn table_text_len_chars(table: &TableBlock) -> usize {
+    let rows = table.rows;
+    if rows == 0 {
+        return 0;
+    }
+    let mut total = usize::try_from(rows.saturating_sub(1)).unwrap_or(usize::MAX);
+    let mut cells_per_row: FxHashMap<u32, usize> = FxHashMap::default();
+    for cell in &table.cells {
+        if cell.row >= rows {
+            continue;
+        }
+        total = total.saturating_add(cell.text.chars().count());
+        let count = cells_per_row.entry(cell.row).or_insert(0);
+        if *count > 0 {
+            total = total.saturating_add(1);
+        }
+        *count = count.saturating_add(1);
+    }
+    total
+}
+
+#[cfg(test)]
+mod text_helper_tests {
+    use super::*;
+
+    fn make_block(content: BlockContent) -> Result<Block, DocsightError> {
+        Ok(Block {
+            id: ObjectId::from_raw("b_1")?,
+            kind: BlockKind::Paragraph,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 0,
+            source: SourceSpan::new("test"),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: ParagraphFormat::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content,
+        })
+    }
+
+    fn collect_visited(block: &Block) -> String {
+        let mut out = String::new();
+        block.visit_text(|chunk| out.push_str(chunk));
+        out
+    }
+
+    #[test]
+    fn text_helpers_match_block_text_across_all_variants() -> Result<(), DocsightError> {
+        let variants = [
+            BlockContent::Paragraph(ParagraphBlock {
+                text: "héllo world".to_owned(),
+                style_id: None,
+            }),
+            BlockContent::Heading(HeadingBlock {
+                level: 1,
+                text: "Title".to_owned(),
+                style_id: None,
+            }),
+            BlockContent::ListItem(ListItemBlock {
+                numbering_id: None,
+                marker_format: None,
+                level: 0,
+                marker: Some("1.".to_owned()),
+                format: None,
+                pattern: None,
+                ordered: Some(true),
+                text: "Item αβγ".to_owned(),
+                style_id: None,
+            }),
+            BlockContent::Table(TableBlock {
+                rows: 3,
+                columns: 2,
+                header_rows: 0,
+                cells: vec![
+                    TableCell {
+                        id: ObjectId::from_raw("c_1")?,
+                        row: 2,
+                        column: 0,
+                        row_span: 1,
+                        column_span: 1,
+                        bbox: None,
+                        page: None,
+                        continuations: Vec::new(),
+                        format: CellFormat::default(),
+                        text: "last".to_owned(),
+                        blocks: Vec::new(),
+                        source: SourceSpan::new("c1"),
+                    },
+                    TableCell {
+                        id: ObjectId::from_raw("c_2")?,
+                        row: 0,
+                        column: 0,
+                        row_span: 1,
+                        column_span: 1,
+                        bbox: None,
+                        page: None,
+                        continuations: Vec::new(),
+                        format: CellFormat::default(),
+                        text: "a".to_owned(),
+                        blocks: Vec::new(),
+                        source: SourceSpan::new("c2"),
+                    },
+                    TableCell {
+                        id: ObjectId::from_raw("c_3")?,
+                        row: 0,
+                        column: 1,
+                        row_span: 1,
+                        column_span: 1,
+                        bbox: None,
+                        page: None,
+                        continuations: Vec::new(),
+                        format: CellFormat::default(),
+                        text: "bc".to_owned(),
+                        blocks: Vec::new(),
+                        source: SourceSpan::new("c3"),
+                    },
+                ],
+                column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
+                detector: None,
+            }),
+            BlockContent::Table(TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 0,
+                cells: vec![
+                    TableCell {
+                        id: ObjectId::from_raw("c_4")?,
+                        row: 0,
+                        column: 0,
+                        row_span: 1,
+                        column_span: 1,
+                        bbox: None,
+                        page: None,
+                        continuations: Vec::new(),
+                        format: CellFormat::default(),
+                        text: "ordered".to_owned(),
+                        blocks: Vec::new(),
+                        source: SourceSpan::new("c4"),
+                    },
+                    TableCell {
+                        id: ObjectId::from_raw("c_5")?,
+                        row: 1,
+                        column: 0,
+                        row_span: 1,
+                        column_span: 1,
+                        bbox: None,
+                        page: None,
+                        continuations: Vec::new(),
+                        format: CellFormat::default(),
+                        text: "row2".to_owned(),
+                        blocks: Vec::new(),
+                        source: SourceSpan::new("c5"),
+                    },
+                ],
+                column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
+                detector: None,
+            }),
+            BlockContent::Figure(FigureBlock {
+                alt_text: Some("alt".to_owned()),
+                caption: Some("caption".to_owned()),
+                resource_id: None,
+                width_pt: None,
+                height_pt: None,
+                floating: None,
+            }),
+            BlockContent::Figure(FigureBlock {
+                alt_text: Some("alt only".to_owned()),
+                caption: None,
+                resource_id: None,
+                width_pt: None,
+                height_pt: None,
+                floating: None,
+            }),
+            BlockContent::Shape(ShapeBlock {
+                shape_type: "rect".to_owned(),
+                label: Some("box".to_owned()),
+            }),
+            BlockContent::Note(NoteBlock {
+                kind: NoteKind::Footnote,
+                note_id: "1".to_owned(),
+                text: "note text".to_owned(),
+                anchor_path: None,
+            }),
+            BlockContent::Unknown(UnknownBlock {
+                raw_tag: "x:y".to_owned(),
+                details: Some("opaque".to_owned()),
+            }),
+            BlockContent::Unknown(UnknownBlock {
+                raw_tag: "x:z".to_owned(),
+                details: None,
+            }),
+        ];
+        for content in variants {
+            let block = make_block(content)?;
+            let expected = block.text();
+            assert_eq!(collect_visited(&block), expected);
+            assert_eq!(block.text_len_chars(), expected.chars().count());
+        }
+        Ok(())
+    }
 }
