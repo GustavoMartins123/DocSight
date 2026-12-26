@@ -1,11 +1,11 @@
 use crate::{RenderMetadata, RenderOutputMode, RenderedImage};
-use docsight_core::{DecodedImage, Diagnostic, DocsightError, Rect};
+use docsight_core::{ByteLru, DecodedImage, Diagnostic, DocsightError, Rect};
 use docsight_layout::LaidOutPage;
 use std::collections::BTreeMap;
 
 const MIN_DPI: u16 = 36;
 const MAX_DPI: u16 = 600;
-const MAX_RASTER_PIXELS: u64 = 25_000_000;
+const TILE_SIZE: i32 = 256;
 
 #[derive(Clone, Copy)]
 struct Color {
@@ -14,14 +14,17 @@ struct Color {
     blue: u8,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_docx_page(
     page: &LaidOutPage,
     dpi: u16,
     crop: Option<Rect>,
     warnings: Vec<Diagnostic>,
-    images: &BTreeMap<String, DecodedImage>,
+    images: &ByteLru<String, DecodedImage>,
+    bypassed_images: &BTreeMap<String, DecodedImage>,
     fonts: &docsight_fonts::FontBook,
     output_mode: RenderOutputMode,
+    max_raster_pixels: u64,
 ) -> Result<RenderedImage, DocsightError> {
     if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
         return Err(DocsightError::InvalidArgument {
@@ -50,12 +53,14 @@ pub(crate) fn rasterize_docx_page(
     let height_px = checked_dimension(target.height(), scale, "height")?;
     let pixels = u64::from(width_px)
         .checked_mul(u64::from(height_px))
-        .ok_or_else(raster_limit)?;
-    if pixels > MAX_RASTER_PIXELS {
-        return Err(raster_limit());
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+    if pixels > max_raster_pixels {
+        return Err(raster_limit_with(max_raster_pixels));
     }
-    let pixel_count = usize::try_from(pixels).map_err(|_| raster_limit())?;
-    let byte_len = pixel_count.checked_mul(3).ok_or_else(raster_limit)?;
+    let pixel_count = usize::try_from(pixels).map_err(|_| raster_limit_with(max_raster_pixels))?;
+    let byte_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
 
     let mut canvas = Canvas {
         width: width_px,
@@ -67,6 +72,9 @@ pub(crate) fn rasterize_docx_page(
     };
 
     for fill in &page.fills {
+        if !canvas.rect_visible(fill.rect) {
+            continue;
+        }
         let color = Color {
             red: ((fill.color_argb >> 16) & 255) as u8,
             green: ((fill.color_argb >> 8) & 255) as u8,
@@ -81,8 +89,12 @@ pub(crate) fn rasterize_docx_page(
         );
     }
     for image in &page.images {
+        if !canvas.rect_visible(image.rect) {
+            continue;
+        }
         let decoded = images
-            .get(&image.target)
+            .peek(&image.target)
+            .or_else(|| bypassed_images.get(&image.target))
             .ok_or_else(|| DocsightError::BackendFailure {
                 backend: "docsight-render".to_owned(),
                 message: format!(
@@ -94,6 +106,13 @@ pub(crate) fn rasterize_docx_page(
     }
 
     for border in &page.borders {
+        let padded_x0 = border.rect.x0 - 1.0;
+        let padded_y0 = border.rect.y0 - 1.0;
+        let padded_x1 = border.rect.x1 + 1.0;
+        let padded_y1 = border.rect.y1 + 1.0;
+        if !canvas.bounds_visible(padded_x0, padded_y0, padded_x1, padded_y1) {
+            continue;
+        }
         let color = Color {
             red: ((border.color_argb >> 16) & 0xff) as u8,
             green: ((border.color_argb >> 8) & 0xff) as u8,
@@ -105,11 +124,28 @@ pub(crate) fn rasterize_docx_page(
     let book = fonts;
     let mut rasters = BTreeMap::new();
     for run in &page.runs {
+        let pad = run.font_size.max(0.0);
+        if !canvas.bounds_visible(
+            run.bbox.x0 - pad,
+            run.bbox.y0 - pad,
+            run.bbox.x1 + pad,
+            run.bbox.y1 + pad,
+        ) {
+            continue;
+        }
         let color = Color {
             red: ((run.color_argb >> 16) & 255) as u8,
             green: ((run.color_argb >> 8) & 255) as u8,
             blue: (run.color_argb & 255) as u8,
         };
+        if let Some(bg) = run.highlight_argb {
+            let bg_color = Color {
+                red: ((bg >> 16) & 255) as u8,
+                green: ((bg >> 8) & 255) as u8,
+                blue: (bg & 255) as u8,
+            };
+            canvas.fill_rect(run.bbox.x0, run.bbox.y0, run.bbox.x1, run.bbox.y1, bg_color);
+        }
         if let Some(line) = run.underline {
             canvas.fill_rect(line.x0, line.y0, line.x1, line.y1, color);
         }
@@ -123,21 +159,29 @@ pub(crate) fn rasterize_docx_page(
                 backend: "docsight-fonts".to_owned(),
                 message: "resolved font has no rasterizer".to_owned(),
             })?;
-        let shaped = face.shape_cached(&run.text, run.font_size)?;
+        let shaped = if run.rtl {
+            face.shape_cached_with_direction(&run.text, run.font_size, true)?
+        } else {
+            face.shape_cached(&run.text, run.font_size)?
+        };
         let baseline = run.baseline;
         for glyph in shaped.glyphs.iter() {
             let bitmap = raster.rasterize_cached(glyph.id, run.font_size * scale)?;
             let left = ((run.bbox.x0 + glyph.x - target.x0) * scale).round() as i32 + bitmap.left;
             let top = ((baseline - glyph.y - target.y0) * scale).round() as i32
                 - bitmap.bottom
-                - i32::try_from(bitmap.height).map_err(|_| raster_limit())?;
-            for row in 0..bitmap.height {
-                for column in 0..bitmap.width {
-                    let x = left + i32::try_from(column).map_err(|_| raster_limit())?;
-                    let y = top + i32::try_from(row).map_err(|_| raster_limit())?;
-                    canvas.blend_pixel(x, y, color, bitmap.coverage[row * bitmap.width + column]);
-                }
-            }
+                - i32::try_from(bitmap.height).map_err(|_| raster_limit_with(max_raster_pixels))?;
+            canvas.blit_alpha_bitmap(
+                left,
+                top,
+                bitmap.width,
+                bitmap.height,
+                &bitmap.coverage,
+                color,
+            );
+        }
+        if let Some(line) = run.strike {
+            canvas.fill_rect(line.x0, line.y0, line.x1, line.y1, color);
         }
     }
 
@@ -184,6 +228,18 @@ struct Canvas {
 }
 
 impl Canvas {
+    fn rect_visible(&self, rect: Rect) -> bool {
+        self.bounds_visible(rect.x0, rect.y0, rect.x1, rect.y1)
+    }
+
+    fn bounds_visible(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        let px0 = ((x0 - self.offset_x) * self.scale).floor() as i32;
+        let py0 = ((y0 - self.offset_y) * self.scale).floor() as i32;
+        let px1 = ((x1 - self.offset_x) * self.scale).ceil() as i32;
+        let py1 = ((y1 - self.offset_y) * self.scale).ceil() as i32;
+        px1.min(self.width as i32) > px0.max(0) && py1.min(self.height as i32) > py0.max(0)
+    }
+
     fn draw_image(&mut self, rect: Rect, image: &DecodedImage) {
         let left = ((rect.x0 - self.offset_x) * self.scale).round();
         let top = ((rect.y0 - self.offset_y) * self.scale).round();
@@ -191,39 +247,88 @@ impl Canvas {
         let bottom = ((rect.y1 - self.offset_y) * self.scale).round();
         let target_width = (right - left).max(0.0) as u32;
         let target_height = (bottom - top).max(0.0) as u32;
-        if target_width == 0 || target_height == 0 {
+        if target_width == 0 || target_height == 0 || image.width == 0 || image.height == 0 {
             return;
         }
-        for row in 0..target_height {
-            let device_y = top as i64 + i64::from(row);
-            if device_y < 0 || device_y >= i64::from(self.height) {
-                continue;
-            }
-            let source_y = u64::from(row) * u64::from(image.height) / u64::from(target_height);
-            for column in 0..target_width {
-                let device_x = left as i64 + i64::from(column);
-                if device_x < 0 || device_x >= i64::from(self.width) {
-                    continue;
+        let downscale = target_width < image.width || target_height < image.height;
+        let top_i = top as i32;
+        let left_i = left as i32;
+        let y0 = top_i.max(0);
+        let x0 = left_i.max(0);
+        let y1 = top_i
+            .saturating_add(target_height as i32)
+            .min(self.height as i32);
+        let x1 = left_i
+            .saturating_add(target_width as i32)
+            .min(self.width as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let canvas_w = self.width as usize;
+        let mut tile_y0 = y0;
+        while tile_y0 < y1 {
+            let tile_y1 = (tile_y0 + TILE_SIZE).min(y1);
+            let mut tile_x0 = x0;
+            while tile_x0 < x1 {
+                let tile_x1 = (tile_x0 + TILE_SIZE).min(x1);
+                for device_y in tile_y0..tile_y1 {
+                    let row = (device_y - top_i) as u32;
+                    let row_base = device_y as usize * canvas_w;
+                    let sy0 = u64::from(row) * u64::from(image.height) / u64::from(target_height);
+                    let sy1 = (u64::from(row + 1) * u64::from(image.height))
+                        .div_ceil(u64::from(target_height))
+                        .max(sy0 + 1)
+                        .min(u64::from(image.height));
+                    for device_x in tile_x0..tile_x1 {
+                        let column = (device_x - left_i) as u32;
+                        let sample = if downscale {
+                            let sx0 = u64::from(column) * u64::from(image.width)
+                                / u64::from(target_width);
+                            let sx1 = (u64::from(column + 1) * u64::from(image.width))
+                                .div_ceil(u64::from(target_width))
+                                .max(sx0 + 1)
+                                .min(u64::from(image.width));
+                            area_sample_rgba(
+                                image,
+                                column,
+                                row,
+                                target_width,
+                                target_height,
+                                sx0 as u32,
+                                sy0 as u32,
+                                sx1 as u32,
+                                sy1 as u32,
+                            )
+                        } else {
+                            let sx = u64::from(column) * u64::from(image.width)
+                                / u64::from(target_width);
+                            let Some(sample) = image.pixel(sx as u32, sy0 as u32) else {
+                                continue;
+                            };
+                            sample
+                        };
+                        let alpha = u16::from(sample[3]);
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let index = (row_base + device_x as usize) * 3;
+                        if let Some(slot) = self.pixels.get_mut(index..index + 3) {
+                            let inv = 255_u16 - alpha;
+                            slot[0] = div_255_round(
+                                u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv,
+                            );
+                            slot[1] = div_255_round(
+                                u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv,
+                            );
+                            slot[2] = div_255_round(
+                                u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv,
+                            );
+                        }
+                    }
                 }
-                let source_x = u64::from(column) * u64::from(image.width) / u64::from(target_width);
-                let Some(sample) = image.pixel(source_x as u32, source_y as u32) else {
-                    continue;
-                };
-                let Ok(index) = usize::try_from(
-                    (device_y * i64::from(self.width) + device_x).saturating_mul(3),
-                ) else {
-                    continue;
-                };
-                let Some(slot) = self.pixels.get_mut(index..index + 3) else {
-                    continue;
-                };
-                let alpha = u32::from(sample[3]);
-                for channel in 0..3 {
-                    let source = u32::from(sample[channel]);
-                    let destination = u32::from(slot[channel]);
-                    slot[channel] = ((source * alpha + destination * (255 - alpha)) / 255) as u8;
-                }
+                tile_x0 = tile_x1;
             }
+            tile_y0 = tile_y1;
         }
     }
 
@@ -235,39 +340,149 @@ impl Canvas {
     }
 
     fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color) {
-        let px0 = ((x0 - self.offset_x) * self.scale).floor() as i32;
-        let py0 = ((y0 - self.offset_y) * self.scale).floor() as i32;
-        let px1 = ((x1 - self.offset_x) * self.scale).ceil() as i32;
-        let py1 = ((y1 - self.offset_y) * self.scale).ceil() as i32;
+        let px0 = (((x0 - self.offset_x) * self.scale).floor() as i32).max(0);
+        let py0 = (((y0 - self.offset_y) * self.scale).floor() as i32).max(0);
+        let px1 = (((x1 - self.offset_x) * self.scale).ceil() as i32).min(self.width as i32);
+        let py1 = (((y1 - self.offset_y) * self.scale).ceil() as i32).min(self.height as i32);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        let span_bytes = (px1 - px0) as usize * 3;
+        let canvas_w = self.width as usize;
         for y in py0..py1 {
-            for x in px0..px1 {
-                self.set_pixel(x, y, color);
+            let start = (y as usize * canvas_w + px0 as usize) * 3;
+            let row = &mut self.pixels[start..start + span_bytes];
+            for pixel in row.chunks_exact_mut(3) {
+                pixel[0] = color.red;
+                pixel[1] = color.green;
+                pixel[2] = color.blue;
             }
         }
     }
 
-    fn blend_pixel(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+    fn blit_alpha_bitmap(
+        &mut self,
+        left: i32,
+        top: i32,
+        bitmap_width: usize,
+        bitmap_height: usize,
+        coverage: &[u8],
+        color: Color,
+    ) {
+        if bitmap_width == 0 || bitmap_height == 0 {
             return;
         }
-        let index = (y as usize * self.width as usize + x as usize) * 3;
-        for (channel, source) in [color.red, color.green, color.blue].into_iter().enumerate() {
-            self.pixels[index + channel] = ((u32::from(source) * u32::from(alpha)
-                + u32::from(self.pixels[index + channel]) * (255 - u32::from(alpha))
-                + 127)
-                / 255) as u8;
+        let x0 = left.max(0);
+        let y0 = top.max(0);
+        let x1 = left
+            .saturating_add(bitmap_width as i32)
+            .min(self.width as i32);
+        let y1 = top
+            .saturating_add(bitmap_height as i32)
+            .min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let skip_x = (x0 - left) as usize;
+        let copy_w = (x1 - x0) as usize;
+        let canvas_w = self.width as usize;
+        for y in y0..y1 {
+            let src_y = (y - top) as usize;
+            let src_start = src_y * bitmap_width + skip_x;
+            let dst_start = (y as usize * canvas_w + x0 as usize) * 3;
+            let mut offset = 0_usize;
+            while offset < copy_w {
+                let chunk = (copy_w - offset).min(TILE_SIZE as usize);
+                blend_row_u8(
+                    &mut self.pixels[dst_start + offset * 3..dst_start + (offset + chunk) * 3],
+                    color,
+                    &coverage[src_start + offset..src_start + offset + chunk],
+                );
+                offset += chunk;
+            }
         }
     }
+}
 
-    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let index = (y as usize * self.width as usize + x as usize) * 3;
-        self.pixels[index] = color.red;
-        self.pixels[index + 1] = color.green;
-        self.pixels[index + 2] = color.blue;
+fn div_255_round(value: u16) -> u8 {
+    let shifted = value.wrapping_add(128);
+    (shifted.wrapping_add(shifted >> 8) >> 8) as u8
+}
+
+fn blend_row_u8(dst_rgb: &mut [u8], color: Color, alphas: &[u8]) {
+    let red = u16::from(color.red);
+    let green = u16::from(color.green);
+    let blue = u16::from(color.blue);
+    for (pixel, &alpha) in dst_rgb.chunks_exact_mut(3).zip(alphas.iter()) {
+        let a = u16::from(alpha);
+        let inv = 255_u16 - a;
+        pixel[0] = div_255_round(red * a + u16::from(pixel[0]) * inv);
+        pixel[1] = div_255_round(green * a + u16::from(pixel[1]) * inv);
+        pixel[2] = div_255_round(blue * a + u16::from(pixel[2]) * inv);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn area_sample_rgba(
+    image: &DecodedImage,
+    dx: u32,
+    dy: u32,
+    target_width: u32,
+    target_height: u32,
+    sx0: u32,
+    sy0: u32,
+    sx1: u32,
+    sy1: u32,
+) -> [u8; 4] {
+    let tw = u128::from(target_width);
+    let th = u128::from(target_height);
+    let sw = u128::from(image.width);
+    let sh = u128::from(image.height);
+    let dst_x0 = u128::from(dx) * sw;
+    let dst_x1 = dst_x0 + sw;
+    let dst_y0 = u128::from(dy) * sh;
+    let dst_y1 = dst_y0 + sh;
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sy in sy0..sy1 {
+        let py0 = u128::from(sy) * th;
+        let py1 = py0 + th;
+        let wy = dst_y1.min(py1).saturating_sub(dst_y0.max(py0));
+        if wy == 0 {
+            continue;
+        }
+        for sx in sx0..sx1 {
+            let px0 = u128::from(sx) * tw;
+            let px1 = px0 + tw;
+            let wx = dst_x1.min(px1).saturating_sub(dst_x0.max(px0));
+            if wx == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = wx * wy;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    if total_weight == 0 || alpha_sum == 0 {
+        return [0, 0, 0, 0];
+    }
+    let alpha = ((alpha_sum + total_weight / 2) / total_weight) as u8;
+    let half = alpha_sum / 2;
+    [
+        ((red_sum + half) / alpha_sum) as u8,
+        ((green_sum + half) / alpha_sum) as u8,
+        ((blue_sum + half) / alpha_sum) as u8,
+        alpha,
+    ]
 }
 
 fn checked_dimension(points: f32, scale: f32, axis: &str) -> Result<u32, DocsightError> {
@@ -280,10 +495,10 @@ fn checked_dimension(points: f32, scale: f32, axis: &str) -> Result<u32, Docsigh
     Ok(pixels as u32)
 }
 
-fn raster_limit() -> DocsightError {
+fn raster_limit_with(limit: u64) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "raster pixels".to_owned(),
-        limit: MAX_RASTER_PIXELS,
+        limit,
     }
 }
 
@@ -326,6 +541,9 @@ mod tests {
                 color_argb: 0xff000000,
                 baseline: 16.0,
                 underline: None,
+                strike: None,
+                highlight_argb: None,
+                rtl: false,
             }],
             borders: Vec::new(),
             images: Vec::new(),
@@ -336,9 +554,11 @@ mod tests {
             144,
             None,
             Vec::new(),
+            &ByteLru::new(0),
             &BTreeMap::new(),
             &docsight_fonts::FontBook::bundled()?,
             RenderOutputMode::PngAndPixels,
+            docsight_core::DEFAULT_MAX_RASTER_PIXELS,
         )?;
         assert!(image.pixels.iter().any(|value| *value > 0 && *value < 255));
         assert_eq!(glyph_coverage("Café")?, 1.0);

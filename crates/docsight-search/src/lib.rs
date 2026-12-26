@@ -1,13 +1,18 @@
 mod find;
 
 pub use find::{
-    FindMatch, FindMode, FindObjectKind, FindRequest, FindResult, MAX_FIND_MATCHES,
-    MAX_FIND_PATTERN_BYTES, find,
+    FindMatch, FindMode, FindObjectKind, FindRequest, FindResult, FindSummary, MAX_FIND_MATCHES,
+    MAX_FIND_PATTERN_BYTES, MAX_FIND_REGEX_NEST_LIMIT, find, find_streaming,
+    find_streaming_with_limit, find_summary, find_summary_with_index,
+    find_summary_with_index_with_limit, find_summary_with_limit, find_with_index,
+    find_with_index_and_limit, find_with_index_streaming, find_with_index_streaming_with_limit,
+    find_with_limit,
 };
 
 use docsight_core::{
     BlockContent, BlockContinuation, BlockKind, Diagnostic, DocsightError, Document,
-    DocumentFormat, DocumentObject, ObjectId, OverlayKind, Rect,
+    DocumentFormat, DocumentObject, FxHashMap, ObjectId, OverlayKind, Rect, SpatialEntryKind,
+    SpatialSidecarIndex,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -355,6 +360,23 @@ pub fn execute_spatial_query(
     document: &Document,
     query: &str,
 ) -> Result<SpatialQueryExecution, DocsightError> {
+    execute_spatial_query_inner(document, query, None)
+}
+
+pub fn execute_spatial_query_with_index(
+    document: &Document,
+    query: &str,
+    spatial_index: &SpatialSidecarIndex,
+) -> Result<SpatialQueryExecution, DocsightError> {
+    spatial_index.verify_document_sha256(&document.sha256)?;
+    execute_spatial_query_inner(document, query, Some(spatial_index))
+}
+
+fn execute_spatial_query_inner(
+    document: &Document,
+    query: &str,
+    spatial_index: Option<&SpatialSidecarIndex>,
+) -> Result<SpatialQueryExecution, DocsightError> {
     let expression = parse_query(query)?;
     if document.format == DocumentFormat::Pdf && expression_uses_caption(&expression) {
         return Err(DocsightError::UnsupportedFeature {
@@ -384,6 +406,7 @@ pub fn execute_spatial_query(
             &selector,
             operator,
             &reference,
+            spatial_index,
             &mut unavailable,
         )?,
         QueryExpression::DistanceTo {
@@ -445,6 +468,7 @@ fn execute_relation(
     selector: &Selector,
     operator: SpatialOperator,
     reference: &Selector,
+    spatial_index: Option<&SpatialSidecarIndex>,
     unavailable: &mut BTreeSet<String>,
 ) -> Result<Vec<QueryMatch>, DocsightError> {
     let selected = select_candidates(candidates, selector, pages);
@@ -473,6 +497,123 @@ fn execute_relation(
             Some((candidate, geometries))
         })
         .collect::<Vec<_>>();
+
+    if let Some(spatial_index) = spatial_index {
+        let mut ref_by_id: FxHashMap<ObjectId, usize> = FxHashMap::default();
+        let mut refs_by_page: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (ref_idx, (reference, ref_geometries)) in geometric_references.iter().enumerate() {
+            ref_by_id.insert(reference.object.id, ref_idx);
+            let mut seen_pages = BTreeSet::new();
+            for &(page, _) in ref_geometries {
+                if seen_pages.insert(page) {
+                    refs_by_page.entry(page).or_default().push(ref_idx);
+                }
+            }
+        }
+        return Ok(selected
+            .into_iter()
+            .filter_map(|candidate| {
+                let geometries = candidate.geometries(pages);
+                if geometries.is_empty() {
+                    unavailable.insert(candidate.object.id.to_string());
+                    return None;
+                }
+                let (matching_anchor_count, best) = if operator == SpatialOperator::Nearest {
+                    let mut shared_refs = BTreeSet::new();
+                    for &(page, _) in &geometries {
+                        if let Some(page_refs) = refs_by_page.get(&page) {
+                            for &ref_idx in page_refs {
+                                if geometric_references[ref_idx].0.object.id != candidate.object.id
+                                {
+                                    shared_refs.insert(ref_idx);
+                                }
+                            }
+                        }
+                    }
+                    if shared_refs.is_empty() {
+                        return None;
+                    }
+                    let mut best: Option<(&Candidate, f64)> = None;
+                    for &(page, bbox) in &geometries {
+                        let hits = spatial_index.nearest_where(page, bbox, |entry| {
+                            entry.kind != SpatialEntryKind::Hyperlink
+                                && entry.object_id != candidate.object.id
+                                && ref_by_id.contains_key(&entry.object_id)
+                        });
+                        for hit in hits {
+                            if let Some(&ref_idx) = ref_by_id.get(&hit.object_id) {
+                                let reference = geometric_references[ref_idx].0;
+                                let distance = rect_distance(bbox, hit.bbox);
+                                let replace = match best {
+                                    None => true,
+                                    Some((prev_ref, prev_dist)) => distance
+                                        .total_cmp(&prev_dist)
+                                        .then_with(|| canonical_candidate_cmp(reference, prev_ref))
+                                        .is_lt(),
+                                };
+                                if replace {
+                                    best = Some((reference, distance));
+                                }
+                            }
+                        }
+                    }
+                    (shared_refs.len(), best)
+                } else {
+                    let mut per_ref: BTreeMap<usize, f64> = BTreeMap::new();
+                    for &(page, bbox) in &geometries {
+                        let query_rect = spatial_query_rect(spatial_index, page, bbox, operator);
+                        let hits = match query_rect {
+                            Some(rect) if operator == SpatialOperator::Overlaps => {
+                                spatial_index.query_rect(page, rect)
+                            }
+                            Some(rect) => spatial_index.query_rect_inclusive(page, rect),
+                            None => continue,
+                        };
+                        for hit in hits {
+                            if hit.kind == SpatialEntryKind::Hyperlink
+                                || hit.object_id == candidate.object.id
+                            {
+                                continue;
+                            }
+                            if let Some(&ref_idx) = ref_by_id.get(&hit.object_id)
+                                && relation_matches(operator, bbox, hit.bbox)
+                            {
+                                let distance = rect_distance(bbox, hit.bbox);
+                                per_ref
+                                    .entry(ref_idx)
+                                    .and_modify(|existing| {
+                                        if distance < *existing {
+                                            *existing = distance;
+                                        }
+                                    })
+                                    .or_insert(distance);
+                            }
+                        }
+                    }
+                    let count = per_ref.len();
+                    let best = per_ref
+                        .into_iter()
+                        .map(|(ref_idx, distance)| (geometric_references[ref_idx].0, distance))
+                        .min_by(|(left, left_d), (right, right_d)| {
+                            left_d
+                                .total_cmp(right_d)
+                                .then_with(|| canonical_candidate_cmp(left, right))
+                        });
+                    (count, best)
+                };
+                let (reference, distance_pt) = best?;
+                Some(QueryMatch {
+                    object: candidate.object.clone(),
+                    relation: Some(SpatialRelation {
+                        kind: relation_kind(operator),
+                        anchor: reference.object.id,
+                        distance_pt: round_points(distance_pt),
+                        matching_anchor_count,
+                    }),
+                })
+            })
+            .collect());
+    }
 
     Ok(selected
         .into_iter()
@@ -516,7 +657,7 @@ fn execute_relation(
                 object: candidate.object.clone(),
                 relation: Some(SpatialRelation {
                     kind: relation_kind(operator),
-                    anchor: reference.object.id.clone(),
+                    anchor: reference.object.id,
                     distance_pt: round_points(distance_pt),
                     matching_anchor_count,
                 }),
@@ -577,13 +718,65 @@ fn execute_distance_to(
                 object: candidate.object.clone(),
                 relation: Some(SpatialRelation {
                     kind: QueryRelation::DistanceTo,
-                    anchor: reference.object.id.clone(),
+                    anchor: reference.object.id,
                     distance_pt: round_points(distance_pt),
                     matching_anchor_count: 1,
                 }),
             })
         })
         .collect())
+}
+
+fn spatial_query_rect(
+    spatial_index: &SpatialSidecarIndex,
+    page: u32,
+    bbox: Rect,
+    operator: SpatialOperator,
+) -> Option<Rect> {
+    let bounds = spatial_index.page_bounds(page)?;
+    match operator {
+        SpatialOperator::Above => {
+            let y1 = bounds.y1;
+            if bbox.y1 <= y1 && bbox.x0 <= bbox.x1 {
+                Some(Rect {
+                    x0: bbox.x0,
+                    y0: bbox.y1,
+                    x1: bbox.x1,
+                    y1,
+                })
+            } else {
+                None
+            }
+        }
+        SpatialOperator::Below => {
+            let y0 = bounds.y0;
+            if y0 <= bbox.y0 && bbox.x0 <= bbox.x1 {
+                Some(Rect {
+                    x0: bbox.x0,
+                    y0,
+                    x1: bbox.x1,
+                    y1: bbox.y0,
+                })
+            } else {
+                None
+            }
+        }
+        SpatialOperator::Inside => {
+            if bbox.x0 <= bbox.x1 && bbox.y0 <= bbox.y1 {
+                Some(bbox)
+            } else {
+                None
+            }
+        }
+        SpatialOperator::Overlaps => {
+            if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                Some(bbox)
+            } else {
+                None
+            }
+        }
+        SpatialOperator::Nearest => None,
+    }
 }
 
 fn relation_matches(operator: SpatialOperator, object: Rect, anchor: Rect) -> bool {
@@ -745,7 +938,7 @@ fn candidates(document: &Document) -> Result<Vec<Candidate>, DocsightError> {
         let (text_snippet, text_truncated) = semantic_snippet(&search_text);
         entries.push(Candidate {
             object: SemanticObject {
-                id: block.id.clone(),
+                id: block.id,
                 kind: block.kind.into(),
                 page: block.page,
                 bbox: block.bbox,
@@ -785,7 +978,7 @@ fn candidates(document: &Document) -> Result<Vec<Candidate>, DocsightError> {
             let (text_snippet, text_truncated) = semantic_snippet(&overlay.text);
             entries.push(Candidate {
                 object: SemanticObject {
-                    id: overlay.id.clone(),
+                    id: overlay.id,
                     kind: overlay.kind.into(),
                     page: Some(overlay.page),
                     bbox: overlay.bbox,
@@ -1355,7 +1548,7 @@ pub fn focus_object(
     let total_objects = objects.len();
     Ok(SemanticViewport {
         target: ViewportTarget::Object {
-            id: target.object.id.clone(),
+            id: target.object.id,
         },
         scope_pages: vec![target_page],
         total_objects,
@@ -1548,7 +1741,9 @@ pub fn peek_object(
     let viewport = context_neighborhood(document, object_id, include_related)?;
     Ok(PeekResult {
         target: PeekTarget::Object {
-            id: ObjectId::from_raw(object_id),
+            id: ObjectId::from_raw(object_id).map_err(|_| DocsightError::ObjectNotFound {
+                object: object_id.to_owned(),
+            })?,
         },
         scope_pages: viewport.scope_pages,
         total_objects: viewport.total_objects,
@@ -1622,7 +1817,7 @@ pub fn peek_section(document: &Document, index: u32) -> Result<PeekResult, Docsi
     let mut result = peek_pages(document, PageRange::new(first_page, last_page)?)?;
     result.target = PeekTarget::Section {
         index,
-        id: section.id.clone(),
+        id: section.id,
     };
     Ok(result)
 }
@@ -1762,7 +1957,7 @@ fn candidate_neighborhood(
         .unwrap_or_default();
     SemanticViewport {
         target: ViewportTarget::Object {
-            id: target.object.id.clone(),
+            id: target.object.id,
         },
         scope_pages,
         total_objects: objects.len(),
@@ -1789,9 +1984,7 @@ fn resolved_object_neighborhood(
     let mut viewport = match anchor_index {
         Some(index) => candidate_neighborhood(candidates, index, include_related),
         None => SemanticViewport {
-            target: ViewportTarget::Object {
-                id: target.id.clone(),
-            },
+            target: ViewportTarget::Object { id: target.id },
             scope_pages: Vec::new(),
             total_objects: 0,
             objects: Vec::new(),
@@ -1823,9 +2016,7 @@ fn resolved_object_neighborhood(
             .then_with(|| left.object.reading_order.cmp(&right.object.reading_order))
             .then_with(|| left.object.id.cmp(&right.object.id))
     });
-    viewport.target = ViewportTarget::Object {
-        id: target.id.clone(),
-    };
+    viewport.target = ViewportTarget::Object { id: target.id };
     viewport.scope_pages = target.page.into_iter().collect();
     viewport.total_objects = viewport.objects.len();
     viewport.visual_references = match (target.page, target.bbox) {
@@ -1872,7 +2063,7 @@ fn resolved_semantic_object(
     let text = object.text();
     let (text_snippet, text_truncated) = semantic_snippet(&text);
     Ok(SemanticObject {
-        id: object.id().clone(),
+        id: *object.id(),
         kind: semantic_kind_of(object),
         page: object
             .page()
@@ -2493,7 +2684,7 @@ mod tests {
         content: BlockContent,
     ) -> Block {
         Block {
-            id: ObjectId::from_raw(id),
+            id: ObjectId::from_raw(id).unwrap_or(ObjectId::EMPTY),
             kind,
             page: Some(page),
             bbox: Some(bbox),
@@ -2545,6 +2736,8 @@ mod tests {
                 header_rows: 0,
                 cells: Vec::new(),
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             }),
         );
@@ -2583,22 +2776,30 @@ mod tests {
                 number: 1,
                 width_pt: 120.0,
                 height_pt: 120.0,
+                rotation: 0,
+                user_unit: 1.0,
                 block_ids: vec![
-                    heading.id.clone(),
-                    paragraph.id.clone(),
-                    table.id.clone(),
-                    table_paragraph.id.clone(),
-                    caption.id.clone(),
+                    heading.id,
+                    paragraph.id,
+                    table.id,
+                    table_paragraph.id,
+                    caption.id,
                 ],
                 section_index: None,
                 continued_block_ids: Vec::new(),
                 overlays: vec![Overlay {
-                    id: ObjectId::from_raw("wm_page"),
+                    id: ObjectId::from_raw("wm_page")?,
                     kind: OverlayKind::Watermark,
                     page: 1,
                     bbox: Some(Rect::new(10.0, 35.0, 100.0, 85.0)?),
                     text: "DRAFT".to_owned(),
                     source: source("word/header1.xml"),
+                    subtype: None,
+                    author: None,
+                    subject: None,
+                    modified: None,
+                    in_reply_to: None,
+                    quad_points: Vec::new(),
                 }],
             }],
             blocks: vec![heading, paragraph, table, table_paragraph, caption],
@@ -2607,6 +2808,15 @@ mod tests {
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         })
     }
 
@@ -2695,9 +2905,11 @@ mod tests {
             number: 2,
             width_pt: 120.0,
             height_pt: 120.0,
+            rotation: 0,
+            user_unit: 1.0,
             block_ids: Vec::new(),
             section_index: None,
-            continued_block_ids: vec![document.blocks[0].id.clone(), document.blocks[1].id.clone()],
+            continued_block_ids: vec![document.blocks[0].id, document.blocks[1].id],
             overlays: Vec::new(),
         });
 
@@ -2767,6 +2979,8 @@ mod tests {
             number: 2,
             width_pt: 120.0,
             height_pt: 120.0,
+            rotation: 0,
+            user_unit: 1.0,
             block_ids: Vec::new(),
             section_index: None,
             continued_block_ids: Vec::new(),
@@ -2788,6 +3002,8 @@ mod tests {
                 number,
                 width_pt: 120.0,
                 height_pt: 120.0,
+                rotation: 0,
+                user_unit: 1.0,
                 block_ids: Vec::new(),
                 section_index: None,
                 continued_block_ids: Vec::new(),
@@ -2825,7 +3041,7 @@ mod tests {
     {
         let mut document = document()?;
         let mut duplicate = document.find_block("p_intro").ok_or("paragraph")?.clone();
-        duplicate.id = ObjectId::from_raw("p_duplicate");
+        duplicate.id = ObjectId::from_raw("p_duplicate")?;
         duplicate.reading_order = 6;
         document.blocks.push(duplicate);
         let ambiguous = resolve(
@@ -2863,7 +3079,7 @@ mod tests {
         );
         let mut document = document()?;
         document.blocks = vec![paragraph.clone()];
-        document.pages[0].block_ids = vec![paragraph.id.clone()];
+        document.pages[0].block_ids = vec![paragraph.id];
         let result = resolve(&document, "Amount due", None, None)?;
         assert_eq!(result.candidates.len(), 1);
         assert_eq!(result.status, ResolveStatus::LowConfidence);
@@ -2894,7 +3110,7 @@ mod tests {
                 columns: 1,
                 header_rows: 0,
                 cells: vec![TableCell {
-                    id: ObjectId::from_raw("cell_due"),
+                    id: ObjectId::from_raw("cell_due")?,
                     row: 0,
                     column: 0,
                     row_span: 1,
@@ -2908,13 +3124,15 @@ mod tests {
                     source: source("pdf::page[1]::table::cell[0,0]"),
                 }],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: Some("ruled".to_owned()),
             }),
         );
         let mut document = document()?;
         document.blocks = vec![paragraph, table];
         document.pages[0].block_ids =
-            vec![ObjectId::from_raw("p_due"), ObjectId::from_raw("tbl_due")];
+            vec![ObjectId::from_raw("p_due")?, ObjectId::from_raw("tbl_due")?];
         let result = resolve(&document, "Amount due", None, None)?;
         assert_eq!(result.status, ResolveStatus::Resolved);
         assert_eq!(result.candidates[0].object.id.as_str(), "tbl_due");
@@ -2929,7 +3147,7 @@ mod tests {
         assert_eq!(
             peek.target,
             PeekTarget::Object {
-                id: ObjectId::from_raw("tbl_revenue")
+                id: ObjectId::from_raw("tbl_revenue")?
             }
         );
         assert!(peek.objects.iter().any(|entry| {
@@ -2942,6 +3160,115 @@ mod tests {
         let context = context_neighborhood(&document, "tbl_revenue", true)?;
         assert_eq!(context.visual_references.len(), 1);
         assert!(!context.visual_references[0].artifact_available);
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_queries_with_sidecar_index_match_brute_force()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document = document()?;
+        let raw = SpatialSidecarIndex::build(&document)?.to_bytes()?;
+        let index = SpatialSidecarIndex::from_bytes(&raw)?;
+        for query in [
+            "paragraph below(heading)",
+            "heading above(table)",
+            "paragraph above(table)",
+            "paragraph inside(table)",
+            "table overlaps(watermark)",
+            "table nearest(caption)",
+            "paragraph nearest(table)",
+            "object nearest(figure)",
+        ] {
+            let expected = execute_spatial_query(&document, query)?;
+            let actual = execute_spatial_query_with_index(&document, query, &index)?;
+            assert_eq!(actual, expected, "query={query}");
+        }
+        let mut wrong = document.clone();
+        wrong.sha256 = "e".repeat(64);
+        assert!(execute_spatial_query_with_index(&wrong, "heading above table", &index).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_queries_match_on_zero_area_and_boundary_touching_rects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = document()?;
+        let line_top = block(
+            "p_line_top",
+            BlockKind::Paragraph,
+            1,
+            Rect {
+                x0: 20.0,
+                y0: 10.0,
+                x1: 200.0,
+                y1: 10.0,
+            },
+            1,
+            BlockContent::Paragraph(ParagraphBlock {
+                text: "top edge".to_owned(),
+                style_id: None,
+            }),
+        );
+        let line_bottom = block(
+            "p_line_bottom",
+            BlockKind::Paragraph,
+            1,
+            Rect {
+                x0: 20.0,
+                y0: 10.0,
+                x1: 200.0,
+                y1: 10.0,
+            },
+            2,
+            BlockContent::Paragraph(ParagraphBlock {
+                text: "same edge".to_owned(),
+                style_id: None,
+            }),
+        );
+        let box_container = block(
+            "tbl_box",
+            BlockKind::Table,
+            1,
+            Rect::new(10.0, 5.0, 220.0, 20.0)?,
+            3,
+            BlockContent::Table(TableBlock {
+                rows: 1,
+                columns: 1,
+                header_rows: 0,
+                cells: Vec::new(),
+                column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
+                detector: Some("ruled".to_owned()),
+            }),
+        );
+        doc.blocks = vec![line_top, line_bottom, box_container];
+        doc.pages[0].block_ids = vec![
+            ObjectId::from_raw("p_line_top")?,
+            ObjectId::from_raw("p_line_bottom")?,
+            ObjectId::from_raw("tbl_box")?,
+        ];
+        let index = SpatialSidecarIndex::build(&doc)?;
+        for query in [
+            "paragraph above(paragraph)",
+            "paragraph below(paragraph)",
+            "paragraph inside(table)",
+            "paragraph overlaps(table)",
+            "paragraph nearest(table)",
+        ] {
+            let expected = execute_spatial_query(&doc, query)?;
+            let actual = execute_spatial_query_with_index(&doc, query, &index)?;
+            assert_eq!(actual, expected, "query={query}");
+            if query == "paragraph above(paragraph)"
+                || query == "paragraph below(paragraph)"
+                || query == "paragraph inside(table)"
+            {
+                assert!(
+                    !actual.result.matches.is_empty(),
+                    "expected non-empty matches for {query}"
+                );
+            }
+        }
         Ok(())
     }
 }

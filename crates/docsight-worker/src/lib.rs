@@ -1,6 +1,6 @@
 mod platform;
 
-use docsight_core::DocsightError;
+use docsight_core::{DocsightError, ResourceBudget};
 use platform::{ProcessExit, SpawnRequest, worker_failure};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufWriter, Read, Write};
@@ -30,15 +30,21 @@ pub struct SandboxPolicy {
     pub max_output_bytes: u64,
 }
 
+impl SandboxPolicy {
+    pub fn from_budget(budget: &ResourceBudget) -> Self {
+        Self {
+            max_memory_bytes: budget.max_memory_bytes,
+            cpu_timeout_secs: budget.max_cpu_secs,
+            wall_timeout_secs: budget.max_wall_secs,
+            isolated_temp_dir: true,
+            max_output_bytes: budget.max_output_bytes,
+        }
+    }
+}
+
 impl Default for SandboxPolicy {
     fn default() -> Self {
-        Self {
-            max_memory_bytes: 768 * 1024 * 1024,
-            cpu_timeout_secs: 30,
-            wall_timeout_secs: 120,
-            isolated_temp_dir: true,
-            max_output_bytes: 64 * 1024 * 1024,
-        }
+        Self::from_budget(&ResourceBudget::default())
     }
 }
 

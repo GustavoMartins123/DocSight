@@ -1,9 +1,9 @@
 use docsight_core::{
     Block, BlockContent, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect,
-    TableBlock,
+    ResourceBudget, TableBlock,
 };
-use docsight_ingest::ingest_with_password as load_doc;
-use docsight_ooxml::inspect_opc_parts;
+use docsight_ingest::ingest_with_password_and_budget as load_doc_with_budget;
+use docsight_ooxml::inspect_opc_parts_with_budget;
 use docsight_render::{
     PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget, encode_png, render_prepared,
 };
@@ -353,7 +353,26 @@ pub fn diff_documents_with_passwords(
     password_before: &[u8],
     password_after: &[u8],
 ) -> Result<DocumentDiffResult, DocsightError> {
-    let package = diff_package(source_before, source_after)?;
+    diff_documents_with_passwords_and_budget(
+        source_before,
+        source_after,
+        options,
+        password_before,
+        password_after,
+        &ResourceBudget::default(),
+    )
+}
+
+pub fn diff_documents_with_passwords_and_budget(
+    source_before: &DocumentSource,
+    source_after: &DocumentSource,
+    options: &DiffOptions,
+    password_before: &[u8],
+    password_after: &[u8],
+    budget: &ResourceBudget,
+) -> Result<DocumentDiffResult, DocsightError> {
+    budget.validate()?;
+    let package = diff_package_with_budget(source_before, source_after, budget)?;
     let (
         semantic,
         pages_before,
@@ -366,8 +385,13 @@ pub fn diff_documents_with_passwords(
         after_warnings,
         semantic_warnings,
     ) = if options.visual || options.emit_visual_artifacts {
-        let prepared_before = PreparedDocument::open_with_password(source_before, password_before)?;
-        let prepared_after = PreparedDocument::open_with_password(source_after, password_after)?;
+        let prepared_before = PreparedDocument::open_with_password_and_budget(
+            source_before,
+            password_before,
+            budget,
+        )?;
+        let prepared_after =
+            PreparedDocument::open_with_password_and_budget(source_after, password_after, budget)?;
         let doc_before = prepared_before.document()?;
         let doc_after = prepared_after.document()?;
         let semantic_outcome = diff_semantic(doc_before, doc_after)?;
@@ -407,8 +431,8 @@ pub fn diff_documents_with_passwords(
             semantic_warnings,
         )
     } else {
-        let doc_before = load_doc(source_before, password_before)?;
-        let doc_after = load_doc(source_after, password_after)?;
+        let doc_before = load_doc_with_budget(source_before, password_before, budget)?;
+        let doc_after = load_doc_with_budget(source_after, password_after, budget)?;
         let semantic_outcome = diff_semantic(&doc_before, &doc_after)?;
         let semantic = semantic_outcome.semantic;
         let semantic_warnings = semantic_outcome.warnings;
@@ -527,7 +551,7 @@ fn lineage_ambiguity_warning(record: &LineageRecord) -> Option<Diagnostic> {
         .before_object
         .as_ref()
         .or(record.after_object.as_ref())
-        .map(|id| docsight_core::ObjectId::from_raw(id.clone()));
+        .and_then(|id| docsight_core::ObjectId::from_raw(id).ok());
     Some(Diagnostic {
         code: "DIFF_LINEAGE_AMBIGUOUS".to_owned(),
         severity: docsight_core::DiagnosticSeverity::Warning,
@@ -548,11 +572,20 @@ pub fn diff_package(
     source_before: &DocumentSource,
     source_after: &DocumentSource,
 ) -> Result<PackageDiff, DocsightError> {
+    diff_package_with_budget(source_before, source_after, &ResourceBudget::default())
+}
+
+pub fn diff_package_with_budget(
+    source_before: &DocumentSource,
+    source_after: &DocumentSource,
+    budget: &ResourceBudget,
+) -> Result<PackageDiff, DocsightError> {
+    budget.validate()?;
     if source_before.format() == DocumentFormat::Docx
         && source_after.format() == DocumentFormat::Docx
     {
-        let parts_before = inspect_opc_parts(source_before.bytes())?;
-        let parts_after = inspect_opc_parts(source_after.bytes())?;
+        let parts_before = inspect_opc_parts_with_budget(source_before.bytes(), budget)?;
+        let parts_after = inspect_opc_parts_with_budget(source_after.bytes(), budget)?;
 
         let mut added_parts = Vec::new();
         let mut removed_parts = Vec::new();
@@ -3212,7 +3245,7 @@ mod m13_lineage_tests {
         for (index, text) in texts.iter().enumerate() {
             let path = format!("/body/p[{}]", index + 1);
             blocks.push(Block {
-                id: ObjectId::new("p", &digest, &path),
+                id: ObjectId::new("p", &digest, &path).unwrap_or(ObjectId::EMPTY),
                 kind: BlockKind::Paragraph,
                 page: Some(1),
                 bbox: Rect::new(50.0, index as f32 * 14.0, 500.0, index as f32 * 14.0 + 12.0).ok(),
@@ -3236,7 +3269,7 @@ mod m13_lineage_tests {
     fn table_doc(digest_char: char, doc_id: &str, table: TableBlock) -> Document {
         let digest = digest_char.to_string().repeat(64);
         let block = Block {
-            id: ObjectId::new("tbl", &digest, "/body/tbl[1]"),
+            id: ObjectId::new("tbl", &digest, "/body/tbl[1]").unwrap_or(ObjectId::EMPTY),
             kind: BlockKind::Table,
             page: Some(1),
             bbox: Rect::new(50.0, 50.0, 400.0, 200.0).ok(),
@@ -3254,8 +3287,8 @@ mod m13_lineage_tests {
     }
 
     fn build_doc(doc_id: &str, digest: String, blocks: Vec<Block>) -> Document {
-        let last_block_id = blocks.last().map(|block| block.id.clone());
-        let block_ids = blocks.iter().map(|block| block.id.clone()).collect();
+        let last_block_id = blocks.last().map(|block| block.id);
+        let block_ids = blocks.iter().map(|block| block.id).collect();
         Document {
             version: IrVersion::current(),
             id: doc_id.to_owned(),
@@ -3265,7 +3298,7 @@ mod m13_lineage_tests {
             metadata: DocumentMetadata::default(),
             styles: Vec::new(),
             sections: vec![Section {
-                id: ObjectId::new("sec", &digest, "/body/sect[1]"),
+                id: ObjectId::new("sec", &digest, "/body/sect[1]").unwrap_or(ObjectId::EMPTY),
                 section_index: 1,
                 page_width_pt: Some(595.0),
                 page_height_pt: Some(842.0),
@@ -3282,6 +3315,8 @@ mod m13_lineage_tests {
                 footer_distance_pt: None,
                 columns: 1,
                 column_spacing_pt: None,
+                column_widths_pt: None,
+                column_spacings_pt: None,
                 gutter_pt: 0.0,
                 page_number_start: None,
                 page_number_format: None,
@@ -3292,6 +3327,8 @@ mod m13_lineage_tests {
                 number: 1,
                 width_pt: 595.0,
                 height_pt: 842.0,
+                rotation: 0,
+                user_unit: 1.0,
                 section_index: Some(1),
                 block_ids,
                 continued_block_ids: Vec::new(),
@@ -3303,12 +3340,21 @@ mod m13_lineage_tests {
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         }
     }
 
     fn cell(row: u32, column: u32, row_span: u32, column_span: u32, text: &str) -> TableCell {
         TableCell {
-            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")),
+            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")).unwrap_or(ObjectId::EMPTY),
             row,
             column,
             row_span,
@@ -3591,6 +3637,8 @@ mod m13_lineage_tests {
             header_rows: 1,
             cells: vec![cell(0, 0, 1, 1, "Alpha"), cell(0, 1, 1, 1, "Beta")],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         let variants = [
@@ -3600,6 +3648,8 @@ mod m13_lineage_tests {
                 header_rows: 1,
                 cells: vec![cell(0, 1, 1, 1, "Alpha"), cell(1, 1, 1, 1, "Beta")],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
             TableBlock {
@@ -3612,6 +3662,8 @@ mod m13_lineage_tests {
                     cell(1, 0, 1, 1, ""),
                 ],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
             TableBlock {
@@ -3620,6 +3672,8 @@ mod m13_lineage_tests {
                 header_rows: 1,
                 cells: vec![cell(0, 0, 2, 1, "Alpha"), cell(0, 1, 1, 1, "Beta")],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
             TableBlock {
@@ -3628,6 +3682,8 @@ mod m13_lineage_tests {
                 header_rows: 1,
                 cells: vec![cell(0, 0, 1, 2, "Alpha"), cell(0, 1, 1, 1, "Beta")],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
             TableBlock {
@@ -3636,6 +3692,8 @@ mod m13_lineage_tests {
                 header_rows: 1,
                 cells: vec![cell(0, 0, 1, 1, "Alpha\tBeta"), cell(0, 1, 1, 1, "")],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
             TableBlock {
@@ -3644,6 +3702,8 @@ mod m13_lineage_tests {
                 header_rows: 1,
                 cells: vec![cell(0, 0, 1, 1, "Alpha\nBeta")],
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             },
         ];

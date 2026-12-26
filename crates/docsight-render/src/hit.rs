@@ -1,7 +1,7 @@
 use crate::PreparedDocument;
 use docsight_core::{
     Block, BlockContent, BlockKind, DocsightError, Document, DocumentSource, ObjectId, OverlayKind,
-    Rect,
+    Rect, SpatialEntryKind, SpatialSidecarIndex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +153,25 @@ pub fn hit_test(
     page_number: u32,
     query: &HitQuery,
 ) -> Result<HitResult, DocsightError> {
+    hit_test_inner(document, page_number, query, None)
+}
+
+pub fn hit_test_with_index(
+    document: &Document,
+    page_number: u32,
+    query: &HitQuery,
+    spatial_index: &SpatialSidecarIndex,
+) -> Result<HitResult, DocsightError> {
+    spatial_index.verify_document_sha256(&document.sha256)?;
+    hit_test_inner(document, page_number, query, Some(spatial_index))
+}
+
+fn hit_test_inner(
+    document: &Document,
+    page_number: u32,
+    query: &HitQuery,
+    spatial_index: Option<&SpatialSidecarIndex>,
+) -> Result<HitResult, DocsightError> {
     if page_number == 0 {
         return Err(DocsightError::InvalidArgument {
             message: "page numbers are 1-based".to_owned(),
@@ -171,120 +190,131 @@ pub fn hit_test(
     };
 
     let mut hits = Vec::new();
-    let index = HitPageIndex::new(document, page_number);
 
-    for entry in &index.blocks {
-        let block = entry.block;
-        let bbox = entry.bbox;
-        let intersects = match query {
-            HitQuery::Point(x, y) => bbox.contains_point(*x, *y),
-            HitQuery::BBox(rect) => bbox.intersects(*rect),
+    if let Some(spatial_index) = spatial_index {
+        let base_reading_order = document
+            .blocks
+            .iter()
+            .map(|block| block.reading_order)
+            .fold(0, u32::max);
+        let spatial_hits = match query {
+            HitQuery::Point(x, y) => spatial_index.query_point(page_number, *x, *y),
+            HitQuery::BBox(rect) => spatial_index.query_rect(page_number, *rect),
         };
-
-        if !intersects {
-            continue;
-        }
-
-        let mut hit_cell = None;
-        let mut snippet =
-            block
-                .text_on_page(page_number)?
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: format!(
-                        "block {} has geometry on page {page_number} without fragment text",
-                        block.id
-                    ),
-                })?;
-
-        for cell in &entry.cells {
-            if let Some(cell_box) = cell
-                .page
-                .or(block.page)
-                .filter(|page| *page == page_number)
-                .and(cell.bbox)
-                .or_else(|| {
-                    cell.continuations
-                        .iter()
-                        .find(|fragment| fragment.page == page_number)
-                        .map(|fragment| fragment.bbox)
-                })
-            {
-                let cell_hit = match query {
-                    HitQuery::Point(x, y) => cell_box.contains_point(*x, *y),
-                    HitQuery::BBox(rect) => cell_box.intersects(*rect),
-                };
-                if cell_hit {
-                    hit_cell = Some(HitCell {
-                        row: cell.row,
-                        column: cell.column,
-                        row_span: cell.row_span,
-                        column_span: cell.column_span,
-                        bbox: Some(cell_box),
-                    });
-                    snippet = cell.text_on_page(page_number, block.page)?.ok_or_else(|| {
-                        DocsightError::MalformedDocument {
-                            message: format!("cell {} has fragment geometry without text", cell.id),
-                        }
-                    })?;
-                    break;
+        for entry in spatial_hits {
+            match entry.kind {
+                SpatialEntryKind::Block => {
+                    let block = document
+                        .blocks
+                        .get(entry.source_index as usize)
+                        .filter(|block| block.id == entry.object_id)
+                        .ok_or_else(|| DocsightError::VerificationFailed {
+                            message: "spatial sidecar block entry mismatch".to_owned(),
+                        })?;
+                    let cells = match &block.content {
+                        BlockContent::Table(table) => table.cells.iter().collect(),
+                        _ => Vec::new(),
+                    };
+                    hits.push(build_block_hit(
+                        block,
+                        entry.bbox,
+                        &cells,
+                        page_number,
+                        query,
+                    )?);
                 }
+                SpatialEntryKind::Overlay => {
+                    let overlay_idx = entry.source_index as usize;
+                    let overlay = page
+                        .overlays
+                        .get(overlay_idx)
+                        .filter(|overlay| overlay.id == entry.object_id)
+                        .ok_or_else(|| DocsightError::VerificationFailed {
+                            message: "spatial sidecar overlay entry mismatch".to_owned(),
+                        })?;
+                    let overlay_order = u32::try_from(overlay_idx + 1)
+                        .ok()
+                        .and_then(|value| base_reading_order.checked_add(value))
+                        .ok_or_else(|| DocsightError::ResourceLimit {
+                            resource: "page overlay reading order".to_owned(),
+                            limit: u64::from(u32::MAX),
+                        })?;
+                    hits.push(HitTarget {
+                        object_id: overlay.id,
+                        kind: overlay.kind.into(),
+                        page: page_number,
+                        bbox: entry.bbox,
+                        z_index: 1,
+                        reading_order: overlay_order,
+                        source_path: overlay.source.path.clone(),
+                        confidence: None,
+                        cell: None,
+                        text_snippet: truncate_snippet(&overlay.text),
+                    });
+                }
+                SpatialEntryKind::Hyperlink => {}
             }
         }
+    } else {
+        let index = HitPageIndex::new(document, page_number);
 
-        snippet = truncate_snippet(&snippet);
+        for entry in &index.blocks {
+            let block = entry.block;
+            let bbox = entry.bbox;
+            let intersects = match query {
+                HitQuery::Point(x, y) => bbox.contains_point(*x, *y),
+                HitQuery::BBox(rect) => bbox.intersects(*rect),
+            };
 
-        hits.push(HitTarget {
-            object_id: block.id.clone(),
-            kind: block.kind.into(),
-            page: page_number,
-            bbox,
-            z_index: block.z_index,
-            reading_order: block.reading_order,
-            source_path: block.source.path.clone(),
-            confidence: if block.confidence < 0.999 {
-                Some(block.confidence)
-            } else {
-                None
-            },
-            cell: hit_cell,
-            text_snippet: snippet,
-        });
-    }
+            if !intersects {
+                continue;
+            }
 
-    let base_reading_order = index.base_reading_order;
-    for (index, overlay) in page.overlays.iter().enumerate() {
-        let Some(bbox) = overlay.bbox else {
-            continue;
-        };
-        let intersects = match query {
-            HitQuery::Point(x, y) => bbox.contains_point(*x, *y),
-            HitQuery::BBox(rect) => bbox.intersects(*rect),
-        };
-        if !intersects {
-            continue;
+            hits.push(build_block_hit(
+                block,
+                bbox,
+                &entry.cells,
+                page_number,
+                query,
+            )?);
         }
-        let overlay_index = u32::try_from(index + 1).map_err(|_| DocsightError::ResourceLimit {
-            resource: "page overlay reading order".to_owned(),
-            limit: u64::from(u32::MAX),
-        })?;
-        let overlay_order = base_reading_order
-            .checked_add(overlay_index)
-            .ok_or_else(|| DocsightError::ResourceLimit {
-                resource: "page overlay reading order".to_owned(),
-                limit: u64::from(u32::MAX),
-            })?;
-        hits.push(HitTarget {
-            object_id: overlay.id.clone(),
-            kind: overlay.kind.into(),
-            page: page_number,
-            bbox,
-            z_index: 1,
-            reading_order: overlay_order,
-            source_path: overlay.source.path.clone(),
-            confidence: None,
-            cell: None,
-            text_snippet: truncate_snippet(&overlay.text),
-        });
+
+        let base_reading_order = index.base_reading_order;
+        for (index, overlay) in page.overlays.iter().enumerate() {
+            let Some(bbox) = overlay.bbox else {
+                continue;
+            };
+            let intersects = match query {
+                HitQuery::Point(x, y) => bbox.contains_point(*x, *y),
+                HitQuery::BBox(rect) => bbox.intersects(*rect),
+            };
+            if !intersects {
+                continue;
+            }
+            let overlay_index =
+                u32::try_from(index + 1).map_err(|_| DocsightError::ResourceLimit {
+                    resource: "page overlay reading order".to_owned(),
+                    limit: u64::from(u32::MAX),
+                })?;
+            let overlay_order = base_reading_order
+                .checked_add(overlay_index)
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "page overlay reading order".to_owned(),
+                    limit: u64::from(u32::MAX),
+                })?;
+            hits.push(HitTarget {
+                object_id: overlay.id,
+                kind: overlay.kind.into(),
+                page: page_number,
+                bbox,
+                z_index: 1,
+                reading_order: overlay_order,
+                source_path: overlay.source.path.clone(),
+                confidence: None,
+                cell: None,
+                text_snippet: truncate_snippet(&overlay.text),
+            });
+        }
     }
 
     hits.sort_by(|a, b| {
@@ -305,6 +335,77 @@ pub fn hit_test(
         query_bbox,
         total_hits: hits.len(),
         targets: hits,
+    })
+}
+
+fn build_block_hit(
+    block: &Block,
+    bbox: Rect,
+    cells: &[&docsight_core::TableCell],
+    page_number: u32,
+    query: &HitQuery,
+) -> Result<HitTarget, DocsightError> {
+    let mut hit_cell = None;
+    let mut snippet =
+        block
+            .text_on_page(page_number)?
+            .ok_or_else(|| DocsightError::MalformedDocument {
+                message: format!(
+                    "block {} has geometry on page {page_number} without fragment text",
+                    block.id
+                ),
+            })?;
+
+    for cell in cells {
+        if let Some(cell_box) = cell
+            .page
+            .or(block.page)
+            .filter(|page| *page == page_number)
+            .and(cell.bbox)
+            .or_else(|| {
+                cell.continuations
+                    .iter()
+                    .find(|fragment| fragment.page == page_number)
+                    .map(|fragment| fragment.bbox)
+            })
+        {
+            let cell_hit = match query {
+                HitQuery::Point(x, y) => cell_box.contains_point(*x, *y),
+                HitQuery::BBox(rect) => cell_box.intersects(*rect),
+            };
+            if cell_hit {
+                hit_cell = Some(HitCell {
+                    row: cell.row,
+                    column: cell.column,
+                    row_span: cell.row_span,
+                    column_span: cell.column_span,
+                    bbox: Some(cell_box),
+                });
+                snippet = cell.text_on_page(page_number, block.page)?.ok_or_else(|| {
+                    DocsightError::MalformedDocument {
+                        message: format!("cell {} has fragment geometry without text", cell.id),
+                    }
+                })?;
+                break;
+            }
+        }
+    }
+
+    Ok(HitTarget {
+        object_id: block.id,
+        kind: block.kind.into(),
+        page: page_number,
+        bbox,
+        z_index: block.z_index,
+        reading_order: block.reading_order,
+        source_path: block.source.path.clone(),
+        confidence: if block.confidence < 0.999 {
+            Some(block.confidence)
+        } else {
+            None
+        },
+        cell: hit_cell,
+        text_snippet: truncate_snippet(&snippet),
     })
 }
 

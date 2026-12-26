@@ -5,9 +5,10 @@ pub mod trace;
 
 pub use contact_sheet::*;
 use docsight_core::{
-    Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect, write_all,
+    ByteLru, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect,
+    ResourceBudget, write_all,
 };
-use docsight_ingest::ingest_docx_with_archive;
+use docsight_ingest::{ingest_docx_with_archive, ingest_docx_with_archive_and_budget};
 use docsight_pdf::{PdfDocument, RasterizedPage};
 use docx_raster::rasterize_docx_page;
 pub use hit::*;
@@ -47,7 +48,7 @@ struct PreparedSessionMetrics {
 pub(crate) struct PreparedDocx<'a> {
     laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
     archive: RefCell<Option<docsight_ooxml::DocxArchive<'a>>>,
-    image_cache: RefCell<BTreeMap<String, docsight_core::DecodedImage>>,
+    image_cache: RefCell<ByteLru<String, docsight_core::DecodedImage>>,
 }
 
 pub(crate) struct PreparedPdf<'a> {
@@ -64,6 +65,7 @@ pub struct PreparedDocument<'a> {
     source: &'a DocumentSource,
     inner: PreparedInner<'a>,
     metrics: PreparedSessionMetrics,
+    budget: ResourceBudget,
 }
 
 impl<'a> PreparedDocument<'a> {
@@ -75,19 +77,32 @@ impl<'a> PreparedDocument<'a> {
         source: &'a DocumentSource,
         password: &[u8],
     ) -> Result<Self, DocsightError> {
+        Self::open_with_password_and_budget(source, password, &ResourceBudget::default())
+    }
+
+    pub fn open_with_password_and_budget(
+        source: &'a DocumentSource,
+        password: &[u8],
+        budget: &ResourceBudget,
+    ) -> Result<Self, DocsightError> {
+        budget.validate()?;
         match source.format() {
             DocumentFormat::Docx if !password.is_empty() => Err(DocsightError::InvalidArgument {
                 message: "a PDF password cannot be applied to a DOCX document".to_owned(),
             }),
             DocumentFormat::Docx => {
-                let (laid_out, archive) = ingest_docx_with_archive(source)?;
+                let (laid_out, archive) = if budget == &ResourceBudget::default() {
+                    ingest_docx_with_archive(source)?
+                } else {
+                    ingest_docx_with_archive_and_budget(source, budget)?
+                };
                 let laid_out = std::sync::Arc::new(laid_out);
                 Ok(Self {
                     source,
                     inner: PreparedInner::Docx(Box::new(PreparedDocx {
                         laid_out,
                         archive: RefCell::new(Some(archive)),
-                        image_cache: RefCell::new(BTreeMap::new()),
+                        image_cache: RefCell::new(ByteLru::new(budget.image_cache_bytes)),
                     })),
                     metrics: PreparedSessionMetrics {
                         ingest_count: Cell::new(1),
@@ -96,10 +111,11 @@ impl<'a> PreparedDocument<'a> {
                         page_png_encode_count: Cell::new(0),
                         png_encode_count: Cell::new(0),
                     },
+                    budget: budget.clone(),
                 })
             }
             DocumentFormat::Pdf => {
-                let pdf = PdfDocument::open_with_password(source, password)?;
+                let pdf = PdfDocument::open_with_password_and_budget(source, password, budget)?;
                 Ok(Self {
                     source,
                     inner: PreparedInner::Pdf(Box::new(PreparedPdf {
@@ -113,6 +129,7 @@ impl<'a> PreparedDocument<'a> {
                         page_png_encode_count: Cell::new(0),
                         png_encode_count: Cell::new(0),
                     },
+                    budget: budget.clone(),
                 })
             }
         }
@@ -122,6 +139,15 @@ impl<'a> PreparedDocument<'a> {
         source: &'a DocumentSource,
         laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
     ) -> Result<Self, DocsightError> {
+        Self::from_laid_out_docx_with_budget(source, laid_out, &ResourceBudget::default())
+    }
+
+    pub fn from_laid_out_docx_with_budget(
+        source: &'a DocumentSource,
+        laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
+        budget: &ResourceBudget,
+    ) -> Result<Self, DocsightError> {
+        budget.validate()?;
         if source.format() != DocumentFormat::Docx {
             return Err(DocsightError::InvalidArgument {
                 message: "cached DOCX layout requires a DOCX source".to_owned(),
@@ -132,10 +158,32 @@ impl<'a> PreparedDocument<'a> {
             inner: PreparedInner::Docx(Box::new(PreparedDocx {
                 laid_out,
                 archive: RefCell::new(None),
-                image_cache: RefCell::new(BTreeMap::new()),
+                image_cache: RefCell::new(ByteLru::new(budget.image_cache_bytes)),
             })),
             metrics: PreparedSessionMetrics::default(),
+            budget: budget.clone(),
         })
+    }
+
+    pub fn budget(&self) -> &ResourceBudget {
+        &self.budget
+    }
+
+    pub fn docx_image_cache_stats(&self) -> Option<(usize, usize, u64)> {
+        match &self.inner {
+            PreparedInner::Docx(docx) => {
+                let cache = docx.image_cache.borrow();
+                Some((cache.len(), cache.current_bytes(), cache.evictions()))
+            }
+            PreparedInner::Pdf(_) => None,
+        }
+    }
+
+    pub fn pdf_cache_stats(&self) -> Option<docsight_pdf::PdfDocumentStats> {
+        match &self.inner {
+            PreparedInner::Docx(_) => None,
+            PreparedInner::Pdf(pdf) => Some(pdf.pdf.stats()),
+        }
     }
 
     pub fn source(&self) -> &'a DocumentSource {
@@ -412,11 +460,17 @@ fn render_docx_prepared<'a>(
             });
         }
     };
-    {
+    let bypassed = {
         let mut archive = docx.archive.borrow_mut();
         let mut cache = docx.image_cache.borrow_mut();
-        ensure_page_images_decoded(prepared.source, &mut archive, page, &mut cache)?;
-    }
+        ensure_page_images_decoded(
+            prepared.source,
+            &mut archive,
+            page,
+            &mut cache,
+            &prepared.budget,
+        )?
+    };
     let images = docx.image_cache.borrow();
     let rendered = rasterize_docx_page(
         page,
@@ -424,8 +478,10 @@ fn render_docx_prepared<'a>(
         crop_box,
         warnings,
         &images,
+        &bypassed,
         &laid_out.fonts,
         output_mode,
+        prepared.budget.max_raster_pixels,
     )?;
     prepared.record_raster(output_mode);
     Ok(rendered)
@@ -435,15 +491,20 @@ fn ensure_page_images_decoded<'a>(
     source: &'a DocumentSource,
     archive: &mut Option<docsight_ooxml::DocxArchive<'a>>,
     page: &docsight_layout::LaidOutPage,
-    decoded: &mut BTreeMap<String, docsight_core::DecodedImage>,
-) -> Result<(), DocsightError> {
+    decoded: &mut ByteLru<String, docsight_core::DecodedImage>,
+    budget: &ResourceBudget,
+) -> Result<BTreeMap<String, docsight_core::DecodedImage>, DocsightError> {
+    let mut bypassed = BTreeMap::new();
     for image in &page.images {
-        if decoded.contains_key(&image.target) {
+        if decoded.get(&image.target).is_some() || bypassed.contains_key(&image.target) {
             continue;
         }
         let open_archive = match archive.as_mut() {
             Some(existing) => existing,
-            None => archive.insert(docsight_ooxml::DocxArchive::open(source.bytes())?),
+            None => archive.insert(docsight_ooxml::DocxArchive::open_with_budget(
+                source.bytes(),
+                budget,
+            )?),
         };
         let bytes = open_archive
             .read_media_part(&image.target)?
@@ -465,9 +526,25 @@ fn ensure_page_images_decoded<'a>(
                 ),
             });
         };
-        decoded.insert(image.target.clone(), data);
+        let entry_bytes = image
+            .target
+            .len()
+            .saturating_add(data.rgba.len())
+            .saturating_add(std::mem::size_of::<docsight_core::DecodedImage>())
+            .saturating_add(64);
+        if entry_bytes > decoded.max_bytes() {
+            bypassed.insert(image.target.clone(), data);
+        } else if !decoded.insert(image.target.clone(), data, entry_bytes) {
+            return Err(DocsightError::BackendFailure {
+                backend: "docsight-render".to_owned(),
+                message: format!(
+                    "decoded image cache rejected {} within its configured byte limit",
+                    image.target
+                ),
+            });
+        }
     }
-    Ok(())
+    Ok(bypassed)
 }
 
 fn clip_object_crop(
@@ -610,7 +687,7 @@ fn continued_crop_warning(document: &Document, id: &str, page: u32) -> Option<Di
             continued.join(", ")
         ),
         effect: "the crop contains only the first page fragment; crop each continuation page by its region to see the rest".to_owned(),
-        object: Some(block.id.clone()),
+        object: Some(block.id),
         page: Some(page),
         occurrences: None,
     })
@@ -622,7 +699,7 @@ fn clipped_crop_warning(object: &str, page: u32) -> Diagnostic {
         severity: docsight_core::DiagnosticSeverity::Warning,
         message: format!("object {object} extends beyond page {page}"),
         effect: "the crop contains only the portion intersecting the assigned page".to_owned(),
-        object: Some(docsight_core::ObjectId::from_raw(object)),
+        object: docsight_core::ObjectId::from_raw(object).ok(),
         page: Some(page),
         occurrences: None,
     }

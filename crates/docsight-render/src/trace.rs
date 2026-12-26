@@ -483,7 +483,7 @@ fn record_trace_prepared_manifest(
         fingerprint: reproduction_fingerprint_prepared(prepared)?,
         target,
         decision_coverage,
-        resources: trace_resources(&material, source),
+        resources: trace_resources(&material, source)?,
         glyph_runs,
         table_sizing: material.trace_table_sizing(rendered.metadata.page),
         pagination: material.trace_pagination(rendered.metadata.page),
@@ -539,8 +539,27 @@ pub fn create_proof_bundle_with_password(
     password: &[u8],
     limits: ArtifactLimits,
 ) -> Result<ProofBundle, DocsightError> {
+    create_proof_bundle_with_password_and_budget(
+        source,
+        request,
+        include_crop,
+        password,
+        limits,
+        &docsight_core::ResourceBudget::default(),
+    )
+}
+
+pub fn create_proof_bundle_with_password_and_budget(
+    source: &DocumentSource,
+    request: &RenderRequest,
+    include_crop: bool,
+    password: &[u8],
+    limits: ArtifactLimits,
+    budget: &docsight_core::ResourceBudget,
+) -> Result<ProofBundle, DocsightError> {
+    budget.validate()?;
     validate_document_size(source.size_bytes(), limits, "trace source bytes")?;
-    let prepared = PreparedDocument::open_with_password(source, password)?;
+    let prepared = PreparedDocument::open_with_password_and_budget(source, password, budget)?;
     create_proof_bundle_prepared(&prepared, request, include_crop, limits)
 }
 
@@ -702,9 +721,24 @@ pub fn verify_proof_bundle_with_password(
     password: &[u8],
     limits: ArtifactLimits,
 ) -> Result<ProofVerification, DocsightError> {
+    verify_proof_bundle_with_password_and_budget(
+        bundle,
+        password,
+        limits,
+        &docsight_core::ResourceBudget::default(),
+    )
+}
+
+pub fn verify_proof_bundle_with_password_and_budget(
+    bundle: &ProofBundle,
+    password: &[u8],
+    limits: ArtifactLimits,
+    budget: &docsight_core::ResourceBudget,
+) -> Result<ProofVerification, DocsightError> {
+    budget.validate()?;
     validate_proof_manifest(&bundle.manifest)?;
     let source = DocumentSource::from_bytes(bundle.source_bytes.clone())?;
-    let prepared = PreparedDocument::open_with_password(&source, password)?;
+    let prepared = PreparedDocument::open_with_password_and_budget(&source, password, budget)?;
     verify_proof_bundle_prepared(bundle, &prepared, limits)
 }
 
@@ -1180,9 +1214,12 @@ fn trace_material_prepared<'a>(
     Ok(TraceMaterial::Pdf { document, page })
 }
 
-fn trace_resources(material: &TraceMaterial<'_>, source: &DocumentSource) -> Vec<TraceResource> {
+fn trace_resources(
+    material: &TraceMaterial<'_>,
+    source: &DocumentSource,
+) -> Result<Vec<TraceResource>, DocsightError> {
     match material {
-        TraceMaterial::Docx { document, .. } => document
+        TraceMaterial::Docx { document, .. } => Ok(document
             .resources
             .iter()
             .map(|resource| TraceResource {
@@ -1192,7 +1229,7 @@ fn trace_resources(material: &TraceMaterial<'_>, source: &DocumentSource) -> Vec
                 target: resource.target.clone(),
                 content_sha256: resource.content_sha256.clone(),
             })
-            .collect(),
+            .collect()),
         TraceMaterial::Pdf { page, .. } => page
             .resources
             .iter()
@@ -1207,13 +1244,13 @@ fn trace_resources(material: &TraceMaterial<'_>, source: &DocumentSource) -> Vec
                     trace_resource_kind_name(kind),
                     resource.name
                 );
-                TraceResource {
-                    id: ObjectId::new("res", source.sha256(), &path).to_string(),
+                Ok(TraceResource {
+                    id: ObjectId::new("res", source.sha256(), &path)?.to_string(),
                     kind,
                     name: resource.name.clone(),
                     target: resource.target.clone(),
                     content_sha256: resource.content_sha256.clone(),
-                }
+                })
             })
             .collect(),
     }
@@ -1278,10 +1315,13 @@ fn selected_evidence(
     glyph_coverage: f32,
 ) -> Result<Vec<EvidenceRecord>, DocsightError> {
     let object_ids = match &target.selector {
-        TraceSelector::Object { id } => vec![ObjectId::from_raw(id)],
+        TraceSelector::Object { id } => vec![
+            ObjectId::from_raw(id)
+                .map_err(|_| DocsightError::ObjectNotFound { object: id.clone() })?,
+        ],
         TraceSelector::Page { page } => document
             .blocks_on_page(*page)
-            .map(|block| block.id.clone())
+            .map(|block| block.id)
             .collect(),
         TraceSelector::Region { page, bbox } => document
             .blocks_on_page(*page)
@@ -1290,7 +1330,7 @@ fn selected_evidence(
                     .bbox_on_page(*page)
                     .is_some_and(|block_bbox| block_bbox.intersects(*bbox))
             })
-            .map(|block| block.id.clone())
+            .map(|block| block.id)
             .collect(),
     };
     object_ids

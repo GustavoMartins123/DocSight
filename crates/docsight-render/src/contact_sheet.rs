@@ -31,6 +31,7 @@ const CONTENT_HEIGHT: u32 = CELL_HEIGHT - LABEL_HEIGHT;
 const THUMBNAIL_MAX_WIDTH: u32 = 240;
 const THUMBNAIL_MAX_HEIGHT: u32 = 300;
 const CHANNELS: usize = 3;
+const TILE_SIZE: u32 = 256;
 
 const BACKGROUND: Color = Color {
     red: 224,
@@ -125,8 +126,16 @@ pub fn contact_sheet_prepared(
     prepared: &PreparedDocument<'_>,
     request: &ContactSheetRequest,
 ) -> Result<ContactSheet, DocsightError> {
-    let pages = normalize_pages(&request.pages)?;
-    let sheet = build_contact_sheet(pages, request.dpi, |page| {
+    contact_sheet_prepared_with_limit(prepared, request, prepared.budget().max_contact_sheet_pages)
+}
+
+pub fn contact_sheet_prepared_with_limit(
+    prepared: &PreparedDocument<'_>,
+    request: &ContactSheetRequest,
+    max_pages: usize,
+) -> Result<ContactSheet, DocsightError> {
+    let pages = normalize_pages_with_limit(&request.pages, max_pages)?;
+    let sheet = build_contact_sheet(pages, request.dpi, max_pages, |page| {
         render_prepared(
             prepared,
             &RenderRequest {
@@ -145,14 +154,30 @@ pub fn render_contact_sheet_with_password(
     request: &ContactSheetRequest,
     password: &[u8],
 ) -> Result<ContactSheet, DocsightError> {
-    let _ = normalize_pages(&request.pages)?;
-    let prepared = PreparedDocument::open_with_password(source, password)?;
-    contact_sheet_prepared(&prepared, request)
+    render_contact_sheet_with_password_and_budget(
+        source,
+        request,
+        password,
+        &docsight_core::ResourceBudget::default(),
+    )
+}
+
+pub fn render_contact_sheet_with_password_and_budget(
+    source: &docsight_core::DocumentSource,
+    request: &ContactSheetRequest,
+    password: &[u8],
+    budget: &docsight_core::ResourceBudget,
+) -> Result<ContactSheet, DocsightError> {
+    budget.validate()?;
+    let _ = normalize_pages_with_limit(&request.pages, budget.max_contact_sheet_pages)?;
+    let prepared = PreparedDocument::open_with_password_and_budget(source, password, budget)?;
+    contact_sheet_prepared_with_limit(&prepared, request, budget.max_contact_sheet_pages)
 }
 
 fn build_contact_sheet<F>(
     pages: Vec<u32>,
     dpi: u16,
+    max_pages: usize,
     mut render_page: F,
 ) -> Result<ContactSheet, DocsightError>
 where
@@ -183,7 +208,10 @@ where
         metadata: ContactSheetMetadata {
             pages,
             labels,
-            limits: CONTACT_SHEET_LIMITS,
+            limits: ContactSheetLimits {
+                max_pages,
+                ..CONTACT_SHEET_LIMITS
+            },
             dpi,
             columns,
             rows,
@@ -199,16 +227,21 @@ where
     })
 }
 
+#[cfg(test)]
 fn normalize_pages(pages: &[u32]) -> Result<Vec<u32>, DocsightError> {
+    normalize_pages_with_limit(pages, CONTACT_SHEET_MAX_PAGES)
+}
+
+fn normalize_pages_with_limit(pages: &[u32], max_pages: usize) -> Result<Vec<u32>, DocsightError> {
     if pages.is_empty() {
         return Err(DocsightError::InvalidArgument {
             message: "contact sheet requires at least one page".to_owned(),
         });
     }
-    if pages.len() > CONTACT_SHEET_MAX_PAGES {
+    if pages.len() > max_pages {
         return Err(DocsightError::ResourceLimit {
             resource: "contact sheet pages".to_owned(),
-            limit: CONTACT_SHEET_MAX_PAGES as u64,
+            limit: max_pages as u64,
         });
     }
     if pages.contains(&0) {
@@ -337,37 +370,97 @@ fn copy_resized(
     target_height: u32,
 ) -> Result<(), DocsightError> {
     let expected_source = checked_pixel_bytes(source_width, source_height)?;
+    let expected_target = checked_pixel_bytes(target_width, target_height)?;
     if source.len() != expected_source {
         return Err(DocsightError::BackendFailure {
             backend: "contact-sheet".to_owned(),
             message: "page raster buffer does not match its dimensions".to_owned(),
         });
     }
-    for y in 0..target_height {
-        let source_y = u64::from(y) * u64::from(source_height) / u64::from(target_height);
-        for x in 0..target_width {
-            let source_x = u64::from(x) * u64::from(source_width) / u64::from(target_width);
-            let source_offset =
-                usize::try_from((source_y * u64::from(source_width) + source_x) * CHANNELS as u64)
-                    .map_err(|_| output_pixel_limit())?;
-            let target_offset = usize::try_from(
-                (u64::from(y) * u64::from(target_width) + u64::from(x)) * CHANNELS as u64,
-            )
-            .map_err(|_| output_pixel_limit())?;
-            let source_end = source_offset
-                .checked_add(CHANNELS)
-                .ok_or_else(output_pixel_limit)?;
-            let target_end = target_offset
-                .checked_add(CHANNELS)
-                .ok_or_else(output_pixel_limit)?;
-            let source_slice = source
-                .get(source_offset..source_end)
-                .ok_or_else(output_pixel_limit)?;
-            let target_slice = target
-                .get_mut(target_offset..target_end)
-                .ok_or_else(output_pixel_limit)?;
-            target_slice.copy_from_slice(source_slice);
+    if target.len() != expected_target {
+        return Err(DocsightError::BackendFailure {
+            backend: "contact-sheet".to_owned(),
+            message: "contact sheet thumbnail buffer does not match its dimensions".to_owned(),
+        });
+    }
+    if source_width == target_width && source_height == target_height {
+        target.copy_from_slice(source);
+        return Ok(());
+    }
+    let downscale = target_width < source_width || target_height < source_height;
+    let sw = u128::from(source_width);
+    let sh = u128::from(source_height);
+    let tw = u128::from(target_width);
+    let th = u128::from(target_height);
+    let source_stride = usize::try_from(source_width)
+        .map_err(|_| output_pixel_limit())?
+        .checked_mul(CHANNELS)
+        .ok_or_else(output_pixel_limit)?;
+    let target_stride = usize::try_from(target_width)
+        .map_err(|_| output_pixel_limit())?
+        .checked_mul(CHANNELS)
+        .ok_or_else(output_pixel_limit)?;
+    let mut tile_y0 = 0_u32;
+    while tile_y0 < target_height {
+        let tile_y1 = tile_y0.saturating_add(TILE_SIZE).min(target_height);
+        let mut tile_x0 = 0_u32;
+        while tile_x0 < target_width {
+            let tile_x1 = tile_x0.saturating_add(TILE_SIZE).min(target_width);
+            for y in tile_y0..tile_y1 {
+                let dst_y0 = u128::from(y) * sh;
+                let dst_y1 = dst_y0 + sh;
+                let sy0 = (dst_y0 / th) as u32;
+                let sy1 = dst_y1.div_ceil(th).max(u128::from(sy0) + 1).min(sh) as u32;
+                let target_row_base = y as usize * target_stride;
+                for x in tile_x0..tile_x1 {
+                    let target_offset = target_row_base + x as usize * CHANNELS;
+                    if !downscale {
+                        let sx = (u128::from(x) * sw / tw) as usize;
+                        let source_offset = sy0 as usize * source_stride + sx * CHANNELS;
+                        target[target_offset..target_offset + CHANNELS]
+                            .copy_from_slice(&source[source_offset..source_offset + CHANNELS]);
+                        continue;
+                    }
+                    let dst_x0 = u128::from(x) * sw;
+                    let dst_x1 = dst_x0 + sw;
+                    let sx0 = (dst_x0 / tw) as u32;
+                    let sx1 = dst_x1.div_ceil(tw).max(u128::from(sx0) + 1).min(sw) as u32;
+                    let mut sums = [0_u128; CHANNELS];
+                    let mut weight_sum = 0_u128;
+                    for sy in sy0..sy1 {
+                        let py0 = u128::from(sy) * th;
+                        let py1 = py0 + th;
+                        let wy = dst_y1.min(py1).saturating_sub(dst_y0.max(py0));
+                        if wy == 0 {
+                            continue;
+                        }
+                        let source_row_base = sy as usize * source_stride;
+                        for sx in sx0..sx1 {
+                            let px0 = u128::from(sx) * tw;
+                            let px1 = px0 + tw;
+                            let wx = dst_x1.min(px1).saturating_sub(dst_x0.max(px0));
+                            if wx == 0 {
+                                continue;
+                            }
+                            let weight = wx * wy;
+                            let source_offset = source_row_base + sx as usize * CHANNELS;
+                            sums[0] += u128::from(source[source_offset]) * weight;
+                            sums[1] += u128::from(source[source_offset + 1]) * weight;
+                            sums[2] += u128::from(source[source_offset + 2]) * weight;
+                            weight_sum += weight;
+                        }
+                    }
+                    if weight_sum > 0 {
+                        let half = weight_sum / 2;
+                        target[target_offset] = ((sums[0] + half) / weight_sum) as u8;
+                        target[target_offset + 1] = ((sums[1] + half) / weight_sum) as u8;
+                        target[target_offset + 2] = ((sums[2] + half) / weight_sum) as u8;
+                    }
+                }
+            }
+            tile_x0 = tile_x1;
         }
+        tile_y0 = tile_y1;
     }
     Ok(())
 }
@@ -448,42 +541,46 @@ fn draw_cell(
     let mut label = String::from("p. ");
     label.push_str(&page.to_string());
     draw_label(pixels, canvas_width, canvas_height, x + 6, y + 5, &label)?;
-    for offset in 0..CELL_WIDTH {
-        set_pixel(
-            pixels,
-            canvas_width,
-            canvas_height,
-            x + offset,
-            y,
-            CELL_BORDER,
-        )?;
-        set_pixel(
-            pixels,
-            canvas_width,
-            canvas_height,
-            x + offset,
-            y + CELL_HEIGHT - 1,
-            CELL_BORDER,
-        )?;
-    }
-    for offset in 0..CELL_HEIGHT {
-        set_pixel(
-            pixels,
-            canvas_width,
-            canvas_height,
-            x,
-            y + offset,
-            CELL_BORDER,
-        )?;
-        set_pixel(
-            pixels,
-            canvas_width,
-            canvas_height,
-            x + CELL_WIDTH - 1,
-            y + offset,
-            CELL_BORDER,
-        )?;
-    }
+    fill_rect(
+        pixels,
+        canvas_width,
+        canvas_height,
+        x,
+        y,
+        CELL_WIDTH,
+        1,
+        CELL_BORDER,
+    )?;
+    fill_rect(
+        pixels,
+        canvas_width,
+        canvas_height,
+        x,
+        y + CELL_HEIGHT - 1,
+        CELL_WIDTH,
+        1,
+        CELL_BORDER,
+    )?;
+    fill_rect(
+        pixels,
+        canvas_width,
+        canvas_height,
+        x,
+        y,
+        1,
+        CELL_HEIGHT,
+        CELL_BORDER,
+    )?;
+    fill_rect(
+        pixels,
+        canvas_width,
+        canvas_height,
+        x + CELL_WIDTH - 1,
+        y,
+        1,
+        CELL_HEIGHT,
+        CELL_BORDER,
+    )?;
     Ok(())
 }
 
@@ -503,18 +600,24 @@ fn draw_label(
             message: format!("unsupported contact sheet label character {character:?}"),
         })?;
         for (row, bits) in pattern.iter().enumerate() {
-            for column in 0..glyph_width {
+            let row = u32::try_from(row).map_err(|_| output_pixel_limit())?;
+            let mut column = 0_u32;
+            while column < glyph_width {
                 if bits & (1 << (glyph_width - column - 1)) == 0 {
+                    column += 1;
                     continue;
                 }
-                let row = u32::try_from(row).map_err(|_| output_pixel_limit())?;
+                let start = column;
+                while column < glyph_width && bits & (1 << (glyph_width - column - 1)) != 0 {
+                    column += 1;
+                }
                 fill_rect(
                     pixels,
                     canvas_width,
                     canvas_height,
-                    cursor + column,
+                    cursor + start,
                     y + row,
-                    1,
+                    column - start,
                     1,
                     LABEL_TEXT,
                 )?;
@@ -565,38 +668,36 @@ fn fill_rect(
             message: "contact sheet cell exceeds output bounds".to_owned(),
         });
     }
+    let stride = usize::try_from(canvas_width)
+        .map_err(|_| output_pixel_limit())?
+        .checked_mul(CHANNELS)
+        .ok_or_else(output_pixel_limit)?;
+    let start_col = usize::try_from(x)
+        .map_err(|_| output_pixel_limit())?
+        .checked_mul(CHANNELS)
+        .ok_or_else(output_pixel_limit)?;
+    let span_bytes = usize::try_from(width)
+        .map_err(|_| output_pixel_limit())?
+        .checked_mul(CHANNELS)
+        .ok_or_else(output_pixel_limit)?;
     for row in y..bottom {
-        for column in x..right {
-            set_pixel(pixels, canvas_width, canvas_height, column, row, color)?;
+        let row_start = usize::try_from(row)
+            .map_err(|_| output_pixel_limit())?
+            .checked_mul(stride)
+            .and_then(|value| value.checked_add(start_col))
+            .ok_or_else(output_pixel_limit)?;
+        let row_end = row_start
+            .checked_add(span_bytes)
+            .ok_or_else(output_pixel_limit)?;
+        let slice = pixels
+            .get_mut(row_start..row_end)
+            .ok_or_else(output_pixel_limit)?;
+        for pixel in slice.chunks_exact_mut(CHANNELS) {
+            pixel[0] = color.red;
+            pixel[1] = color.green;
+            pixel[2] = color.blue;
         }
     }
-    Ok(())
-}
-
-fn set_pixel(
-    pixels: &mut [u8],
-    canvas_width: u32,
-    canvas_height: u32,
-    x: u32,
-    y: u32,
-    color: Color,
-) -> Result<(), DocsightError> {
-    if x >= canvas_width || y >= canvas_height {
-        return Err(DocsightError::BackendFailure {
-            backend: "contact-sheet".to_owned(),
-            message: "contact sheet pixel exceeds output bounds".to_owned(),
-        });
-    }
-    let offset =
-        usize::try_from((u64::from(y) * u64::from(canvas_width) + u64::from(x)) * CHANNELS as u64)
-            .map_err(|_| output_pixel_limit())?;
-    let end = offset
-        .checked_add(CHANNELS)
-        .ok_or_else(output_pixel_limit)?;
-    let slot = pixels.get_mut(offset..end).ok_or_else(output_pixel_limit)?;
-    slot[0] = color.red;
-    slot[1] = color.green;
-    slot[2] = color.blue;
     Ok(())
 }
 
@@ -708,5 +809,40 @@ mod tests {
             dpi: 72,
         };
         assert_eq!(request.pages, vec![2, 1]);
+    }
+
+    #[test]
+    fn box_downsampling_preserves_thin_dark_lines() -> Result<(), DocsightError> {
+        let source_w = 10_u32;
+        let source_h = 10_u32;
+        let mut source = vec![255_u8; (source_w * source_h * 3) as usize];
+        for y in 0..source_h {
+            let offset = ((y * source_w + 5) * 3) as usize;
+            source[offset] = 0;
+            source[offset + 1] = 0;
+            source[offset + 2] = 0;
+        }
+        let target_w = 2_u32;
+        let target_h = 2_u32;
+        let mut target = vec![0_u8; (target_w * target_h * 3) as usize];
+        super::copy_resized(&source, source_w, source_h, &mut target, target_w, target_h)?;
+        for y in 0..target_h as usize {
+            let left = (y * target_w as usize) * 3;
+            let right = left + 3;
+            assert_eq!(&target[left..left + 3], &[255, 255, 255]);
+            assert_eq!(&target[right..right + 3], &[204, 204, 204]);
+        }
+
+        let wide_source_w = 100_u32;
+        let wide_source_h = 4_u32;
+        let mut wide = vec![255_u8; (wide_source_w * wide_source_h * 3) as usize];
+        for y in 0..wide_source_h {
+            let offset = ((y * wide_source_w + 33) * 3) as usize;
+            wide[offset..offset + 3].fill(0);
+        }
+        let mut narrow = vec![0_u8; 25 * 3];
+        super::copy_resized(&wide, wide_source_w, wide_source_h, &mut narrow, 25, 1)?;
+        assert!(narrow.chunks_exact(3).any(|px| px[0] < 255));
+        Ok(())
     }
 }

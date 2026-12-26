@@ -1,7 +1,10 @@
-use docsight_core::{DocsightError, Document, DocumentFormat, DocumentSource};
-use docsight_layout::{LaidOutDocument, layout_docx};
+use docsight_core::{DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget};
+use docsight_layout::{LaidOutDocument, layout_docx, layout_docx_with_budget};
 pub use docsight_ooxml::{DocxArchive, MediaPolicy};
-use docsight_ooxml::{parse_docx, parse_docx_from_archive, parse_docx_with_media_policy};
+use docsight_ooxml::{
+    parse_docx, parse_docx_from_archive, parse_docx_with_budget,
+    parse_docx_with_media_policy_and_budget,
+};
 use docsight_pdf::PdfDocument;
 
 pub fn ingest(source: &DocumentSource) -> Result<Document, DocsightError> {
@@ -12,12 +15,23 @@ pub fn ingest_with_password(
     source: &DocumentSource,
     password: &[u8],
 ) -> Result<Document, DocsightError> {
+    ingest_with_password_and_budget(source, password, &ResourceBudget::default())
+}
+
+pub fn ingest_with_password_and_budget(
+    source: &DocumentSource,
+    password: &[u8],
+    budget: &ResourceBudget,
+) -> Result<Document, DocsightError> {
+    budget.validate()?;
     match source.format() {
         DocumentFormat::Docx if !password.is_empty() => Err(DocsightError::InvalidArgument {
             message: "a PDF password cannot be applied to a DOCX document".to_owned(),
         }),
-        DocumentFormat::Docx => Ok(ingest_docx(source)?.document),
-        DocumentFormat::Pdf => PdfDocument::open_with_password(source, password)?.to_document(),
+        DocumentFormat::Docx => Ok(ingest_docx_with_budget(source, budget)?.document),
+        DocumentFormat::Pdf => {
+            PdfDocument::open_with_password_and_budget(source, password, budget)?.to_document()
+        }
     }
 }
 
@@ -25,12 +39,28 @@ pub fn ingest_docx(source: &DocumentSource) -> Result<LaidOutDocument, DocsightE
     layout_docx(parse_docx(source)?)
 }
 
+pub fn ingest_docx_with_budget(
+    source: &DocumentSource,
+    budget: &ResourceBudget,
+) -> Result<LaidOutDocument, DocsightError> {
+    budget.validate()?;
+    layout_docx_with_budget(parse_docx_with_budget(source, budget)?, budget)
+}
+
 pub fn ingest_docx_with_archive<'a>(
     source: &'a DocumentSource,
 ) -> Result<(LaidOutDocument, DocxArchive<'a>), DocsightError> {
-    let mut archive = DocxArchive::open(source.bytes())?;
+    ingest_docx_with_archive_and_budget(source, &ResourceBudget::default())
+}
+
+pub fn ingest_docx_with_archive_and_budget<'a>(
+    source: &'a DocumentSource,
+    budget: &ResourceBudget,
+) -> Result<(LaidOutDocument, DocxArchive<'a>), DocsightError> {
+    budget.validate()?;
+    let mut archive = DocxArchive::open_with_budget(source.bytes(), budget)?;
     let document = parse_docx_from_archive(source, &mut archive, MediaPolicy::HashAndLoad)?;
-    let laid_out = layout_docx(document)?;
+    let laid_out = layout_docx_with_budget(document, budget)?;
     Ok((laid_out, archive))
 }
 
@@ -46,17 +76,57 @@ pub fn ingest_semantic_with_media_policy(
     password: &[u8],
     media_policy: MediaPolicy,
 ) -> Result<Document, DocsightError> {
+    ingest_semantic_with_media_policy_and_budget(
+        source,
+        password,
+        media_policy,
+        &ResourceBudget::default(),
+    )
+}
+
+pub fn ingest_semantic_with_media_policy_and_budget(
+    source: &DocumentSource,
+    password: &[u8],
+    media_policy: MediaPolicy,
+    budget: &ResourceBudget,
+) -> Result<Document, DocsightError> {
+    budget.validate()?;
     let document = match source.format() {
         DocumentFormat::Docx if !password.is_empty() => {
             return Err(DocsightError::InvalidArgument {
                 message: "a PDF password cannot be applied to a DOCX document".to_owned(),
             });
         }
-        DocumentFormat::Docx => parse_docx_with_media_policy(source, media_policy)?,
-        DocumentFormat::Pdf => PdfDocument::open_with_password(source, password)?.to_document()?,
+        DocumentFormat::Docx => {
+            parse_docx_with_media_policy_and_budget(source, media_policy, budget)?
+        }
+        DocumentFormat::Pdf => {
+            PdfDocument::open_with_password_and_budget(source, password, budget)?.to_document()?
+        }
     };
     docsight_core::validate_canonical(&document)?;
     Ok(document)
+}
+
+pub fn runtime_limits_for_budget(budget: &ResourceBudget) -> Vec<IngestionLimit> {
+    INGESTION_LIMITS
+        .iter()
+        .copied()
+        .map(|mut entry| {
+            entry.value = match entry.name {
+                "document_bytes" => budget.max_document_bytes,
+                "package_entries" => budget.max_package_entries as u64,
+                "package_uncompressed_bytes" => budget.max_package_uncompressed_bytes,
+                "xml_part_bytes" => budget.max_xml_part_bytes,
+                "binary_part_bytes" => budget.max_binary_part_bytes,
+                "layout_pages" | "pdf_pages" => u64::from(budget.max_pages),
+                "font_bytes" | "pdf_font_bytes" => budget.max_font_bytes,
+                "raster_pixels" => budget.max_raster_pixels,
+                _ => entry.value,
+            };
+            entry
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]

@@ -1,14 +1,16 @@
 use crate::TextMatch;
 use docsight_core::{
     Block, BlockContent, Diagnostic, DocsightError, Document, DocumentObject, ObjectId, Rect,
-    TableCell,
+    SearchSidecarIndex, TableCell,
 };
+use memchr::memmem;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_FIND_PATTERN_BYTES: usize = 4_096;
 pub const MAX_FIND_REGEX_BYTES: usize = 1 << 20;
+pub const MAX_FIND_REGEX_NEST_LIMIT: u32 = 64;
 pub const MAX_FIND_MATCHES: usize = 100_000;
 const MAX_FIND_NESTING: usize = 64;
 const MATCH_CONTEXT_CHARS: usize = 60;
@@ -69,6 +71,16 @@ pub struct FindMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FindSummary {
+    pub pattern: String,
+    pub mode: FindMode,
+    pub ignore_case: bool,
+    pub total_matches: usize,
+    pub searched_objects: usize,
+    pub geometry_unavailable_matches: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FindResult {
     pub pattern: String,
     pub mode: FindMode,
@@ -93,7 +105,7 @@ impl<'a> FindWarningIndex<'a> {
         for warning in warnings {
             if let Some(object) = &warning.object {
                 by_object
-                    .entry(object.clone())
+                    .entry(*object)
                     .or_default()
                     .push(warning.code.as_str());
             } else {
@@ -133,6 +145,185 @@ impl<'a> FindWarningIndex<'a> {
 }
 
 pub fn find(document: &Document, request: &FindRequest) -> Result<FindResult, DocsightError> {
+    find_with_limit(document, request, Some(MAX_FIND_MATCHES))
+}
+
+pub fn find_with_limit(
+    document: &Document,
+    request: &FindRequest,
+    max_matches: Option<usize>,
+) -> Result<FindResult, DocsightError> {
+    let mut matches = Vec::new();
+    let summary = find_inner_streaming(
+        document,
+        request,
+        None,
+        0,
+        max_matches,
+        Some(&mut |matched| {
+            matches.push(matched);
+            Ok(true)
+        }),
+    )?;
+    Ok(FindResult {
+        pattern: summary.pattern,
+        mode: summary.mode,
+        ignore_case: summary.ignore_case,
+        total_matches: summary.total_matches,
+        searched_objects: summary.searched_objects,
+        geometry_unavailable_matches: summary.geometry_unavailable_matches,
+        matches,
+    })
+}
+
+pub fn find_with_index(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+) -> Result<FindResult, DocsightError> {
+    find_with_index_and_limit(document, request, index, Some(MAX_FIND_MATCHES))
+}
+
+pub fn find_with_index_and_limit(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+    max_matches: Option<usize>,
+) -> Result<FindResult, DocsightError> {
+    let mut matches = Vec::new();
+    let summary = find_inner_streaming(
+        document,
+        request,
+        Some(index),
+        0,
+        max_matches,
+        Some(&mut |matched| {
+            matches.push(matched);
+            Ok(true)
+        }),
+    )?;
+    Ok(FindResult {
+        pattern: summary.pattern,
+        mode: summary.mode,
+        ignore_case: summary.ignore_case,
+        total_matches: summary.total_matches,
+        searched_objects: summary.searched_objects,
+        geometry_unavailable_matches: summary.geometry_unavailable_matches,
+        matches,
+    })
+}
+
+pub fn find_summary(
+    document: &Document,
+    request: &FindRequest,
+) -> Result<FindSummary, DocsightError> {
+    find_summary_with_limit(document, request, Some(MAX_FIND_MATCHES))
+}
+
+pub fn find_summary_with_limit(
+    document: &Document,
+    request: &FindRequest,
+    max_matches: Option<usize>,
+) -> Result<FindSummary, DocsightError> {
+    find_inner_streaming(document, request, None, 0, max_matches, None)
+}
+
+pub fn find_summary_with_index(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+) -> Result<FindSummary, DocsightError> {
+    find_summary_with_index_with_limit(document, request, index, Some(MAX_FIND_MATCHES))
+}
+
+pub fn find_summary_with_index_with_limit(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+    max_matches: Option<usize>,
+) -> Result<FindSummary, DocsightError> {
+    find_inner_streaming(document, request, Some(index), 0, max_matches, None)
+}
+
+pub fn find_streaming<F>(
+    document: &Document,
+    request: &FindRequest,
+    skip_matches: usize,
+    on_match: F,
+) -> Result<FindSummary, DocsightError>
+where
+    F: FnMut(FindMatch) -> Result<bool, DocsightError>,
+{
+    find_streaming_with_limit(document, request, skip_matches, None, on_match)
+}
+
+pub fn find_streaming_with_limit<F>(
+    document: &Document,
+    request: &FindRequest,
+    skip_matches: usize,
+    max_matches: Option<usize>,
+    mut on_match: F,
+) -> Result<FindSummary, DocsightError>
+where
+    F: FnMut(FindMatch) -> Result<bool, DocsightError>,
+{
+    find_inner_streaming(
+        document,
+        request,
+        None,
+        skip_matches,
+        max_matches,
+        Some(&mut on_match),
+    )
+}
+
+pub fn find_with_index_streaming<F>(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+    skip_matches: usize,
+    on_match: F,
+) -> Result<FindSummary, DocsightError>
+where
+    F: FnMut(FindMatch) -> Result<bool, DocsightError>,
+{
+    find_with_index_streaming_with_limit(document, request, index, skip_matches, None, on_match)
+}
+
+pub fn find_with_index_streaming_with_limit<F>(
+    document: &Document,
+    request: &FindRequest,
+    index: &SearchSidecarIndex,
+    skip_matches: usize,
+    max_matches: Option<usize>,
+    mut on_match: F,
+) -> Result<FindSummary, DocsightError>
+where
+    F: FnMut(FindMatch) -> Result<bool, DocsightError>,
+{
+    find_inner_streaming(
+        document,
+        request,
+        Some(index),
+        skip_matches,
+        max_matches,
+        Some(&mut on_match),
+    )
+}
+
+type MatchCallback<'a> = &'a mut dyn FnMut(FindMatch) -> Result<bool, DocsightError>;
+
+fn find_inner_streaming(
+    document: &Document,
+    request: &FindRequest,
+    index: Option<&SearchSidecarIndex>,
+    skip_matches: usize,
+    max_matches: Option<usize>,
+    mut on_match: Option<MatchCallback<'_>>,
+) -> Result<FindSummary, DocsightError> {
+    if let Some(index) = index {
+        index.verify_document_sha256(&document.sha256)?;
+    }
     if request.pattern.is_empty() {
         return Err(DocsightError::InvalidArgument {
             message: "find pattern must not be empty".to_owned(),
@@ -160,6 +351,7 @@ pub fn find(document: &Document, request: &FindRequest) -> Result<FindResult, Do
     }
 
     let matcher = build_matcher(request)?;
+    let mut casefold_scratch = CaseFoldScratch::default();
     let warning_index = FindWarningIndex::new(&document.warnings);
     let mut objects = Vec::new();
     for block in &document.blocks {
@@ -170,9 +362,38 @@ pub fn find(document: &Document, request: &FindRequest) -> Result<FindResult, Do
     }
     objects.extend(document.links.iter().map(DocumentObject::Hyperlink));
 
-    let mut matches = Vec::new();
+    let candidate_ids = if let Some(index) = index {
+        if index.entries().len() != objects.len() {
+            return Err(DocsightError::VerificationFailed {
+                message: "search sidecar index object count mismatch".to_owned(),
+            });
+        }
+        match request.mode {
+            FindMode::Literal => index.candidate_indices_for_literal(&request.pattern),
+            FindMode::Regex => None,
+        }
+    } else {
+        None
+    };
+
+    let mut total_matches = 0usize;
+    let mut geometry_unavailable_matches = 0usize;
+    let mut skipped_matches = 0usize;
     let mut searched_objects = 0usize;
-    for object in &objects {
+    let mut candidate_cursor = 0usize;
+    let mut keep_scanning = true;
+
+    for (doc_index, object) in objects.iter().enumerate() {
+        if let Some(index) = index
+            && index.entries()[doc_index].object_id != *object.id()
+        {
+            return Err(DocsightError::VerificationFailed {
+                message: "search sidecar index object identity mismatch".to_owned(),
+            });
+        }
+        if !keep_scanning {
+            break;
+        }
         let kind = find_kind(object);
         if !request.kinds.is_empty() && !request.kinds.contains(&kind) {
             continue;
@@ -186,52 +407,80 @@ pub fn find(document: &Document, request: &FindRequest) -> Result<FindResult, Do
             continue;
         }
         searched_objects += 1;
-        let text = object.text();
-        let diagnostics = object_diagnostics(&warning_index, object);
-        for (start_byte, end_byte) in matcher.ranges(&text) {
-            if matches.len() >= MAX_FIND_MATCHES {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "find matches".to_owned(),
-                    limit: MAX_FIND_MATCHES as u64,
-                });
+        if let Some(list) = candidate_ids.as_deref() {
+            while list
+                .get(candidate_cursor)
+                .is_some_and(|&candidate| (candidate as usize) < doc_index)
+            {
+                candidate_cursor += 1;
             }
-            let start_char = text[..start_byte].chars().count();
-            let (page, bbox) = object.location_at_char(start_char);
-            if request.pages.is_some() && !location_selected(request, page, bbox) {
+            if list.get(candidate_cursor).copied() != Some(doc_index as u32) {
                 continue;
             }
-            matches.push(FindMatch {
-                object_id: object.id().clone(),
-                kind,
-                container_id: object.container().map(|container| container.id.clone()),
-                page,
-                bbox,
-                matched: TextMatch {
-                    start_char,
-                    end_char: text[..end_byte].chars().count(),
-                    text: text[start_byte..end_byte].to_owned(),
-                },
-                context_before: tail_chars(&text[..start_byte], MATCH_CONTEXT_CHARS),
-                context_after: head_chars(&text[end_byte..], MATCH_CONTEXT_CHARS),
-                source: object.source().path.clone(),
-                confidence: object.confidence(),
-                diagnostics: diagnostics.clone(),
-            });
+        }
+        let text = object.text();
+        let mut cursor = CharOffsetCursor::new(&text);
+        let mut diagnostics: Option<Vec<String>> = None;
+        let finished =
+            matcher.for_each_range(&text, &mut casefold_scratch, |start_byte, end_byte| {
+                if let Some(limit) = max_matches
+                    && total_matches >= limit
+                {
+                    return Err(DocsightError::ResourceLimit {
+                        resource: "find matches".to_owned(),
+                        limit: limit as u64,
+                    });
+                }
+                let start_char = cursor.advance_to(start_byte)?;
+                let (page, bbox) = object.location_at_char(start_char);
+                if request.pages.is_some() && !location_selected(request, page, bbox) {
+                    return Ok(true);
+                }
+                total_matches += 1;
+                if page.is_none() || bbox.is_none() {
+                    geometry_unavailable_matches += 1;
+                }
+                let Some(callback) = on_match.as_deref_mut() else {
+                    return Ok(true);
+                };
+                if skipped_matches < skip_matches {
+                    skipped_matches += 1;
+                    return Ok(true);
+                }
+                let end_char = cursor.advance_to(end_byte)?;
+                let object_diags = diagnostics
+                    .get_or_insert_with(|| object_diagnostics(&warning_index, object))
+                    .clone();
+                callback(FindMatch {
+                    object_id: *object.id(),
+                    kind,
+                    container_id: object.container().map(|container| container.id),
+                    page,
+                    bbox,
+                    matched: TextMatch {
+                        start_char,
+                        end_char,
+                        text: text[start_byte..end_byte].to_owned(),
+                    },
+                    context_before: tail_chars(&text[..start_byte], MATCH_CONTEXT_CHARS),
+                    context_after: head_chars(&text[end_byte..], MATCH_CONTEXT_CHARS),
+                    source: object.source().path.clone(),
+                    confidence: object.confidence(),
+                    diagnostics: object_diags,
+                })
+            })?;
+        if !finished {
+            keep_scanning = false;
         }
     }
 
-    let geometry_unavailable_matches = matches
-        .iter()
-        .filter(|found| found.page.is_none() || found.bbox.is_none())
-        .count();
-    Ok(FindResult {
+    Ok(FindSummary {
         pattern: request.pattern.clone(),
         mode: request.mode,
         ignore_case: request.ignore_case,
-        total_matches: matches.len(),
+        total_matches,
         searched_objects,
         geometry_unavailable_matches,
-        matches,
     })
 }
 
@@ -248,42 +497,116 @@ fn location_selected(request: &FindRequest, page: Option<u32>, bbox: Option<Rect
     }
 }
 
+#[derive(Default)]
+struct CaseFoldScratch {
+    characters: Vec<(usize, char)>,
+    folded: Vec<(char, usize)>,
+    starts: Vec<usize>,
+}
+
+struct CharOffsetCursor<'a> {
+    text: &'a str,
+    byte_offset: usize,
+    char_offset: usize,
+}
+
+impl<'a> CharOffsetCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            byte_offset: 0,
+            char_offset: 0,
+        }
+    }
+
+    fn advance_to(&mut self, target_byte: usize) -> Result<usize, DocsightError> {
+        if target_byte < self.byte_offset || target_byte > self.text.len() {
+            return Err(DocsightError::MalformedDocument {
+                message: "find match byte offset moved backwards or past text end".to_owned(),
+            });
+        }
+        let slice = self
+            .text
+            .get(self.byte_offset..target_byte)
+            .ok_or_else(|| DocsightError::MalformedDocument {
+                message: "find match byte offset is not on a UTF-8 boundary".to_owned(),
+            })?;
+        self.char_offset = self
+            .char_offset
+            .checked_add(slice.chars().count())
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "find character offset".to_owned(),
+                limit: usize::MAX as u64,
+            })?;
+        self.byte_offset = target_byte;
+        Ok(self.char_offset)
+    }
+}
+
 enum Matcher {
-    Literal { needle: String, ignore_case: bool },
+    LiteralSensitive(Box<memmem::Finder<'static>>),
+    LiteralCaseFold(Vec<char>),
     Regex(Regex),
 }
 
 impl Matcher {
-    fn ranges(&self, text: &str) -> Vec<(usize, usize)> {
+    fn for_each_range<F>(
+        &self,
+        text: &str,
+        scratch: &mut CaseFoldScratch,
+        mut on_range: F,
+    ) -> Result<bool, DocsightError>
+    where
+        F: FnMut(usize, usize) -> Result<bool, DocsightError>,
+    {
         match self {
-            Self::Regex(regex) => regex
-                .find_iter(text)
-                .filter(|found| found.start() != found.end())
-                .map(|found| (found.start(), found.end()))
-                .collect(),
-            Self::Literal {
-                needle,
-                ignore_case: false,
-            } => text
-                .match_indices(needle.as_str())
-                .map(|(start, found)| (start, start + found.len()))
-                .collect(),
-            Self::Literal {
-                needle,
-                ignore_case: true,
-            } => casefold_ranges(text, needle),
+            Self::Regex(regex) => {
+                for found in regex.find_iter(text) {
+                    if found.start() == found.end() {
+                        continue;
+                    }
+                    if !on_range(found.start(), found.end())? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::LiteralSensitive(finder) => {
+                let bytes = text.as_bytes();
+                let needle_len = finder.needle().len();
+                let mut offset = 0_usize;
+                while let Some(relative) = finder.find(&bytes[offset..]) {
+                    let start = offset + relative;
+                    let end = start + needle_len;
+                    if !on_range(start, end)? {
+                        return Ok(false);
+                    }
+                    offset = end;
+                }
+                Ok(true)
+            }
+            Self::LiteralCaseFold(folded_needle) => {
+                casefold_for_each_range(text, folded_needle, scratch, on_range)
+            }
         }
     }
 }
 
 fn build_matcher(request: &FindRequest) -> Result<Matcher, DocsightError> {
     match request.mode {
-        FindMode::Literal => Ok(Matcher::Literal {
-            needle: request.pattern.clone(),
-            ignore_case: request.ignore_case,
-        }),
+        FindMode::Literal if !request.ignore_case => Ok(Matcher::LiteralSensitive(Box::new(
+            memmem::Finder::new(request.pattern.as_bytes()).into_owned(),
+        ))),
+        FindMode::Literal => Ok(Matcher::LiteralCaseFold(
+            request
+                .pattern
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect(),
+        )),
         FindMode::Regex => RegexBuilder::new(&request.pattern)
             .case_insensitive(request.ignore_case)
+            .nest_limit(MAX_FIND_REGEX_NEST_LIMIT)
             .size_limit(MAX_FIND_REGEX_BYTES)
             .dfa_size_limit(MAX_FIND_REGEX_BYTES)
             .build()
@@ -294,45 +617,58 @@ fn build_matcher(request: &FindRequest) -> Result<Matcher, DocsightError> {
     }
 }
 
-fn casefold_ranges(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    let folded_needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+fn casefold_for_each_range<F>(
+    text: &str,
+    folded_needle: &[char],
+    scratch: &mut CaseFoldScratch,
+    mut on_range: F,
+) -> Result<bool, DocsightError>
+where
+    F: FnMut(usize, usize) -> Result<bool, DocsightError>,
+{
     if folded_needle.is_empty() {
-        return Vec::new();
+        return Ok(true);
     }
-    let characters: Vec<(usize, char)> = text.char_indices().collect();
-    let mut folded = Vec::new();
-    let mut starts = vec![0_usize; characters.len()];
-    for (source_index, (_, character)) in characters.iter().enumerate() {
-        starts[source_index] = folded.len();
-        folded.extend(character.to_lowercase().map(|value| (value, source_index)));
+    scratch.characters.clear();
+    scratch.folded.clear();
+    scratch.starts.clear();
+    scratch.characters.extend(text.char_indices());
+    scratch.starts.resize(scratch.characters.len(), 0);
+    for (source_index, (_, character)) in scratch.characters.iter().enumerate() {
+        scratch.starts[source_index] = scratch.folded.len();
+        scratch
+            .folded
+            .extend(character.to_lowercase().map(|value| (value, source_index)));
     }
-    let mut ranges = Vec::new();
     let mut index = 0_usize;
-    while index < characters.len() {
-        let start = starts[index];
+    while index < scratch.characters.len() {
+        let start = scratch.starts[index];
         let Some(end) = start.checked_add(folded_needle.len()) else {
             break;
         };
-        if end <= folded.len()
-            && folded[start..end]
+        if end <= scratch.folded.len()
+            && scratch.folded[start..end]
                 .iter()
                 .map(|(value, _)| *value)
                 .eq(folded_needle.iter().copied())
         {
-            let last_source = folded[end - 1].1;
-            let source_end = last_source.saturating_add(1).min(characters.len());
-            let start_byte = characters[index].0;
-            let end_byte = characters
+            let last_source = scratch.folded[end - 1].1;
+            let source_end = last_source.saturating_add(1).min(scratch.characters.len());
+            let start_byte = scratch.characters[index].0;
+            let end_byte = scratch
+                .characters
                 .get(source_end)
                 .map(|(offset, _)| *offset)
                 .unwrap_or(text.len());
-            ranges.push((start_byte, end_byte));
+            if !on_range(start_byte, end_byte)? {
+                return Ok(false);
+            }
             index = source_end;
         } else {
             index += 1;
         }
     }
-    ranges
+    Ok(true)
 }
 
 fn collect_objects<'a>(
@@ -422,12 +758,26 @@ fn object_diagnostics(
 }
 
 fn tail_chars(text: &str, count: usize) -> String {
-    let total = text.chars().count();
-    text.chars().skip(total.saturating_sub(count)).collect()
+    if count == 0 {
+        return String::new();
+    }
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(count - 1)
+        .map_or(0, |(index, _)| index);
+    text[start..].to_owned()
 }
 
 fn head_chars(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
+    if count == 0 {
+        return String::new();
+    }
+    let end = text
+        .char_indices()
+        .nth(count)
+        .map_or(text.len(), |(index, _)| index);
+    text[..end].to_owned()
 }
 
 #[cfg(test)]
@@ -440,7 +790,7 @@ mod tests {
 
     fn nested_table_document(levels: usize) -> Document {
         let mut current = Block {
-            id: ObjectId::from_raw("p_leaf"),
+            id: ObjectId::from_raw("p_leaf").unwrap_or(ObjectId::EMPTY),
             kind: BlockKind::Paragraph,
             page: None,
             bbox: None,
@@ -459,7 +809,7 @@ mod tests {
         };
         for level in 0..levels {
             let cell = TableCell {
-                id: ObjectId::from_raw(format!("cell_{level}")),
+                id: ObjectId::from_raw(format!("cell_{level}")).unwrap_or(ObjectId::EMPTY),
                 row: 0,
                 column: 0,
                 row_span: 1,
@@ -473,7 +823,7 @@ mod tests {
                 source: SourceSpan::new(format!("cell_{level}")),
             };
             current = Block {
-                id: ObjectId::from_raw(format!("tbl_{level}")),
+                id: ObjectId::from_raw(format!("tbl_{level}")).unwrap_or(ObjectId::EMPTY),
                 kind: BlockKind::Table,
                 page: None,
                 bbox: None,
@@ -491,6 +841,8 @@ mod tests {
                     header_rows: 0,
                     cells: vec![cell],
                     column_widths_pt: None,
+                    row_heights_pt: Vec::new(),
+                    cant_split_rows: Vec::new(),
                     detector: None,
                 }),
             };
@@ -511,6 +863,15 @@ mod tests {
             comments: Vec::new(),
             tracked_changes: TrackedChanges::default(),
             warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
         }
     }
 
@@ -532,5 +893,220 @@ mod tests {
             find(&too_deep, &request),
             Err(DocsightError::ResourceLimit { limit: 64, .. })
         ));
+    }
+
+    #[test]
+    fn find_with_search_sidecar_matches_brute_force() -> Result<(), DocsightError> {
+        let mut document = nested_table_document(2);
+        document.pages.push(docsight_core::Page {
+            number: 1,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            rotation: 0,
+            user_unit: 1.0,
+            section_index: None,
+            block_ids: vec![document.blocks[0].id],
+            continued_block_ids: Vec::new(),
+            overlays: vec![docsight_core::Overlay {
+                id: ObjectId::from_raw("ov_1")?,
+                kind: docsight_core::OverlayKind::Header,
+                page: 1,
+                bbox: Some(Rect::new(10.0, 10.0, 200.0, 30.0)?),
+                text: "Annual Revenue Summary".to_owned(),
+                source: SourceSpan::new("hdr[1]"),
+                subtype: None,
+                author: None,
+                subject: None,
+                modified: None,
+                in_reply_to: None,
+                quad_points: Vec::new(),
+            }],
+        });
+        document.blocks[0].page = Some(1);
+        document.blocks[0].bbox = Some(Rect::new(10.0, 50.0, 300.0, 120.0)?);
+        document.links.push(docsight_core::Hyperlink {
+            id: ObjectId::from_raw("lnk_1")?,
+            text: "Quarterly Portal".to_owned(),
+            target: "https://example.invalid".to_owned(),
+            is_external: true,
+            page: Some(1),
+            bbox: Some(Rect::new(10.0, 140.0, 150.0, 160.0)?),
+            anchor_path: None,
+            source: SourceSpan::new("lnk[1]"),
+        });
+
+        let raw = SearchSidecarIndex::build(&document)?.to_bytes()?;
+        let index = SearchSidecarIndex::from_bytes(&raw)?;
+        for (pattern, mode, ignore_case) in [
+            ("quarterly", FindMode::Literal, false),
+            ("QUARTERLY", FindMode::Literal, true),
+            ("target", FindMode::Literal, false),
+            ("qu", FindMode::Literal, true),
+            ("absent_term", FindMode::Literal, false),
+            ("Rev[a-z]+", FindMode::Regex, false),
+        ] {
+            let request = FindRequest {
+                pattern: pattern.to_owned(),
+                mode,
+                ignore_case,
+                kinds: BTreeSet::new(),
+                pages: None,
+                region: None,
+            };
+            assert_eq!(
+                find_with_index(&document, &request, &index)?,
+                find(&document, &request)?,
+                "pattern={pattern} mode={mode:?} ignore_case={ignore_case}"
+            );
+        }
+
+        let mut wrong = document.clone();
+        wrong.sha256 = "f".repeat(64);
+        let request = FindRequest {
+            pattern: "target".to_owned(),
+            mode: FindMode::Literal,
+            ignore_case: false,
+            kinds: BTreeSet::new(),
+            pages: None,
+            region: None,
+        };
+        assert!(find_with_index(&wrong, &request, &index).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn find_utf8_cursor_and_streaming_match_reference() -> Result<(), DocsightError> {
+        let text = "café 😀 alpha\u{0130} café 😀 café 😀 café";
+        let mut document = nested_table_document(0);
+        document.blocks[0].page = Some(1);
+        document.blocks[0].bbox = Some(Rect::new(10.0, 20.0, 300.0, 40.0)?);
+        document.blocks[0].content = BlockContent::Paragraph(ParagraphBlock {
+            text: text.to_owned(),
+            style_id: None,
+        });
+
+        for (pattern, mode, ignore_case) in [
+            ("café", FindMode::Literal, false),
+            ("CAFÉ", FindMode::Literal, true),
+            ("i\u{0307}", FindMode::Literal, true),
+            ("😀", FindMode::Literal, false),
+            ("café\\s+😀", FindMode::Regex, false),
+        ] {
+            let request = FindRequest {
+                pattern: pattern.to_owned(),
+                mode,
+                ignore_case,
+                kinds: BTreeSet::new(),
+                pages: None,
+                region: None,
+            };
+            let full = find(&document, &request)?;
+            let summary = find_summary(&document, &request)?;
+            assert_eq!(summary.total_matches, full.total_matches);
+            assert_eq!(summary.searched_objects, full.searched_objects);
+            assert_eq!(
+                summary.geometry_unavailable_matches,
+                full.geometry_unavailable_matches
+            );
+
+            for found in &full.matches {
+                let expected_text: String = text
+                    .chars()
+                    .skip(found.matched.start_char)
+                    .take(found.matched.end_char - found.matched.start_char)
+                    .collect();
+                assert_eq!(found.matched.text, expected_text);
+            }
+
+            let mut streamed = Vec::new();
+            find_streaming(&document, &request, 1, |matched| {
+                streamed.push(matched);
+                Ok(streamed.len() < 2)
+            })?;
+            let expected: Vec<FindMatch> = full.matches.iter().skip(1).take(2).cloned().collect();
+            assert_eq!(streamed, expected);
+        }
+
+        let too_nested = "(".repeat((MAX_FIND_REGEX_NEST_LIMIT as usize) + 4)
+            + "a"
+            + &")".repeat((MAX_FIND_REGEX_NEST_LIMIT as usize) + 4);
+        let request = FindRequest {
+            pattern: too_nested,
+            mode: FindMode::Regex,
+            ignore_case: false,
+            kinds: BTreeSet::new(),
+            pages: None,
+            region: None,
+        };
+        assert!(matches!(
+            find(&document, &request),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_find_honors_unbounded_default_and_explicit_match_cap() -> Result<(), DocsightError>
+    {
+        let mut document = nested_table_document(1);
+        document.blocks[0].content = BlockContent::Paragraph(docsight_core::ParagraphBlock {
+            text: "aa ".repeat(40),
+            style_id: None,
+        });
+        let request = FindRequest {
+            pattern: "aa".to_owned(),
+            mode: FindMode::Literal,
+            ignore_case: false,
+            kinds: BTreeSet::new(),
+            pages: None,
+            region: None,
+        };
+        let mut seen = 0_usize;
+        let summary = find_streaming(&document, &request, 0, |_| {
+            seen += 1;
+            Ok(true)
+        })?;
+        assert_eq!(summary.total_matches, 40);
+        assert_eq!(seen, 40);
+        assert!(matches!(
+            find_with_limit(&document, &request, Some(10)),
+            Err(DocsightError::ResourceLimit { resource, limit: 10 })
+                if resource == "find matches"
+        ));
+        assert_eq!(
+            find_with_limit(&document, &request, Some(40))?.total_matches,
+            40
+        );
+        assert!(matches!(
+            find_streaming_with_limit(&document, &request, 0, Some(39), |_| Ok(true)),
+            Err(DocsightError::ResourceLimit { resource, limit: 39 })
+                if resource == "find matches"
+        ));
+        let mut many_doc = nested_table_document(1);
+        many_doc.blocks[0].content = BlockContent::Paragraph(docsight_core::ParagraphBlock {
+            text: "x".repeat(MAX_FIND_MATCHES + 5),
+            style_id: None,
+        });
+        let x_req = FindRequest {
+            pattern: "x".to_owned(),
+            mode: FindMode::Literal,
+            ignore_case: false,
+            kinds: BTreeSet::new(),
+            pages: None,
+            region: None,
+        };
+        assert!(matches!(
+            find(&many_doc, &x_req),
+            Err(DocsightError::ResourceLimit { resource, limit })
+                if resource == "find matches" && limit == MAX_FIND_MATCHES as u64
+        ));
+        let mut streamed_count = 0_usize;
+        let streamed_summary = find_streaming(&many_doc, &x_req, 0, |_| {
+            streamed_count += 1;
+            Ok(true)
+        })?;
+        assert_eq!(streamed_summary.total_matches, MAX_FIND_MATCHES + 5);
+        assert_eq!(streamed_count, MAX_FIND_MATCHES + 5);
+        Ok(())
     }
 }

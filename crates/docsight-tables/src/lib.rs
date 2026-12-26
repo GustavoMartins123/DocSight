@@ -7,6 +7,7 @@ use docsight_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +72,7 @@ pub struct InferredTable {
 }
 
 impl InferredTable {
-    pub fn to_table_block(&self, document_digest: &str) -> TableBlock {
+    pub fn to_table_block(&self, document_digest: &str) -> Result<TableBlock, DocsightError> {
         let cells = self
             .cells
             .iter()
@@ -83,8 +84,8 @@ impl InferredTable {
                         "pdf::page[{}]::table[{:.0},{:.0}]::cell[{},{}]",
                         self.page, self.bbox.x0, self.bbox.y0, cell.row, cell.column
                     ),
-                );
-                TableCell {
+                )?;
+                Ok(TableCell {
                     id: cell_id,
                     row: cell.row,
                     column: cell.column,
@@ -100,21 +101,28 @@ impl InferredTable {
                         "pdf::page[{}]::table::cell[{},{}]",
                         self.page, cell.row, cell.column
                     )),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, DocsightError>>()?;
 
-        TableBlock {
+        Ok(TableBlock {
             rows: self.rows,
             columns: self.columns,
             header_rows: self.header_rows,
             cells,
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: Some(self.detector.label().to_owned()),
-        }
+        })
     }
 
-    pub fn to_block(&self, document_digest: &str, index: usize, reading_order: u32) -> Block {
+    pub fn to_block(
+        &self,
+        document_digest: &str,
+        index: usize,
+        reading_order: u32,
+    ) -> Result<Block, DocsightError> {
         let table_id = ObjectId::new(
             "tbl",
             document_digest,
@@ -122,9 +130,9 @@ impl InferredTable {
                 "pdf::page[{}]::table[{index}]::{:.0}_{:.0}",
                 self.page, self.bbox.x0, self.bbox.y0
             ),
-        );
-        let table_block = self.to_table_block(document_digest);
-        Block {
+        )?;
+        let table_block = self.to_table_block(document_digest)?;
+        Ok(Block {
             id: table_id,
             kind: BlockKind::Table,
             page: Some(self.page),
@@ -141,7 +149,7 @@ impl InferredTable {
             continuations: Vec::new(),
             inline_runs: Vec::new(),
             content: BlockContent::Table(table_block),
-        }
+        })
     }
 }
 
@@ -935,171 +943,62 @@ pub fn table_to_tsv_string(table: &TableBlock) -> String {
         .join("\n")
 }
 
-pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
-    let columns = usize::try_from(table.columns).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table columns".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    let rows = usize::try_from(table.rows).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table rows".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    if columns == 0 || rows == 0 {
-        return Ok(String::new());
-    }
-    let mut grid = vec![vec![String::new(); columns]; rows];
-    for cell in &table.cells {
-        let row = cell.row as usize;
-        let col = cell.column as usize;
-        let row_span = (cell.row_span as usize).max(1);
-        let col_span = (cell.column_span as usize).max(1);
-        for r in 0..row_span {
-            for c in 0..col_span {
-                if let Some(slot) = grid
-                    .get_mut(row.saturating_add(r))
-                    .and_then(|row_cells| row_cells.get_mut(col.saturating_add(c)))
-                {
-                    if r == 0 && c == 0 {
-                        *slot = cell
-                            .text
-                            .replace("\r\n", " ")
-                            .replace(['\r', '\n'], " ")
-                            .replace('|', "\\|");
-                    } else if slot.is_empty() {
-                        *slot = format!("(merged r{row}c{col})");
-                    }
-                }
-            }
-        }
-    }
-    let mut widths = vec![3_usize; columns];
-    for row in &grid {
-        for (index, cell) in row.iter().enumerate() {
-            if let Some(width) = widths.get_mut(index) {
-                *width = (*width).max(cell.chars().count());
-            }
-        }
-    }
-    let mut output = String::new();
-    let header_rows = table.header_rows as usize;
-    if header_rows == 0 {
-        output.push('|');
-        for width in &widths {
-            output.push(' ');
-            output.push_str(&" ".repeat(*width));
-            output.push_str(" |");
-        }
-        output.push('\n');
-        output.push('|');
-        for width in &widths {
-            output.push(' ');
-            output.push_str(&"-".repeat(*width));
-            output.push_str(" |");
-        }
-        output.push('\n');
-    }
-    let separator_after = header_rows.min(rows).saturating_sub(1);
-    for (row_index, row) in grid.iter().enumerate() {
-        output.push('|');
-        for (col_index, cell) in row.iter().enumerate() {
-            let width = widths.get(col_index).copied().unwrap_or(3);
-            output.push(' ');
-            output.push_str(cell);
-            let padding = width.saturating_sub(cell.chars().count());
-            output.push_str(&" ".repeat(padding));
-            output.push_str(" |");
-        }
-        output.push('\n');
-        if header_rows > 0 && row_index == separator_after {
-            output.push('|');
-            for width in &widths {
-                output.push(' ');
-                output.push_str(&"-".repeat(*width));
-                output.push_str(" |");
-            }
-            output.push('\n');
-        }
-    }
-    Ok(output)
+pub fn table_has_non_whitespace_text(table: &TableBlock) -> bool {
+    let rows = table.rows as usize;
+    table
+        .cells
+        .iter()
+        .any(|cell| (cell.row as usize) < rows && !cell.text.trim().is_empty())
 }
 
-pub fn table_to_csv(table: &TableBlock) -> Result<String, DocsightError> {
-    let columns = usize::try_from(table.columns).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table columns".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    let rows = usize::try_from(table.rows).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table rows".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    if columns == 0 || rows == 0 {
-        return Ok(String::new());
-    }
-    let mut grid = vec![vec![String::new(); columns]; rows];
-    for cell in &table.cells {
-        let row = cell.row as usize;
-        let col = cell.column as usize;
-        if let Some(slot) = grid
-            .get_mut(row)
-            .and_then(|row_cells| row_cells.get_mut(col))
-        {
-            *slot = cell.text.clone();
-        }
-    }
-    let mut output = String::new();
-    for row in grid {
-        let escaped_row: Vec<String> = row
-            .into_iter()
-            .map(|cell| {
-                if cell.contains(',')
-                    || cell.contains('"')
-                    || cell.contains('\n')
-                    || cell.contains('\r')
-                {
-                    format!("\"{}\"", cell.replace('"', "\"\""))
-                } else {
-                    cell
-                }
-            })
-            .collect();
-        output.push_str(&escaped_row.join(","));
-        output.push('\n');
-    }
-    Ok(output)
+#[derive(Serialize)]
+struct CanonicalTableJson<'a> {
+    rows: u32,
+    columns: u32,
+    header_rows: u32,
+    cells: &'a [TableCell],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_widths_pt: &'a Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detector: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry_status: Option<&'static str>,
 }
 
-pub fn table_to_tsv(table: &TableBlock) -> Result<String, DocsightError> {
-    let columns = usize::try_from(table.columns).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table columns".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    let rows = usize::try_from(table.rows).map_err(|_| DocsightError::ResourceLimit {
-        resource: "table rows".to_owned(),
-        limit: usize::MAX as u64,
-    })?;
-    if columns == 0 || rows == 0 {
-        return Ok(String::new());
+fn canonical_table_payload(table: &TableBlock, semantic_only: bool) -> CanonicalTableJson<'_> {
+    CanonicalTableJson {
+        rows: table.rows,
+        columns: table.columns,
+        header_rows: table.header_rows,
+        cells: &table.cells,
+        column_widths_pt: &table.column_widths_pt,
+        detector: &table.detector,
+        geometry_status: semantic_only.then_some("semantic_only"),
     }
-    let mut grid = vec![vec![String::new(); columns]; rows];
-    for cell in &table.cells {
-        let row = cell.row as usize;
-        let col = cell.column as usize;
-        if let Some(slot) = grid
-            .get_mut(row)
-            .and_then(|row_cells| row_cells.get_mut(col))
-        {
-            *slot = cell.text.replace(['\t', '\n'], " ");
-        }
-    }
-    let mut output = String::new();
-    for row in grid {
-        output.push_str(&row.join("\t"));
-        output.push('\n');
-    }
-    Ok(output)
 }
 
-pub fn table_to_html(table: &TableBlock) -> Result<String, DocsightError> {
+pub fn write_table_json(
+    table: &TableBlock,
+    semantic_only: bool,
+    out: &mut impl std::io::Write,
+) -> Result<(), DocsightError> {
+    let payload = canonical_table_payload(table, semantic_only);
+    serde_json::to_writer(out, &payload).map_err(|error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    })
+}
+
+pub fn table_to_json(
+    table: &TableBlock,
+    semantic_only: bool,
+) -> Result<serde_json::Value, DocsightError> {
+    let payload = canonical_table_payload(table, semantic_only);
+    serde_json::to_value(payload).map_err(|error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    })
+}
+
+fn checked_table_dimensions(table: &TableBlock) -> Result<(usize, usize), DocsightError> {
     let rows = usize::try_from(table.rows).map_err(|_| DocsightError::ResourceLimit {
         resource: "table rows".to_owned(),
         limit: usize::MAX as u64,
@@ -1113,14 +1012,391 @@ pub fn table_to_html(table: &TableBlock) -> Result<String, DocsightError> {
             resource: "table cells".to_owned(),
             limit: usize::MAX as u64,
         })?;
-    let mut output = String::from("<table>\n");
+    Ok((rows, columns))
+}
+
+fn table_fmt_error() -> DocsightError {
+    DocsightError::MalformedDocument {
+        message: "failed to format table export output".to_owned(),
+    }
+}
+
+fn write_repeated_ascii(
+    out: &mut impl fmt::Write,
+    chunk: &str,
+    mut count: usize,
+) -> Result<(), DocsightError> {
+    while count > 0 {
+        let step = count.min(chunk.len());
+        out.write_str(&chunk[..step])
+            .map_err(|_| table_fmt_error())?;
+        count -= step;
+    }
+    Ok(())
+}
+
+fn decimal_digits_usize(mut value: usize) -> usize {
+    let mut digits = 1_usize;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+enum MarkdownSlot<'a> {
+    Primary(&'a str),
+    Merged(usize, usize),
+}
+
+fn markdown_escaped_width(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = 0_usize;
+    let mut width = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                width += 1;
+            }
+            b'\n' => {
+                index += 1;
+                width += 1;
+            }
+            b'|' => {
+                index += 1;
+                width += 2;
+            }
+            byte => {
+                let step = if byte < 0x80 {
+                    1
+                } else if byte & 0xE0 == 0xC0 {
+                    2
+                } else if byte & 0xF0 == 0xE0 {
+                    3
+                } else {
+                    4
+                };
+                index = index.saturating_add(step).min(bytes.len());
+                width += 1;
+            }
+        }
+    }
+    width
+}
+
+fn write_markdown_escaped(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightError> {
+    let mut segment_start = 0_usize;
+    let bytes = text.as_bytes();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                if segment_start < index {
+                    out.write_str(&text[segment_start..index])
+                        .map_err(|_| table_fmt_error())?;
+                }
+                out.write_char(' ').map_err(|_| table_fmt_error())?;
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                segment_start = index;
+            }
+            b'\n' => {
+                if segment_start < index {
+                    out.write_str(&text[segment_start..index])
+                        .map_err(|_| table_fmt_error())?;
+                }
+                out.write_char(' ').map_err(|_| table_fmt_error())?;
+                index += 1;
+                segment_start = index;
+            }
+            b'|' => {
+                if segment_start < index {
+                    out.write_str(&text[segment_start..index])
+                        .map_err(|_| table_fmt_error())?;
+                }
+                out.write_str("\\|").map_err(|_| table_fmt_error())?;
+                index += 1;
+                segment_start = index;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    if segment_start < text.len() {
+        out.write_str(&text[segment_start..])
+            .map_err(|_| table_fmt_error())?;
+    }
+    Ok(())
+}
+
+fn write_markdown_separator_row(
+    out: &mut impl fmt::Write,
+    widths: &[usize],
+) -> Result<(), DocsightError> {
+    const DASHES: &str = "----------------------------------------------------------------";
+    out.write_char('|').map_err(|_| table_fmt_error())?;
+    for &width in widths {
+        out.write_char(' ').map_err(|_| table_fmt_error())?;
+        write_repeated_ascii(out, DASHES, width)?;
+        out.write_str(" |").map_err(|_| table_fmt_error())?;
+    }
+    out.write_char('\n').map_err(|_| table_fmt_error())
+}
+
+pub fn write_table_markdown(
+    table: &TableBlock,
+    out: &mut impl fmt::Write,
+) -> Result<(), DocsightError> {
+    const SPACES: &str = "                                                                ";
+    let (rows, columns) = checked_table_dimensions(table)?;
+    if columns == 0 || rows == 0 {
+        return Ok(());
+    }
+    let mut slots: BTreeMap<(usize, usize), MarkdownSlot<'_>> = BTreeMap::new();
+    for cell in &table.cells {
+        let row = cell.row as usize;
+        let col = cell.column as usize;
+        if row >= rows || col >= columns {
+            continue;
+        }
+        let row_span = (cell.row_span as usize).max(1);
+        let col_span = (cell.column_span as usize).max(1);
+        let row_end = row.saturating_add(row_span).min(rows);
+        let col_end = col.saturating_add(col_span).min(columns);
+        for rr in row..row_end {
+            for cc in col..col_end {
+                if rr == row && cc == col {
+                    slots.insert((rr, cc), MarkdownSlot::Primary(cell.text.as_str()));
+                } else {
+                    let is_empty = match slots.get(&(rr, cc)) {
+                        None => true,
+                        Some(MarkdownSlot::Primary(text)) => text.is_empty(),
+                        Some(MarkdownSlot::Merged(_, _)) => false,
+                    };
+                    if is_empty {
+                        slots.insert((rr, cc), MarkdownSlot::Merged(row, col));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut widths = vec![3_usize; columns];
+    for (&(_, col), slot) in &slots {
+        let width = match slot {
+            MarkdownSlot::Primary(text) => markdown_escaped_width(text),
+            MarkdownSlot::Merged(row, origin_col) => 11_usize
+                .saturating_add(decimal_digits_usize(*row))
+                .saturating_add(decimal_digits_usize(*origin_col)),
+        };
+        if let Some(entry) = widths.get_mut(col) {
+            *entry = (*entry).max(width);
+        }
+    }
+
+    let header_rows = table.header_rows as usize;
+    if header_rows == 0 {
+        out.write_char('|').map_err(|_| table_fmt_error())?;
+        for &width in &widths {
+            out.write_char(' ').map_err(|_| table_fmt_error())?;
+            write_repeated_ascii(out, SPACES, width)?;
+            out.write_str(" |").map_err(|_| table_fmt_error())?;
+        }
+        out.write_char('\n').map_err(|_| table_fmt_error())?;
+        write_markdown_separator_row(out, &widths)?;
+    }
+
+    let separator_after = header_rows.min(rows).saturating_sub(1);
+    for row_index in 0..rows {
+        out.write_char('|').map_err(|_| table_fmt_error())?;
+        for (col_index, &width) in widths.iter().enumerate() {
+            out.write_char(' ').map_err(|_| table_fmt_error())?;
+            let cell_width = match slots.get(&(row_index, col_index)) {
+                Some(MarkdownSlot::Primary(text)) => {
+                    write_markdown_escaped(out, text)?;
+                    markdown_escaped_width(text)
+                }
+                Some(MarkdownSlot::Merged(origin_row, origin_col)) => {
+                    write!(out, "(merged r{origin_row}c{origin_col})")
+                        .map_err(|_| table_fmt_error())?;
+                    11_usize
+                        .saturating_add(decimal_digits_usize(*origin_row))
+                        .saturating_add(decimal_digits_usize(*origin_col))
+                }
+                None => 0,
+            };
+            let padding = width.saturating_sub(cell_width);
+            write_repeated_ascii(out, SPACES, padding)?;
+            out.write_str(" |").map_err(|_| table_fmt_error())?;
+        }
+        out.write_char('\n').map_err(|_| table_fmt_error())?;
+        if header_rows > 0 && row_index == separator_after {
+            write_markdown_separator_row(out, &widths)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
+    let mut output = String::new();
+    write_table_markdown(table, &mut output)?;
+    Ok(output)
+}
+
+fn sparse_cell_texts(table: &TableBlock) -> BTreeMap<(u32, u32), &str> {
+    let mut cells = BTreeMap::new();
+    for cell in &table.cells {
+        if cell.row < table.rows && cell.column < table.columns {
+            cells.insert((cell.row, cell.column), cell.text.as_str());
+        }
+    }
+    cells
+}
+
+fn write_csv_cell(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightError> {
+    let needs_quotes = text
+        .bytes()
+        .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'));
+    if !needs_quotes {
+        return out.write_str(text).map_err(|_| table_fmt_error());
+    }
+    out.write_char('"').map_err(|_| table_fmt_error())?;
+    let mut segment_start = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'"' {
+            if segment_start < index {
+                out.write_str(&text[segment_start..index])
+                    .map_err(|_| table_fmt_error())?;
+            }
+            out.write_str("\"\"").map_err(|_| table_fmt_error())?;
+            segment_start = index + 1;
+        }
+    }
+    if segment_start < text.len() {
+        out.write_str(&text[segment_start..])
+            .map_err(|_| table_fmt_error())?;
+    }
+    out.write_char('"').map_err(|_| table_fmt_error())
+}
+
+pub fn write_table_csv(table: &TableBlock, out: &mut impl fmt::Write) -> Result<(), DocsightError> {
+    let (rows, columns) = checked_table_dimensions(table)?;
+    if columns == 0 || rows == 0 {
+        return Ok(());
+    }
+    let cells = sparse_cell_texts(table);
+    for row in 0..table.rows {
+        for col in 0..table.columns {
+            if col > 0 {
+                out.write_char(',').map_err(|_| table_fmt_error())?;
+            }
+            if let Some(&text) = cells.get(&(row, col)) {
+                write_csv_cell(out, text)?;
+            }
+        }
+        out.write_char('\n').map_err(|_| table_fmt_error())?;
+    }
+    Ok(())
+}
+
+pub fn table_to_csv(table: &TableBlock) -> Result<String, DocsightError> {
+    let mut output = String::new();
+    write_table_csv(table, &mut output)?;
+    Ok(output)
+}
+
+fn write_tsv_cell(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightError> {
+    let mut segment_start = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if matches!(byte, b'\t' | b'\n') {
+            if segment_start < index {
+                out.write_str(&text[segment_start..index])
+                    .map_err(|_| table_fmt_error())?;
+            }
+            out.write_char(' ').map_err(|_| table_fmt_error())?;
+            segment_start = index + 1;
+        }
+    }
+    if segment_start < text.len() {
+        out.write_str(&text[segment_start..])
+            .map_err(|_| table_fmt_error())?;
+    }
+    Ok(())
+}
+
+pub fn write_table_tsv(table: &TableBlock, out: &mut impl fmt::Write) -> Result<(), DocsightError> {
+    let (rows, columns) = checked_table_dimensions(table)?;
+    if columns == 0 || rows == 0 {
+        return Ok(());
+    }
+    let cells = sparse_cell_texts(table);
+    for row in 0..table.rows {
+        for col in 0..table.columns {
+            if col > 0 {
+                out.write_char('\t').map_err(|_| table_fmt_error())?;
+            }
+            if let Some(&text) = cells.get(&(row, col)) {
+                write_tsv_cell(out, text)?;
+            }
+        }
+        out.write_char('\n').map_err(|_| table_fmt_error())?;
+    }
+    Ok(())
+}
+
+pub fn table_to_tsv(table: &TableBlock) -> Result<String, DocsightError> {
+    let mut output = String::new();
+    write_table_tsv(table, &mut output)?;
+    Ok(output)
+}
+
+fn write_html_escaped(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightError> {
+    let mut segment_start = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if segment_start < index {
+            out.write_str(&text[segment_start..index])
+                .map_err(|_| table_fmt_error())?;
+        }
+        out.write_str(replacement).map_err(|_| table_fmt_error())?;
+        segment_start = index + 1;
+    }
+    if segment_start < text.len() {
+        out.write_str(&text[segment_start..])
+            .map_err(|_| table_fmt_error())?;
+    }
+    Ok(())
+}
+
+pub fn write_table_html(
+    table: &TableBlock,
+    out: &mut impl fmt::Write,
+) -> Result<(), DocsightError> {
+    checked_table_dimensions(table)?;
+    out.write_str("<table>\n").map_err(|_| table_fmt_error())?;
     let mut grid_cells: BTreeMap<(u32, u32), &TableCell> = BTreeMap::new();
     for cell in &table.cells {
         grid_cells.insert((cell.row, cell.column), cell);
     }
     let mut occupied: BTreeSet<(u32, u32)> = BTreeSet::new();
     for r in 0..table.rows {
-        output.push_str("  <tr>\n");
+        out.write_str("  <tr>\n").map_err(|_| table_fmt_error())?;
         for c in 0..table.columns {
             if occupied.contains(&(r, c)) {
                 continue;
@@ -1157,26 +1433,27 @@ pub fn table_to_html(table: &TableBlock) -> Result<String, DocsightError> {
                     }
                 }
                 let tag = if r < table.header_rows { "th" } else { "td" };
-                let mut attrs = String::new();
+                write!(out, "    <{tag}").map_err(|_| table_fmt_error())?;
                 if row_span > 1 {
-                    attrs.push_str(&format!(" rowspan=\"{row_span}\""));
+                    write!(out, " rowspan=\"{row_span}\"").map_err(|_| table_fmt_error())?;
                 }
                 if column_span > 1 {
-                    attrs.push_str(&format!(" colspan=\"{column_span}\""));
+                    write!(out, " colspan=\"{column_span}\"").map_err(|_| table_fmt_error())?;
                 }
-                let escaped = cell
-                    .text
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('"', "&quot;")
-                    .replace('\'', "&#39;");
-                output.push_str(&format!("    <{tag}{attrs}>{escaped}</{tag}>\n"));
+                out.write_char('>').map_err(|_| table_fmt_error())?;
+                write_html_escaped(out, &cell.text)?;
+                writeln!(out, "</{tag}>").map_err(|_| table_fmt_error())?;
             }
         }
-        output.push_str("  </tr>\n");
+        out.write_str("  </tr>\n").map_err(|_| table_fmt_error())?;
     }
-    output.push_str("</table>\n");
+    out.write_str("</table>\n").map_err(|_| table_fmt_error())?;
+    Ok(())
+}
+
+pub fn table_to_html(table: &TableBlock) -> Result<String, DocsightError> {
+    let mut output = String::new();
+    write_table_html(table, &mut output)?;
     Ok(output)
 }
 
@@ -1260,7 +1537,7 @@ mod tests {
         assert_eq!(tables[0].cells[0].text, "Header 1");
         assert_eq!(tables[0].cells[3].text, "Val 2");
 
-        let block = tables[0].to_table_block("test_digest");
+        let block = tables[0].to_table_block("test_digest")?;
         assert_eq!(block.rows, 2);
         assert_eq!(block.columns, 2);
         assert_eq!(
@@ -1340,7 +1617,7 @@ mod tests {
         assert_eq!(tables[0].columns, 3);
         assert!(tables[0].confidence >= 0.85);
 
-        let block = tables[0].to_table_block("test_digest");
+        let block = tables[0].to_table_block("test_digest")?;
         let csv = table_to_csv(&block)?;
         assert!(csv.contains("Apples,10,$5.00"));
         Ok(())
@@ -1636,7 +1913,7 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].columns, 2);
         assert_eq!(tables[0].rows, 3);
-        let block = tables[0].to_table_block("test_digest");
+        let block = tables[0].to_table_block("test_digest")?;
         let csv = table_to_csv(&block)?;
         assert!(csv.contains("Alice,Dev"));
         assert!(csv.contains("Bob,QA"));
@@ -1928,7 +2205,7 @@ mod canonical_digest_tests {
 
     fn make_cell(row: u32, column: u32, row_span: u32, column_span: u32, text: &str) -> TableCell {
         TableCell {
-            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")),
+            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")).unwrap_or(ObjectId::EMPTY),
             row,
             column,
             row_span,
@@ -1950,6 +2227,8 @@ mod canonical_digest_tests {
             header_rows,
             cells,
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         }
     }
@@ -2221,7 +2500,8 @@ mod canonical_digest_tests {
     #[test]
     fn exporters_escape_and_guard_spans_and_headers() -> Result<(), DocsightError> {
         let cell = |row, column, row_span, column_span, text: &str| TableCell {
-            id: ObjectId::new("cell", "digest", &format!("r{row}c{column}")),
+            id: ObjectId::new("cell", "digest", &format!("r{row}c{column}"))
+                .unwrap_or(ObjectId::EMPTY),
             row,
             column,
             row_span,
@@ -2240,6 +2520,8 @@ mod canonical_digest_tests {
             header_rows: 0,
             cells: vec![cell(0, 0, 1, 1, "a\rb"), cell(0, 1, 1, 1, "plain")],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         assert_eq!(table_to_csv(&csv_table)?, "\"a\rb\",plain\n");
@@ -2255,6 +2537,8 @@ mod canonical_digest_tests {
                 cell(1, 1, 1, 1, "R"),
             ],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         let html = table_to_html(&html_table)?;
@@ -2268,6 +2552,8 @@ mod canonical_digest_tests {
             header_rows: 0,
             cells: vec![cell(0, 0, u32::MAX, 2, "bad")],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         assert!(matches!(
@@ -2286,6 +2572,8 @@ mod canonical_digest_tests {
                 cell(1, 1, 1, 1, "d"),
             ],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         let md_no_header = table_to_markdown(&no_header)?;
@@ -2309,6 +2597,8 @@ mod canonical_digest_tests {
                 cell(2, 1, 1, 1, "V2"),
             ],
             column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
             detector: None,
         };
         let md_two = table_to_markdown(&two_headers)?;
@@ -2318,6 +2608,107 @@ mod canonical_digest_tests {
         assert!(two_lines[1].contains("S1"));
         assert!(two_lines[2].contains("---"));
         assert!(two_lines[3].contains("V1"));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_table_exporters_and_canonical_json_match_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cell = |row, column, row_span, column_span, text: &str| TableCell {
+            id: ObjectId::from_raw(format!("c_{row}_{column}")).unwrap_or(ObjectId::EMPTY),
+            row,
+            column,
+            row_span,
+            column_span,
+            bbox: None,
+            page: None,
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: text.to_owned(),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("r{row}c{column}")),
+        };
+        let wide_text = "w".repeat(80);
+        let table = TableBlock {
+            rows: 3,
+            columns: 3,
+            header_rows: 1,
+            cells: vec![
+                cell(0, 0, 1, 2, "H1|\"a,b\""),
+                cell(0, 2, 1, 1, "café"),
+                cell(1, 0, 2, 1, &wide_text),
+                cell(1, 1, 1, 1, "x\ty\r\nz"),
+                cell(1, 2, 1, 1, "<tag>&'q'"),
+                cell(2, 1, 1, 1, ""),
+                cell(2, 2, 1, 1, "line1\nline2"),
+            ],
+            column_widths_pt: Some(vec![100.0, 80.0, 60.0]),
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: Some("structural".to_owned()),
+        };
+
+        let mut md = String::new();
+        write_table_markdown(&table, &mut md)?;
+        assert_eq!(md, table_to_markdown(&table)?);
+        assert!(md.contains("(merged r0c0)"));
+        assert!(md.contains("(merged r1c0)"));
+        assert!(md.contains("H1\\|\"a,b\""));
+        assert!(md.contains("x\ty z"));
+
+        let mut csv = String::new();
+        write_table_csv(&table, &mut csv)?;
+        assert_eq!(csv, table_to_csv(&table)?);
+        assert!(csv.contains("\"H1|\"\"a,b\"\"\""));
+        assert!(csv.contains("\"line1\nline2\""));
+
+        let mut tsv = String::new();
+        write_table_tsv(&table, &mut tsv)?;
+        assert_eq!(tsv, table_to_tsv(&table)?);
+        assert!(tsv.contains("x y\r z"));
+        assert!(tsv.contains("line1 line2"));
+
+        let mut html = String::new();
+        write_table_html(&table, &mut html)?;
+        assert_eq!(html, table_to_html(&table)?);
+        assert!(html.contains("&lt;tag&gt;&amp;&#39;q&#39;"));
+        assert!(html.contains("rowspan=\"2\""));
+        assert!(html.contains("colspan=\"2\""));
+
+        let plain_json = table_to_json(&table, false)?;
+        assert_eq!(plain_json, serde_json::to_value(&table)?);
+        let mut raw_plain = Vec::new();
+        write_table_json(&table, false, &mut raw_plain)?;
+        assert_eq!(raw_plain, serde_json::to_vec(&table)?);
+
+        let semantic_json = table_to_json(&table, true)?;
+        assert_eq!(semantic_json["geometry_status"], "semantic_only");
+        let mut raw_semantic = Vec::new();
+        write_table_json(&table, true, &mut raw_semantic)?;
+        let expected_semantic = format!(
+            "{},\"geometry_status\":\"semantic_only\"}}",
+            std::str::from_utf8(&raw_plain)?
+                .strip_suffix('}')
+                .ok_or("missing closing brace")?
+        );
+        assert_eq!(std::str::from_utf8(&raw_semantic)?, expected_semantic);
+
+        assert!(table_has_non_whitespace_text(&table));
+        let empty = TableBlock {
+            rows: 1,
+            columns: 1,
+            header_rows: 0,
+            cells: vec![cell(0, 0, 1, 1, " \t\n ")],
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        assert!(!table_has_non_whitespace_text(&empty));
+        let empty_json = table_to_json(&empty, false)?;
+        assert!(empty_json.get("column_widths_pt").is_none());
+        assert!(empty_json.get("detector").is_none());
+        assert!(empty_json.get("geometry_status").is_none());
         Ok(())
     }
 }

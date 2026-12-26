@@ -29,7 +29,7 @@ fn package_with_image(name: &str, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     writer.start_file("word/_rels/document.xml.rels", options)?;
