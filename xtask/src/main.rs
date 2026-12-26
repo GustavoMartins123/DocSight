@@ -1689,7 +1689,13 @@ fn build_docx(blocks: usize) -> TaskResult<Vec<u8>> {
     let mut writer = ZipWriter::new(cursor);
     let options = SimpleFileOptions::default();
     writer.start_file("[Content_Types].xml", options)?;
-    writer.write_all(b"<Types/>")?;
+    writer.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+    )?;
+    writer.start_file("_rels/.rels", options)?;
+    writer.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    )?;
     writer.start_file("word/document.xml", options)?;
     writer.write_all(document.as_bytes())?;
     Ok(writer.finish()?.into_inner())

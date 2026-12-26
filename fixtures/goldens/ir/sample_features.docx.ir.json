@@ -681,11 +681,27 @@
   ],
   "tracked_changes": {
     "deletions": 1,
-    "insertions": 1
+    "insertions": 1,
+    "records": [
+      {
+        "author": "Reviewer",
+        "block_id": "p_042e14f8e2a3db58e5e3ea11c833d106",
+        "id": "1",
+        "kind": "insert",
+        "text": "Approved"
+      },
+      {
+        "author": "Reviewer",
+        "block_id": "p_042e14f8e2a3db58e5e3ea11c833d106",
+        "id": "2",
+        "kind": "delete",
+        "text": "Pending"
+      }
+    ]
   },
   "version": {
     "engine_version": "<engine>",
-    "schema_version": "1.5"
+    "schema_version": "1.6"
   },
   "warnings": [
     {

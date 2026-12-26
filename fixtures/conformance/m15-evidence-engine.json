@@ -577,7 +577,7 @@
         "object_id": "tbl_3feaa3e9f1be31ac41d788641028bd8a",
         "page": 1,
         "reading_order": 6,
-        "render_fingerprint": "e16b9b3b7652caa6db4a8330aec773858b0dbab5f3309cfb152091124b4c1fc4",
+        "render_fingerprint": "ca62f4152d646bfa715b20d1c9eff5327370c5c0f26dd6a046844f3ae4da96f6",
         "source_path": "pdf::page[1]::table[0]::ruled",
         "text_fragment": "Metric\tScore\nLatency\t12ms",
         "z_index": 0
@@ -610,10 +610,10 @@
       "height_px": 421,
       "page": 1,
       "pagination_decision_count": 0,
-      "raster_sha256": "6509c5a51522627a07fb9d80fde5cefbffc453dc7ffffd43e54b2ec79718d1ce",
+      "raster_sha256": "7f09a02b2bb6943ead0f63ca2604d76653a60fd4cbb0c33b0c969aca40e17e0d",
       "resource_count": 2,
       "table_sizing_decision_count": 0,
-      "trace_sha256": "386369877e2dd28f2f6b227a0c3012951328f66594267a0712d4dfe30d33b967",
+      "trace_sha256": "383bb934492be4d74d10f56864638a22bdb772fc2a48815bfae33e03028131b1",
       "warnings": [],
       "width_px": 298
     },
@@ -644,9 +644,9 @@
       "verification": {
         "display_list_sha256": "ad8b93b0f1e831ee0dd91bef5a795f22edc12b82a83c85a6a95540f879a1c498",
         "document_sha256": "2e7ac59813e515ba7adbdd098fe054d56a42d40238d57e91ca05606e6ee7e9d3",
-        "raster_sha256": "6509c5a51522627a07fb9d80fde5cefbffc453dc7ffffd43e54b2ec79718d1ce",
+        "raster_sha256": "7f09a02b2bb6943ead0f63ca2604d76653a60fd4cbb0c33b0c969aca40e17e0d",
         "schema": "docsight.trace/v2",
-        "trace_sha256": "386369877e2dd28f2f6b227a0c3012951328f66594267a0712d4dfe30d33b967",
+        "trace_sha256": "383bb934492be4d74d10f56864638a22bdb772fc2a48815bfae33e03028131b1",
         "valid": true
       },
       "warnings": []
@@ -751,7 +751,7 @@
     {
       "file": "mcp-policy.json",
       "id": "https://docsight.dev/schemas/v2/mcp-policy.json",
-      "sha256": "c9f94bc50388f413036af3deb71dc94affb3482cb6b102a25ae8906578340ac8"
+      "sha256": "1d1cf5ab976d754b0353033dd39f7df62da1703579f350c3e13d50321f3fa26c"
     },
     {
       "file": "mcp-tool-error.json",

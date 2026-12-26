@@ -9,8 +9,8 @@
       "omitted_evidence": [],
       "returned_items": 0,
       "selected_profile": "rich",
-      "stdout_bytes": 84950,
-      "stdout_sha256": "cd96a1473fb65e98fbca84903371e05fb193953a3d46062145cfefcec1c518b1",
+      "stdout_bytes": 91800,
+      "stdout_sha256": "e5ba9b9ecfa8d15740a0b455345c41e6617994a7fe017b61462b3914d2ac832b",
       "total_items": 0,
       "truncated": false
     },
@@ -24,7 +24,7 @@
       "returned_items": 0,
       "selected_profile": "balanced",
       "stdout_bytes": 3309,
-      "stdout_sha256": "6175e823553709cf745f69ac6743659d4b015c3becd4b4b82879f897b4ccf977",
+      "stdout_sha256": "65fc2c8da92ddd17d9f40de61f671ba1e1a32d5a787441ffbd073266ac8cba9a",
       "total_items": 0,
       "truncated": false
     },
@@ -43,7 +43,7 @@
       "returned_items": 0,
       "selected_profile": "compact",
       "stdout_bytes": 1895,
-      "stdout_sha256": "3a1bc841f02ab7a83a945af4029002f1e615bcee6008865b6aefd11f1d50d2bf",
+      "stdout_sha256": "a82eb3954f3d7cb7d823aad2248fba7227d861e501f49e52c77c7efa67147c4f",
       "total_items": 0,
       "truncated": false
     },

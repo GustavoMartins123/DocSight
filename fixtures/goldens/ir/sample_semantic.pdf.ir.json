@@ -407,7 +407,7 @@
   },
   "version": {
     "engine_version": "<engine>",
-    "schema_version": "1.5"
+    "schema_version": "1.6"
   },
   "warnings": [
     {

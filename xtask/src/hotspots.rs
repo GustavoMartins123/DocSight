@@ -607,9 +607,9 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
     let mut pages = Vec::with_capacity(capacity);
     for page in 1..=page_count {
         let path = format!("/body/p[{page}]");
-        let id = ObjectId::new("p", &digest, &path);
+        let id = ObjectId::new("p", &digest, &path).map_err(hotspot_error)?;
         blocks.push(paragraph_block(
-            id.clone(),
+            id,
             page,
             page,
             50.0,
@@ -620,6 +620,8 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
             number: page,
             width_pt: 595.0,
             height_pt: 842.0,
+            rotation: 0,
+            user_unit: 1.0,
             section_index: Some(1),
             block_ids: vec![id],
             continued_block_ids: Vec::new(),
@@ -628,7 +630,7 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
     }
     let last_block_id = blocks
         .last()
-        .map(|block| block.id.clone())
+        .map(|block| block.id)
         .ok_or_else(|| HotspotError("paged document has no blocks".to_owned()))?;
     let document = Document {
         version: IrVersion::current(),
@@ -639,7 +641,7 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
         metadata: DocumentMetadata::default(),
         styles: Vec::new(),
         sections: vec![Section {
-            id: ObjectId::new("sec", &"1".repeat(64), "/body/sect[1]"),
+            id: ObjectId::new("sec", &"1".repeat(64), "/body/sect[1]").map_err(hotspot_error)?,
             section_index: 1,
             page_width_pt: Some(595.0),
             page_height_pt: Some(842.0),
@@ -656,6 +658,8 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
             footer_distance_pt: None,
             columns: 1,
             column_spacing_pt: None,
+            column_widths_pt: None,
+            column_spacings_pt: None,
             gutter_pt: 0.0,
             page_number_start: None,
             page_number_format: None,
@@ -669,6 +673,15 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
         comments: Vec::new(),
         tracked_changes: TrackedChanges::default(),
         warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
     };
     let source =
         DocumentSource::open(workspace_fixture("sample_headings.docx")).map_err(hotspot_error)?;
@@ -688,7 +701,7 @@ fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
             let order = u32::try_from(index)
                 .map_err(|_| HotspotError("side document order overflow".to_owned()))?;
             blocks.push(paragraph_block(
-                ObjectId::new("p", digest, &path),
+                ObjectId::new("p", digest, &path).map_err(hotspot_error)?,
                 1,
                 order,
                 0.0,
@@ -770,23 +783,26 @@ fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
             .map_err(|_| HotspotError("side document table order overflow".to_owned()))?;
         let table_cells = cells
             .into_iter()
-            .map(|(row, column, row_span, column_span, text)| TableCell {
-                id: ObjectId::new("cell", digest, &format!("{path}/r{row}c{column}")),
-                row,
-                column,
-                row_span,
-                column_span,
-                bbox: None,
-                page: Some(1),
-                continuations: Vec::new(),
-                format: Default::default(),
-                text,
-                blocks: Vec::new(),
-                source: SourceSpan::new(format!("{path}/r{row}c{column}")),
+            .map(|(row, column, row_span, column_span, text)| {
+                Ok(TableCell {
+                    id: ObjectId::new("cell", digest, &format!("{path}/r{row}c{column}"))
+                        .map_err(hotspot_error)?,
+                    row,
+                    column,
+                    row_span,
+                    column_span,
+                    bbox: None,
+                    page: Some(1),
+                    continuations: Vec::new(),
+                    format: Default::default(),
+                    text,
+                    blocks: Vec::new(),
+                    source: SourceSpan::new(format!("{path}/r{row}c{column}")),
+                })
             })
-            .collect();
+            .collect::<HotspotResult<Vec<_>>>()?;
         blocks.push(Block {
-            id: ObjectId::new("tbl", digest, &path),
+            id: ObjectId::new("tbl", digest, &path).map_err(hotspot_error)?,
             kind: BlockKind::Table,
             page: Some(1),
             bbox: Some(Rect::new(50.0, 20.0, 500.0, 120.0).map_err(hotspot_error)?),
@@ -804,6 +820,8 @@ fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
                 header_rows: 1,
                 cells: table_cells,
                 column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
                 detector: None,
             }),
         });
@@ -893,7 +911,7 @@ fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
 fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> HotspotResult<Document> {
     let last_block_id = blocks
         .last()
-        .map(|block| block.id.clone())
+        .map(|block| block.id)
         .ok_or_else(|| HotspotError("side document has no blocks".to_owned()))?;
     Ok(Document {
         version: IrVersion::current(),
@@ -904,7 +922,8 @@ fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> Hotspot
         metadata: DocumentMetadata::default(),
         styles: Vec::new(),
         sections: vec![Section {
-            id: ObjectId::new("sec", &digest, &format!("/{side}/sect[1]")),
+            id: ObjectId::new("sec", &digest, &format!("/{side}/sect[1]"))
+                .map_err(hotspot_error)?,
             section_index: 1,
             page_width_pt: Some(595.0),
             page_height_pt: Some(842.0),
@@ -921,6 +940,8 @@ fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> Hotspot
             footer_distance_pt: None,
             columns: 1,
             column_spacing_pt: None,
+            column_widths_pt: None,
+            column_spacings_pt: None,
             gutter_pt: 0.0,
             page_number_start: None,
             page_number_format: None,
@@ -931,8 +952,10 @@ fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> Hotspot
             number: 1,
             width_pt: 595.0,
             height_pt: 842.0,
+            rotation: 0,
+            user_unit: 1.0,
             section_index: Some(1),
-            block_ids: blocks.iter().map(|block| block.id.clone()).collect(),
+            block_ids: blocks.iter().map(|block| block.id).collect(),
             continued_block_ids: Vec::new(),
             overlays: Vec::new(),
         }],
@@ -942,13 +965,22 @@ fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> Hotspot
         comments: Vec::new(),
         tracked_changes: TrackedChanges::default(),
         warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
     })
 }
 
 fn text_document(text: &str) -> HotspotResult<Document> {
     let digest = "4".repeat(64);
-    let id = ObjectId::new("p", &digest, "/body/p[1]");
-    let block = paragraph_block(id.clone(), 1, 1, 50.0, "/body/p[1]", text)?;
+    let id = ObjectId::new("p", &digest, "/body/p[1]").map_err(hotspot_error)?;
+    let block = paragraph_block(id, 1, 1, 50.0, "/body/p[1]", text)?;
     Ok(Document {
         version: IrVersion::current(),
         id: "doc_1234567890ab".to_owned(),
@@ -959,7 +991,7 @@ fn text_document(text: &str) -> HotspotResult<Document> {
         metadata: DocumentMetadata::default(),
         styles: Vec::new(),
         sections: vec![Section {
-            id: ObjectId::new("sec", &digest, "/body/sect[1]"),
+            id: ObjectId::new("sec", &digest, "/body/sect[1]").map_err(hotspot_error)?,
             section_index: 1,
             page_width_pt: Some(595.0),
             page_height_pt: Some(842.0),
@@ -976,16 +1008,20 @@ fn text_document(text: &str) -> HotspotResult<Document> {
             footer_distance_pt: None,
             columns: 1,
             column_spacing_pt: None,
+            column_widths_pt: None,
+            column_spacings_pt: None,
             gutter_pt: 0.0,
             page_number_start: None,
             page_number_format: None,
             headers_footers: Vec::new(),
-            last_block_id: Some(id.clone()),
+            last_block_id: Some(id),
         }],
         pages: vec![Page {
             number: 1,
             width_pt: 595.0,
             height_pt: 842.0,
+            rotation: 0,
+            user_unit: 1.0,
             section_index: Some(1),
             block_ids: vec![id],
             continued_block_ids: Vec::new(),
@@ -997,6 +1033,15 @@ fn text_document(text: &str) -> HotspotResult<Document> {
         comments: Vec::new(),
         tracked_changes: TrackedChanges::default(),
         warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
     })
 }
 
@@ -1137,7 +1182,16 @@ fn build_docx(document_xml: &[u8]) -> HotspotResult<Vec<u8>> {
     let options = SimpleFileOptions::default();
     zip.start_file("[Content_Types].xml", options)
         .map_err(hotspot_error)?;
-    zip.write_all(b"<Types/>").map_err(hotspot_error)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+    )
+    .map_err(hotspot_error)?;
+    zip.start_file("_rels/.rels", options)
+        .map_err(hotspot_error)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    )
+    .map_err(hotspot_error)?;
     zip.start_file("word/document.xml", options)
         .map_err(hotspot_error)?;
     zip.write_all(document_xml).map_err(hotspot_error)?;
