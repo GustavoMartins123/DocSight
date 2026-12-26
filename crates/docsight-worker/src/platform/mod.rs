@@ -1,6 +1,6 @@
 use crate::WORKER_BACKEND;
 use docsight_core::DocsightError;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -42,6 +42,7 @@ pub struct SpawnRequest<'a> {
     pub read_paths: &'a [String],
     pub write_paths: &'a [String],
     pub temp_dir: Option<&'a Path>,
+    pub interactive_stdin: bool,
 }
 
 impl SpawnRequest<'_> {
@@ -95,6 +96,7 @@ pub enum ProcessExit {
 }
 
 pub type PipeReader = Box<dyn Read + Send + 'static>;
+pub type PipeWriter = Box<dyn Write + Send + 'static>;
 
 pub fn sandbox_failure(message: impl Into<String>) -> DocsightError {
     DocsightError::BackendFailure {

@@ -3,11 +3,11 @@ mod platform;
 use docsight_core::DocsightError;
 use platform::{ProcessExit, SpawnRequest, worker_failure};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,219 @@ fn worker_file_name() -> &'static str {
     }
 }
 
+const RELAY_WRITER_CAPACITY: usize = 64 * 1024;
+
+pub struct IsolatedSession {
+    child: platform::IsolatedChild,
+    stdin: Option<platform::PipeWriter>,
+    stdout: Option<platform::PipeReader>,
+    stderr: Option<platform::PipeReader>,
+    temp_guard: Option<tempfile::TempDir>,
+    policy: SandboxPolicy,
+    oom_before: Option<u64>,
+}
+
+impl IsolatedSession {
+    pub fn pid(&self) -> u32 {
+        self.child.pid()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<platform::PipeWriter> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<platform::PipeReader> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<platform::PipeReader> {
+        self.stderr.take()
+    }
+
+    pub fn temp_dir(&self) -> Option<&Path> {
+        self.temp_guard.as_ref().map(tempfile::TempDir::path)
+    }
+
+    pub fn peak_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        self.child.peak_memory_bytes()
+    }
+
+    pub fn wipe_temp_dir(&self) -> Result<(), DocsightError> {
+        let Some(temp_dir) = self.temp_dir() else {
+            return Ok(());
+        };
+        wipe_directory_contents(temp_dir)
+    }
+
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<u8>, DocsightError> {
+        match self.child.wait_timeout(timeout)? {
+            Some(exit) => map_process_exit(exit, &self.policy, self.oom_before).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn terminate_and_cleanup(self) -> Result<(), DocsightError> {
+        self.terminate_with_exit_status().map(|_| ())
+    }
+
+    pub fn terminate_with_exit_status(mut self) -> Result<Option<u8>, DocsightError> {
+        self.stdin.take();
+        self.stdout.take();
+        self.stderr.take();
+        let terminated = match self.child.try_wait() {
+            Ok(Some(exit)) => map_process_exit(exit, &self.policy, self.oom_before).map(Some),
+            Ok(None) => self.child.terminate().map(|()| None),
+            Err(error) => {
+                let terminate_result = self.child.terminate();
+                Err(combine_cleanup_error(error, terminate_result))
+            }
+        };
+        let cleanup = self.child.cleanup();
+        finish_with_cleanup(terminated, cleanup)
+    }
+
+    pub fn wait_and_cleanup(mut self, timeout: Duration) -> Result<u8, DocsightError> {
+        self.stdin.take();
+        self.stdout.take();
+        self.stderr.take();
+        let result = match self.child.wait_timeout(timeout) {
+            Ok(Some(exit)) => map_process_exit(exit, &self.policy, self.oom_before),
+            Ok(None) => {
+                let terminated = self.child.terminate();
+                let timeout_error = worker_failure(format!(
+                    "isolated worker exceeded its wall-clock limit of {} seconds",
+                    self.policy.wall_timeout_secs
+                ));
+                match terminated {
+                    Ok(()) => Err(timeout_error),
+                    Err(error) => Err(worker_failure(format!("{timeout_error}; {error}"))),
+                }
+            }
+            Err(error) => {
+                let _ = self.child.terminate();
+                Err(error)
+            }
+        };
+        let cleanup = self.child.cleanup();
+        finish_with_cleanup(result, cleanup)
+    }
+}
+
+pub fn spawn_isolated_session(
+    worker_exe: Option<&Path>,
+    policy: &SandboxPolicy,
+    args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<IsolatedSession, DocsightError> {
+    let binary = match worker_exe {
+        Some(path) => path.to_path_buf(),
+        None => find_worker_binary()?,
+    };
+    let (read_paths, write_paths) = sandbox_paths(args, extra_env)?;
+    let mut environment = extra_env.to_vec();
+    environment.push((
+        SANDBOX_POLICY_ENV.to_owned(),
+        serde_json::to_string(policy).map_err(|error| {
+            platform::sandbox_failure(format!("failed to serialize the sandbox policy: {error}"))
+        })?,
+    ));
+    let temp_guard = if policy.isolated_temp_dir {
+        Some(tempfile::tempdir().map_err(|error| DocsightError::Io {
+            path: PathBuf::from("<sandbox-temp>"),
+            source: error,
+        })?)
+    } else {
+        None
+    };
+    let oom_before = read_cgroup_oom_kill_count();
+    let mut child = platform::spawn_isolated(
+        &SpawnRequest {
+            binary: &binary,
+            args,
+            environment: &environment,
+            read_paths: &read_paths,
+            write_paths: &write_paths,
+            temp_dir: temp_guard.as_ref().map(tempfile::TempDir::path),
+            interactive_stdin: true,
+        },
+        policy,
+    )?;
+    let stdin = match child.take_stdin() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stdin pipe was not created"),
+                cleanup,
+            ));
+        }
+    };
+    let stdout = match child.take_stdout() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stdout pipe was not created"),
+                cleanup,
+            ));
+        }
+    };
+    let stderr = match child.take_stderr() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stderr pipe was not created"),
+                cleanup,
+            ));
+        }
+    };
+    Ok(IsolatedSession {
+        child,
+        stdin: Some(stdin),
+        stdout: Some(stdout),
+        stderr: Some(stderr),
+        temp_guard,
+        policy: policy.clone(),
+        oom_before,
+    })
+}
+
+fn wipe_directory_contents(directory: &Path) -> Result<(), DocsightError> {
+    let entries = std::fs::read_dir(directory).map_err(|source| DocsightError::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| DocsightError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = std::fs::symlink_metadata(&path)
+            .map_err(|source| DocsightError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .file_type();
+        if file_type.is_dir() && !file_type.is_symlink() {
+            std::fs::remove_dir_all(&path).map_err(|source| DocsightError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        } else {
+            std::fs::remove_file(&path).map_err(|source| DocsightError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_in_sandbox(
     worker_exe: Option<&Path>,
     policy: &SandboxPolicy,
@@ -168,6 +381,7 @@ pub fn run_in_sandbox_with_env(
             read_paths: &read_paths,
             write_paths: &write_paths,
             temp_dir: temp_guard.as_ref().map(tempfile::TempDir::path),
+            interactive_stdin: false,
         },
         policy,
     )?;
@@ -194,15 +408,17 @@ pub fn run_in_sandbox_with_env(
             ));
         }
     };
-    let stdout_reader = match spawn_pipe_reader(stdout, policy.max_output_bytes) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = child.terminate();
-            let cleanup = child.cleanup();
-            return Err(combine_cleanup_error(error, cleanup));
-        }
-    };
-    let stderr_reader = match spawn_pipe_reader(stderr, policy.max_output_bytes) {
+    let (done_sender, done_receiver) = sync_channel(2);
+    let stdout_reader =
+        match spawn_pipe_reader(stdout, policy.max_output_bytes, done_sender.clone()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.terminate();
+                let cleanup = child.cleanup();
+                return Err(combine_cleanup_error(error, cleanup));
+            }
+        };
+    let stderr_reader = match spawn_pipe_reader(stderr, policy.max_output_bytes, done_sender) {
         Ok(reader) => reader,
         Err(error) => {
             let _ = child.terminate();
@@ -214,33 +430,26 @@ pub fn run_in_sandbox_with_env(
 
     let timeout = Duration::from_secs(policy.wall_timeout_secs);
     let start = Instant::now();
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                let stdout = join_pipe_reader(stdout_reader, "stdout");
-                let stderr = join_pipe_reader(stderr_reader, "stderr");
-                let cleanup = child.cleanup();
-                let result = stdout.and_then(|stdout| {
-                    stderr
-                        .and_then(|stderr| collect_output(exit, stdout, stderr, policy, oom_before))
-                });
-                return finish_with_cleanup(result, cleanup);
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    terminate_and_drain(child, stdout_reader, stderr_reader)?;
-                    return Err(worker_failure(format!(
-                        "isolated worker exceeded its wall-clock limit of {} seconds",
-                        policy.wall_timeout_secs
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                terminate_and_drain(child, stdout_reader, stderr_reader)?;
-                return Err(error);
-            }
+    let exit = wait_for_sandbox_child(
+        &mut child,
+        &done_receiver,
+        timeout,
+        start,
+        policy.wall_timeout_secs,
+    );
+    match exit {
+        Ok(exit) => {
+            let stdout = join_pipe_reader(stdout_reader, "stdout");
+            let stderr = join_pipe_reader(stderr_reader, "stderr");
+            let cleanup = child.cleanup();
+            let result = stdout.and_then(|stdout| {
+                stderr.and_then(|stderr| collect_output(exit, stdout, stderr, policy, oom_before))
+            });
+            finish_with_cleanup(result, cleanup)
+        }
+        Err(error) => {
+            terminate_and_drain(child, stdout_reader, stderr_reader)?;
+            Err(error)
         }
     }
 }
@@ -292,6 +501,7 @@ pub fn run_in_sandbox_streaming_with_env(
             read_paths: &read_paths,
             write_paths: &write_paths,
             temp_dir: temp_guard.as_ref().map(tempfile::TempDir::path),
+            interactive_stdin: false,
         },
         policy,
     )?;
@@ -359,66 +569,149 @@ pub fn run_in_sandbox_streaming_with_env(
     let timeout = Duration::from_secs(policy.wall_timeout_secs);
     let start = Instant::now();
     let mut failure = None;
-    loop {
-        while let Ok(event) = events.try_recv() {
-            match event {
-                RelayEvent::Ended => {}
-                RelayEvent::LimitExceeded => failure = Some(StreamFailure::LimitExceeded),
-                RelayEvent::IoError(stream, error) => {
-                    failure = Some(StreamFailure::IoError(stream, error));
-                }
-            }
-        }
-        if let Some(failure) = failure {
+    let mut open_streams = 2_usize;
+    while open_streams > 0 && failure.is_none() {
+        let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
             terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-            return Err(stream_failure_to_error(failure, policy));
+            return Err(worker_failure(format!(
+                "isolated worker exceeded its wall-clock limit of {} seconds",
+                policy.wall_timeout_secs
+            )));
+        };
+        if remaining.is_zero() {
+            terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+            return Err(worker_failure(format!(
+                "isolated worker exceeded its wall-clock limit of {} seconds",
+                policy.wall_timeout_secs
+            )));
         }
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                let stdout_result = stdout_reader.join();
-                let stderr_result = stderr_reader.join();
-                let cleanup = child.cleanup();
-                while let Ok(event) = events.try_recv()
-                    && failure.is_none()
-                {
-                    match event {
-                        RelayEvent::Ended => {}
-                        RelayEvent::LimitExceeded => failure = Some(StreamFailure::LimitExceeded),
-                        RelayEvent::IoError(stream, error) => {
-                            failure = Some(StreamFailure::IoError(stream, error))
-                        }
-                    }
-                }
-                let result = if let Some(failure) = failure {
-                    Err(stream_failure_to_error(failure, policy))
-                } else {
-                    join_relay_result(stdout_result, "stdout")
-                        .and_then(|()| join_relay_result(stderr_result, "stderr"))
-                        .and_then(|()| map_process_exit(exit, policy, oom_before))
-                        .map(|exit_code| StreamOutput {
-                            exit_code,
-                            stdout_bytes: stdout_count.load(Ordering::Acquire),
-                            stderr_bytes: stderr_count.load(Ordering::Acquire),
-                        })
-                };
-                return finish_with_cleanup(result, cleanup);
+        match events.recv_timeout(remaining) {
+            Ok(RelayEvent::Ended) => {
+                open_streams = open_streams.saturating_sub(1);
             }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-                    return Err(worker_failure(format!(
-                        "isolated worker exceeded its wall-clock limit of {} seconds",
-                        policy.wall_timeout_secs
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(RelayEvent::LimitExceeded) => {
+                failure = Some(StreamFailure::LimitExceeded);
             }
-            Err(error) => {
+            Ok(RelayEvent::IoError(stream, error)) => {
+                failure = Some(StreamFailure::IoError(stream, error));
+            }
+            Err(RecvTimeoutError::Timeout) => {
                 terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-                return Err(error);
+                return Err(worker_failure(format!(
+                    "isolated worker exceeded its wall-clock limit of {} seconds",
+                    policy.wall_timeout_secs
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                open_streams = 0;
             }
         }
     }
+    if let Some(failure) = failure {
+        terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+        return Err(stream_failure_to_error(failure, policy));
+    }
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .unwrap_or(Duration::ZERO);
+    let exit = match child.wait_timeout(remaining) {
+        Ok(Some(exit)) => exit,
+        Ok(None) => {
+            terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+            return Err(worker_failure(format!(
+                "isolated worker exceeded its wall-clock limit of {} seconds",
+                policy.wall_timeout_secs
+            )));
+        }
+        Err(error) => {
+            terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+            return Err(error);
+        }
+    };
+    let stdout_result = stdout_reader.join();
+    let stderr_result = stderr_reader.join();
+    let cleanup = child.cleanup();
+    while let Ok(event) = events.try_recv()
+        && failure.is_none()
+    {
+        match event {
+            RelayEvent::Ended => {}
+            RelayEvent::LimitExceeded => failure = Some(StreamFailure::LimitExceeded),
+            RelayEvent::IoError(stream, error) => {
+                failure = Some(StreamFailure::IoError(stream, error));
+            }
+        }
+    }
+    let result = if let Some(failure) = failure {
+        Err(stream_failure_to_error(failure, policy))
+    } else {
+        join_relay_result(stdout_result, "stdout")
+            .and_then(|()| join_relay_result(stderr_result, "stderr"))
+            .and_then(|()| map_process_exit(exit, policy, oom_before))
+            .map(|exit_code| StreamOutput {
+                exit_code,
+                stdout_bytes: stdout_count.load(Ordering::Acquire),
+                stderr_bytes: stderr_count.load(Ordering::Acquire),
+            })
+    };
+    finish_with_cleanup(result, cleanup)
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_sandbox_child(
+    child: &mut platform::IsolatedChild,
+    _done_receiver: &std::sync::mpsc::Receiver<()>,
+    timeout: Duration,
+    _start: Instant,
+    wall_timeout_secs: u64,
+) -> Result<ProcessExit, DocsightError> {
+    child.wait_timeout(timeout)?.ok_or_else(|| {
+        worker_failure(format!(
+            "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
+        ))
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_sandbox_child(
+    child: &mut platform::IsolatedChild,
+    done_receiver: &std::sync::mpsc::Receiver<()>,
+    timeout: Duration,
+    start: Instant,
+    wall_timeout_secs: u64,
+) -> Result<ProcessExit, DocsightError> {
+    let mut open_streams = 2_usize;
+    while open_streams > 0 {
+        let remaining = timeout
+            .checked_sub(start.elapsed())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            return Err(worker_failure(format!(
+                "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
+            )));
+        }
+        match done_receiver.recv_timeout(remaining) {
+            Ok(()) => {
+                open_streams = open_streams.saturating_sub(1);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(worker_failure(format!(
+                    "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                open_streams = 0;
+            }
+        }
+    }
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .unwrap_or(Duration::ZERO);
+    child.wait_timeout(remaining)?.ok_or_else(|| {
+        worker_failure(format!(
+            "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
+        ))
+    })
 }
 
 enum RelayEvent {
@@ -444,7 +737,7 @@ fn stream_failure_to_error(failure: StreamFailure, policy: &SandboxPolicy) -> Do
 
 fn spawn_relay_reader<R, W>(
     mut reader: R,
-    mut writer: W,
+    writer: W,
     budget: Arc<AtomicU64>,
     limit: u64,
     events: SyncSender<RelayEvent>,
@@ -458,17 +751,23 @@ where
     std::thread::Builder::new()
         .name(format!("docsight-{stream}-relay"))
         .spawn(move || {
+            let mut buffered = BufWriter::with_capacity(RELAY_WRITER_CAPACITY, writer);
             let mut buffer = [0_u8; 16 * 1024];
             loop {
                 let read = match reader.read(&mut buffer) {
                     Ok(read) => read,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
+                        let _ = buffered.flush();
                         let _ = events.send(RelayEvent::IoError(stream, error));
                         return Ok(());
                     }
                 };
                 if read == 0 {
+                    if let Err(error) = buffered.flush() {
+                        let _ = events.send(RelayEvent::IoError(stream, error));
+                        return Ok(());
+                    }
                     let _ = events.send(RelayEvent::Ended);
                     return Ok(());
                 }
@@ -482,13 +781,19 @@ where
                     })
                     .is_ok();
                 if !accepted {
+                    let _ = buffered.flush();
                     let _ = events.send(RelayEvent::LimitExceeded);
                     return Ok(());
                 }
-                if let Err(error) = writer
-                    .write_all(&buffer[..read])
-                    .and_then(|_| writer.flush())
-                {
+                let chunk = &buffer[..read];
+                let write_result = buffered.write_all(chunk).and_then(|()| {
+                    if chunk.contains(&b'\n') {
+                        buffered.flush()
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(error) = write_result {
                     let _ = events.send(RelayEvent::IoError(stream, error));
                     return Ok(());
                 }
@@ -804,6 +1109,7 @@ struct BoundedPipeOutput {
 fn spawn_pipe_reader<R>(
     mut reader: R,
     limit: u64,
+    done: SyncSender<()>,
 ) -> Result<JoinHandle<io::Result<BoundedPipeOutput>>, DocsightError>
 where
     R: Read + Send + 'static,
@@ -815,7 +1121,13 @@ where
         let mut total = 0u64;
         let mut buffer = [0u8; 16 * 1024];
         loop {
-            let read = reader.read(&mut buffer)?;
+            let read = match reader.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) => {
+                    let _ = done.send(());
+                    return Err(error);
+                }
+            };
             if read == 0 {
                 break;
             }
@@ -831,6 +1143,7 @@ where
                 bytes.extend_from_slice(&buffer[..keep]);
             }
         }
+        let _ = done.send(());
         Ok(BoundedPipeOutput {
             bytes,
             exceeded: total > limit,
@@ -898,7 +1211,8 @@ mod tests {
             if self.first {
                 self.first = false;
                 bytes[0] = b'x';
-                return Ok(1);
+                bytes[1] = b'\n';
+                return Ok(2);
             }
             self.release
                 .recv()
@@ -1025,6 +1339,66 @@ mod tests {
         Ok(())
     }
 
+    struct CountingSink {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        writes: Arc<AtomicU64>,
+    }
+
+    impl Write for CountingSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::AcqRel);
+            self.bytes
+                .lock()
+                .map_err(|_| io::Error::other("sink lock poisoned"))?
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_relay_coalesces_raw_chunks_in_64k_buffer() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let payload = vec![b'a'; 48 * 1024];
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(AtomicU64::new(0));
+        let (sender, receiver) = sync_channel(2);
+        let reader = spawn_relay_reader(
+            io::Cursor::new(payload.clone()),
+            CountingSink {
+                bytes: Arc::clone(&bytes),
+                writes: Arc::clone(&writes),
+            },
+            Arc::new(AtomicU64::new(0)),
+            64 * 1024,
+            sender,
+            Arc::new(AtomicU64::new(0)),
+            "stdout",
+        )?;
+        reader.join().map_err(|_| "reader panicked")??;
+        assert!(matches!(receiver.recv()?, RelayEvent::Ended));
+        assert_eq!(writes.load(Ordering::Acquire), 1);
+        assert_eq!(*bytes.lock().map_err(|_| "sink lock poisoned")?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_directory_contents_clears_nested_entries_and_preserves_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let nested = dir.path().join("sub");
+        std::fs::create_dir(&nested)?;
+        std::fs::write(dir.path().join("a.tmp"), b"a")?;
+        std::fs::write(nested.join("b.tmp"), b"b")?;
+        wipe_directory_contents(dir.path())?;
+        assert!(dir.path().is_dir());
+        assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
     #[test]
     fn streaming_relay_reports_sink_failure() -> Result<(), Box<dyn std::error::Error>> {
         let (sender, receiver) = sync_channel(2);
@@ -1111,6 +1485,26 @@ mod tests {
         ];
         let (_, writes) = sandbox_paths(&args, &env)?;
         assert_eq!(writes, vec![stage_text]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn maps_windows_job_quota_exit_code_to_cpu_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let policy = SandboxPolicy {
+            cpu_timeout_secs: 7,
+            ..SandboxPolicy::default()
+        };
+        let mapped = map_process_exit(
+            ProcessExit::Code(WINDOWS_JOB_QUOTA_EXIT_CODE),
+            &policy,
+            None,
+        );
+        let Err(err) = mapped else {
+            return Err("expected CPU quota error".into());
+        };
+        assert_eq!(err.exit_code(), 30);
+        assert!(err.to_string().contains("CPU time limit of 7 seconds"));
         Ok(())
     }
 

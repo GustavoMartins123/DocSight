@@ -1,10 +1,10 @@
 #![allow(unsafe_code)]
 
-use super::{PipeReader, ProcessExit, SpawnRequest, sandbox_failure, worker_failure};
+use super::{PipeReader, PipeWriter, ProcessExit, SpawnRequest, sandbox_failure, worker_failure};
 use crate::{SandboxLimitsReport, SandboxPolicy};
 use docsight_core::DocsightError;
 use std::ffi::{OsStr, OsString, c_void};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -224,10 +224,12 @@ fn query_job_limits() -> Result<JobLimits, DocsightError> {
 }
 
 pub struct IsolatedChild {
+    pid: u32,
     process: OwnedHandle,
     thread: OwnedHandle,
     job: OwnedHandle,
-    standard_input: OwnedHandle,
+    null_stdin: Option<OwnedHandle>,
+    stdin: Option<std::fs::File>,
     stdout: Option<std::fs::File>,
     stderr: Option<std::fs::File>,
     confinement: Confinement,
@@ -242,13 +244,16 @@ pub fn spawn_isolated(
         Ok(child) => child,
         Err(error) => return Err(combine_cleanup_error(error, confinement.revoke())),
     };
+    let stdin = child.take_stdin();
     let stdout = child.take_stdout();
     let stderr = child.take_stderr();
     Ok(IsolatedChild {
+        pid: child.pid,
         process: child.process,
         thread: child.thread,
         job: child.job,
-        standard_input: child.standard_input,
+        null_stdin: child.null_stdin,
+        stdin,
         stdout,
         stderr,
         confinement,
@@ -363,10 +368,12 @@ impl Drop for Confinement {
 }
 
 struct ConfinedProcess {
+    pid: u32,
     process: OwnedHandle,
     thread: OwnedHandle,
     job: OwnedHandle,
-    standard_input: OwnedHandle,
+    null_stdin: Option<OwnedHandle>,
+    stdin: Option<std::fs::File>,
     stdout: Option<std::fs::File>,
     stderr: Option<std::fs::File>,
 }
@@ -379,13 +386,18 @@ impl ConfinedProcess {
     ) -> Result<Self, DocsightError> {
         let (stdout_reader, stdout_writer) = create_pipe()?;
         let (stderr_reader, stderr_writer) = create_pipe()?;
-        let standard_input = open_null_device()?;
+        let (stdin_read_raw, stdin_reader_guard, stdin_writer_guard, null_stdin) =
+            if request.interactive_stdin {
+                let (reader, writer) = create_pipe_for_child_stdin()?;
+                let raw = reader.raw();
+                (raw, Some(reader), Some(writer), None)
+            } else {
+                let null_device = open_null_device()?;
+                let raw = null_device.raw();
+                (raw, None, None, Some(null_device))
+            };
 
-        let mut inherited_handles = [
-            standard_input.raw(),
-            stdout_writer.raw(),
-            stderr_writer.raw(),
-        ];
+        let mut inherited_handles = [stdin_read_raw, stdout_writer.raw(), stderr_writer.raw()];
         let mut attributes = ProcThreadAttributeList::with_capacity(2)?;
         let mut capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: container.sid(),
@@ -400,7 +412,7 @@ impl ConfinedProcess {
         startup.StartupInfo.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>())
             .map_err(|_| sandbox_failure("the process startup structure is too large"))?;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = standard_input.raw();
+        startup.StartupInfo.hStdInput = stdin_read_raw;
         startup.StartupInfo.hStdOutput = stdout_writer.raw();
         startup.StartupInfo.hStdError = stderr_writer.raw();
         startup.lpAttributeList = attributes.raw();
@@ -431,6 +443,7 @@ impl ConfinedProcess {
         }
         let process = OwnedHandle::new(information.hProcess);
         let thread = OwnedHandle::new(information.hThread);
+        let pid = information.dwProcessId;
 
         let job = create_job(policy)?;
         if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 {
@@ -447,13 +460,18 @@ impl ConfinedProcess {
                 "failed to resume the isolated worker: {error}"
             )));
         }
+        drop(stdin_reader_guard);
         drop(stdout_writer);
         drop(stderr_writer);
+        let stdin = stdin_writer_guard
+            .map(|handle| unsafe { std::fs::File::from_raw_handle(handle.into_raw().cast()) });
         Ok(Self {
+            pid,
             process,
             thread,
             job,
-            standard_input,
+            null_stdin,
+            stdin,
             stdout: Some(unsafe {
                 std::fs::File::from_raw_handle(stdout_reader.into_raw().cast())
             }),
@@ -461,6 +479,10 @@ impl ConfinedProcess {
                 std::fs::File::from_raw_handle(stderr_reader.into_raw().cast())
             }),
         })
+    }
+
+    fn take_stdin(&mut self) -> Option<std::fs::File> {
+        self.stdin.take()
     }
 
     fn take_stdout(&mut self) -> Option<std::fs::File> {
@@ -473,6 +495,14 @@ impl ConfinedProcess {
 }
 
 impl IsolatedChild {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
+        self.stdin.take().map(|pipe| Box::new(pipe) as PipeWriter)
+    }
+
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         self.stdout.take().map(|pipe| Box::new(pipe) as PipeReader)
     }
@@ -482,7 +512,23 @@ impl IsolatedChild {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ProcessExit>, DocsightError> {
-        let status = unsafe { WaitForSingleObject(self.process.raw(), 0) };
+        self.wait_timeout(std::time::Duration::ZERO)
+    }
+
+    pub fn wait_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<ProcessExit>, DocsightError> {
+        let millis = if timeout.is_zero() {
+            0
+        } else {
+            let raw = timeout.as_millis();
+            let rounded = if raw == 0 { 1 } else { raw };
+            u32::try_from(rounded)
+                .unwrap_or(u32::MAX - 1)
+                .min(u32::MAX - 1)
+        };
+        let status = unsafe { WaitForSingleObject(self.process.raw(), millis) };
         if status == WAIT_TIMEOUT {
             return Ok(None);
         }
@@ -502,11 +548,41 @@ impl IsolatedChild {
         Ok(Some(ProcessExit::Code(i64::from(code))))
     }
 
+    pub fn peak_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut returned = 0u32;
+        let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .map_err(|_| sandbox_failure("the job object limit structure is too large"))?;
+        if unsafe {
+            QueryInformationJobObject(
+                self.job.raw(),
+                JobObjectExtendedLimitInformation,
+                &mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *mut c_void,
+                size,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(sandbox_failure(format!(
+                "failed to query the isolated worker job memory usage: {}",
+                last_error()
+            )));
+        }
+        Ok(u64::try_from(limits.PeakProcessMemoryUsed).ok())
+    }
+
     pub fn terminate(&mut self) -> Result<(), DocsightError> {
         if unsafe { TerminateProcess(self.process.raw(), 1) } == 0 {
+            let error = last_error();
+            if error.raw_os_error() == Some(i32::from_ne_bytes(ERROR_ACCESS_DENIED.to_ne_bytes()))
+                && self
+                    .wait_timeout(std::time::Duration::from_secs(2))?
+                    .is_some()
+            {
+                return Ok(());
+            }
             return Err(worker_failure(format!(
-                "failed to terminate isolated worker: {}",
-                last_error()
+                "failed to terminate isolated worker: {error}"
             )));
         }
         if unsafe { WaitForSingleObject(self.process.raw(), u32::MAX) } != WAIT_OBJECT_0 {
@@ -523,9 +599,13 @@ impl IsolatedChild {
     }
 
     fn close_handles(&mut self) {
+        self.stdin.take();
         self.stdout.take();
         self.stderr.take();
-        self.standard_input.close();
+        if let Some(handle) = self.null_stdin.as_mut() {
+            handle.close();
+        }
+        self.null_stdin = None;
         self.thread.close();
         self.process.close();
         self.job.close();
@@ -787,6 +867,27 @@ fn create_pipe() -> Result<(OwnedHandle, OwnedHandle), DocsightError> {
     if unsafe { SetHandleInformation(reader.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
         return Err(worker_failure(format!(
             "failed to restrict inheritance of an isolated worker pipe: {}",
+            last_error()
+        )));
+    }
+    Ok((reader, writer))
+}
+
+fn create_pipe_for_child_stdin() -> Result<(OwnedHandle, OwnedHandle), DocsightError> {
+    let attributes = inheritable_attributes();
+    let mut reader: HANDLE = std::ptr::null_mut();
+    let mut writer: HANDLE = std::ptr::null_mut();
+    if unsafe { CreatePipe(&mut reader, &mut writer, &attributes, 0) } == 0 {
+        return Err(worker_failure(format!(
+            "failed to create an isolated worker input pipe: {}",
+            last_error()
+        )));
+    }
+    let reader = OwnedHandle::new(reader);
+    let writer = OwnedHandle::new(writer);
+    if unsafe { SetHandleInformation(writer.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(worker_failure(format!(
+            "failed to restrict inheritance of an isolated worker input pipe: {}",
             last_error()
         )));
     }
@@ -1153,24 +1254,31 @@ fn writable_directory(path: &Path) -> Result<PathBuf, DocsightError> {
 }
 
 fn environment_block(overrides: &[(String, String)]) -> Result<Vec<u16>, DocsightError> {
-    let mut variables: Vec<(OsString, OsString)> = Vec::new();
-    let overrides: Vec<(OsString, OsString)> = overrides
+    let mut entries: Vec<(Vec<u16>, usize, &str, &str)> = overrides
         .iter()
-        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .enumerate()
+        .filter(|(_, (key, _))| !key.is_empty())
+        .map(|(index, (key, value))| (sort_key(key), index, key.as_str(), value.as_str()))
         .collect();
-    for (key, value) in overrides {
-        variables.retain(|(existing, _)| !os_equal_ignore_case(existing, &key));
-        variables.push((key, value));
-    }
-    variables.sort_by_key(|(key, _)| sort_key(key));
-    let mut block = Vec::new();
-    for (key, value) in variables {
-        if key.is_empty() {
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+    let mut deduplicated: Vec<(Vec<u16>, &str, &str)> = Vec::with_capacity(entries.len());
+    for (upper_key, _, key, value) in entries {
+        if let Some(last) = deduplicated.last_mut()
+            && last.0 == upper_key
+        {
+            last.1 = key;
+            last.2 = value;
             continue;
         }
-        let mut entry = key.to_os_string();
+        deduplicated.push((upper_key, key, value));
+    }
+
+    let mut block = Vec::new();
+    for (_, key, value) in deduplicated {
+        let mut entry = OsString::from(key);
         entry.push(OsStr::new("="));
-        entry.push(&value);
+        entry.push(OsStr::new(value));
         let encoded = wide(&entry);
         if encoded.iter().rev().skip(1).any(|unit| *unit == 0) {
             return Err(sandbox_failure(
@@ -1183,16 +1291,8 @@ fn environment_block(overrides: &[(String, String)]) -> Result<Vec<u16>, Docsigh
     Ok(block)
 }
 
-fn os_equal_ignore_case(left: &OsStr, right: &OsStr) -> bool {
-    sort_key(left) == sort_key(right)
-}
-
-fn sort_key(value: &OsStr) -> Vec<u16> {
-    OsString::from_wide(&value.encode_wide().collect::<Vec<u16>>())
-        .to_string_lossy()
-        .to_uppercase()
-        .encode_utf16()
-        .collect()
+fn sort_key(value: &str) -> Vec<u16> {
+    value.to_uppercase().encode_utf16().collect()
 }
 
 fn command_line(binary: &Path, args: &[String]) -> Result<Vec<u16>, DocsightError> {
@@ -1256,6 +1356,7 @@ fn last_error() -> std::io::Error {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, GetHandleInformation};
 
     #[test]
@@ -1349,6 +1450,7 @@ mod tests {
             read_paths: &[],
             write_paths: &[],
             temp_dir: None,
+            interactive_stdin: false,
         };
         let mut child = spawn_isolated(&request, &SandboxPolicy::default())?;
         let mut stderr_text = String::new();
@@ -1426,6 +1528,85 @@ mod tests {
         assert!(granted);
         assert!(!after);
         Ok(())
+    }
+
+    #[test]
+    fn environment_block_deduplicates_case_insensitively_keeping_last_and_sorts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let overrides = vec![
+            ("Path".to_owned(), "first".to_owned()),
+            ("beta".to_owned(), "two".to_owned()),
+            ("".to_owned(), "skip".to_owned()),
+            ("ALPHA".to_owned(), "one".to_owned()),
+            ("pAtH".to_owned(), "second".to_owned()),
+            ("PATH".to_owned(), "third".to_owned()),
+            ("Straße".to_owned(), "old".to_owned()),
+            ("STRASSE".to_owned(), "new".to_owned()),
+            ("zeta".to_owned(), "last".to_owned()),
+        ];
+        let block = environment_block(&overrides)?;
+        let decoded = decode_environment_block(&block)?;
+        assert_eq!(
+            decoded,
+            vec![
+                "ALPHA=one".to_owned(),
+                "beta=two".to_owned(),
+                "PATH=third".to_owned(),
+                "STRASSE=new".to_owned(),
+                "zeta=last".to_owned(),
+            ]
+        );
+        let invalid = vec![
+            ("BAD".to_owned(), "a\0b".to_owned()),
+            ("good".to_owned(), "ok".to_owned()),
+        ];
+        assert!(environment_block(&invalid).is_err());
+        let shadowed = vec![
+            ("BAD".to_owned(), "a\0b".to_owned()),
+            ("bad".to_owned(), "clean".to_owned()),
+        ];
+        assert_eq!(
+            decode_environment_block(&environment_block(&shadowed)?)?,
+            vec!["bad=clean".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn environment_block_scales_cleanly_on_many_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut overrides = Vec::with_capacity(2_000);
+        for index in 0..1_000 {
+            overrides.push((format!("var_{index:04}"), format!("old_{index}")));
+        }
+        for index in (0..1_000).rev() {
+            overrides.push((format!("VAR_{index:04}"), format!("new_{index}")));
+        }
+        let decoded = decode_environment_block(&environment_block(&overrides)?)?;
+        assert_eq!(decoded.len(), 1_000);
+        assert_eq!(decoded[0], "VAR_0000=new_0");
+        assert_eq!(decoded[999], "VAR_0999=new_999");
+        Ok(())
+    }
+
+    fn decode_environment_block(block: &[u16]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        assert!(block.ends_with(&[0]));
+        let mut entries = Vec::new();
+        let mut start = 0usize;
+        while start < block.len() && block[start] != 0 {
+            let end = block[start..]
+                .iter()
+                .position(|unit| *unit == 0)
+                .ok_or("missing entry terminator")?
+                + start;
+            entries.push(
+                OsString::from_wide(&block[start..end])
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            start = end + 1;
+        }
+        Ok(entries)
     }
 
     #[test]

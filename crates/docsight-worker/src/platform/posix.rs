@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::{PipeReader, ProcessExit, SpawnRequest, sandbox_failure, worker_failure};
+use super::{PipeReader, PipeWriter, ProcessExit, SpawnRequest, sandbox_failure, worker_failure};
 use crate::SandboxPolicy;
 use docsight_core::DocsightError;
 use std::process::{Command, Stdio};
@@ -36,7 +36,11 @@ pub fn spawn_isolated(
     let mut command = Command::new(request.binary);
     command.env_clear();
     command.args(request.args);
-    command.stdin(Stdio::null());
+    if request.interactive_stdin {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     for (key, value) in request.child_environment()? {
@@ -52,6 +56,17 @@ pub fn spawn_isolated(
 }
 
 impl IsolatedChild {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
+        self.child
+            .stdin
+            .take()
+            .map(|stdin| Box::new(stdin) as PipeWriter)
+    }
+
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         self.child
             .stdout
@@ -81,6 +96,31 @@ impl IsolatedChild {
             .code()
             .ok_or_else(|| worker_failure("isolated worker exited without a status code"))?;
         Ok(Some(ProcessExit::Code(i64::from(code))))
+    }
+
+    pub fn wait_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<ProcessExit>, DocsightError> {
+        let start = std::time::Instant::now();
+        let mut interval = std::time::Duration::from_millis(1);
+        loop {
+            if let Some(exit) = self.try_wait()? {
+                return Ok(Some(exit));
+            }
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return Ok(None);
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(interval));
+            interval = interval.saturating_mul(2).min(remaining);
+        }
+    }
+
+    pub fn peak_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        Ok(None)
     }
 
     pub fn terminate(&mut self) -> Result<(), DocsightError> {

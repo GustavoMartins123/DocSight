@@ -1,4 +1,4 @@
-use super::{PipeReader, ProcessExit, SpawnRequest, sandbox_failure};
+use super::{PipeReader, PipeWriter, ProcessExit, SpawnRequest, sandbox_failure};
 use crate::{SandboxLimitsReport, SandboxPolicy};
 use docsight_core::DocsightError;
 
@@ -20,6 +20,14 @@ pub struct IsolatedChild {
 }
 
 impl IsolatedChild {
+    pub fn pid(&self) -> u32 {
+        match self.never {}
+    }
+
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
+        match self.never {}
+    }
+
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         match self.never {}
     }
@@ -29,6 +37,17 @@ impl IsolatedChild {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ProcessExit>, DocsightError> {
+        match self.never {}
+    }
+
+    pub fn wait_timeout(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<ProcessExit>, DocsightError> {
+        match self.never {}
+    }
+
+    pub fn peak_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
         match self.never {}
     }
 
