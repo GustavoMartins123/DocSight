@@ -1,16 +1,31 @@
 use docsight_core::DocsightError;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+include!(concat!(env!("OUT_DIR"), "/bundled_digests.rs"));
 
 pub const DEFAULT_FAMILY: &str = "Liberation Sans";
 pub const NORMALIZED_SANS: &str = "DejaVu Sans";
 pub const NORMALIZED_PROFILE: &str = "docx-normalized-v1";
+pub const FONT_DIR_ENV: &str = "DOCSIGHT_FONT_DIR";
 pub const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_FONT_FILES: usize = 128;
 pub const MAX_SHAPING_CHARACTERS: usize = 1_048_576;
+pub const MAX_GLYPH_RASTER_PIXELS: usize = 16_777_216;
+pub const DEFAULT_SHAPING_CACHE_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_GLYPH_BITMAP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+static BUNDLED_BOOK: OnceLock<Arc<FontBook>> = OnceLock::new();
+static NORMALIZED_BOOK: OnceLock<Arc<FontBook>> = OnceLock::new();
+static FONT_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+thread_local! {
+    static SHAPE_BUFFER: RefCell<Option<rustybuzz::UnicodeBuffer>> = const { RefCell::new(None) };
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Glyph {
@@ -30,9 +45,123 @@ pub struct ShapedText {
     pub line_gap: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedShapedText {
+    pub glyphs: Arc<[Glyph]>,
+    pub width: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+}
+
+impl From<&CachedShapedText> for ShapedText {
+    fn from(value: &CachedShapedText) -> Self {
+        Self {
+            glyphs: value.glyphs.to_vec(),
+            width: value.width,
+            ascent: value.ascent,
+            descent: value.descent,
+            line_gap: value.line_gap,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ShapingKey {
+    size_bits: u32,
+    symbol_encoding: bool,
+    text: Box<str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct BitmapKey {
+    glyph_id: u16,
+    size_bits: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ByteLru<K, V> {
+    entries: BTreeMap<K, (u64, usize, V)>,
+    order: BTreeMap<u64, K>,
+    next_seq: u64,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl<K: Ord + Clone, V: Clone> ByteLru<K, V> {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let value = {
+            let (seq, _, value) = self.entries.get_mut(key)?;
+            self.order.remove(seq);
+            let next = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *seq = next;
+            self.order.insert(next, key.clone());
+            value.clone()
+        };
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, entry_bytes: usize, value: V) {
+        if let Some((old_seq, old_bytes, _)) = self.entries.remove(&key) {
+            self.order.remove(&old_seq);
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+        }
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        while self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, removed_bytes, _)) = self.entries.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(removed_bytes);
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.insert(seq, key.clone());
+        self.entries.insert(key, (seq, entry_bytes, value));
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+struct FontFaceInner {
+    bytes: Arc<[u8]>,
+    units_per_em: f32,
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+    underline_metrics: Option<(f32, f32)>,
+    covered_ranges: OnceLock<Vec<(u32, u32)>>,
+    rasterizer: OnceLock<Arc<fontdue::Font>>,
+    shaping_cache: Mutex<ByteLru<ShapingKey, CachedShapedText>>,
+    bitmap_cache: Mutex<ByteLru<BitmapKey, Arc<CachedGlyphBitmap>>>,
+}
+
 #[derive(Clone)]
 pub struct FontFace {
-    bytes: Arc<[u8]>,
+    inner: Arc<FontFaceInner>,
     pub family: String,
     pub bold: bool,
     pub italic: bool,
@@ -56,10 +185,27 @@ impl PartialEq for FontFace {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct FontBook {
+#[derive(Clone, Debug)]
+struct FontBookInner {
     faces: BTreeMap<(String, bool, bool), FontFace>,
     normalized: bool,
+    external_files: BTreeMap<String, String>,
+    external_keys: BTreeSet<(String, bool, bool)>,
+    fingerprint: OnceLock<String>,
+}
+
+impl PartialEq for FontBookInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.faces == other.faces
+            && self.normalized == other.normalized
+            && self.external_files == other.external_files
+            && self.external_keys == other.external_keys
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontBook {
+    inner: Arc<FontBookInner>,
 }
 
 pub struct GlyphBitmap {
@@ -70,11 +216,216 @@ pub struct GlyphBitmap {
     pub coverage: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedGlyphBitmap {
+    pub width: usize,
+    pub height: usize,
+    pub left: i32,
+    pub bottom: i32,
+    pub coverage: Arc<[u8]>,
+}
+
+impl From<&CachedGlyphBitmap> for GlyphBitmap {
+    fn from(value: &CachedGlyphBitmap) -> Self {
+        Self {
+            width: value.width,
+            height: value.height,
+            left: value.left,
+            bottom: value.bottom,
+            coverage: value.coverage.to_vec(),
+        }
+    }
+}
+
+pub struct ShapingSession<'a> {
+    font: &'a FontFace,
+    face: rustybuzz::Face<'a>,
+}
+
+impl<'a> ShapingSession<'a> {
+    pub fn shape(&self, text: &str, size: f32) -> Result<ShapedText, DocsightError> {
+        self.shape_cached(text, size)
+            .map(|shaped| ShapedText::from(&shaped))
+    }
+
+    pub fn shape_cached(&self, text: &str, size: f32) -> Result<CachedShapedText, DocsightError> {
+        validate_shape_request(text, size)?;
+        if text.is_empty() {
+            return Ok(self.font.empty_shaped(size));
+        }
+        let key = ShapingKey {
+            size_bits: canonical_f32_bits(size),
+            symbol_encoding: self.font.unicode_symbol_encoding,
+            text: text.into(),
+        };
+        if let Some(cached) = lock_cache(&self.font.inner.shaping_cache)?.get(&key) {
+            return Ok(cached);
+        }
+        let shaped = self.font.shape_with_face(&self.face, text, size)?;
+        let entry_bytes = shaping_entry_bytes(&key, &shaped);
+        lock_cache(&self.font.inner.shaping_cache)?.insert(key, entry_bytes, shaped.clone());
+        Ok(shaped)
+    }
+}
+
 fn font_error(message: impl Into<String>) -> DocsightError {
     DocsightError::BackendFailure {
         backend: "docsight-fonts".to_owned(),
         message: message.into(),
     }
+}
+
+fn lock_cache<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, DocsightError> {
+    mutex
+        .lock()
+        .map_err(|_| font_error("font cache lock is poisoned"))
+}
+
+fn format_sha256_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = [0_u8; 64];
+    for (index, byte) in bytes.iter().enumerate() {
+        output[index * 2] = HEX[usize::from(byte >> 4)];
+        output[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    std::str::from_utf8(&output).map_or_else(|_| String::new(), str::to_owned)
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn validate_shape_request(text: &str, size: f32) -> Result<(), DocsightError> {
+    if !size.is_finite() || size <= 0.0 || size > 4096.0 {
+        return Err(font_error("font size must be finite and within 0..4096 pt"));
+    }
+    if text.chars().count() > MAX_SHAPING_CHARACTERS {
+        return Err(DocsightError::ResourceLimit {
+            resource: "shaping characters".to_owned(),
+            limit: MAX_SHAPING_CHARACTERS as u64,
+        });
+    }
+    Ok(())
+}
+
+fn shaping_entry_bytes(key: &ShapingKey, value: &CachedShapedText) -> usize {
+    key.text
+        .len()
+        .saturating_add(
+            value
+                .glyphs
+                .len()
+                .saturating_mul(std::mem::size_of::<Glyph>()),
+        )
+        .saturating_add(std::mem::size_of::<ShapingKey>())
+        .saturating_add(std::mem::size_of::<CachedShapedText>())
+        .saturating_add(64)
+}
+
+fn bitmap_entry_bytes(bitmap: &CachedGlyphBitmap) -> usize {
+    bitmap
+        .coverage
+        .len()
+        .saturating_add(std::mem::size_of::<CachedGlyphBitmap>())
+        .saturating_add(std::mem::size_of::<BitmapKey>())
+        .saturating_add(64)
+}
+
+fn select_family_name(face: &rustybuzz::Face<'_>) -> Option<String> {
+    let mut best: Option<((u8, u8, u16, usize), String)> = None;
+    for (index, name) in face.names().into_iter().enumerate() {
+        let name_rank = match name.name_id {
+            16 => 0_u8,
+            1 => 1_u8,
+            _ => continue,
+        };
+        let Some(value) = name.to_string().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let platform_rank = match (name.platform_id, name.encoding_id, name.language_id) {
+            (rustybuzz::ttf_parser::PlatformId::Windows, 1, 0x0409) => 0_u8,
+            (rustybuzz::ttf_parser::PlatformId::Unicode, _, _) => 1_u8,
+            (rustybuzz::ttf_parser::PlatformId::Windows, 1, _) => 2_u8,
+            (rustybuzz::ttf_parser::PlatformId::Windows, _, _) => 3_u8,
+            (rustybuzz::ttf_parser::PlatformId::Macintosh, _, _) => 4_u8,
+            _ => 5_u8,
+        };
+        let rank = (name_rank, platform_rank, name.language_id, index);
+        if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+            best = Some((rank, value));
+        }
+    }
+    best.map(|(_, value)| value)
+}
+
+fn build_covered_ranges(face: &rustybuzz::Face<'_>) -> Vec<(u32, u32)> {
+    let Some(cmap) = face.tables().cmap else {
+        return Vec::new();
+    };
+    let mut points = Vec::new();
+    for subtable in cmap.subtables {
+        if !subtable.is_unicode() {
+            continue;
+        }
+        subtable.codepoints(|code_point| {
+            if subtable.glyph_index(code_point).is_some() {
+                points.push(code_point);
+            }
+        });
+    }
+    if points.is_empty() {
+        return Vec::new();
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut ranges = Vec::new();
+    let mut start = points[0];
+    let mut end = points[0];
+    for point in points.into_iter().skip(1) {
+        if point == end.saturating_add(1) {
+            end = point;
+        } else {
+            ranges.push((start, end));
+            start = point;
+            end = point;
+        }
+    }
+    ranges.push((start, end));
+    ranges
+}
+
+fn ranges_contain(ranges: &[(u32, u32)], code_point: u32) -> bool {
+    let index = ranges.partition_point(|&(start, _)| start <= code_point);
+    index > 0 && ranges[index - 1].1 >= code_point
+}
+
+pub fn set_font_dir_override(directory: &Path) -> Result<(), DocsightError> {
+    if let Some(existing) = FONT_DIR_OVERRIDE.get() {
+        if existing == directory {
+            return Ok(());
+        }
+        return Err(DocsightError::InvalidArgument {
+            message: "font directory override was already configured".to_owned(),
+        });
+    }
+    let metadata = std::fs::metadata(directory).map_err(|source| DocsightError::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_dir() {
+        return Err(DocsightError::InvalidArgument {
+            message: format!("font directory {} is not a directory", directory.display()),
+        });
+    }
+    let _ = FONT_DIR_OVERRIDE.set(directory.to_path_buf());
+    Ok(())
+}
+
+fn configured_font_dir() -> Option<PathBuf> {
+    FONT_DIR_OVERRIDE
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os(FONT_DIR_ENV).map(PathBuf::from))
 }
 
 impl FontFace {
@@ -92,43 +443,67 @@ impl FontFace {
         }
     }
 
+    pub fn ascent(&self, size: f32) -> Result<f32, DocsightError> {
+        validate_shape_request("", size)?;
+        Ok(self.inner.ascent * (size / self.inner.units_per_em))
+    }
+
     pub fn underline_metrics(&self, size: f32) -> Result<(f32, f32), DocsightError> {
-        let face = rustybuzz::Face::from_slice(&self.bytes, 0)
-            .ok_or_else(|| font_error("validated font could not be reopened"))?;
-        let metrics =
-            face.underline_metrics()
+        let (position, thickness) =
+            self.inner
+                .underline_metrics
                 .ok_or_else(|| DocsightError::UnsupportedFeature {
                     feature: format!("font {} has no underline metrics", self.family),
                 })?;
-        let scale = size / face.units_per_em() as f32;
-        Ok((
-            -metrics.position as f32 * scale,
-            metrics.thickness as f32 * scale,
+        let scale = size / self.inner.units_per_em;
+        Ok((position * scale, thickness * scale))
+    }
+
+    fn covered_ranges(&self) -> Result<&[(u32, u32)], DocsightError> {
+        if let Some(ranges) = self.inner.covered_ranges.get() {
+            return Ok(ranges);
+        }
+        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
+            .ok_or_else(|| font_error("validated font could not be reopened"))?;
+        let ranges = build_covered_ranges(&face);
+        let _ = self.inner.covered_ranges.set(ranges);
+        self.inner
+            .covered_ranges
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| font_error("font coverage cache could not be initialized"))
+    }
+
+    pub fn has_glyph(&self, character: char) -> Result<bool, DocsightError> {
+        let ranges = self.covered_ranges()?;
+        Ok(ranges_contain(
+            ranges,
+            u32::from(self.decode_character(character)?),
         ))
     }
-    pub fn has_glyph(&self, character: char) -> Result<bool, DocsightError> {
-        let face = rustybuzz::Face::from_slice(&self.bytes, 0)
-            .ok_or_else(|| font_error("validated font could not be reopened"))?;
-        Ok(face
-            .glyph_index(self.decode_character(character)?)
-            .is_some())
-    }
+
     pub fn glyph_coverage(&self, text: &str) -> Result<(u64, u64), DocsightError> {
-        let face = rustybuzz::Face::from_slice(&self.bytes, 0)
-            .ok_or_else(|| font_error("validated font could not be reopened"))?;
+        let ranges = self.covered_ranges()?;
         let mut total = 0_u64;
         let mut covered = 0_u64;
         for character in text.chars().filter(|character| !character.is_control()) {
             total += 1;
-            covered += u64::from(
-                face.glyph_index(self.decode_character(character)?)
-                    .is_some(),
-            );
+            covered += u64::from(ranges_contain(
+                ranges,
+                u32::from(self.decode_character(character)?),
+            ));
         }
         Ok((covered, total))
     }
 
     fn parse(bytes: Arc<[u8]>) -> Result<Self, DocsightError> {
+        Self::parse_with_digest(bytes, None)
+    }
+
+    fn parse_with_digest(
+        bytes: Arc<[u8]>,
+        precomputed_digest: Option<[u8; 32]>,
+    ) -> Result<Self, DocsightError> {
         if bytes.len() as u64 > MAX_FONT_BYTES {
             return Err(DocsightError::ResourceLimit {
                 resource: "font bytes".to_owned(),
@@ -137,12 +512,7 @@ impl FontFace {
         }
         let face = rustybuzz::Face::from_slice(&bytes, 0)
             .ok_or_else(|| font_error("font is not a valid OpenType face"))?;
-        let family = face
-            .names()
-            .into_iter()
-            .filter(|name| name.name_id == 16 || name.name_id == 1)
-            .filter_map(|name| name.to_string())
-            .next()
+        let family = select_family_name(&face)
             .ok_or_else(|| font_error("font has no Unicode family name"))?;
         let unicode_symbol_encoding = family.eq_ignore_ascii_case("Symbol")
             && !face.tables().cmap.is_some_and(|table| {
@@ -153,12 +523,34 @@ impl FontFace {
             });
         let bold = face.is_bold();
         let italic = face.is_italic();
-        let sha256 = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let units_per_em = face.units_per_em() as f32;
+        if !units_per_em.is_finite() || units_per_em <= 0.0 {
+            return Err(font_error("font has invalid units per em"));
+        }
+        let ascent = face.ascender() as f32;
+        let descent = -face.descender() as f32;
+        let line_gap = face.line_gap() as f32;
+        let underline_metrics = face
+            .underline_metrics()
+            .map(|metrics| (-metrics.position as f32, metrics.thickness as f32));
+        let digest = match precomputed_digest {
+            Some(digest) => digest,
+            None => Sha256::digest(&bytes).into(),
+        };
+        let sha256 = format_sha256_hex(&digest);
         Ok(Self {
-            bytes,
+            inner: Arc::new(FontFaceInner {
+                bytes,
+                units_per_em,
+                ascent,
+                descent,
+                line_gap,
+                underline_metrics,
+                covered_ranges: OnceLock::new(),
+                rasterizer: OnceLock::new(),
+                shaping_cache: Mutex::new(ByteLru::new(DEFAULT_SHAPING_CACHE_BYTES)),
+                bitmap_cache: Mutex::new(ByteLru::new(DEFAULT_GLYPH_BITMAP_CACHE_BYTES)),
+            }),
             family,
             bold,
             italic,
@@ -167,134 +559,278 @@ impl FontFace {
         })
     }
 
-    pub fn shape(&self, text: &str, size: f32) -> Result<ShapedText, DocsightError> {
-        if !size.is_finite() || size <= 0.0 || size > 4096.0 {
-            return Err(font_error("font size must be finite and within 0..4096 pt"));
-        }
-        if text.chars().count() > MAX_SHAPING_CHARACTERS {
-            return Err(DocsightError::ResourceLimit {
-                resource: "shaping characters".to_owned(),
-                limit: MAX_SHAPING_CHARACTERS as u64,
-            });
-        }
-        let face = rustybuzz::Face::from_slice(&self.bytes, 0)
+    pub fn shaping_session(&self) -> Result<ShapingSession<'_>, DocsightError> {
+        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
             .ok_or_else(|| font_error("validated font could not be reopened"))?;
-        let scale = size / face.units_per_em() as f32;
-        let mut decoded = String::new();
-        let mut source_offsets = Vec::new();
+        Ok(ShapingSession { font: self, face })
+    }
+
+    fn empty_shaped(&self, size: f32) -> CachedShapedText {
+        let scale = size / self.inner.units_per_em;
+        CachedShapedText {
+            glyphs: Arc::from([]),
+            width: 0.0,
+            ascent: self.inner.ascent * scale,
+            descent: self.inner.descent * scale,
+            line_gap: self.inner.line_gap * scale,
+        }
+    }
+
+    pub fn shape(&self, text: &str, size: f32) -> Result<ShapedText, DocsightError> {
+        self.shape_cached(text, size)
+            .map(|shaped| ShapedText::from(&shaped))
+    }
+
+    pub fn shape_cached(&self, text: &str, size: f32) -> Result<CachedShapedText, DocsightError> {
+        validate_shape_request(text, size)?;
+        if text.is_empty() {
+            return Ok(self.empty_shaped(size));
+        }
+        let key = ShapingKey {
+            size_bits: canonical_f32_bits(size),
+            symbol_encoding: self.unicode_symbol_encoding,
+            text: text.into(),
+        };
+        if let Some(cached) = lock_cache(&self.inner.shaping_cache)?.get(&key) {
+            return Ok(cached);
+        }
+        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
+            .ok_or_else(|| font_error("validated font could not be reopened"))?;
+        let shaped = self.shape_with_face(&face, text, size)?;
+        let entry_bytes = shaping_entry_bytes(&key, &shaped);
+        lock_cache(&self.inner.shaping_cache)?.insert(key, entry_bytes, shaped.clone());
+        Ok(shaped)
+    }
+
+    fn shape_with_face(
+        &self,
+        face: &rustybuzz::Face<'_>,
+        text: &str,
+        size: f32,
+    ) -> Result<CachedShapedText, DocsightError> {
+        let scale = size / self.inner.units_per_em;
+        let mut decoded = String::with_capacity(text.len());
+        let mut source_offsets = Vec::with_capacity(text.len());
         for (offset, character) in text.char_indices() {
             let character = self.decode_character(character)?;
             source_offsets.extend(std::iter::repeat_n(offset, character.len_utf8()));
             decoded.push(character);
         }
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(&decoded);
-        buffer.guess_segment_properties();
-        let shaped = rustybuzz::shape(&face, &[], buffer);
-        let mut x = 0.0;
-        let mut glyphs = Vec::with_capacity(shaped.len());
-        for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-            let id = u16::try_from(info.glyph_id)
-                .map_err(|_| font_error("shaper returned a glyph outside OpenType bounds"))?;
-            let source_offset = *source_offsets
-                .get(info.cluster as usize)
-                .ok_or_else(|| font_error("shaper cluster exceeds source text"))?;
-            if id == 0
-                && text
-                    .get(source_offset..)
-                    .and_then(|value| value.chars().next())
-                    .is_some_and(|character| !character.is_control())
-            {
-                return Err(DocsightError::UnsupportedFeature {
-                    feature: format!(
-                        "font {} has no glyph for {:?} at UTF-8 offset {}",
-                        self.family,
-                        text.get(source_offset..)
-                            .and_then(|value| value.chars().next()),
-                        source_offset
-                    ),
+        let shaped = SHAPE_BUFFER.with(|slot| {
+            let mut buffer = slot.borrow_mut().take().unwrap_or_default();
+            buffer.push_str(&decoded);
+            buffer.guess_segment_properties();
+            rustybuzz::shape(face, &[], buffer)
+        });
+        let result = (|| -> Result<CachedShapedText, DocsightError> {
+            let mut x = 0.0;
+            let mut glyphs = Vec::with_capacity(shaped.len());
+            for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                let id = u16::try_from(info.glyph_id)
+                    .map_err(|_| font_error("shaper returned a glyph outside OpenType bounds"))?;
+                let source_offset = *source_offsets
+                    .get(info.cluster as usize)
+                    .ok_or_else(|| font_error("shaper cluster exceeds source text"))?;
+                if id == 0
+                    && text
+                        .get(source_offset..)
+                        .and_then(|value| value.chars().next())
+                        .is_some_and(|character| !character.is_control())
+                {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: format!(
+                            "font {} has no glyph for {:?} at UTF-8 offset {}",
+                            self.family,
+                            text.get(source_offset..)
+                                .and_then(|value| value.chars().next()),
+                            source_offset
+                        ),
+                    });
+                }
+                let advance = position.x_advance as f32 * scale;
+                glyphs.push(Glyph {
+                    id,
+                    cluster: u32::try_from(source_offset)
+                        .map_err(|_| font_error("font cluster exceeds source bounds"))?,
+                    x: x + position.x_offset as f32 * scale,
+                    y: position.y_offset as f32 * scale,
+                    advance,
                 });
+                x += advance;
             }
-            let advance = position.x_advance as f32 * scale;
-            glyphs.push(Glyph {
-                id,
-                cluster: u32::try_from(source_offset)
-                    .map_err(|_| font_error("font cluster exceeds source bounds"))?,
-                x: x + position.x_offset as f32 * scale,
-                y: position.y_offset as f32 * scale,
-                advance,
-            });
-            x += advance;
-        }
-        Ok(ShapedText {
-            glyphs,
-            width: x,
-            ascent: face.ascender() as f32 * scale,
-            descent: -face.descender() as f32 * scale,
-            line_gap: face.line_gap() as f32 * scale,
-        })
+            Ok(CachedShapedText {
+                glyphs: Arc::from(glyphs),
+                width: x,
+                ascent: self.inner.ascent * scale,
+                descent: self.inner.descent * scale,
+                line_gap: self.inner.line_gap * scale,
+            })
+        })();
+        let cleared = shaped.clear();
+        SHAPE_BUFFER.with(|slot| {
+            *slot.borrow_mut() = Some(cleared);
+        });
+        result
     }
 
     pub fn rasterize(&self, id: u16, pixels_per_em: f32) -> Result<GlyphBitmap, DocsightError> {
         self.rasterizer()?.rasterize(id, pixels_per_em)
     }
 
+    pub fn rasterize_cached(
+        &self,
+        id: u16,
+        pixels_per_em: f32,
+    ) -> Result<Arc<CachedGlyphBitmap>, DocsightError> {
+        self.rasterizer()?.rasterize_cached(id, pixels_per_em)
+    }
+
     pub fn rasterizer(&self) -> Result<RasterFont, DocsightError> {
-        Ok(RasterFont(
-            fontdue::Font::from_bytes(self.bytes.clone(), fontdue::FontSettings::default())
+        let font = if let Some(font) = self.inner.rasterizer.get() {
+            Arc::clone(font)
+        } else {
+            let parsed = Arc::new(
+                fontdue::Font::from_bytes(
+                    self.inner.bytes.clone(),
+                    fontdue::FontSettings::default(),
+                )
                 .map_err(font_error)?,
-        ))
+            );
+            let _ = self.inner.rasterizer.set(Arc::clone(&parsed));
+            self.inner
+                .rasterizer
+                .get()
+                .map(Arc::clone)
+                .unwrap_or(parsed)
+        };
+        Ok(RasterFont {
+            font,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    #[cfg(test)]
+    fn shares_rasterizer(&self, other: &Self) -> bool {
+        match (self.inner.rasterizer.get(), other.inner.rasterizer.get()) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 }
 
-pub struct RasterFont(fontdue::Font);
+pub struct RasterFont {
+    font: Arc<fontdue::Font>,
+    inner: Arc<FontFaceInner>,
+}
 
 impl RasterFont {
     pub fn rasterize(&self, id: u16, pixels_per_em: f32) -> Result<GlyphBitmap, DocsightError> {
+        self.rasterize_cached(id, pixels_per_em)
+            .map(|bitmap| GlyphBitmap::from(bitmap.as_ref()))
+    }
+
+    pub fn rasterize_cached(
+        &self,
+        id: u16,
+        pixels_per_em: f32,
+    ) -> Result<Arc<CachedGlyphBitmap>, DocsightError> {
         if !pixels_per_em.is_finite() || !(0.0..=4096.0).contains(&pixels_per_em) {
             return Err(font_error("glyph raster size is outside 0..4096 pixels"));
         }
-        let metrics = self.0.metrics_indexed(id, pixels_per_em);
+        let key = BitmapKey {
+            glyph_id: id,
+            size_bits: canonical_f32_bits(pixels_per_em),
+        };
+        if let Some(cached) = lock_cache(&self.inner.bitmap_cache)?.get(&key) {
+            return Ok(cached);
+        }
+        let metrics = self.font.metrics_indexed(id, pixels_per_em);
         let pixels = metrics
             .width
             .checked_mul(metrics.height)
-            .filter(|count| *count <= 16_777_216)
+            .filter(|count| *count <= MAX_GLYPH_RASTER_PIXELS)
             .ok_or_else(|| DocsightError::ResourceLimit {
                 resource: "glyph raster pixels".to_owned(),
-                limit: 16_777_216,
+                limit: MAX_GLYPH_RASTER_PIXELS as u64,
             })?;
-        let (metrics, coverage) = self.0.rasterize_indexed(id, pixels_per_em);
+        let (metrics, coverage) = self.font.rasterize_indexed(id, pixels_per_em);
         if coverage.len() != pixels {
             return Err(font_error(
                 "glyph raster buffer disagrees with its dimensions",
             ));
         }
-        Ok(GlyphBitmap {
+        let bitmap = Arc::new(CachedGlyphBitmap {
             width: metrics.width,
             height: metrics.height,
             left: metrics.xmin,
             bottom: metrics.ymin,
-            coverage,
-        })
+            coverage: Arc::from(coverage),
+        });
+        let entry_bytes = bitmap_entry_bytes(&bitmap);
+        lock_cache(&self.inner.bitmap_cache)?.insert(key, entry_bytes, Arc::clone(&bitmap));
+        Ok(bitmap)
     }
 }
 
 impl FontBook {
-    pub fn bundled() -> Result<Self, DocsightError> {
-        let mut book = Self {
+    fn build_bundled(normalized: bool) -> Result<Self, DocsightError> {
+        let mut inner = FontBookInner {
             faces: BTreeMap::new(),
-            normalized: false,
+            normalized,
+            external_files: BTreeMap::new(),
+            external_keys: BTreeSet::new(),
+            fingerprint: OnceLock::new(),
         };
-        for bytes in BUNDLED {
-            book.insert(Arc::from(*bytes))?;
+        for (bytes, digest) in BUNDLED.iter().zip(BUNDLED_SHA256) {
+            let face = FontFace::parse_with_digest(Arc::from(*bytes), Some(digest))?;
+            insert_face(&mut inner, face, None)?;
         }
-        Ok(book)
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    pub fn bundled_shared() -> Result<Arc<Self>, DocsightError> {
+        if let Some(book) = BUNDLED_BOOK.get() {
+            return Ok(Arc::clone(book));
+        }
+        let built = Arc::new(Self::build_bundled(false)?);
+        let _ = BUNDLED_BOOK.set(Arc::clone(&built));
+        Ok(BUNDLED_BOOK.get().map(Arc::clone).unwrap_or(built))
+    }
+
+    pub fn bundled() -> Result<Self, DocsightError> {
+        Self::bundled_shared().map(|book| Self::clone(book.as_ref()))
+    }
+
+    pub fn normalized_shared() -> Result<Arc<Self>, DocsightError> {
+        if let Some(directory) = configured_font_dir() {
+            return Self::normalized_with_dir(&directory).map(Arc::new);
+        }
+        if let Some(book) = NORMALIZED_BOOK.get() {
+            return Ok(Arc::clone(book));
+        }
+        let built = Arc::new(Self::build_bundled(true)?);
+        let _ = NORMALIZED_BOOK.set(Arc::clone(&built));
+        Ok(NORMALIZED_BOOK.get().map(Arc::clone).unwrap_or(built))
     }
 
     pub fn normalized() -> Result<Self, DocsightError> {
-        let mut book = Self::bundled()?;
-        book.normalized = true;
+        Self::normalized_shared().map(|book| Self::clone(book.as_ref()))
+    }
+
+    pub fn normalized_with_dir(directory: &Path) -> Result<Self, DocsightError> {
+        let mut book = Self::build_bundled(true)?;
+        book.read_directory(directory)?;
         Ok(book)
+    }
+
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn has_external_fonts(&self) -> bool {
+        !self.inner.external_files.is_empty()
     }
 
     pub fn read_directory(&mut self, directory: &Path) -> Result<(), DocsightError> {
@@ -323,6 +859,7 @@ impl FontBook {
             }
         }
         paths.sort();
+        let inner = Arc::make_mut(&mut self.inner);
         for path in paths {
             let metadata =
                 std::fs::symlink_metadata(&path).map_err(|source| DocsightError::Io {
@@ -340,6 +877,10 @@ impl FontBook {
                     limit: MAX_FONT_BYTES,
                 });
             }
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| font_error("font path has no file name"))?;
             let file = std::fs::File::open(&path).map_err(|source| DocsightError::Io {
                 path: path.clone(),
                 source,
@@ -348,24 +889,10 @@ impl FontBook {
             file.take(MAX_FONT_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|source| DocsightError::Io { path, source })?;
-            self.insert(Arc::from(bytes))?;
+            let face = FontFace::parse(Arc::from(bytes))?;
+            insert_face(inner, face, Some(file_name))?;
         }
-        Ok(())
-    }
-
-    fn insert(&mut self, bytes: Arc<[u8]>) -> Result<(), DocsightError> {
-        let face = FontFace::parse(bytes)?;
-        let key = (face.family.to_lowercase(), face.bold, face.italic);
-        if let Some(previous) = self.faces.get(&key) {
-            if previous.sha256 != face.sha256 {
-                return Err(font_error(format!(
-                    "font {} has ambiguous files for the same weight and slant",
-                    face.family
-                )));
-            }
-        } else {
-            self.faces.insert(key, face);
-        }
+        inner.fingerprint = OnceLock::new();
         Ok(())
     }
 
@@ -375,14 +902,17 @@ impl FontBook {
         bold: bool,
         italic: bool,
     ) -> Result<FontFace, DocsightError> {
-        let selected = if self.normalized {
-            normalized_family(family)
-        } else {
-            family
-        };
+        let exact_key = (family.to_lowercase(), bold, italic);
+        let selected_key =
+            if !self.inner.normalized || self.inner.external_keys.contains(&exact_key) {
+                exact_key
+            } else {
+                (normalized_family(family).to_lowercase(), bold, italic)
+            };
         let mut face = self
+            .inner
             .faces
-            .get(&(selected.to_lowercase(), bold, italic))
+            .get(&selected_key)
             .cloned()
             .ok_or_else(|| DocsightError::FontUnavailable {
                 font: docsight_core::FontRequirement {
@@ -392,29 +922,62 @@ impl FontBook {
                 },
                 location: None,
             })?;
-        if self.normalized && family.eq_ignore_ascii_case("Symbol") {
+        if self.inner.normalized && family.eq_ignore_ascii_case("Symbol") {
             face.unicode_symbol_encoding = true;
         }
         Ok(face)
     }
 
     pub fn fingerprint(&self) -> String {
+        if let Some(cached) = self.inner.fingerprint.get() {
+            return cached.clone();
+        }
         let mut digest = Sha256::new();
         digest.update(b"docsight-fonts/rustybuzz-0.20.1/fontdue-0.9.3/v1");
-        if self.normalized {
+        if self.inner.normalized {
             digest.update(NORMALIZED_PROFILE.as_bytes());
         }
-        for (key, face) in &self.faces {
+        for (key, face) in &self.inner.faces {
             digest.update(key.0.as_bytes());
             digest.update([u8::from(key.1), u8::from(key.2)]);
             digest.update(face.sha256.as_bytes());
         }
-        digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        if !self.inner.external_files.is_empty() {
+            digest.update(b"docsight-fonts/external-dir/v1");
+            for (name, sha256) in &self.inner.external_files {
+                digest.update(name.as_bytes());
+                digest.update([0_u8]);
+                digest.update(sha256.as_bytes());
+            }
+        }
+        let computed = format_sha256_hex(&digest.finalize().into());
+        let _ = self.inner.fingerprint.set(computed.clone());
+        self.inner.fingerprint.get().cloned().unwrap_or(computed)
     }
+}
+
+fn insert_face(
+    inner: &mut FontBookInner,
+    face: FontFace,
+    external_name: Option<String>,
+) -> Result<(), DocsightError> {
+    let key = (face.family.to_lowercase(), face.bold, face.italic);
+    let sha256 = face.sha256.clone();
+    if let Some(previous) = inner.faces.get(&key) {
+        if previous.sha256 != sha256 {
+            return Err(font_error(format!(
+                "font {} has ambiguous files for the same weight and slant",
+                face.family
+            )));
+        }
+    } else {
+        inner.faces.insert(key.clone(), face);
+    }
+    if let Some(file_name) = external_name {
+        inner.external_files.insert(file_name, sha256);
+        inner.external_keys.insert(key);
+    }
+    Ok(())
 }
 
 pub fn normalized_family(family: &str) -> &'static str {
@@ -495,6 +1058,209 @@ fn decode_symbol_character(character: char) -> Result<char, DocsightError> {
 mod tests {
     use super::*;
 
+    fn empty_book() -> FontBook {
+        FontBook {
+            inner: Arc::new(FontBookInner {
+                faces: BTreeMap::new(),
+                normalized: false,
+                external_files: BTreeMap::new(),
+                external_keys: BTreeSet::new(),
+                fingerprint: OnceLock::new(),
+            }),
+        }
+    }
+
+    fn build_synthetic_named_ttf(records: &[(u16, u16, u16, u16, &str)]) -> Vec<u8> {
+        let mut head = vec![0_u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+        let mut hhea = vec![0_u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&1_u16.to_be_bytes());
+        let maxp = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+        let hmtx = vec![0x01, 0xf4, 0x00, 0x00];
+        let mut name_storage = Vec::new();
+        let mut name_records = Vec::new();
+        for &(platform_id, encoding_id, language_id, name_id, value) in records {
+            let encoded = if platform_id == 1 {
+                value.as_bytes().to_vec()
+            } else {
+                value
+                    .encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let offset = u16::try_from(name_storage.len()).unwrap_or(0);
+            let length = u16::try_from(encoded.len()).unwrap_or(0);
+            name_storage.extend_from_slice(&encoded);
+            name_records.extend_from_slice(&platform_id.to_be_bytes());
+            name_records.extend_from_slice(&encoding_id.to_be_bytes());
+            name_records.extend_from_slice(&language_id.to_be_bytes());
+            name_records.extend_from_slice(&name_id.to_be_bytes());
+            name_records.extend_from_slice(&length.to_be_bytes());
+            name_records.extend_from_slice(&offset.to_be_bytes());
+        }
+        let mut name_table = Vec::new();
+        let count = u16::try_from(records.len()).unwrap_or(0);
+        let string_offset = 6_u16.saturating_add(count.saturating_mul(12));
+        name_table.extend_from_slice(&0_u16.to_be_bytes());
+        name_table.extend_from_slice(&count.to_be_bytes());
+        name_table.extend_from_slice(&string_offset.to_be_bytes());
+        name_table.extend_from_slice(&name_records);
+        name_table.extend_from_slice(&name_storage);
+
+        let tables: [([u8; 4], Vec<u8>); 5] = [
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"maxp", maxp),
+            (*b"name", name_table),
+        ];
+        let count_u16 = tables.len() as u16;
+        let mut output = Vec::new();
+        output.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        output.extend_from_slice(&count_u16.to_be_bytes());
+        output.extend_from_slice(&64_u16.to_be_bytes());
+        output.extend_from_slice(&2_u16.to_be_bytes());
+        output.extend_from_slice(&16_u16.to_be_bytes());
+        let mut offset = 12_u32 + u32::from(count_u16) * 16;
+        for (tag, data) in &tables {
+            output.extend_from_slice(tag);
+            output.extend_from_slice(&0_u32.to_be_bytes());
+            output.extend_from_slice(&offset.to_be_bytes());
+            output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len() as u32;
+            while !offset.is_multiple_of(4) {
+                offset += 1;
+            }
+        }
+        for (_, data) in &tables {
+            output.extend_from_slice(data);
+            while !output.len().is_multiple_of(4) {
+                output.push(0);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn bundled_books_share_one_cached_instance_and_precomputed_digests_match()
+    -> Result<(), DocsightError> {
+        let first = FontBook::bundled_shared()?;
+        let second = FontBook::bundled_shared()?;
+        assert!(Arc::ptr_eq(&first, &second));
+        let norm_first = FontBook::normalized_shared()?;
+        let norm_second = FontBook::normalized_shared()?;
+        assert!(Arc::ptr_eq(&norm_first, &norm_second));
+        assert!(FontBook::bundled()?.shares_storage(&FontBook::bundled()?));
+        assert!(FontBook::normalized()?.shares_storage(&FontBook::normalized()?));
+        for (bytes, precomputed) in BUNDLED.iter().zip(BUNDLED_SHA256) {
+            let fresh: [u8; 32] = Sha256::digest(bytes).into();
+            assert_eq!(precomputed, fresh);
+            let face = FontFace::parse_with_digest(Arc::from(*bytes), Some(precomputed))?;
+            assert_eq!(face.sha256, format_sha256_hex(&fresh));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn family_name_prefers_typographic_and_canonical_platform_over_first_entry()
+    -> Result<(), DocsightError> {
+        let bytes = build_synthetic_named_ttf(&[
+            (1, 0, 0, 1, "Legacy First"),
+            (3, 1, 0x0407, 16, "Deutsch Family"),
+            (0, 3, 0, 16, "Unicode Family"),
+            (3, 1, 0x0409, 16, "Canonical Family"),
+            (3, 1, 0x0409, 1, "Legacy Win"),
+        ]);
+        let face = FontFace::parse(Arc::from(bytes))?;
+        assert_eq!(face.family, "Canonical Family");
+
+        let unicode_only = build_synthetic_named_ttf(&[
+            (3, 1, 0x0409, 1, "Legacy Win"),
+            (0, 3, 0, 16, "Unicode Typographic"),
+        ]);
+        assert_eq!(
+            FontFace::parse(Arc::from(unicode_only))?.family,
+            "Unicode Typographic"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shaping_and_bitmap_caches_are_deterministic_and_share_rasterizer()
+    -> Result<(), DocsightError> {
+        let face = FontBook::bundled()?.resolve(DEFAULT_FAMILY, false, false)?;
+        let session = face.shaping_session()?;
+        let first = session.shape_cached("office Café", 12.0)?;
+        let second = face.shape_cached("office Café", 12.0)?;
+        assert!(Arc::ptr_eq(&first.glyphs, &second.glyphs));
+        assert_eq!(first, second);
+        let empty = face.shape_cached("", 12.0)?;
+        assert!(empty.glyphs.is_empty());
+        assert_eq!(empty.ascent, face.ascent(12.0)?);
+        let (offset, thickness) = face.underline_metrics(12.0)?;
+        assert!(thickness > 0.0 && offset.is_finite());
+        assert!(face.has_glyph('é')?);
+        assert!(!face.has_glyph('\u{10ffff}')?);
+        assert_eq!(face.glyph_coverage("Café\u{10ffff}")?, (4, 5));
+
+        let raster_a = face.rasterizer()?;
+        let raster_b = face.rasterizer()?;
+        let face_clone = face.clone();
+        assert!(face.shares_rasterizer(&face_clone));
+        let glyph_id = first.glyphs[0].id;
+        let bmp_a = raster_a.rasterize_cached(glyph_id, 24.0)?;
+        let bmp_b = raster_b.rasterize_cached(glyph_id, 24.0)?;
+        assert!(Arc::ptr_eq(&bmp_a, &bmp_b));
+        assert_eq!(bmp_a.coverage, bmp_b.coverage);
+        Ok(())
+    }
+
+    #[test]
+    fn byte_lru_evicts_oldest_entries_deterministically() {
+        let mut cache = ByteLru::new(10);
+        cache.insert("a", 4, 1_u8);
+        cache.insert("b", 4, 2_u8);
+        assert_eq!(cache.get(&"a"), Some(1));
+        cache.insert("c", 4, 3_u8);
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"a"), Some(1));
+        assert_eq!(cache.get(&"c"), Some(3));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 8);
+        cache.insert("oversized", 20, 4_u8);
+        assert_eq!(cache.get(&"oversized"), None);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn external_font_dir_changes_fingerprint_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let missing = tempfile::tempdir()?.path().join("missing-fonts");
+        assert!(FontBook::normalized_with_dir(&missing).is_err());
+
+        let directory = tempfile::tempdir()?;
+        let extra = build_synthetic_named_ttf(&[(3, 1, 0x0409, 16, "Extra Synthetic")]);
+        std::fs::write(directory.path().join("extra.ttf"), extra)?;
+        let default_book = FontBook::build_bundled(true)?;
+        let custom_book = FontBook::normalized_with_dir(directory.path())?;
+        assert!(custom_book.has_external_fonts());
+        assert_ne!(custom_book.fingerprint(), default_book.fingerprint());
+        assert_eq!(
+            custom_book.fingerprint(),
+            FontBook::normalized_with_dir(directory.path())?.fingerprint()
+        );
+        assert_eq!(
+            custom_book.resolve("Extra Synthetic", false, false)?.family,
+            "Extra Synthetic"
+        );
+        Ok(())
+    }
+
     #[test]
     fn font_size_and_file_count_limits_are_enforced_at_the_boundary()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -503,11 +1269,7 @@ mod tests {
         let mut bytes = BUNDLED[0].to_vec();
         bytes.resize(usize::try_from(MAX_FONT_BYTES)?, 0);
         std::fs::write(&path, &bytes)?;
-        FontBook {
-            faces: BTreeMap::new(),
-            normalized: false,
-        }
-        .read_directory(directory.path())?;
+        empty_book().read_directory(directory.path())?;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)?
@@ -615,7 +1377,7 @@ mod normalization_tests {
 
     #[test]
     fn normalization_is_an_upfront_policy_not_missing_font_recovery() -> Result<(), DocsightError> {
-        let normalized = FontBook::normalized()?;
+        let normalized = FontBook::build_bundled(true)?;
         let exact = FontBook::bundled()?;
         for name in [
             "Arial",
@@ -655,7 +1417,7 @@ mod normalization_tests {
 
     #[test]
     fn normalized_symbol_encoding_is_decoded_before_drawing() -> Result<(), DocsightError> {
-        let face = FontBook::normalized()?.resolve("Symbol", false, false)?;
+        let face = FontBook::build_bundled(true)?.resolve("Symbol", false, false)?;
         assert_eq!(face.decoded_text("\u{f0b7}")?, "•");
         assert!(face.shape("\u{f0b7}", 11.0)?.width > 0.0);
         assert!(face.shape("\u{10ffff}", 11.0).is_err());
