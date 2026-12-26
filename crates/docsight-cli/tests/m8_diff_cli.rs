@@ -1119,3 +1119,230 @@ fn diff_visual_reports_page_size_changed_without_white_fill()
     assert!(message.contains("5000 pixels"), "{message}");
     Ok(())
 }
+
+fn is_hex_lower(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn matches_diff_pattern(text: &str, pattern: &str) -> Result<bool, String> {
+    match pattern {
+        "^[0-9a-f]{64}$" => Ok(is_hex_lower(text, 64)),
+        "^doc_[0-9a-f]{32}$" => Ok(text
+            .strip_prefix("doc_")
+            .is_some_and(|rest| is_hex_lower(rest, 32))),
+        "^lin_[0-9a-f]{32}$" => Ok(text
+            .strip_prefix("lin_")
+            .is_some_and(|rest| is_hex_lower(rest, 32))),
+        "^diff_p[0-9]{4,}\\.png$" => Ok(text
+            .strip_prefix("diff_p")
+            .and_then(|rest| rest.strip_suffix(".png"))
+            .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit()))),
+        other => Err(format!("unsupported pattern {other}")),
+    }
+}
+
+fn validate_diff_schema(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    pointer: &str,
+    errors: &mut Vec<String>,
+) {
+    if let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+        if let Some(local) = reference.strip_prefix('#') {
+            if let Some(target) = root.pointer(local) {
+                validate_diff_schema(root, target, value, pointer, errors);
+            } else {
+                errors.push(format!("{pointer}: unresolved ref {reference}"));
+            }
+        } else {
+            errors.push(format!("{pointer}: unsupported ref {reference}"));
+        }
+        return;
+    }
+    if let Some(expected) = schema.get("const")
+        && expected != value
+    {
+        errors.push(format!("{pointer}: expected const {expected}, got {value}"));
+    }
+    if let Some(allowed) = schema.get("enum").and_then(serde_json::Value::as_array)
+        && !allowed.contains(value)
+    {
+        errors.push(format!("{pointer}: value {value} not in enum"));
+    }
+    if let Some(declared) = schema.get("type") {
+        let names: Vec<&str> = match declared {
+            serde_json::Value::String(name) => vec![name.as_str()],
+            serde_json::Value::Array(items) => {
+                items.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        let ok = names.iter().any(|name| match *name {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        });
+        if !ok {
+            errors.push(format!("{pointer}: expected type {declared}, got {value}"));
+            return;
+        }
+    }
+    if let Some(text) = value.as_str()
+        && let Some(pattern) = schema.get("pattern").and_then(serde_json::Value::as_str)
+    {
+        match matches_diff_pattern(text, pattern) {
+            Ok(true) => {}
+            Ok(false) => errors.push(format!("{pointer}: '{text}' does not match {pattern}")),
+            Err(err) => errors.push(format!("{pointer}: {err}")),
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(min) = schema.get("minimum").and_then(serde_json::Value::as_f64)
+            && number < min
+        {
+            errors.push(format!("{pointer}: {number} < minimum {min}"));
+        }
+        if let Some(max) = schema.get("maximum").and_then(serde_json::Value::as_f64)
+            && number > max
+        {
+            errors.push(format!("{pointer}: {number} > maximum {max}"));
+        }
+        if let Some(min) = schema
+            .get("exclusiveMinimum")
+            .and_then(serde_json::Value::as_f64)
+            && number <= min
+        {
+            errors.push(format!("{pointer}: {number} <= exclusiveMinimum {min}"));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+            for field in required.iter().filter_map(serde_json::Value::as_str) {
+                if !object.contains_key(field) {
+                    errors.push(format!("{pointer}: missing required field '{field}'"));
+                }
+            }
+        }
+        if let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (field, field_schema) in properties {
+                if let Some(field_value) = object.get(field) {
+                    validate_diff_schema(
+                        root,
+                        field_schema,
+                        field_value,
+                        &format!("{pointer}/{field}"),
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if let Some(min_items) = schema.get("minItems").and_then(serde_json::Value::as_u64)
+            && (items.len() as u64) < min_items
+        {
+            errors.push(format!(
+                "{pointer}: array length {} < minItems {min_items}",
+                items.len()
+            ));
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                validate_diff_schema(
+                    root,
+                    item_schema,
+                    item,
+                    &format!("{pointer}[{index}]"),
+                    errors,
+                );
+            }
+        }
+    }
+    if let Some(rules) = schema.get("allOf").and_then(serde_json::Value::as_array) {
+        for rule in rules {
+            if let Some(cond) = rule.get("if") {
+                let mut probe = Vec::new();
+                validate_diff_schema(root, cond, value, pointer, &mut probe);
+                if probe.is_empty()
+                    && let Some(then_schema) = rule.get("then")
+                {
+                    validate_diff_schema(root, then_schema, value, pointer, errors);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_select_summary_shrinks_payload_and_matches_schema() -> Result<(), Box<dyn std::error::Error>>
+{
+    let before = fixture("sample_headings.docx");
+    let after = fixture("sample_tables.docx");
+    let before_str = before.to_str().ok_or("before path")?;
+    let after_str = after.to_str().ok_or("after path")?;
+
+    let full_output = docsight()
+        .args(["diff", before_str, after_str, "--json"])
+        .output()?;
+    assert!(full_output.status.success());
+
+    let summary_output = docsight()
+        .args([
+            "diff", before_str, after_str, "--json", "--select", "summary",
+        ])
+        .output()?;
+    assert!(summary_output.status.success());
+
+    assert!(
+        summary_output.stdout.len().saturating_mul(5) < full_output.stdout.len(),
+        "expected summary ({}) to be >5x smaller than full ({})",
+        summary_output.stdout.len(),
+        full_output.stdout.len()
+    );
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let schema: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        root.join("schemas/v2/diff-result.json"),
+    )?)?;
+    let full_json: serde_json::Value = serde_json::from_slice(&full_output.stdout)?;
+    let mut full_errors = Vec::new();
+    validate_diff_schema(
+        &schema,
+        &schema,
+        &full_json["result"],
+        "/result",
+        &mut full_errors,
+    );
+    assert!(
+        full_errors.is_empty(),
+        "full schema errors: {full_errors:?}"
+    );
+
+    let summary_json: serde_json::Value = serde_json::from_slice(&summary_output.stdout)?;
+    let mut summary_errors = Vec::new();
+    validate_diff_schema(
+        &schema,
+        &schema["properties"]["summary"],
+        &summary_json["result"]["summary"],
+        "/result/summary",
+        &mut summary_errors,
+    );
+    assert!(
+        summary_errors.is_empty(),
+        "summary schema errors: {summary_errors:?}"
+    );
+    assert!(summary_json["result"].get("semantic").is_none());
+    Ok(())
+}

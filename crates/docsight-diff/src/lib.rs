@@ -1,11 +1,16 @@
 use docsight_core::{
-    Block, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect,
+    Block, BlockContent, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, Rect,
+    TableBlock,
 };
 use docsight_ingest::ingest_with_password as load_doc;
 use docsight_ooxml::inspect_opc_parts;
-use docsight_render::{RenderRequest, RenderTarget, encode_png, render_document_with_password};
-use docsight_tables::table_to_tsv_string;
+use docsight_render::{
+    PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget, encode_png, render_prepared,
+};
+use docsight_tables::{TableDiffSummary, canonical_table_digest, diff_table_cells};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -158,6 +163,13 @@ pub struct SemanticChangeRecord {
     pub lineage: Option<LineageRecord>,
     pub authoritative: bool,
     pub evidence: Vec<DiffEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_diff: Option<TableDiffSummary>,
+}
+
+pub struct SemanticDiffOutcome {
+    pub semantic: SemanticDiff,
+    pub warnings: Vec<Diagnostic>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -341,38 +353,88 @@ pub fn diff_documents_with_passwords(
     password_before: &[u8],
     password_after: &[u8],
 ) -> Result<DocumentDiffResult, DocsightError> {
-    let doc_before = load_doc(source_before, password_before)?;
-    let doc_after = load_doc(source_after, password_after)?;
-
     let package = diff_package(source_before, source_after)?;
-    let semantic = diff_semantic(&doc_before, &doc_after)?;
-
-    let pages_before =
-        u32::try_from(doc_before.pages.len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "diff pages".to_owned(),
-            limit: u64::from(u32::MAX),
-        })?;
-    let pages_after =
-        u32::try_from(doc_after.pages.len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "diff pages".to_owned(),
-            limit: u64::from(u32::MAX),
-        })?;
-
-    let (visual, visual_warnings) = if options.visual || options.emit_visual_artifacts {
-        let (visual, warnings) = diff_visual_with_passwords(VisualDiffInputs {
-            source_before,
-            source_after,
-            doc_before: &doc_before,
-            doc_after: &doc_after,
+    let (
+        semantic,
+        pages_before,
+        pages_after,
+        visual,
+        visual_warnings,
+        largest_drift_pt,
+        largest_drift_page,
+        before_warnings,
+        after_warnings,
+        semantic_warnings,
+    ) = if options.visual || options.emit_visual_artifacts {
+        let prepared_before = PreparedDocument::open_with_password(source_before, password_before)?;
+        let prepared_after = PreparedDocument::open_with_password(source_after, password_after)?;
+        let doc_before = prepared_before.document()?;
+        let doc_after = prepared_after.document()?;
+        let semantic_outcome = diff_semantic(doc_before, doc_after)?;
+        let semantic = semantic_outcome.semantic;
+        let semantic_warnings = semantic_outcome.warnings;
+        let pages_before =
+            u32::try_from(doc_before.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "diff pages".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        let pages_after =
+            u32::try_from(doc_after.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "diff pages".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        let (visual, warnings, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+            prepared_before: &prepared_before,
+            prepared_after: &prepared_after,
+            doc_before,
+            doc_after,
             dpi: options.dpi,
             threshold: options.threshold,
             emit_visual_artifacts: options.emit_visual_artifacts,
-            password_before,
-            password_after,
         })?;
-        (Some(visual), warnings)
+        let drift_pt = visual.largest_drift_pt;
+        let drift_page = visual.largest_drift_page;
+        (
+            semantic,
+            pages_before,
+            pages_after,
+            Some(visual),
+            warnings,
+            drift_pt,
+            drift_page,
+            doc_before.warnings.clone(),
+            doc_after.warnings.clone(),
+            semantic_warnings,
+        )
     } else {
-        (None, Vec::new())
+        let doc_before = load_doc(source_before, password_before)?;
+        let doc_after = load_doc(source_after, password_after)?;
+        let semantic_outcome = diff_semantic(&doc_before, &doc_after)?;
+        let semantic = semantic_outcome.semantic;
+        let semantic_warnings = semantic_outcome.warnings;
+        let pages_before =
+            u32::try_from(doc_before.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "diff pages".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        let pages_after =
+            u32::try_from(doc_after.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "diff pages".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        let (drift_pt, drift_page) = calculate_largest_drift(&doc_before, &doc_after);
+        (
+            semantic,
+            pages_before,
+            pages_after,
+            None,
+            Vec::new(),
+            drift_pt,
+            drift_page,
+            doc_before.warnings,
+            doc_after.warnings,
+            semantic_warnings,
+        )
     };
 
     let layout_changed_pages = visual
@@ -386,15 +448,10 @@ pub fn diff_documents_with_passwords(
             }
         });
 
-    let (largest_drift_pt, largest_drift_page) = if let Some(ref v) = visual {
-        (v.largest_drift_pt, v.largest_drift_page)
-    } else {
-        calculate_largest_drift(&doc_before, &doc_after)
-    };
-
     let mut combined_warnings = Vec::new();
-    combined_warnings.extend(doc_before.warnings);
-    combined_warnings.extend(doc_after.warnings);
+    combined_warnings.extend(before_warnings);
+    combined_warnings.extend(after_warnings);
+    combined_warnings.extend(semantic_warnings);
     combined_warnings.extend(
         semantic
             .lineage
@@ -431,12 +488,12 @@ pub fn diff_documents_with_passwords(
         format_before: source_before.format(),
         format_after: source_after.format(),
         before_document: DiffDocumentIdentity {
-            id: doc_before.id,
-            sha256: doc_before.sha256,
+            id: source_before.id(),
+            sha256: source_before.sha256().to_owned(),
         },
         after_document: DiffDocumentIdentity {
-            id: doc_after.id,
-            sha256: doc_after.sha256,
+            id: source_after.id(),
+            sha256: source_after.sha256().to_owned(),
         },
         package,
         semantic,
@@ -542,10 +599,22 @@ pub fn diff_package(
 const TEXT_SIMILARITY_THRESHOLD: f32 = 0.6;
 const STRUCTURAL_SIMILARITY_THRESHOLD: f32 = 0.5;
 const AMBIGUITY_MARGIN: f32 = 0.05;
+const MAX_INVERTED_POSTING_LEN: usize = 128;
+const MAX_EXACT_GROUP_FANOUT: usize = 64;
+const MAX_DENSE_NEIGHBOR_WINDOW: usize = 8;
+const MAX_CANDIDATES_PER_ITEM: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum TargetKind {
+    Heading,
+    Paragraph,
+    Table,
+    Figure,
+}
 
 #[derive(Clone, Default)]
 struct CachedText {
-    text: String,
+    digest: [u8; 32],
     tokens: BTreeSet<String>,
 }
 
@@ -557,6 +626,7 @@ struct Neighborhood {
 
 #[derive(Clone)]
 struct AlignItem {
+    target_kind: TargetKind,
     document_sha256: String,
     object_id: String,
     page: Option<u32>,
@@ -564,35 +634,37 @@ struct AlignItem {
     source_path: String,
     style_id: Option<String>,
     table_shape: Option<(u32, u32)>,
+    table_index: Option<usize>,
     image_digest: Option<String>,
     confidence: f32,
     neighborhood: Neighborhood,
-    key: String,
+    content_digest: [u8; 32],
+    key_digest: [u8; 32],
     key_tokens: BTreeSet<String>,
+    shingles: BTreeSet<[u8; 16]>,
     display: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct MatchedPair {
     before_index: usize,
     after_index: usize,
     exact: bool,
-    score: f32,
-    evidence: Vec<LineageEvidence>,
+    signals: PairSignals,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CandidatePair {
     before_index: usize,
     after_index: usize,
     exact: bool,
-    score: f32,
-    evidence: Vec<LineageEvidence>,
+    signals: PairSignals,
 }
 
 struct Alignment {
     pairs: Vec<MatchedPair>,
     ambiguities: Vec<AlignmentAmbiguity>,
+    warnings: Vec<Diagnostic>,
 }
 
 struct AlignmentAmbiguity {
@@ -609,11 +681,14 @@ struct DiffContext<'a> {
     target_type: &'a str,
     before_warnings: &'a [Diagnostic],
     after_warnings: &'a [Diagnostic],
+    before_tables: &'a [&'a TableBlock],
+    after_tables: &'a [&'a TableBlock],
 }
 
 struct AlignMetadata {
     style_id: Option<String>,
     table_shape: Option<(u32, u32)>,
+    table_index: Option<usize>,
     image_digest: Option<String>,
 }
 
@@ -631,6 +706,73 @@ struct PairSignals {
     score: f32,
 }
 
+#[derive(Default)]
+struct PruneTracker<'a> {
+    exact_buckets: BTreeSet<[u8; 32]>,
+    token_buckets: BTreeSet<&'a str>,
+    shingle_buckets: BTreeSet<[u8; 16]>,
+    structural_buckets: BTreeSet<(u8, u64)>,
+    source_path_buckets: BTreeSet<&'a str>,
+    image_digest_buckets: BTreeSet<&'a str>,
+    capped_items: u64,
+    pruned_pairs: u64,
+}
+
+impl PruneTracker<'_> {
+    fn bucket_count(&self) -> u64 {
+        (self.exact_buckets.len() as u64)
+            .saturating_add(self.token_buckets.len() as u64)
+            .saturating_add(self.shingle_buckets.len() as u64)
+            .saturating_add(self.structural_buckets.len() as u64)
+            .saturating_add(self.source_path_buckets.len() as u64)
+            .saturating_add(self.image_digest_buckets.len() as u64)
+            .saturating_add(self.capped_items)
+    }
+
+    fn into_diagnostic(self, target_type: &str) -> Option<Diagnostic> {
+        if self.pruned_pairs == 0 {
+            return None;
+        }
+        let buckets = self.bucket_count().max(1);
+        Some(Diagnostic {
+            code: "DIFF_CANDIDATE_PRUNED".to_owned(),
+            severity: docsight_core::DiagnosticSeverity::Warning,
+            message: format!(
+                "{target_type} candidate generation pruned {} candidate checks across {buckets} dense bucket(s)",
+                self.pruned_pairs
+            ),
+            effect: "some low-rarity fuzzy correspondences may not be evaluated; exact and highest-overlap candidates remain covered"
+                .to_owned(),
+            object: None,
+            page: None,
+            occurrences: u32::try_from(buckets).ok(),
+        })
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn sha256_tagged(tag: &[u8], bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(tag);
+    hasher.update([0]);
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn format_digest_label(digest: &[u8; 32]) -> String {
+    let mut output = String::with_capacity(7 + 32);
+    output.push_str("sha256:");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
 fn normalize_text(text: &str) -> String {
     text.split_whitespace()
         .map(str::to_lowercase)
@@ -638,14 +780,34 @@ fn normalize_text(text: &str) -> String {
         .join(" ")
 }
 
+fn compute_shingles(normalized_text: &str) -> BTreeSet<[u8; 16]> {
+    let words: Vec<&str> = normalized_text
+        .split(' ')
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut shingles = BTreeSet::new();
+    for pair in words.windows(2) {
+        let mut hasher = Sha256::new();
+        hasher.update(pair[0].as_bytes());
+        hasher.update([0]);
+        hasher.update(pair[1].as_bytes());
+        let digest = hasher.finalize();
+        let mut shingle = [0_u8; 16];
+        shingle.copy_from_slice(&digest[..16]);
+        shingles.insert(shingle);
+    }
+    shingles
+}
+
 fn cached_text(text: &str) -> CachedText {
-    let text = normalize_text(text);
-    let tokens = text
+    let normalized = normalize_text(text);
+    let digest = sha256_bytes(normalized.as_bytes());
+    let tokens = normalized
         .split(' ')
         .filter(|token| !token.is_empty())
         .map(str::to_owned)
         .collect();
-    CachedText { text, tokens }
+    CachedText { digest, tokens }
 }
 
 fn token_similarity(before: &BTreeSet<String>, after: &BTreeSet<String>) -> f32 {
@@ -665,18 +827,15 @@ fn text_similarity(before: &str, after: &str) -> f32 {
     token_similarity(&cached_text(before).tokens, &cached_text(after).tokens)
 }
 
-/// Identical objects that occur the same number of times in both documents are paired in
-/// document order, so repeated headings, paragraphs or images are not reported as removed and
-/// added. A change in the number of identical copies stays ambiguous.
 fn ordered_duplicate_pairs(before: &[AlignItem], after: &[AlignItem]) -> Vec<CandidatePair> {
-    let before_groups = key_groups(before);
-    let after_groups = key_groups(after);
+    let before_groups = content_groups(before);
+    let after_groups = content_groups(after);
     let mut pairs = Vec::new();
     for (key, before_indices) in &before_groups {
         let Some(after_indices) = after_groups.get(key) else {
             continue;
         };
-        if before_indices.len() < 2 || before_indices.len() != after_indices.len() {
+        if before_indices.len() != after_indices.len() {
             continue;
         }
         let group: Option<Vec<CandidatePair>> = before_indices
@@ -699,40 +858,355 @@ fn ordered_duplicate_pairs(before: &[AlignItem], after: &[AlignItem]) -> Vec<Can
     pairs
 }
 
-fn key_groups(items: &[AlignItem]) -> BTreeMap<&str, Vec<usize>> {
-    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+fn content_groups(items: &[AlignItem]) -> BTreeMap<(TargetKind, [u8; 32]), Vec<usize>> {
+    let mut groups: BTreeMap<(TargetKind, [u8; 32]), Vec<usize>> = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
-        groups.entry(item.key.as_str()).or_default().push(index);
+        groups
+            .entry((item.target_kind, item.content_digest))
+            .or_default()
+            .push(index);
     }
     groups
 }
 
-fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
-    let ordered = ordered_duplicate_pairs(before, after);
-    let ordered_before: std::collections::BTreeSet<usize> =
-        ordered.iter().map(|pair| pair.before_index).collect();
-    let ordered_after: std::collections::BTreeSet<usize> =
-        ordered.iter().map(|pair| pair.after_index).collect();
-    let mut candidates = Vec::new();
-    for (before_index, before_item) in before.iter().enumerate() {
-        if ordered_before.contains(&before_index) {
+fn prefix_filter_len(token_count: usize) -> usize {
+    if token_count == 0 {
+        return 0;
+    }
+    let min_overlap = token_count.saturating_mul(19).saturating_add(99) / 100;
+    token_count
+        .saturating_sub(min_overlap)
+        .saturating_add(1)
+        .min(token_count)
+}
+
+fn collect_window(
+    postings: &[usize],
+    anchor: usize,
+    radius: usize,
+    out: &mut BTreeMap<usize, CandidateHit>,
+) {
+    let center = postings.partition_point(|&value| value < anchor);
+    let start = center.saturating_sub(radius);
+    let end = center.saturating_add(radius).min(postings.len());
+    for &after_index in &postings[start..end] {
+        out.entry(after_index)
+            .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
+            .or_insert(CandidateHit {
+                exact_digest: false,
+                hits: 1,
+            });
+    }
+}
+
+fn collect_structural_postings(
+    postings: &[usize],
+    anchor: usize,
+    out: &mut BTreeMap<usize, CandidateHit>,
+) -> usize {
+    if postings.len() <= MAX_INVERTED_POSTING_LEN {
+        for &after_index in postings {
+            out.entry(after_index)
+                .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
+                .or_insert(CandidateHit {
+                    exact_digest: false,
+                    hits: 1,
+                });
+        }
+        0
+    } else {
+        let half = MAX_INVERTED_POSTING_LEN / 2;
+        let center = postings.partition_point(|&value| value < anchor);
+        let max_start = postings.len() - MAX_INVERTED_POSTING_LEN;
+        let start = center.saturating_sub(half).min(max_start);
+        for &after_index in &postings[start..start + MAX_INVERTED_POSTING_LEN] {
+            out.entry(after_index)
+                .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
+                .or_insert(CandidateHit {
+                    exact_digest: false,
+                    hits: 1,
+                });
+        }
+        postings.len() - MAX_INVERTED_POSTING_LEN
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CandidateHit {
+    exact_digest: bool,
+    hits: usize,
+}
+
+fn generate_candidates<'a>(
+    before: &'a [AlignItem],
+    after: &'a [AlignItem],
+    ordered_before: &[bool],
+    ordered_after: &[bool],
+    target_type: &str,
+) -> (Vec<CandidatePair>, Vec<Diagnostic>) {
+    let mut after_exact: BTreeMap<(TargetKind, [u8; 32]), Vec<usize>> = BTreeMap::new();
+    let mut after_tokens: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    let mut after_shingles: BTreeMap<[u8; 16], Vec<usize>> = BTreeMap::new();
+    let mut after_table_shape: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut after_table_rows: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut after_table_cols: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut after_source_path: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    let mut after_image_digest: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+
+    for (after_index, item) in after.iter().enumerate() {
+        if ordered_after[after_index] {
             continue;
         }
-        for (after_index, after_item) in after.iter().enumerate() {
-            if ordered_after.contains(&after_index) {
+        after_exact
+            .entry((item.target_kind, item.content_digest))
+            .or_default()
+            .push(after_index);
+        for token in &item.key_tokens {
+            after_tokens
+                .entry(token.as_str())
+                .or_default()
+                .push(after_index);
+        }
+        for &shingle in &item.shingles {
+            after_shingles.entry(shingle).or_default().push(after_index);
+        }
+        if let Some((rows, cols)) = item.table_shape {
+            after_table_shape
+                .entry((rows, cols))
+                .or_default()
+                .push(after_index);
+            after_table_rows.entry(rows).or_default().push(after_index);
+            after_table_cols.entry(cols).or_default().push(after_index);
+        }
+        if !item.source_path.is_empty()
+            && matches!(item.target_kind, TargetKind::Table | TargetKind::Figure)
+        {
+            after_source_path
+                .entry(item.source_path.as_str())
+                .or_default()
+                .push(after_index);
+        }
+        if let Some(digest) = item.image_digest.as_deref() {
+            after_image_digest
+                .entry(digest)
+                .or_default()
+                .push(after_index);
+        }
+    }
+
+    let mut prune = PruneTracker::default();
+    let mut candidates = Vec::new();
+    let mut per_item: BTreeMap<usize, CandidateHit> = BTreeMap::new();
+    let mut ordered_tokens: Vec<(usize, &'a str)> = Vec::new();
+
+    for (before_index, before_item) in before.iter().enumerate() {
+        if ordered_before[before_index] {
+            continue;
+        }
+        per_item.clear();
+
+        if let Some(postings) =
+            after_exact.get(&(before_item.target_kind, before_item.content_digest))
+        {
+            let take = postings.len().min(MAX_EXACT_GROUP_FANOUT);
+            if postings.len() > take {
+                prune.exact_buckets.insert(before_item.content_digest);
+                prune.pruned_pairs = prune
+                    .pruned_pairs
+                    .saturating_add((postings.len() - take) as u64);
+            }
+            for &after_index in &postings[..take] {
+                per_item.insert(
+                    after_index,
+                    CandidateHit {
+                        exact_digest: true,
+                        hits: usize::MAX,
+                    },
+                );
+            }
+        }
+
+        if let Some((rows, cols)) = before_item.table_shape {
+            if let Some(postings) = after_table_shape.get(&(rows, cols)) {
+                let skipped = collect_structural_postings(postings, before_index, &mut per_item);
+                if skipped > 0 {
+                    let key = (u64::from(rows) << 32) | u64::from(cols);
+                    prune.structural_buckets.insert((0, key));
+                    prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+                }
+            }
+            if let Some(postings) = after_table_rows.get(&rows) {
+                let skipped = collect_structural_postings(postings, before_index, &mut per_item);
+                if skipped > 0 {
+                    prune.structural_buckets.insert((1, u64::from(rows)));
+                    prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+                }
+            }
+            if let Some(postings) = after_table_cols.get(&cols) {
+                let skipped = collect_structural_postings(postings, before_index, &mut per_item);
+                if skipped > 0 {
+                    prune.structural_buckets.insert((2, u64::from(cols)));
+                    prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+                }
+            }
+        }
+
+        if let Some(digest) = before_item.image_digest.as_deref()
+            && let Some(postings) = after_image_digest.get(digest)
+        {
+            let skipped = collect_structural_postings(postings, before_index, &mut per_item);
+            if skipped > 0 {
+                prune.image_digest_buckets.insert(digest);
+                prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+            }
+        }
+
+        if !before_item.source_path.is_empty()
+            && matches!(
+                before_item.target_kind,
+                TargetKind::Table | TargetKind::Figure
+            )
+            && let Some(postings) = after_source_path.get(before_item.source_path.as_str())
+        {
+            let skipped = collect_structural_postings(postings, before_index, &mut per_item);
+            if skipped > 0 {
+                prune
+                    .source_path_buckets
+                    .insert(before_item.source_path.as_str());
+                prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+            }
+        }
+
+        ordered_tokens.clear();
+        for token in &before_item.key_tokens {
+            let frequency = after_tokens.get(token.as_str()).map_or(0, Vec::len);
+            ordered_tokens.push((frequency, token.as_str()));
+        }
+        let is_text_only = before_item.table_shape.is_none() && before_item.image_digest.is_none();
+        let token_limit = if is_text_only {
+            ordered_tokens.sort_unstable();
+            prefix_filter_len(ordered_tokens.len())
+        } else {
+            ordered_tokens.len()
+        };
+
+        let mut hit_dense_token = false;
+        for &(frequency, token) in ordered_tokens.iter().take(token_limit) {
+            if frequency == 0 {
                 continue;
             }
+            let Some(postings) = after_tokens.get(token) else {
+                continue;
+            };
+            if postings.len() <= MAX_INVERTED_POSTING_LEN {
+                for &after_index in postings {
+                    per_item
+                        .entry(after_index)
+                        .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
+                        .or_insert(CandidateHit {
+                            exact_digest: false,
+                            hits: 1,
+                        });
+                }
+            } else {
+                hit_dense_token = true;
+                prune.token_buckets.insert(token);
+                let window_max = MAX_DENSE_NEIGHBOR_WINDOW.saturating_mul(2);
+                let skipped = postings.len().saturating_sub(window_max);
+                prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+                collect_window(
+                    postings,
+                    before_index,
+                    MAX_DENSE_NEIGHBOR_WINDOW,
+                    &mut per_item,
+                );
+            }
+        }
+
+        if hit_dense_token {
+            for &shingle in &before_item.shingles {
+                let Some(postings) = after_shingles.get(&shingle) else {
+                    continue;
+                };
+                if postings.len() <= MAX_INVERTED_POSTING_LEN {
+                    for &after_index in postings {
+                        per_item
+                            .entry(after_index)
+                            .and_modify(|hit| hit.hits = hit.hits.saturating_add(2))
+                            .or_insert(CandidateHit {
+                                exact_digest: false,
+                                hits: 2,
+                            });
+                    }
+                } else {
+                    prune.shingle_buckets.insert(shingle);
+                    let window_max = MAX_DENSE_NEIGHBOR_WINDOW.saturating_mul(2);
+                    let skipped = postings.len().saturating_sub(window_max);
+                    prune.pruned_pairs = prune.pruned_pairs.saturating_add(skipped as u64);
+                    collect_window(
+                        postings,
+                        before_index,
+                        MAX_DENSE_NEIGHBOR_WINDOW,
+                        &mut per_item,
+                    );
+                }
+            }
+        }
+
+        let selected_indices: Vec<usize> = if per_item.len() > MAX_CANDIDATES_PER_ITEM {
+            let mut ranked: Vec<(bool, Reverse<usize>, &str, usize)> = per_item
+                .iter()
+                .map(|(&after_index, &hit)| {
+                    (
+                        !hit.exact_digest,
+                        Reverse(hit.hits),
+                        after[after_index].object_id.as_str(),
+                        after_index,
+                    )
+                })
+                .collect();
+            ranked.sort_unstable();
+            let dropped = ranked.len() - MAX_CANDIDATES_PER_ITEM;
+            prune.capped_items = prune.capped_items.saturating_add(1);
+            prune.pruned_pairs = prune.pruned_pairs.saturating_add(dropped as u64);
+            ranked
+                .into_iter()
+                .take(MAX_CANDIDATES_PER_ITEM)
+                .map(|(_, _, _, after_index)| after_index)
+                .collect()
+        } else {
+            per_item.keys().copied().collect()
+        };
+
+        for after_index in selected_indices {
             if let Some(candidate) =
-                candidate_pair(before_index, after_index, before_item, after_item)
+                candidate_pair(before_index, after_index, before_item, &after[after_index])
             {
                 candidates.push(candidate);
             }
         }
     }
+
+    let warnings = prune.into_diagnostic(target_type).into_iter().collect();
+    (candidates, warnings)
+}
+
+fn align_items(before: &[AlignItem], after: &[AlignItem], target_type: &str) -> Alignment {
+    let ordered = ordered_duplicate_pairs(before, after);
+    let mut ordered_before = vec![false; before.len()];
+    let mut ordered_after = vec![false; after.len()];
+    for pair in &ordered {
+        ordered_before[pair.before_index] = true;
+        ordered_after[pair.after_index] = true;
+    }
+
+    let (mut candidates, warnings) =
+        generate_candidates(before, after, &ordered_before, &ordered_after, target_type);
     candidates.sort_by(|left, right| {
         right
+            .signals
             .score
-            .total_cmp(&left.score)
+            .total_cmp(&left.signals.score)
             .then_with(|| {
                 before[left.before_index]
                     .object_id
@@ -745,30 +1219,31 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
             })
     });
 
+    let mut before_adj: Vec<Vec<usize>> = vec![Vec::new(); before.len()];
+    let mut after_adj: Vec<Vec<usize>> = vec![Vec::new(); after.len()];
+    for (pair_index, candidate) in candidates.iter().enumerate() {
+        before_adj[candidate.before_index].push(pair_index);
+        after_adj[candidate.after_index].push(pair_index);
+    }
+
     let mut before_ambiguous = BTreeMap::new();
-    for before_index in 0..before.len() {
-        let contenders = competing_candidates(&candidates, |candidate| {
-            candidate.before_index == before_index
-        });
-        if contenders.len() > 1 {
+    let mut ambiguous_before = vec![false; before.len()];
+    for (before_index, adj) in before_adj.iter().enumerate() {
+        if let Some(contenders) = competing_candidates_from_adj(&candidates, adj) {
+            ambiguous_before[before_index] = true;
             before_ambiguous.insert(before_index, contenders);
         }
     }
 
     let mut after_ambiguous = BTreeMap::new();
-    for after_index in 0..after.len() {
-        let contenders = competing_candidates(&candidates, |candidate| {
-            candidate.after_index == after_index
-        });
-        if contenders.len() > 1 {
+    let mut ambiguous_after = vec![false; after.len()];
+    for (after_index, adj) in after_adj.iter().enumerate() {
+        if let Some(contenders) = competing_candidates_from_adj(&candidates, adj) {
+            ambiguous_after[after_index] = true;
             after_ambiguous.insert(after_index, contenders);
         }
     }
 
-    let ambiguous_before: std::collections::BTreeSet<usize> =
-        before_ambiguous.keys().copied().collect();
-    let ambiguous_after: std::collections::BTreeSet<usize> =
-        after_ambiguous.keys().copied().collect();
     let mut before_matched = vec![false; before.len()];
     let mut after_matched = vec![false; after.len()];
     let mut pairs: Vec<MatchedPair> = ordered
@@ -777,13 +1252,12 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
             before_index: candidate.before_index,
             after_index: candidate.after_index,
             exact: candidate.exact,
-            score: candidate.score,
-            evidence: candidate.evidence,
+            signals: candidate.signals,
         })
         .collect();
     for candidate in &candidates {
-        if ambiguous_before.contains(&candidate.before_index)
-            || ambiguous_after.contains(&candidate.after_index)
+        if ambiguous_before[candidate.before_index]
+            || ambiguous_after[candidate.after_index]
             || before_matched[candidate.before_index]
             || after_matched[candidate.after_index]
         {
@@ -795,8 +1269,7 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
             before_index: candidate.before_index,
             after_index: candidate.after_index,
             exact: candidate.exact,
-            score: candidate.score,
-            evidence: candidate.evidence.clone(),
+            signals: candidate.signals,
         });
     }
     pairs.sort_by(|left, right| {
@@ -806,10 +1279,10 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
     });
 
     let mut ambiguities = Vec::new();
-    let mut covered_after = std::collections::BTreeSet::new();
+    let mut covered_after = vec![false; after.len()];
     for (before_index, contenders) in before_ambiguous {
         for contender in &contenders {
-            covered_after.insert(contender.after_index);
+            covered_after[contender.after_index] = true;
         }
         ambiguities.push(AlignmentAmbiguity {
             anchor: AmbiguityAnchor::Before(before_index),
@@ -817,7 +1290,7 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
         });
     }
     for (after_index, contenders) in after_ambiguous {
-        if covered_after.contains(&after_index) {
+        if covered_after[after_index] {
             continue;
         }
         ambiguities.push(AlignmentAmbiguity {
@@ -829,25 +1302,29 @@ fn align_items(before: &[AlignItem], after: &[AlignItem]) -> Alignment {
         ambiguity_anchor_key(left, before, after).cmp(&ambiguity_anchor_key(right, before, after))
     });
 
-    Alignment { pairs, ambiguities }
+    Alignment {
+        pairs,
+        ambiguities,
+        warnings,
+    }
 }
 
-fn competing_candidates(
+fn competing_candidates_from_adj(
     candidates: &[CandidatePair],
-    predicate: impl Fn(&CandidatePair) -> bool,
-) -> Vec<CandidatePair> {
-    let contenders: Vec<CandidatePair> = candidates
+    adj: &[usize],
+) -> Option<Vec<CandidatePair>> {
+    let &first_index = adj.first()?;
+    let &second_index = adj.get(1)?;
+    let best_score = candidates[first_index].signals.score;
+    if best_score - candidates[second_index].signals.score > AMBIGUITY_MARGIN {
+        return None;
+    }
+    let contenders: Vec<CandidatePair> = adj
         .iter()
-        .filter(|candidate| predicate(candidate))
-        .cloned()
+        .map(|&pair_index| candidates[pair_index])
+        .take_while(|candidate| best_score - candidate.signals.score <= AMBIGUITY_MARGIN)
         .collect();
-    let Some(best_score) = contenders.first().map(|candidate| candidate.score) else {
-        return Vec::new();
-    };
-    contenders
-        .into_iter()
-        .take_while(|candidate| best_score - candidate.score <= AMBIGUITY_MARGIN)
-        .collect()
+    (contenders.len() > 1).then_some(contenders)
 }
 
 fn add_weight(total: &mut f32, weighted: &mut f32, score: f32, weight: f32) {
@@ -870,14 +1347,20 @@ fn neighborhood_score(before: &Neighborhood, after: &Neighborhood) -> Option<f32
 }
 
 fn pair_signals(before: &AlignItem, after: &AlignItem) -> PairSignals {
-    let exact = before.key == after.key;
+    let exact =
+        before.target_kind == after.target_kind && before.content_digest == after.content_digest;
     let mut total_weight = 0.0_f32;
     let mut weighted_score = 0.0_f32;
-    let normalized_text = (!before.key.is_empty() || !after.key.is_empty()).then(|| {
-        let score = token_similarity(&before.key_tokens, &after.key_tokens);
-        add_weight(&mut total_weight, &mut weighted_score, score, 0.45);
-        score
-    });
+    let normalized_text =
+        (!before.key_tokens.is_empty() || !after.key_tokens.is_empty()).then(|| {
+            let score = if exact {
+                1.0
+            } else {
+                token_similarity(&before.key_tokens, &after.key_tokens)
+            };
+            add_weight(&mut total_weight, &mut weighted_score, score, 0.45);
+            score
+        });
     let source_path =
         (!before.source_path.is_empty() || !after.source_path.is_empty()).then(|| {
             let score = if before.source_path == after.source_path {
@@ -981,8 +1464,7 @@ fn candidate_pair(
         before_index,
         after_index,
         exact: signals.exact,
-        score: signals.score,
-        evidence: lineage_evidence(before, after, signals),
+        signals,
     })
 }
 
@@ -997,8 +1479,8 @@ fn lineage_evidence(
             kind: LineageEvidenceKind::NormalizedText,
             score,
             weight: 0.45,
-            before: Some(fingerprint_label(&before.key)),
-            after: Some(fingerprint_label(&after.key)),
+            before: Some(format_digest_label(&before.key_digest)),
+            after: Some(format_digest_label(&after.key_digest)),
         });
     }
     if let Some(score) = signals.source_path {
@@ -1109,68 +1591,50 @@ fn geometry_label(page: Option<u32>, bbox: Rect) -> String {
 }
 
 fn neighborhood_label(neighborhood: &Neighborhood) -> String {
-    let previous = neighborhood
-        .previous
-        .as_ref()
-        .map_or_else(|| "none".to_owned(), |value| fingerprint_label(&value.text));
-    let next = neighborhood
-        .next
-        .as_ref()
-        .map_or_else(|| "none".to_owned(), |value| fingerprint_label(&value.text));
+    let previous = neighborhood.previous.as_ref().map_or_else(
+        || "none".to_owned(),
+        |value| format_digest_label(&value.digest),
+    );
+    let next = neighborhood.next.as_ref().map_or_else(
+        || "none".to_owned(),
+        |value| format_digest_label(&value.digest),
+    );
     format!("previous={previous};next={next}")
 }
 
-fn fingerprint_label(value: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    let digest = Sha256::digest(value.as_bytes());
-    let suffix: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{suffix}")
-}
-
-fn moved_exact_pairs(pairs: &[MatchedPair]) -> std::collections::BTreeSet<usize> {
-    let exact: Vec<&MatchedPair> = pairs.iter().filter(|pair| pair.exact).collect();
-    let before_indices: Vec<usize> = exact.iter().map(|pair| pair.before_index).collect();
-    if before_indices.is_empty() {
-        return std::collections::BTreeSet::new();
-    }
-    let mut lengths = vec![1_usize; before_indices.len()];
-    let mut previous = vec![usize::MAX; before_indices.len()];
-    for current in (0..before_indices.len()).rev() {
-        for earlier in (current + 1)..before_indices.len() {
-            if before_indices[earlier] > before_indices[current]
-                && lengths[earlier] + 1 > lengths[current]
-            {
-                lengths[current] = lengths[earlier] + 1;
-                previous[current] = earlier;
-            }
-        }
-    }
-    let mut best = 0_usize;
-    for (index, length) in lengths.iter().enumerate() {
-        if *length > lengths[best] {
-            best = index;
-        }
-    }
-    let mut stable = std::collections::BTreeSet::new();
-    let mut current = Some(best);
-    while let Some(index) = current {
-        stable.insert(exact[index].after_index);
-        current = if previous[index] == usize::MAX {
-            None
-        } else {
-            Some(previous[index])
-        };
-    }
-    pairs
+fn moved_exact_pairs(pairs: &[MatchedPair]) -> BTreeSet<usize> {
+    let exact_positions: Vec<usize> = pairs
         .iter()
         .enumerate()
-        .filter(|(_, pair)| pair.exact && stable.contains(&pair.after_index))
+        .filter(|(_, pair)| pair.exact)
         .map(|(position, _)| position)
-        .collect()
+        .collect();
+    if exact_positions.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous: Vec<usize> = vec![usize::MAX; exact_positions.len()];
+    for (slot, &pair_pos) in exact_positions.iter().enumerate() {
+        let value = pairs[pair_pos].before_index;
+        let pile = tails
+            .partition_point(|&tail_slot| pairs[exact_positions[tail_slot]].before_index < value);
+        if pile > 0 {
+            previous[slot] = tails[pile - 1];
+        }
+        if pile == tails.len() {
+            tails.push(slot);
+        } else {
+            tails[pile] = slot;
+        }
+    }
+    let mut stable = BTreeSet::new();
+    let mut current = tails.last().copied();
+    while let Some(slot) = current {
+        stable.insert(exact_positions[slot]);
+        let next = previous[slot];
+        current = if next == usize::MAX { None } else { Some(next) };
+    }
+    stable
 }
 
 fn lineage_id(target_type: &str, before: &AlignItem, after: &AlignItem) -> String {
@@ -1259,9 +1723,9 @@ fn matched_lineage(
         target_type: target_type.to_owned(),
         before_object: Some(before.object_id.clone()),
         after_object: Some(after.object_id.clone()),
-        match_score: pair.score,
+        match_score: pair.signals.score,
         kind,
-        evidence: pair.evidence.clone(),
+        evidence: lineage_evidence(before, after, pair.signals),
         candidates: Vec::new(),
     }
 }
@@ -1279,17 +1743,31 @@ fn ambiguous_lineage(
     let match_score = ambiguity
         .candidates
         .first()
-        .map_or(0.0, |candidate| candidate.score);
+        .map_or(0.0, |candidate| candidate.signals.score);
     let candidates = ambiguity
         .candidates
         .iter()
         .map(|candidate| LineageCandidate {
             before_object: Some(before[candidate.before_index].object_id.clone()),
             after_object: Some(after[candidate.after_index].object_id.clone()),
-            match_score: candidate.score,
-            evidence: candidate.evidence.clone(),
+            match_score: candidate.signals.score,
+            evidence: lineage_evidence(
+                &before[candidate.before_index],
+                &after[candidate.after_index],
+                candidate.signals,
+            ),
         })
         .collect();
+    let evidence = ambiguity
+        .candidates
+        .first()
+        .map_or_else(Vec::new, |candidate| {
+            lineage_evidence(
+                &before[candidate.before_index],
+                &after[candidate.after_index],
+                candidate.signals,
+            )
+        });
     LineageRecord {
         id: ambiguity_id(
             target_type,
@@ -1304,10 +1782,7 @@ fn ambiguous_lineage(
         after_object,
         match_score,
         kind: None,
-        evidence: ambiguity
-            .candidates
-            .first()
-            .map_or_else(Vec::new, |candidate| candidate.evidence.clone()),
+        evidence,
         candidates,
     }
 }
@@ -1327,16 +1802,40 @@ fn push_change_record(
         (_, Some(before), _) => (Some(before.object_id.clone()), before.page),
         (_, None, None) => (None, None),
     };
+    let table_diff = match (kind, before_item, after_item) {
+        (ChangeKind::Modified, Some(before), Some(after))
+            if before.target_kind == TargetKind::Table
+                && after.target_kind == TargetKind::Table =>
+        {
+            match (before.table_index, after.table_index) {
+                (Some(before_idx), Some(after_idx)) => Some(diff_table_cells(
+                    context.before_tables[before_idx],
+                    context.after_tables[after_idx],
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let (description, before_text, after_text) = match (before_item, after_item) {
-        (Some(before), Some(after)) if kind == ChangeKind::Modified => (
-            format!(
-                "{target_type} modified (match score {score:.3})",
-                target_type = context.target_type,
-                score = lineage.as_ref().map_or(1.0, |record| record.match_score)
-            ),
-            Some(before.display.clone()),
-            Some(after.display.clone()),
-        ),
+        (Some(before), Some(after)) if kind == ChangeKind::Modified => {
+            let score = lineage.as_ref().map_or(1.0, |record| record.match_score);
+            let description = match table_diff.as_ref().map(TableDiffSummary::format_summary) {
+                Some(detail) if !detail.is_empty() => format!(
+                    "{target_type} modified (match score {score:.3}): {detail}",
+                    target_type = context.target_type
+                ),
+                _ => format!(
+                    "{target_type} modified (match score {score:.3})",
+                    target_type = context.target_type
+                ),
+            };
+            (
+                description,
+                Some(before.display.clone()),
+                Some(after.display.clone()),
+            )
+        }
         (Some(before), Some(after)) => (
             format!(
                 "{target_type} moved: was position-linked to \"{}\"",
@@ -1375,6 +1874,7 @@ fn push_change_record(
         lineage,
         authoritative,
         evidence,
+        table_diff,
     });
     Ok(())
 }
@@ -1401,9 +1901,11 @@ fn diff_collection(
     context: &DiffContext<'_>,
     records: &mut Vec<SemanticChangeRecord>,
     lineage: &mut Vec<LineageRecord>,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<ChangeCounter, DocsightError> {
     let mut counter = ChangeCounter::default();
-    let alignment = align_items(before, after);
+    let alignment = align_items(before, after, context.target_type);
+    warnings.extend(alignment.warnings);
     let stable_positions = moved_exact_pairs(&alignment.pairs);
 
     let mut handled_before = vec![false; before.len()];
@@ -1504,26 +2006,36 @@ fn diff_collection(
     Ok(counter)
 }
 
-pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff, DocsightError> {
+pub fn diff_semantic(
+    before: &Document,
+    after: &Document,
+) -> Result<SemanticDiffOutcome, DocsightError> {
     let mut records = Vec::new();
     let mut lineage = Vec::new();
+    let mut warnings = Vec::new();
     let before_neighborhoods = document_neighborhoods(before);
     let after_neighborhoods = document_neighborhoods(after);
+    let before_tables: Vec<&TableBlock> = before.tables().map(|(_, table)| table).collect();
+    let after_tables: Vec<&TableBlock> = after.tables().map(|(_, table)| table).collect();
 
     let heading_items =
         |document: &Document, neighborhoods: &BTreeMap<String, Neighborhood>| -> Vec<AlignItem> {
             document
                 .headings()
                 .map(|(block, heading)| {
+                    let key = normalize_text(&format!("h{}:{}", heading.level, heading.text));
                     align_item(
+                        TargetKind::Heading,
                         document,
                         neighborhoods,
                         block,
-                        normalize_text(&format!("h{}:{}", heading.level, heading.text)),
+                        key,
+                        None,
                         heading.text.clone(),
                         AlignMetadata {
                             style_id: heading.style_id.clone(),
                             table_shape: None,
+                            table_index: None,
                             image_digest: None,
                         },
                     )
@@ -1537,9 +2049,12 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
             target_type: "heading",
             before_warnings: &before.warnings,
             after_warnings: &after.warnings,
+            before_tables: &before_tables,
+            after_tables: &after_tables,
         },
         &mut records,
         &mut lineage,
+        &mut warnings,
     )?;
 
     let paragraph_items =
@@ -1547,15 +2062,19 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
             document
                 .paragraphs()
                 .map(|(block, paragraph)| {
+                    let key = normalize_text(&paragraph.text);
                     align_item(
+                        TargetKind::Paragraph,
                         document,
                         neighborhoods,
                         block,
-                        normalize_text(&paragraph.text),
+                        key,
+                        None,
                         paragraph.text.clone(),
                         AlignMetadata {
                             style_id: paragraph.style_id.clone(),
                             table_shape: None,
+                            table_index: None,
                             image_digest: None,
                         },
                     )
@@ -1569,25 +2088,34 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
             target_type: "paragraph",
             before_warnings: &before.warnings,
             after_warnings: &after.warnings,
+            before_tables: &before_tables,
+            after_tables: &after_tables,
         },
         &mut records,
         &mut lineage,
+        &mut warnings,
     )?;
 
     let table_items =
         |document: &Document, neighborhoods: &BTreeMap<String, Neighborhood>| -> Vec<AlignItem> {
             document
                 .tables()
-                .map(|(block, table)| {
+                .enumerate()
+                .map(|(table_index, (block, table))| {
+                    let canonical_digest = canonical_table_digest(table);
+                    let token_text = canonical_table_token_text(table);
                     align_item(
+                        TargetKind::Table,
                         document,
                         neighborhoods,
                         block,
-                        normalize_text(&table_to_tsv_string(table)),
+                        token_text,
+                        Some(canonical_digest),
                         format!("{}x{}", table.rows, table.columns),
                         AlignMetadata {
                             style_id: None,
                             table_shape: Some((table.rows, table.columns)),
+                            table_index: Some(table_index),
                             image_digest: None,
                         },
                     )
@@ -1601,15 +2129,17 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
             target_type: "table",
             before_warnings: &before.warnings,
             after_warnings: &after.warnings,
+            before_tables: &before_tables,
+            after_tables: &after_tables,
         },
         &mut records,
         &mut lineage,
+        &mut warnings,
     )?;
 
-    let figure_items = |document: &Document,
-                        neighborhoods: &BTreeMap<String, Neighborhood>|
-     -> Vec<AlignItem> {
-        document
+    let figure_items =
+        |document: &Document, neighborhoods: &BTreeMap<String, Neighborhood>| -> Vec<AlignItem> {
+            document
             .figures()
             .map(|(block, figure)| {
                 let relationship = figure.resource_id.as_deref().unwrap_or("<none>");
@@ -1627,23 +2157,27 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
                     }
                     (None, None, None) => "unidentified figure".to_owned(),
                 };
+                let key = normalize_text(&format!(
+                    "resource {relationship} digest {digest_label} alt {alt_text} caption {caption}"
+                ));
                 align_item(
+                    TargetKind::Figure,
                     document,
                     neighborhoods,
                     block,
-                    normalize_text(&format!(
-                        "resource {relationship} digest {digest_label} alt {alt_text} caption {caption}"
-                    )),
+                    key,
+                    None,
                     display,
                     AlignMetadata {
                         style_id: None,
                         table_shape: None,
+                        table_index: None,
                         image_digest: digest.map(str::to_owned),
                     },
                 )
             })
             .collect()
-    };
+        };
     let images = diff_collection(
         &figure_items(before, &before_neighborhoods),
         &figure_items(after, &after_neighborhoods),
@@ -1651,9 +2185,12 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
             target_type: "figure",
             before_warnings: &before.warnings,
             after_warnings: &after.warnings,
+            before_tables: &before_tables,
+            after_tables: &after_tables,
         },
         &mut records,
         &mut lineage,
+        &mut warnings,
     )?;
 
     records.sort_by(|left, right| {
@@ -1697,28 +2234,74 @@ pub fn diff_semantic(before: &Document, after: &Document) -> Result<SemanticDiff
         limit: u64::from(u32::MAX),
     })?;
 
-    Ok(SemanticDiff {
-        total_changes,
-        headings,
-        paragraphs,
-        tables,
-        images,
-        records,
-        lineage,
-        lineage_ambiguous,
-        evidence_limited_changes,
+    Ok(SemanticDiffOutcome {
+        semantic: SemanticDiff {
+            total_changes,
+            headings,
+            paragraphs,
+            tables,
+            images,
+            records,
+            lineage,
+            lineage_ambiguous,
+            evidence_limited_changes,
+        },
+        warnings,
     })
 }
 
+fn canonical_table_token_text(table: &TableBlock) -> String {
+    let mut cells: Vec<&docsight_core::TableCell> = table.cells.iter().collect();
+    cells.sort_by_key(|cell| (cell.row, cell.column, cell.row_span, cell.column_span));
+    let mut joined = String::new();
+    for cell in cells {
+        let normalized = normalize_text(&cell.text);
+        if normalized.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&normalized);
+    }
+    joined
+}
+
+fn target_kind_tag(target_kind: TargetKind) -> &'static [u8] {
+    match target_kind {
+        TargetKind::Heading => b"heading",
+        TargetKind::Paragraph => b"paragraph",
+        TargetKind::Table => b"table",
+        TargetKind::Figure => b"figure",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn align_item(
+    target_kind: TargetKind,
     document: &Document,
     neighborhoods: &BTreeMap<String, Neighborhood>,
     block: &Block,
-    key: String,
+    normalized_key: String,
+    explicit_digest: Option<[u8; 32]>,
     display: String,
     metadata: AlignMetadata,
 ) -> AlignItem {
+    let (content_digest, key_digest) = match explicit_digest {
+        Some(digest) => (digest, digest),
+        None => (
+            sha256_tagged(target_kind_tag(target_kind), normalized_key.as_bytes()),
+            sha256_bytes(normalized_key.as_bytes()),
+        ),
+    };
+    let shingles = compute_shingles(&normalized_key);
+    let key_tokens = normalized_key
+        .split(' ')
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
     AlignItem {
+        target_kind,
         document_sha256: document.sha256.clone(),
         object_id: block.id.to_string(),
         page: block.page,
@@ -1726,30 +2309,45 @@ fn align_item(
         source_path: block.source.path.clone(),
         style_id: metadata.style_id,
         table_shape: metadata.table_shape,
+        table_index: metadata.table_index,
         image_digest: metadata.image_digest,
         confidence: block.confidence,
         neighborhood: neighborhoods
             .get(block.id.as_str())
             .cloned()
             .unwrap_or_default(),
-        key_tokens: cached_text(&key).tokens,
-        key,
+        content_digest,
+        key_digest,
+        key_tokens,
+        shingles,
         display,
     }
+}
+
+fn cached_text_from_block(block: &Block) -> Option<CachedText> {
+    let cached = match &block.content {
+        BlockContent::Paragraph(b) => cached_text(&b.text),
+        BlockContent::Heading(b) => cached_text(&b.text),
+        BlockContent::ListItem(b) => cached_text(&b.text),
+        BlockContent::Table(t) => cached_text(&canonical_table_token_text(t)),
+        BlockContent::Figure(b) => cached_text(
+            b.caption
+                .as_deref()
+                .or(b.alt_text.as_deref())
+                .unwrap_or_default(),
+        ),
+        BlockContent::Shape(b) => cached_text(b.label.as_deref().unwrap_or_default()),
+        BlockContent::Note(b) => cached_text(&b.text),
+        BlockContent::Unknown(b) => cached_text(b.details.as_deref().unwrap_or_default()),
+    };
+    (!cached.tokens.is_empty()).then_some(cached)
 }
 
 fn document_neighborhoods(document: &Document) -> BTreeMap<String, Neighborhood> {
     let text: Vec<Option<Arc<CachedText>>> = document
         .blocks
         .iter()
-        .map(|block| {
-            let cached = cached_text(&block.text());
-            if cached.text.is_empty() {
-                None
-            } else {
-                Some(Arc::new(cached))
-            }
-        })
+        .map(|block| cached_text_from_block(block).map(Arc::new))
         .collect();
     let mut previous = vec![None; document.blocks.len()];
     let mut last = None;
@@ -1883,19 +2481,50 @@ fn append_confidence_evidence(
     });
 }
 
+fn non_empty_text_drift_digest(text: &str) -> Option<[u8; 32]> {
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(sha256_tagged(b"drift:text", text.as_bytes()))
+    }
+}
+
+fn block_drift_digest(block: &Block) -> Option<[u8; 32]> {
+    match &block.content {
+        BlockContent::Paragraph(b) => non_empty_text_drift_digest(&b.text),
+        BlockContent::Heading(b) => non_empty_text_drift_digest(&b.text),
+        BlockContent::ListItem(b) => non_empty_text_drift_digest(&b.text),
+        BlockContent::Table(t) => {
+            if t.cells.iter().any(|cell| !cell.text.trim().is_empty()) {
+                let table_digest = canonical_table_digest(t);
+                Some(sha256_tagged(b"drift:table", &table_digest))
+            } else {
+                None
+            }
+        }
+        BlockContent::Figure(b) => b
+            .caption
+            .as_deref()
+            .or(b.alt_text.as_deref())
+            .and_then(non_empty_text_drift_digest),
+        BlockContent::Shape(b) => b.label.as_deref().and_then(non_empty_text_drift_digest),
+        BlockContent::Note(b) => non_empty_text_drift_digest(&b.text),
+        BlockContent::Unknown(b) => b.details.as_deref().and_then(non_empty_text_drift_digest),
+    }
+}
+
 fn calculate_largest_drift(before: &Document, after: &Document) -> (Option<f32>, Option<u32>) {
-    let mut after_ranges: BTreeMap<(String, u32), (f32, f32)> = BTreeMap::new();
+    let mut after_ranges: BTreeMap<([u8; 32], u32), (f32, f32)> = BTreeMap::new();
     for block in &after.blocks {
-        let text = block.text();
         let (Some(page), Some(bbox)) = (block.page, block.bbox) else {
             continue;
         };
-        if text.trim().is_empty() {
+        let Some(digest) = block_drift_digest(block) else {
             continue;
-        }
+        };
         let y0 = bbox.y0;
         after_ranges
-            .entry((text, page))
+            .entry((digest, page))
             .and_modify(|(minimum, maximum)| {
                 *minimum = minimum.min(y0);
                 *maximum = maximum.max(y0);
@@ -1906,15 +2535,14 @@ fn calculate_largest_drift(before: &Document, after: &Document) -> (Option<f32>,
     let mut max_drift = 0.0_f32;
     let mut drift_page = None;
     for block in &before.blocks {
-        let text = block.text();
         let (Some(page), Some(bbox)) = (block.page, block.bbox) else {
             continue;
         };
-        if text.trim().is_empty() {
+        let Some(digest) = block_drift_digest(block) else {
             continue;
-        }
+        };
         let y0 = bbox.y0;
-        let Some((minimum, maximum)) = after_ranges.get(&(text, page)) else {
+        let Some((minimum, maximum)) = after_ranges.get(&(digest, page)) else {
             continue;
         };
         let drift = (minimum - y0).abs().max((maximum - y0).abs());
@@ -1968,19 +2596,46 @@ struct VisualDiffInputs<'a> {
     password_after: &'a [u8],
 }
 
+struct VisualDiffPreparedInputs<'a> {
+    prepared_before: &'a PreparedDocument<'a>,
+    prepared_after: &'a PreparedDocument<'a>,
+    doc_before: &'a Document,
+    doc_after: &'a Document,
+    dpi: u16,
+    threshold: u8,
+    emit_visual_artifacts: bool,
+}
+
 fn diff_visual_with_passwords(
     inputs: VisualDiffInputs<'_>,
 ) -> Result<(VisualDiff, Vec<Diagnostic>), DocsightError> {
-    let VisualDiffInputs {
-        source_before,
-        source_after,
+    let prepared_before =
+        PreparedDocument::open_with_password(inputs.source_before, inputs.password_before)?;
+    let prepared_after =
+        PreparedDocument::open_with_password(inputs.source_after, inputs.password_after)?;
+    let (visual, warnings, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+        prepared_before: &prepared_before,
+        prepared_after: &prepared_after,
+        doc_before: inputs.doc_before,
+        doc_after: inputs.doc_after,
+        dpi: inputs.dpi,
+        threshold: inputs.threshold,
+        emit_visual_artifacts: inputs.emit_visual_artifacts,
+    })?;
+    Ok((visual, warnings))
+}
+
+fn diff_visual_prepared(
+    inputs: VisualDiffPreparedInputs<'_>,
+) -> Result<(VisualDiff, Vec<Diagnostic>, u64), DocsightError> {
+    let VisualDiffPreparedInputs {
+        prepared_before,
+        prepared_after,
         doc_before,
         doc_after,
         dpi,
         threshold,
         emit_visual_artifacts,
-        password_before,
-        password_after,
     } = inputs;
     let mut reason_code_set: BTreeSet<String> = visual_reason_codes(doc_before, doc_after, None)
         .into_iter()
@@ -2003,6 +2658,7 @@ fn diff_visual_with_passwords(
     let mut layout_changed_pages = 0_u32;
     let mut changed_area_pixels = 0_u64;
     let mut compared_area_pixels = 0_u64;
+    let mut diff_png_encodes = 0_u64;
     let mut page_diffs = Vec::new();
 
     for p in 1..=max_pages {
@@ -2011,19 +2667,19 @@ fn diff_visual_with_passwords(
             dpi,
         };
         let before_image = if p <= pages_before {
-            Some(render_document_with_password(
-                source_before,
+            Some(render_prepared(
+                prepared_before,
                 &request,
-                password_before,
+                RenderOutputMode::PixelsOnly,
             )?)
         } else {
             None
         };
         let after_image = if p <= pages_after {
-            Some(render_document_with_password(
-                source_after,
+            Some(render_prepared(
+                prepared_after,
                 &request,
-                password_after,
+                RenderOutputMode::PixelsOnly,
             )?)
         } else {
             None
@@ -2048,14 +2704,18 @@ fn diff_visual_with_passwords(
                     resource: "visual diff pixels".to_owned(),
                     limit: u64::from(u32::MAX),
                 })?;
-        let canvas_bytes = usize::try_from(total_pixels)
-            .ok()
-            .and_then(|pixels| pixels.checked_mul(3))
-            .ok_or_else(|| DocsightError::ResourceLimit {
-                resource: "visual diff raster bytes".to_owned(),
-                limit: u64::from(u32::MAX) * 3,
-            })?;
-        let mut diff_canvas = vec![245_u8; canvas_bytes];
+        let mut diff_canvas = if emit_visual_artifacts {
+            let canvas_bytes = usize::try_from(total_pixels)
+                .ok()
+                .and_then(|pixels| pixels.checked_mul(3))
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "visual diff raster bytes".to_owned(),
+                    limit: u64::from(u32::MAX) * 3,
+                })?;
+            Some(vec![245_u8; canvas_bytes])
+        } else {
+            None
+        };
         let scale = 72.0 / f32::from(dpi);
         let mut page_reason_codes = visual_reason_codes(doc_before, doc_after, Some(p));
         let (changed_pixels, changed_regions) = match (&before_image, &after_image) {
@@ -2067,7 +2727,7 @@ fn diff_visual_with_passwords(
                     height,
                     threshold,
                     scale,
-                    &mut diff_canvas,
+                    diff_canvas.as_deref_mut(),
                 )?;
                 let size_changed = before.metadata.width_px != after.metadata.width_px
                     || before.metadata.height_px != after.metadata.height_px
@@ -2094,11 +2754,15 @@ fn diff_visual_with_passwords(
                 (comparison.changed_pixels, comparison.changed_regions)
             }
             (Some(before), None) => {
-                fill_changed_canvas(&mut diff_canvas);
+                if let Some(canvas) = diff_canvas.as_deref_mut() {
+                    fill_changed_canvas(canvas);
+                }
                 (total_pixels, vec![before.metadata.bbox])
             }
             (None, Some(after)) => {
-                fill_changed_canvas(&mut diff_canvas);
+                if let Some(canvas) = diff_canvas.as_deref_mut() {
+                    fill_changed_canvas(canvas);
+                }
                 (total_pixels, vec![after.metadata.bbox])
             }
             (None, None) => {
@@ -2132,25 +2796,28 @@ fn diff_visual_with_passwords(
                 resource: "visual diff compared area".to_owned(),
                 limit: u64::MAX,
             })?;
-        let (diff_png, artifact) = if changed_pixels > 0 || emit_visual_artifacts {
-            let png_bytes = encode_png(width, height, &diff_canvas)?;
-            let artifact = if emit_visual_artifacts {
-                Some(VisualDiffArtifact {
-                    relative_path: format!("diff_p{p:04}.png"),
-                    media_type: "image/png".to_owned(),
-                    bytes: u64::try_from(png_bytes.len()).map_err(|_| {
-                        DocsightError::ResourceLimit {
-                            resource: "visual diff artifact bytes".to_owned(),
-                            limit: u64::MAX,
-                        }
-                    })?,
-                    sha256: sha256_hex(&png_bytes),
-                    width_px: width,
-                    height_px: height,
-                })
-            } else {
-                None
-            };
+        let (diff_png, artifact) = if emit_visual_artifacts {
+            let canvas = diff_canvas
+                .as_deref()
+                .ok_or_else(|| DocsightError::BackendFailure {
+                    backend: "docsight-diff".to_owned(),
+                    message: "visual diff canvas was not allocated".to_owned(),
+                })?;
+            let png_bytes = encode_png(width, height, canvas)?;
+            diff_png_encodes = diff_png_encodes.saturating_add(1);
+            let artifact = Some(VisualDiffArtifact {
+                relative_path: format!("diff_p{p:04}.png"),
+                media_type: "image/png".to_owned(),
+                bytes: u64::try_from(png_bytes.len()).map_err(|_| {
+                    DocsightError::ResourceLimit {
+                        resource: "visual diff artifact bytes".to_owned(),
+                        limit: u64::MAX,
+                    }
+                })?,
+                sha256: sha256_hex(&png_bytes),
+                width_px: width,
+                height_px: height,
+            });
             (Some(png_bytes), artifact)
         } else {
             (None, None)
@@ -2204,6 +2871,7 @@ fn diff_visual_with_passwords(
             page_diffs,
         },
         visual_warnings,
+        diff_png_encodes,
     ))
 }
 
@@ -2268,7 +2936,7 @@ fn compare_visual_pages(
     height: u32,
     threshold: u8,
     scale: f32,
-    diff_canvas: &mut [u8],
+    mut diff_canvas: Option<&mut [u8]>,
 ) -> Result<VisualPageComparison, DocsightError> {
     let mut changed_pixels = 0_u32;
     let mut missing_pixels = 0_u32;
@@ -2302,7 +2970,6 @@ fn compare_visual_pages(
                     (true, None)
                 }
             };
-            let output_index = rgb_index(x, y, width)?;
             if changed {
                 changed_pixels =
                     changed_pixels
@@ -2311,19 +2978,24 @@ fn compare_visual_pages(
                             resource: "changed visual diff pixels".to_owned(),
                             limit: u64::from(u32::MAX),
                         })?;
-                diff_canvas[output_index] = 235;
-                diff_canvas[output_index + 1] = 40;
-                diff_canvas[output_index + 2] = 40;
+                if let Some(canvas) = diff_canvas.as_deref_mut() {
+                    let output_index = rgb_index(x, y, width)?;
+                    canvas[output_index] = 235;
+                    canvas[output_index + 1] = 40;
+                    canvas[output_index + 2] = 40;
+                }
                 let x_pt = x as f32 * scale;
                 let y_pt = y as f32 * scale;
                 min_x_pt = min_x_pt.min(x_pt);
                 min_y_pt = min_y_pt.min(y_pt);
                 max_x_pt = max_x_pt.max(x_pt);
                 max_y_pt = max_y_pt.max(y_pt);
-            } else if let Some(subdued) = subdued_gray {
-                diff_canvas[output_index] = subdued;
-                diff_canvas[output_index + 1] = subdued;
-                diff_canvas[output_index + 2] = subdued;
+            } else if let (Some(canvas), Some(subdued)) = (diff_canvas.as_deref_mut(), subdued_gray)
+            {
+                let output_index = rgb_index(x, y, width)?;
+                canvas[output_index] = subdued;
+                canvas[output_index + 1] = subdued;
+                canvas[output_index + 2] = subdued;
             }
         }
     }
@@ -2449,16 +3121,30 @@ mod tests {
 #[cfg(test)]
 mod m13_lineage_tests {
     use super::{
-        AlignItem, ChangeKind, LineageStatus, Neighborhood, align_items, ambiguous_lineage,
-        cached_text, moved_exact_pairs, text_similarity,
+        AlignItem, ChangeKind, LineageStatus, MatchedPair, Neighborhood, PairSignals, TargetKind,
+        align_items, ambiguous_lineage, compute_shingles, diff_semantic, moved_exact_pairs,
+        normalize_text, sha256_bytes, sha256_tagged, text_similarity,
     };
+    use docsight_core::{
+        Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, IrVersion,
+        LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan, TableBlock,
+        TableCell, TrackedChanges,
+    };
+    use std::collections::BTreeSet;
 
     fn item(key: &str) -> AlignItem {
         item_with(&format!("obj_{key}"), &format!("source/{key}"), key)
     }
 
     fn item_with(object_id: &str, source_path: &str, key: &str) -> AlignItem {
+        let normalized = normalize_text(key);
+        let tokens = normalized
+            .split(' ')
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect();
         AlignItem {
+            target_kind: TargetKind::Paragraph,
             document_sha256: "a".repeat(64),
             object_id: object_id.to_owned(),
             page: Some(1),
@@ -2466,12 +3152,174 @@ mod m13_lineage_tests {
             source_path: source_path.to_owned(),
             style_id: Some("Normal".to_owned()),
             table_shape: None,
+            table_index: None,
             image_digest: None,
             confidence: 1.0,
             neighborhood: Neighborhood::default(),
-            key: key.to_owned(),
-            key_tokens: cached_text(key).tokens,
+            content_digest: sha256_tagged(b"paragraph", normalized.as_bytes()),
+            key_digest: sha256_bytes(normalized.as_bytes()),
+            key_tokens: tokens,
+            shingles: compute_shingles(&normalized),
             display: key.to_owned(),
+        }
+    }
+
+    fn quadratic_lis_len(pairs: &[MatchedPair]) -> usize {
+        let before_indices: Vec<usize> = pairs
+            .iter()
+            .filter(|pair| pair.exact)
+            .map(|pair| pair.before_index)
+            .collect();
+        if before_indices.is_empty() {
+            return 0;
+        }
+        let mut lengths = vec![1_usize; before_indices.len()];
+        for current in (0..before_indices.len()).rev() {
+            for earlier in (current + 1)..before_indices.len() {
+                if before_indices[earlier] > before_indices[current]
+                    && lengths[earlier] + 1 > lengths[current]
+                {
+                    lengths[current] = lengths[earlier] + 1;
+                }
+            }
+        }
+        lengths.into_iter().max().unwrap_or(0)
+    }
+
+    fn synthetic_pair(before_index: usize, after_index: usize, exact: bool) -> MatchedPair {
+        MatchedPair {
+            before_index,
+            after_index,
+            exact,
+            signals: PairSignals {
+                exact,
+                normalized_text: Some(1.0),
+                source_path: Some(1.0),
+                style: None,
+                geometry: None,
+                table_shape: None,
+                image_digest: None,
+                neighborhood: None,
+                object_confidence: 1.0,
+                score: 1.0,
+            },
+        }
+    }
+
+    fn paragraph_doc(digest_char: char, doc_id: &str, texts: &[String]) -> Document {
+        let digest = digest_char.to_string().repeat(64);
+        let mut blocks = Vec::with_capacity(texts.len());
+        for (index, text) in texts.iter().enumerate() {
+            let path = format!("/body/p[{}]", index + 1);
+            blocks.push(Block {
+                id: ObjectId::new("p", &digest, &path),
+                kind: BlockKind::Paragraph,
+                page: Some(1),
+                bbox: Rect::new(50.0, index as f32 * 14.0, 500.0, index as f32 * 14.0 + 12.0).ok(),
+                z_index: 0,
+                reading_order: (index + 1) as u32,
+                source: SourceSpan::new(path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Paragraph(ParagraphBlock {
+                    text: text.clone(),
+                    style_id: Some("Normal".to_owned()),
+                }),
+            });
+        }
+        build_doc(doc_id, digest, blocks)
+    }
+
+    fn table_doc(digest_char: char, doc_id: &str, table: TableBlock) -> Document {
+        let digest = digest_char.to_string().repeat(64);
+        let block = Block {
+            id: ObjectId::new("tbl", &digest, "/body/tbl[1]"),
+            kind: BlockKind::Table,
+            page: Some(1),
+            bbox: Rect::new(50.0, 50.0, 400.0, 200.0).ok(),
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new("/body/tbl[1]"),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Table(table),
+        };
+        build_doc(doc_id, digest, vec![block])
+    }
+
+    fn build_doc(doc_id: &str, digest: String, blocks: Vec<Block>) -> Document {
+        let last_block_id = blocks.last().map(|block| block.id.clone());
+        let block_ids = blocks.iter().map(|block| block.id.clone()).collect();
+        Document {
+            version: IrVersion::current(),
+            id: doc_id.to_owned(),
+            sha256: digest.clone(),
+            format: DocumentFormat::Docx,
+            size_bytes: 1,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: vec![Section {
+                id: ObjectId::new("sec", &digest, "/body/sect[1]"),
+                section_index: 1,
+                page_width_pt: Some(595.0),
+                page_height_pt: Some(842.0),
+                margin_top_pt: Some(72.0),
+                margin_right_pt: Some(72.0),
+                margin_bottom_pt: Some(72.0),
+                margin_left_pt: Some(72.0),
+                header_text: None,
+                footer_text: None,
+                start: Default::default(),
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: None,
+                footer_distance_pt: None,
+                columns: 1,
+                column_spacing_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: Vec::new(),
+                last_block_id,
+            }],
+            pages: vec![Page {
+                number: 1,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                section_index: Some(1),
+                block_ids,
+                continued_block_ids: Vec::new(),
+                overlays: Vec::new(),
+            }],
+            blocks,
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn cell(row: u32, column: u32, row_span: u32, column_span: u32, text: &str) -> TableCell {
+        TableCell {
+            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")),
+            row,
+            column,
+            row_span,
+            column_span,
+            bbox: None,
+            page: None,
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: text.to_owned(),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("table::cell[{row},{column}]")),
         }
     }
 
@@ -2484,7 +3332,7 @@ mod m13_lineage_tests {
             item("beta"),
             item("gamma"),
         ];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         let stable = moved_exact_pairs(&alignment.pairs);
         assert!(alignment.ambiguities.is_empty());
         assert_eq!(alignment.pairs.len(), 3);
@@ -2505,7 +3353,7 @@ mod m13_lineage_tests {
     fn reordered_exact_matches_are_detected_as_moved() {
         let before = vec![item("alpha"), item("beta"), item("gamma")];
         let after = vec![item("gamma"), item("alpha"), item("beta")];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         let stable = moved_exact_pairs(&alignment.pairs);
         assert!(alignment.ambiguities.is_empty());
         assert_eq!(alignment.pairs.len(), 3);
@@ -2519,12 +3367,12 @@ mod m13_lineage_tests {
     fn similarity_matches_modified_pairs_with_score() {
         let before = vec![item("revenue increased by twenty percent")];
         let after = vec![item("revenue increased by twenty five percent")];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         assert!(alignment.ambiguities.is_empty());
         assert_eq!(alignment.pairs.len(), 1);
         assert!(!alignment.pairs[0].exact);
-        assert!(alignment.pairs[0].score >= 0.6);
-        assert!(alignment.pairs[0].score < 1.0);
+        assert!(alignment.pairs[0].signals.score >= 0.6);
+        assert!(alignment.pairs[0].signals.score < 1.0);
     }
 
     #[test]
@@ -2538,7 +3386,7 @@ mod m13_lineage_tests {
             item_with("after_b", "source/shared", "duplicate paragraph"),
             item_with("after_c", "source/shared", "duplicate paragraph"),
         ];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         assert!(alignment.pairs.is_empty());
         assert_eq!(alignment.ambiguities.len(), 2);
         let record = ambiguous_lineage("paragraph", &alignment.ambiguities[0], &before, &after);
@@ -2560,7 +3408,7 @@ mod m13_lineage_tests {
             item("unique paragraph"),
             item_with("after_b", "source/shared", "repeated heading"),
         ];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         assert!(alignment.ambiguities.is_empty());
         let pairs: Vec<(usize, usize, bool)> = alignment
             .pairs
@@ -2585,10 +3433,280 @@ mod m13_lineage_tests {
             item("anchor paragraph"),
             item("moving paragraph"),
         ];
-        let alignment = align_items(&before, &after);
+        let alignment = align_items(&before, &after, "paragraph");
         assert!(alignment.ambiguities.is_empty());
         assert_eq!(alignment.pairs.len(), 4);
         assert!(moved_exact_pairs(&alignment.pairs).len() < 4);
+    }
+
+    #[test]
+    fn moved_exact_pairs_matches_quadratic_dp_oracle() {
+        let cases: Vec<Vec<(usize, bool)>> = vec![
+            vec![],
+            vec![(0, true)],
+            vec![(0, false)],
+            vec![(0, true), (1, true), (2, true), (3, true)],
+            vec![(3, true), (2, true), (1, true), (0, true)],
+            vec![(2, true), (1, true), (3, true)],
+            vec![
+                (3, true),
+                (1, true),
+                (2, true),
+                (0, true),
+                (4, true),
+                (2, true),
+            ],
+            vec![
+                (0, true),
+                (5, false),
+                (2, true),
+                (1, true),
+                (3, true),
+                (4, false),
+            ],
+            vec![(1, true), (1, true), (1, true)],
+            vec![(4, true), (0, true), (3, true), (1, true), (2, true)],
+        ];
+        let mut all_cases = cases;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for len in 1..=60_usize {
+            let mut entries = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let value = ((seed >> 33) as usize) % (len / 2 + 2);
+                let exact = ((seed >> 16) & 3) != 0;
+                entries.push((value, exact));
+            }
+            all_cases.push(entries);
+        }
+        for case in all_cases {
+            let pairs: Vec<MatchedPair> = case
+                .into_iter()
+                .enumerate()
+                .map(|(after_index, (before_index, exact))| {
+                    synthetic_pair(before_index, after_index, exact)
+                })
+                .collect();
+            let stable = moved_exact_pairs(&pairs);
+            let repeated = moved_exact_pairs(&pairs);
+            assert_eq!(stable, repeated);
+            assert_eq!(stable.len(), quadratic_lis_len(&pairs));
+            let mut last_before = None;
+            for pos in stable {
+                assert!(pairs[pos].exact);
+                if let Some(prev) = last_before {
+                    assert!(pairs[pos].before_index > prev);
+                }
+                last_before = Some(pairs[pos].before_index);
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_diff_1000_overlapping_moved_edited_near_duplicate_is_deterministic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut before_texts = Vec::with_capacity(1_000);
+        let mut after_texts = Vec::with_capacity(1_000);
+
+        for index in 0..640_usize {
+            let line = format!("ledger entry item-{index:04} confirmed by north branch office");
+            before_texts.push(line.clone());
+            after_texts.push(line);
+        }
+
+        let moved_lines: Vec<String> = (640..800_usize)
+            .map(|index| format!("dispatch note item-{index:04} scheduled for regional courier"))
+            .collect();
+        before_texts.extend(moved_lines.iter().cloned());
+        after_texts.extend(moved_lines.iter().rev().take(40).cloned());
+        after_texts.extend(moved_lines.iter().take(120).cloned());
+
+        for index in 800..940_usize {
+            before_texts.push(format!(
+                "audit memorandum ref-{index:04} reviewed balance sheet values for quarterly closing"
+            ));
+            after_texts.push(format!(
+                "audit memorandum ref-{index:04} approved balance sheet values for quarterly closing"
+            ));
+        }
+
+        for group in 0..10_usize {
+            let clause = format!("standard warranty notice clause-{group:02} applies globally");
+            before_texts.push(clause.clone());
+            before_texts.push(clause.clone());
+            after_texts.push(clause.clone());
+            after_texts.push(clause.clone());
+            after_texts.push(clause);
+        }
+
+        for index in 0..40_usize {
+            before_texts.push(format!(
+                "retired catalog entry removed-{index:04} archived permanently"
+            ));
+        }
+        for index in 0..30_usize {
+            after_texts.push(format!(
+                "fresh catalog entry inserted-{index:04} awaiting verification"
+            ));
+        }
+
+        let before = paragraph_doc('a', "doc_before", &before_texts);
+        let after = paragraph_doc('b', "doc_after", &after_texts);
+
+        let first = diff_semantic(&before, &after)?;
+        let second = diff_semantic(&before, &after)?;
+        let first_json = serde_json::to_vec(&first.semantic)?;
+        let second_json = serde_json::to_vec(&second.semantic)?;
+        assert_eq!(first_json, second_json);
+
+        let semantic = first.semantic;
+        assert_eq!(semantic.paragraphs.modified, 140);
+        assert!(semantic.paragraphs.moved > 0);
+        assert!(semantic.lineage_ambiguous >= 10);
+        assert!(semantic.paragraphs.added >= 30);
+        assert!(semantic.paragraphs.removed >= 40);
+        assert!(
+            semantic
+                .lineage
+                .iter()
+                .any(|record| record.status == LineageStatus::Matched)
+        );
+        assert!(
+            semantic
+                .lineage
+                .iter()
+                .any(|record| record.status == LineageStatus::Ambiguous)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_diff_detects_shifted_column_empty_cell_span_and_delimiters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_table = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 1,
+            cells: vec![cell(0, 0, 1, 1, "Alpha"), cell(0, 1, 1, 1, "Beta")],
+            column_widths_pt: None,
+            detector: None,
+        };
+        let variants = [
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell(0, 1, 1, 1, "Alpha"), cell(1, 1, 1, 1, "Beta")],
+                column_widths_pt: None,
+                detector: None,
+            },
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![
+                    cell(0, 0, 1, 1, "Alpha"),
+                    cell(0, 1, 1, 1, "Beta"),
+                    cell(1, 0, 1, 1, ""),
+                ],
+                column_widths_pt: None,
+                detector: None,
+            },
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell(0, 0, 2, 1, "Alpha"), cell(0, 1, 1, 1, "Beta")],
+                column_widths_pt: None,
+                detector: None,
+            },
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell(0, 0, 1, 2, "Alpha"), cell(0, 1, 1, 1, "Beta")],
+                column_widths_pt: None,
+                detector: None,
+            },
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell(0, 0, 1, 1, "Alpha\tBeta"), cell(0, 1, 1, 1, "")],
+                column_widths_pt: None,
+                detector: None,
+            },
+            TableBlock {
+                rows: 2,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell(0, 0, 1, 1, "Alpha\nBeta")],
+                column_widths_pt: None,
+                detector: None,
+            },
+        ];
+        let before = table_doc('c', "doc_tbl_before", base_table);
+        for variant in variants {
+            let after = table_doc('d', "doc_tbl_after", variant);
+            let outcome = diff_semantic(&before, &after)?;
+            assert_eq!(outcome.semantic.tables.modified, 1);
+            assert_eq!(outcome.semantic.tables.added, 0);
+            assert_eq!(outcome.semantic.tables.removed, 0);
+            let record = outcome
+                .semantic
+                .records
+                .iter()
+                .find(|entry| entry.target_type == "table")
+                .ok_or("table change record missing")?;
+            assert_eq!(record.kind, ChangeKind::Modified);
+            let table_diff = record.table_diff.as_ref().ok_or("table_diff missing")?;
+            assert!(!table_diff.deltas.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_bucket_pruning_emits_typed_warning() -> Result<(), Box<dyn std::error::Error>> {
+        let exact_before: Vec<String> = (0..80).map(|_| "identical clause".to_owned()).collect();
+        let exact_after: Vec<String> = (0..81).map(|_| "identical clause".to_owned()).collect();
+        let exact_outcome = diff_semantic(
+            &paragraph_doc('e', "doc_dense_before", &exact_before),
+            &paragraph_doc('f', "doc_dense_after", &exact_after),
+        )?;
+        assert!(
+            exact_outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "DIFF_CANDIDATE_PRUNED")
+        );
+        assert!(exact_outcome.semantic.lineage_ambiguous > 0);
+
+        let fuzzy_before: Vec<String> = (0..140)
+            .map(|index| format!("shared template alpha beta gamma delta a{index:03}"))
+            .collect();
+        let fuzzy_after: Vec<String> = (0..140)
+            .map(|index| format!("shared template alpha beta gamma delta b{index:03}"))
+            .collect();
+        let fuzzy_outcome = diff_semantic(
+            &paragraph_doc('1', "doc_fuzzy_before", &fuzzy_before),
+            &paragraph_doc('2', "doc_fuzzy_after", &fuzzy_after),
+        )?;
+        assert!(
+            fuzzy_outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "DIFF_CANDIDATE_PRUNED")
+        );
+        let pruned_tokens: BTreeSet<&str> = fuzzy_outcome
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == "DIFF_CANDIDATE_PRUNED")
+            .map(|warning| warning.code.as_str())
+            .collect();
+        assert_eq!(pruned_tokens.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -2736,6 +3854,140 @@ mod package_security_tests {
             diff_package(&encoded, &encoded),
             Err(DocsightError::MalformedDocument { .. })
         ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod visual_session_tests {
+    use super::{VisualDiffPreparedInputs, diff_visual_prepared};
+    use docsight_core::{DocsightError, DocumentSource};
+    use docsight_render::PreparedDocument;
+
+    fn build_three_page_pdf(rect_width: u32) -> Vec<u8> {
+        let content = format!("q 0 0 0 rg 10 10 {rect_width} 20 re f Q").into_bytes();
+        let objects = [
+            ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+            (
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] /Resources << >> /Contents 6 0 R >>".to_owned(),
+                None,
+            ),
+            (format!("<< /Length {} >>", content.len()), Some(content)),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, (header, stream)) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            match stream {
+                Some(bytes) => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nstream\n", index + 1).as_bytes(),
+                    );
+                    pdf.extend_from_slice(bytes);
+                    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+                None => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nendobj\n", index + 1).as_bytes(),
+                    );
+                }
+            }
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn multipage_visual_diff_reuses_prepared_documents_and_skips_png_when_disabled()
+    -> Result<(), DocsightError> {
+        let before_source = DocumentSource::from_bytes(build_three_page_pdf(10))?;
+        let after_source = DocumentSource::from_bytes(build_three_page_pdf(30))?;
+
+        let prepared_before = PreparedDocument::open(&before_source, None)?;
+        let prepared_after = PreparedDocument::open(&after_source, None)?;
+        let doc_before = prepared_before.document()?;
+        let doc_after = prepared_after.document()?;
+
+        let (visual_no_artifacts, _, png_encodes) =
+            diff_visual_prepared(VisualDiffPreparedInputs {
+                prepared_before: &prepared_before,
+                prepared_after: &prepared_after,
+                doc_before,
+                doc_after,
+                dpi: 72,
+                threshold: 0,
+                emit_visual_artifacts: false,
+            })?;
+        assert_eq!(visual_no_artifacts.layout_changed_pages, 3);
+        assert_eq!(png_encodes, 0);
+        assert!(
+            visual_no_artifacts
+                .page_diffs
+                .iter()
+                .all(|page| page.diff_png.is_none()
+                    && page.artifact.is_none()
+                    && page.changed_pixels > 0)
+        );
+        assert_eq!(prepared_before.stats().ingest_count, 1);
+        assert_eq!(prepared_after.stats().ingest_count, 1);
+        assert_eq!(prepared_before.stats().raster_count, 3);
+        assert_eq!(prepared_after.stats().raster_count, 3);
+        assert_eq!(prepared_before.stats().png_encode_count, 0);
+        assert_eq!(prepared_after.stats().png_encode_count, 0);
+
+        let (visual_with_artifacts, _, artifact_png_encodes) =
+            diff_visual_prepared(VisualDiffPreparedInputs {
+                prepared_before: &prepared_before,
+                prepared_after: &prepared_after,
+                doc_before,
+                doc_after,
+                dpi: 72,
+                threshold: 0,
+                emit_visual_artifacts: true,
+            })?;
+        assert_eq!(artifact_png_encodes, 3);
+        assert_eq!(prepared_before.stats().ingest_count, 1);
+        assert_eq!(prepared_after.stats().ingest_count, 1);
+        assert_eq!(prepared_before.stats().png_encode_count, 0);
+        assert_eq!(prepared_after.stats().png_encode_count, 0);
+        assert_eq!(
+            visual_with_artifacts.layout_changed_pages,
+            visual_no_artifacts.layout_changed_pages
+        );
+        assert_eq!(
+            visual_with_artifacts.layout_regression_score,
+            visual_no_artifacts.layout_regression_score
+        );
+        assert!(visual_with_artifacts.page_diffs.iter().all(|page| {
+            page.diff_png
+                .as_deref()
+                .is_some_and(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+                && page.artifact.is_some()
+        }));
         Ok(())
     }
 }

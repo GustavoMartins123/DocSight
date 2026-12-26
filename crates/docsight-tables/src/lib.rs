@@ -5,6 +5,7 @@ use docsight_core::{
     TableBlock, TableCell,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -160,11 +161,7 @@ pub fn detect_tables(
         for (idx, span) in spans.iter().enumerate() {
             let cx = (span.bbox.x0 + span.bbox.x1) * 0.5;
             let cy = (span.bbox.y0 + span.bbox.y1) * 0.5;
-            if cx >= table.bbox.x0
-                && cx <= table.bbox.x1
-                && cy >= table.bbox.y0
-                && cy <= table.bbox.y1
-            {
+            if span_in_table_cells(cx, cy, table) {
                 covered_span_indices.insert(idx);
             }
         }
@@ -188,6 +185,13 @@ pub fn detect_tables(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(detected)
+}
+
+fn span_in_table_cells(cx: f32, cy: f32, table: &InferredTable) -> bool {
+    table.cells.iter().any(|cell| {
+        cell.bbox
+            .is_some_and(|bbox| cx >= bbox.x0 && cx <= bbox.x1 && cy >= bbox.y0 && cy <= bbox.y1)
+    })
 }
 
 pub const MAX_INFERRED_TABLE_CELLS: usize = 262_144;
@@ -285,13 +289,21 @@ struct RulingKey {
     y1: u32,
 }
 
+fn normalize_zero_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
 impl From<&RulingSegment> for RulingKey {
     fn from(ruling: &RulingSegment) -> Self {
         Self {
-            x0: ruling.x0.to_bits(),
-            y0: ruling.y0.to_bits(),
-            x1: ruling.x1.to_bits(),
-            y1: ruling.y1.to_bits(),
+            x0: normalize_zero_bits(ruling.x0),
+            y0: normalize_zero_bits(ruling.y0),
+            x1: normalize_zero_bits(ruling.x1),
+            y1: normalize_zero_bits(ruling.y1),
         }
     }
 }
@@ -661,6 +673,254 @@ fn merge_contiguous_line_spans(spans: &[TextSpanItem]) -> Result<Vec<TextSpanIte
     Ok(merged)
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableCellChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TableCellSnapshot {
+    pub row_span: u32,
+    pub column_span: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TableCellDelta {
+    pub row: u32,
+    pub column: u32,
+    pub kind: TableCellChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<TableCellSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<TableCellSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TableDiffSummary {
+    pub rows_before: u32,
+    pub rows_after: u32,
+    pub columns_before: u32,
+    pub columns_after: u32,
+    pub header_rows_before: u32,
+    pub header_rows_after: u32,
+    pub deltas: Vec<TableCellDelta>,
+}
+
+impl TableDiffSummary {
+    pub fn format_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.rows_before != self.rows_after || self.columns_before != self.columns_after {
+            parts.push(format!(
+                "grid {}x{} -> {}x{}",
+                self.rows_before, self.columns_before, self.rows_after, self.columns_after
+            ));
+        }
+        if self.header_rows_before != self.header_rows_after {
+            parts.push(format!(
+                "header_rows {} -> {}",
+                self.header_rows_before, self.header_rows_after
+            ));
+        }
+        if !self.deltas.is_empty() {
+            const PREVIEW_LIMIT: usize = 5;
+            let mut preview = Vec::new();
+            for delta in self.deltas.iter().take(PREVIEW_LIMIT) {
+                preview.push(format_cell_delta(delta));
+            }
+            if self.deltas.len() > PREVIEW_LIMIT {
+                preview.push(format!("+{} more", self.deltas.len() - PREVIEW_LIMIT));
+            }
+            parts.push(format!(
+                "{} cell(s) changed [{}]",
+                self.deltas.len(),
+                preview.join("; ")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+fn format_cell_delta(delta: &TableCellDelta) -> String {
+    match delta.kind {
+        TableCellChangeKind::Added => {
+            if let Some(after) = &delta.after {
+                format!(
+                    "r{}c{}: added (span {}x{}, \"{}\")",
+                    delta.row,
+                    delta.column,
+                    after.row_span,
+                    after.column_span,
+                    escape_cell_preview(&after.text)
+                )
+            } else {
+                format!("r{}c{}: added", delta.row, delta.column)
+            }
+        }
+        TableCellChangeKind::Removed => {
+            if let Some(before) = &delta.before {
+                format!(
+                    "r{}c{}: removed (span {}x{}, \"{}\")",
+                    delta.row,
+                    delta.column,
+                    before.row_span,
+                    before.column_span,
+                    escape_cell_preview(&before.text)
+                )
+            } else {
+                format!("r{}c{}: removed", delta.row, delta.column)
+            }
+        }
+        TableCellChangeKind::Modified => match (&delta.before, &delta.after) {
+            (Some(before), Some(after)) => {
+                let mut details = Vec::new();
+                if before.row_span != after.row_span || before.column_span != after.column_span {
+                    details.push(format!(
+                        "span {}x{} -> {}x{}",
+                        before.row_span, before.column_span, after.row_span, after.column_span
+                    ));
+                }
+                if before.text != after.text {
+                    details.push(format!(
+                        "\"{}\" -> \"{}\"",
+                        escape_cell_preview(&before.text),
+                        escape_cell_preview(&after.text)
+                    ));
+                }
+                format!(
+                    "r{}c{}: modified ({})",
+                    delta.row,
+                    delta.column,
+                    details.join(", ")
+                )
+            }
+            _ => format!("r{}c{}: modified", delta.row, delta.column),
+        },
+    }
+}
+
+fn escape_cell_preview(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+pub fn canonical_table_digest(table: &TableBlock) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"docsight.table.v1\0");
+    hasher.update(table.rows.to_be_bytes());
+    hasher.update(table.columns.to_be_bytes());
+    hasher.update(table.header_rows.to_be_bytes());
+    let mut cells: Vec<&TableCell> = table.cells.iter().collect();
+    cells.sort_by_key(|cell| {
+        (
+            cell.row,
+            cell.column,
+            cell.row_span,
+            cell.column_span,
+            cell.text.as_bytes(),
+        )
+    });
+    hasher.update((cells.len() as u64).to_be_bytes());
+    for cell in cells {
+        hasher.update(cell.row.to_be_bytes());
+        hasher.update(cell.column.to_be_bytes());
+        hasher.update(cell.row_span.to_be_bytes());
+        hasher.update(cell.column_span.to_be_bytes());
+        hasher.update((cell.text.len() as u64).to_be_bytes());
+        hasher.update(cell.text.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+pub fn diff_table_cells(before: &TableBlock, after: &TableBlock) -> TableDiffSummary {
+    let before_map = grouped_cell_snapshots(before);
+    let after_map = grouped_cell_snapshots(after);
+    let mut coordinates: BTreeSet<(u32, u32)> = before_map.keys().copied().collect();
+    coordinates.extend(after_map.keys().copied());
+    let mut deltas = Vec::new();
+    for (row, column) in coordinates {
+        let before_cells = before_map
+            .get(&(row, column))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let after_cells = after_map
+            .get(&(row, column))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let count = before_cells.len().max(after_cells.len());
+        for index in 0..count {
+            match (before_cells.get(index), after_cells.get(index)) {
+                (Some(prev), Some(next)) if prev != next => deltas.push(TableCellDelta {
+                    row,
+                    column,
+                    kind: TableCellChangeKind::Modified,
+                    before: Some(prev.clone()),
+                    after: Some(next.clone()),
+                }),
+                (Some(prev), None) => deltas.push(TableCellDelta {
+                    row,
+                    column,
+                    kind: TableCellChangeKind::Removed,
+                    before: Some(prev.clone()),
+                    after: None,
+                }),
+                (None, Some(next)) => deltas.push(TableCellDelta {
+                    row,
+                    column,
+                    kind: TableCellChangeKind::Added,
+                    before: None,
+                    after: Some(next.clone()),
+                }),
+                _ => {}
+            }
+        }
+    }
+    TableDiffSummary {
+        rows_before: before.rows,
+        rows_after: after.rows,
+        columns_before: before.columns,
+        columns_after: after.columns,
+        header_rows_before: before.header_rows,
+        header_rows_after: after.header_rows,
+        deltas,
+    }
+}
+
+fn grouped_cell_snapshots(table: &TableBlock) -> BTreeMap<(u32, u32), Vec<TableCellSnapshot>> {
+    let mut grouped: BTreeMap<(u32, u32), Vec<TableCellSnapshot>> = BTreeMap::new();
+    for cell in &table.cells {
+        grouped
+            .entry((cell.row, cell.column))
+            .or_default()
+            .push(TableCellSnapshot {
+                row_span: cell.row_span,
+                column_span: cell.column_span,
+                text: cell.text.clone(),
+            });
+    }
+    for snapshots in grouped.values_mut() {
+        snapshots.sort_by(|left, right| {
+            (left.row_span, left.column_span, left.text.as_bytes()).cmp(&(
+                right.row_span,
+                right.column_span,
+                right.text.as_bytes(),
+            ))
+        });
+    }
+    grouped
+}
+
 pub fn table_to_tsv_string(table: &TableBlock) -> String {
     let rows = table.rows as usize;
     let mut grid = vec![Vec::new(); rows];
@@ -700,7 +960,11 @@ pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
                     .and_then(|row_cells| row_cells.get_mut(col.saturating_add(c)))
                 {
                     if r == 0 && c == 0 {
-                        *slot = cell.text.replace('\n', " ").replace('|', "\\|");
+                        *slot = cell
+                            .text
+                            .replace("\r\n", " ")
+                            .replace(['\r', '\n'], " ")
+                            .replace('|', "\\|");
                     } else if slot.is_empty() {
                         *slot = format!("(merged r{row}c{col})");
                     }
@@ -717,6 +981,24 @@ pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
         }
     }
     let mut output = String::new();
+    let header_rows = table.header_rows as usize;
+    if header_rows == 0 {
+        output.push('|');
+        for width in &widths {
+            output.push(' ');
+            output.push_str(&" ".repeat(*width));
+            output.push_str(" |");
+        }
+        output.push('\n');
+        output.push('|');
+        for width in &widths {
+            output.push(' ');
+            output.push_str(&"-".repeat(*width));
+            output.push_str(" |");
+        }
+        output.push('\n');
+    }
+    let separator_after = header_rows.min(rows).saturating_sub(1);
     for (row_index, row) in grid.iter().enumerate() {
         output.push('|');
         for (col_index, cell) in row.iter().enumerate() {
@@ -728,7 +1010,7 @@ pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
             output.push_str(" |");
         }
         output.push('\n');
-        if row_index == 0 {
+        if header_rows > 0 && row_index == separator_after {
             output.push('|');
             for width in &widths {
                 output.push(' ');
@@ -769,7 +1051,11 @@ pub fn table_to_csv(table: &TableBlock) -> Result<String, DocsightError> {
         let escaped_row: Vec<String> = row
             .into_iter()
             .map(|cell| {
-                if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
+                if cell.contains(',')
+                    || cell.contains('"')
+                    || cell.contains('\n')
+                    || cell.contains('\r')
+                {
                     format!("\"{}\"", cell.replace('"', "\"\""))
                 } else {
                     cell
@@ -814,29 +1100,77 @@ pub fn table_to_tsv(table: &TableBlock) -> Result<String, DocsightError> {
 }
 
 pub fn table_to_html(table: &TableBlock) -> Result<String, DocsightError> {
+    let rows = usize::try_from(table.rows).map_err(|_| DocsightError::ResourceLimit {
+        resource: "table rows".to_owned(),
+        limit: usize::MAX as u64,
+    })?;
+    let columns = usize::try_from(table.columns).map_err(|_| DocsightError::ResourceLimit {
+        resource: "table columns".to_owned(),
+        limit: usize::MAX as u64,
+    })?;
+    rows.checked_mul(columns)
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "table cells".to_owned(),
+            limit: usize::MAX as u64,
+        })?;
     let mut output = String::from("<table>\n");
     let mut grid_cells: BTreeMap<(u32, u32), &TableCell> = BTreeMap::new();
     for cell in &table.cells {
         grid_cells.insert((cell.row, cell.column), cell);
     }
+    let mut occupied: BTreeSet<(u32, u32)> = BTreeSet::new();
     for r in 0..table.rows {
         output.push_str("  <tr>\n");
         for c in 0..table.columns {
+            if occupied.contains(&(r, c)) {
+                continue;
+            }
             if let Some(cell) = grid_cells.get(&(r, c)) {
+                let row_span = cell.row_span.max(1);
+                let column_span = cell.column_span.max(1);
+                row_span
+                    .checked_mul(column_span)
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "table cell span".to_owned(),
+                        limit: u64::from(u32::MAX),
+                    })?;
+                let row_end = r
+                    .checked_add(row_span)
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "table cell row span".to_owned(),
+                        limit: u64::from(table.rows),
+                    })?
+                    .min(table.rows);
+                let column_end = c
+                    .checked_add(column_span)
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "table cell column span".to_owned(),
+                        limit: u64::from(table.columns),
+                    })?
+                    .min(table.columns);
+                for rr in r..row_end {
+                    for cc in c..column_end {
+                        if rr == r && cc == c {
+                            continue;
+                        }
+                        occupied.insert((rr, cc));
+                    }
+                }
                 let tag = if r < table.header_rows { "th" } else { "td" };
                 let mut attrs = String::new();
-                if cell.row_span > 1 {
-                    attrs.push_str(&format!(" rowspan=\"{}\"", cell.row_span));
+                if row_span > 1 {
+                    attrs.push_str(&format!(" rowspan=\"{row_span}\""));
                 }
-                if cell.column_span > 1 {
-                    attrs.push_str(&format!(" colspan=\"{}\"", cell.column_span));
+                if column_span > 1 {
+                    attrs.push_str(&format!(" colspan=\"{column_span}\""));
                 }
                 let escaped = cell
                     .text
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
                     .replace('>', "&gt;")
-                    .replace('"', "&quot;");
+                    .replace('"', "&quot;")
+                    .replace('\'', "&#39;");
                 output.push_str(&format!("    <{tag}{attrs}>{escaped}</{tag}>\n"));
             }
         }
@@ -1584,6 +1918,406 @@ mod inference_limit_tests {
                 matches!(checked_grid_size(rows, columns), Err(DocsightError::ResourceLimit { resource, limit }) if resource == "inferred PDF table cells" && limit == 262_144)
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod canonical_digest_tests {
+    use super::*;
+
+    fn make_cell(row: u32, column: u32, row_span: u32, column_span: u32, text: &str) -> TableCell {
+        TableCell {
+            id: ObjectId::new("cell", "0", &format!("r{row}c{column}")),
+            row,
+            column,
+            row_span,
+            column_span,
+            bbox: None,
+            page: None,
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: text.to_owned(),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("table::cell[{row},{column}]")),
+        }
+    }
+
+    fn make_table(rows: u32, columns: u32, header_rows: u32, cells: Vec<TableCell>) -> TableBlock {
+        TableBlock {
+            rows,
+            columns,
+            header_rows,
+            cells,
+            column_widths_pt: None,
+            detector: None,
+        }
+    }
+
+    #[test]
+    fn canonical_digest_is_order_independent_and_distinguishes_all_structural_fields() {
+        let base = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 1, "Alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+            ],
+        );
+        let reordered = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 1, 1, 1, "Beta"),
+                make_cell(0, 0, 1, 1, "Alpha"),
+            ],
+        );
+        assert_eq!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&reordered)
+        );
+        assert!(diff_table_cells(&base, &reordered).deltas.is_empty());
+
+        let shifted = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 1, "Alpha"),
+                make_cell(1, 1, 1, 1, "Beta"),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&shifted)
+        );
+        let shifted_diff = diff_table_cells(&base, &shifted);
+        assert_eq!(shifted_diff.deltas.len(), 2);
+        assert_eq!(shifted_diff.deltas[0].kind, TableCellChangeKind::Removed);
+        assert_eq!(
+            (shifted_diff.deltas[0].row, shifted_diff.deltas[0].column),
+            (0, 1)
+        );
+        assert_eq!(shifted_diff.deltas[1].kind, TableCellChangeKind::Added);
+        assert_eq!(
+            (shifted_diff.deltas[1].row, shifted_diff.deltas[1].column),
+            (1, 1)
+        );
+
+        let with_empty = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 1, "Alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+                make_cell(1, 0, 1, 1, ""),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&with_empty)
+        );
+        let empty_diff = diff_table_cells(&base, &with_empty);
+        assert_eq!(empty_diff.deltas.len(), 1);
+        assert_eq!(empty_diff.deltas[0].kind, TableCellChangeKind::Added);
+        assert_eq!(
+            (empty_diff.deltas[0].row, empty_diff.deltas[0].column),
+            (1, 0)
+        );
+
+        let row_spanned = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 2, 1, "Alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+            ],
+        );
+        let col_spanned = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 2, "Alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&row_spanned)
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&col_spanned)
+        );
+        assert_ne!(
+            canonical_table_digest(&row_spanned),
+            canonical_table_digest(&col_spanned)
+        );
+
+        let header_changed = make_table(
+            2,
+            2,
+            0,
+            vec![
+                make_cell(0, 0, 1, 1, "Alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&header_changed)
+        );
+        assert_eq!(
+            diff_table_cells(&base, &header_changed).format_summary(),
+            "header_rows 1 -> 0"
+        );
+
+        let tab_in_cell = make_table(2, 2, 1, vec![make_cell(0, 0, 1, 1, "Alpha\tBeta")]);
+        let newline_in_cell = make_table(2, 2, 1, vec![make_cell(0, 0, 1, 1, "Alpha\nBeta")]);
+        let two_rows = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 1, "Alpha"),
+                make_cell(1, 0, 1, 1, "Beta"),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&tab_in_cell)
+        );
+        assert_ne!(
+            canonical_table_digest(&tab_in_cell),
+            canonical_table_digest(&newline_in_cell)
+        );
+        assert_ne!(
+            canonical_table_digest(&newline_in_cell),
+            canonical_table_digest(&two_rows)
+        );
+
+        let cased = make_table(
+            2,
+            2,
+            1,
+            vec![
+                make_cell(0, 0, 1, 1, "alpha"),
+                make_cell(0, 1, 1, 1, "Beta"),
+            ],
+        );
+        assert_ne!(
+            canonical_table_digest(&base),
+            canonical_table_digest(&cased)
+        );
+
+        let dup_before = make_table(
+            1,
+            1,
+            0,
+            vec![make_cell(0, 0, 1, 1, "One"), make_cell(0, 0, 1, 1, "Two")],
+        );
+        let dup_after = make_table(
+            1,
+            1,
+            0,
+            vec![make_cell(0, 0, 1, 1, "One"), make_cell(0, 0, 1, 1, "Three")],
+        );
+        let dup_diff = diff_table_cells(&dup_before, &dup_after);
+        assert_eq!(dup_diff.deltas.len(), 1);
+        assert_eq!(dup_diff.deltas[0].kind, TableCellChangeKind::Modified);
+        let summary = diff_table_cells(&base, &tab_in_cell).format_summary();
+        assert!(summary.contains("\\t"), "{summary}");
+    }
+
+    #[test]
+    fn ruling_key_normalizes_negative_zero() {
+        let negative = RulingSegment {
+            x0: -0.0,
+            y0: -0.0,
+            x1: 10.0,
+            y1: -0.0,
+        };
+        let positive = RulingSegment {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 10.0,
+            y1: 0.0,
+        };
+        assert!(RulingKey::from(&negative) == RulingKey::from(&positive));
+    }
+
+    #[test]
+    fn ruled_exclusion_uses_cell_bboxes_not_outer_bbox() -> Result<(), DocsightError> {
+        let table = InferredTable {
+            page: 1,
+            bbox: Rect::new(0.0, 0.0, 100.0, 100.0)?,
+            rows: 2,
+            columns: 2,
+            header_rows: 0,
+            cells: vec![
+                InferredTableCell {
+                    row: 0,
+                    column: 0,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: Some(Rect::new(0.0, 0.0, 40.0, 40.0)?),
+                    text: "A".to_owned(),
+                },
+                InferredTableCell {
+                    row: 1,
+                    column: 1,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: Some(Rect::new(60.0, 60.0, 100.0, 100.0)?),
+                    text: "B".to_owned(),
+                },
+            ],
+            confidence: 0.99,
+            detector: TableDetectorKind::Ruled,
+        };
+        assert!(span_in_table_cells(20.0, 20.0, &table));
+        assert!(span_in_table_cells(80.0, 80.0, &table));
+        assert!(!span_in_table_cells(80.0, 20.0, &table));
+        Ok(())
+    }
+
+    #[test]
+    fn alignment_rejects_equal_count_rows_with_misaligned_edges() -> Result<(), DocsightError> {
+        let spans = vec![
+            TextSpanItem {
+                text: "One".into(),
+                bbox: Rect::new(10.0, 10.0, 40.0, 22.0)?,
+                font_size: 10.0,
+                bold: true,
+            },
+            TextSpanItem {
+                text: "Two".into(),
+                bbox: Rect::new(120.0, 10.0, 150.0, 22.0)?,
+                font_size: 10.0,
+                bold: true,
+            },
+            TextSpanItem {
+                text: "ShiftedA".into(),
+                bbox: Rect::new(60.0, 30.0, 95.0, 42.0)?,
+                font_size: 10.0,
+                bold: false,
+            },
+            TextSpanItem {
+                text: "ShiftedB".into(),
+                bbox: Rect::new(180.0, 30.0, 215.0, 42.0)?,
+                font_size: 10.0,
+                bold: false,
+            },
+        ];
+        assert!(alignment::detect(1, &spans)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exporters_escape_and_guard_spans_and_headers() -> Result<(), DocsightError> {
+        let cell = |row, column, row_span, column_span, text: &str| TableCell {
+            id: ObjectId::new("cell", "digest", &format!("r{row}c{column}")),
+            row,
+            column,
+            row_span,
+            column_span,
+            bbox: None,
+            page: None,
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: text.to_owned(),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("r{row}c{column}")),
+        };
+        let csv_table = TableBlock {
+            rows: 1,
+            columns: 2,
+            header_rows: 0,
+            cells: vec![cell(0, 0, 1, 1, "a\rb"), cell(0, 1, 1, 1, "plain")],
+            column_widths_pt: None,
+            detector: None,
+        };
+        assert_eq!(table_to_csv(&csv_table)?, "\"a\rb\",plain\n");
+
+        let html_table = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 1,
+            cells: vec![
+                cell(0, 0, 1, 2, "O'Brien"),
+                cell(0, 1, 1, 1, "Covered"),
+                cell(1, 0, 1, 1, "L"),
+                cell(1, 1, 1, 1, "R"),
+            ],
+            column_widths_pt: None,
+            detector: None,
+        };
+        let html = table_to_html(&html_table)?;
+        assert!(html.contains("O&#39;Brien"));
+        assert!(html.contains("colspan=\"2\""));
+        assert!(!html.contains("Covered"));
+
+        let overflow_table = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 0,
+            cells: vec![cell(0, 0, u32::MAX, 2, "bad")],
+            column_widths_pt: None,
+            detector: None,
+        };
+        assert!(matches!(
+            table_to_html(&overflow_table),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+
+        let no_header = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 0,
+            cells: vec![
+                cell(0, 0, 1, 1, "a\r\nb"),
+                cell(0, 1, 1, 1, "x|y"),
+                cell(1, 0, 1, 1, "c"),
+                cell(1, 1, 1, 1, "d"),
+            ],
+            column_widths_pt: None,
+            detector: None,
+        };
+        let md_no_header = table_to_markdown(&no_header)?;
+        let no_header_lines: Vec<&str> = md_no_header.lines().collect();
+        assert_eq!(no_header_lines.len(), 4);
+        assert!(no_header_lines[0].trim_matches(['|', ' ']).is_empty());
+        assert!(no_header_lines[1].contains("---"));
+        assert!(no_header_lines[2].contains("a b"));
+        assert!(no_header_lines[2].contains("x\\|y"));
+
+        let two_headers = TableBlock {
+            rows: 3,
+            columns: 2,
+            header_rows: 2,
+            cells: vec![
+                cell(0, 0, 1, 1, "H1"),
+                cell(0, 1, 1, 1, "H2"),
+                cell(1, 0, 1, 1, "S1"),
+                cell(1, 1, 1, 1, "S2"),
+                cell(2, 0, 1, 1, "V1"),
+                cell(2, 1, 1, 1, "V2"),
+            ],
+            column_widths_pt: None,
+            detector: None,
+        };
+        let md_two = table_to_markdown(&two_headers)?;
+        let two_lines: Vec<&str> = md_two.lines().collect();
+        assert_eq!(two_lines.len(), 4);
+        assert!(two_lines[0].contains("H1"));
+        assert!(two_lines[1].contains("S1"));
+        assert!(two_lines[2].contains("---"));
+        assert!(two_lines[3].contains("V1"));
         Ok(())
     }
 }

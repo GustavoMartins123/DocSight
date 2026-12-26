@@ -1,7 +1,7 @@
 use docsight_core::{
     Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, DocumentSource,
-    IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan,
-    TrackedChanges, compute_coverage, validate_canonical,
+    IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan, TableBlock,
+    TableCell, TrackedChanges, compute_coverage, validate_canonical,
 };
 use docsight_diff::diff_semantic;
 use docsight_layout::layout_docx;
@@ -542,24 +542,23 @@ fn prepare_trace_and_proof() -> HotspotResult<Box<dyn Workload>> {
 }
 
 fn prepare_semantic_diff() -> HotspotResult<Box<dyn Workload>> {
-    let before = side_document("before", SEMANTIC_DIFF_SCALE)?;
-    let after = side_document("after", SEMANTIC_DIFF_SCALE)?;
-    let per_side = u32::try_from(SEMANTIC_DIFF_SCALE)
-        .map_err(|_| HotspotError("semantic diff scale conversion failed".to_owned()))?;
-    let expected = per_side
-        .checked_add(per_side)
-        .ok_or_else(|| HotspotError("semantic diff total overflow".to_owned()))?;
+    let (before, after) = build_semantic_diff_pair()?;
     Ok(workload(move || {
         measure(
             || diff_semantic(&before, &after).map_err(hotspot_error),
-            |diff| {
-                if diff.total_changes != expected
-                    || diff.paragraphs.added != per_side
-                    || diff.paragraphs.removed != per_side
-                    || !diff.lineage.is_empty()
+            |outcome| {
+                let diff = outcome.semantic;
+                if diff.lineage.is_empty()
+                    || diff.lineage_ambiguous == 0
+                    || diff.paragraphs.moved == 0
+                    || diff.paragraphs.modified == 0
+                    || diff.paragraphs.added == 0
+                    || diff.paragraphs.removed == 0
+                    || diff.tables.modified == 0
+                    || diff.tables.moved == 0
                 {
                     return Err(HotspotError(
-                        "semantic diff changed rejected-pair shape".to_owned(),
+                        "semantic diff benchmark lost lineage coverage".to_owned(),
                     ));
                 }
                 bounded_json(&diff)
@@ -676,25 +675,222 @@ fn paged_document_with_source(page_count: u32) -> HotspotResult<(Document, Docum
     Ok((document, source))
 }
 
-fn side_document(side: &str, count: usize) -> HotspotResult<Document> {
-    let digest = if side == "before" {
-        "2".repeat(64)
-    } else {
-        "3".repeat(64)
-    };
-    let mut blocks = Vec::with_capacity(count);
-    for index in 0..count {
-        let path = format!("/{side}/p[{}]", index + 1);
-        blocks.push(paragraph_block(
-            ObjectId::new("p", &digest, &path),
-            1,
-            u32::try_from(index + 1)
-                .map_err(|_| HotspotError("side document order overflow".to_owned()))?,
-            0.0,
-            &path,
-            &format!("{side}-{index:05}"),
-        )?);
+fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
+    let before_digest = "2".repeat(64);
+    let after_digest = "3".repeat(64);
+    let mut before_blocks = Vec::with_capacity(SEMANTIC_DIFF_SCALE);
+    let mut after_blocks = Vec::with_capacity(SEMANTIC_DIFF_SCALE);
+
+    let push_para =
+        |blocks: &mut Vec<Block>, digest: &str, side: &str, text: String| -> HotspotResult<()> {
+            let index = blocks.len() + 1;
+            let path = format!("/{side}/p[{index}]");
+            let order = u32::try_from(index)
+                .map_err(|_| HotspotError("side document order overflow".to_owned()))?;
+            blocks.push(paragraph_block(
+                ObjectId::new("p", digest, &path),
+                1,
+                order,
+                0.0,
+                &path,
+                &text,
+            )?);
+            Ok(())
+        };
+
+    for index in 0..600_usize {
+        let text = format!("ledger item-{index:04} verified by regional desk");
+        push_para(&mut before_blocks, &before_digest, "before", text.clone())?;
+        push_para(&mut after_blocks, &after_digest, "after", text)?;
     }
+
+    let moved: Vec<String> = (600..760_usize)
+        .map(|index| format!("dispatch entry-{index:04} assigned to depot carrier"))
+        .collect();
+    for text in &moved {
+        push_para(&mut before_blocks, &before_digest, "before", text.clone())?;
+    }
+    for text in moved.iter().rev().take(40).chain(moved.iter().take(120)) {
+        push_para(&mut after_blocks, &after_digest, "after", text.clone())?;
+    }
+
+    for index in 760..920_usize {
+        push_para(
+            &mut before_blocks,
+            &before_digest,
+            "before",
+            format!("summary record-{index:04} reviewed balance totals for quarter close"),
+        )?;
+        push_para(
+            &mut after_blocks,
+            &after_digest,
+            "after",
+            format!("summary record-{index:04} approved balance totals for quarter close"),
+        )?;
+    }
+
+    for group in 0..10_usize {
+        let clause = format!("standard disclosure clause-{group:02} applies to all offices");
+        for _ in 0..2 {
+            push_para(&mut before_blocks, &before_digest, "before", clause.clone())?;
+        }
+        for _ in 0..3 {
+            push_para(&mut after_blocks, &after_digest, "after", clause.clone())?;
+        }
+    }
+
+    for index in 0..40_usize {
+        push_para(
+            &mut before_blocks,
+            &before_digest,
+            "before",
+            format!("archived catalog line-{index:04} closed out"),
+        )?;
+    }
+    for index in 0..30_usize {
+        push_para(
+            &mut after_blocks,
+            &after_digest,
+            "after",
+            format!("new catalog line-{index:04} awaiting review"),
+        )?;
+    }
+
+    type TableCellSpec = (u32, u32, u32, u32, String);
+    let push_table = |blocks: &mut Vec<Block>,
+                      digest: &str,
+                      side: &str,
+                      rows: u32,
+                      columns: u32,
+                      cells: Vec<TableCellSpec>|
+     -> HotspotResult<()> {
+        let index = blocks.len() + 1;
+        let path = format!("/{side}/tbl[{index}]");
+        let order = u32::try_from(index)
+            .map_err(|_| HotspotError("side document table order overflow".to_owned()))?;
+        let table_cells = cells
+            .into_iter()
+            .map(|(row, column, row_span, column_span, text)| TableCell {
+                id: ObjectId::new("cell", digest, &format!("{path}/r{row}c{column}")),
+                row,
+                column,
+                row_span,
+                column_span,
+                bbox: None,
+                page: Some(1),
+                continuations: Vec::new(),
+                format: Default::default(),
+                text,
+                blocks: Vec::new(),
+                source: SourceSpan::new(format!("{path}/r{row}c{column}")),
+            })
+            .collect();
+        blocks.push(Block {
+            id: ObjectId::new("tbl", digest, &path),
+            kind: BlockKind::Table,
+            page: Some(1),
+            bbox: Some(Rect::new(50.0, 20.0, 500.0, 120.0).map_err(hotspot_error)?),
+            z_index: 0,
+            reading_order: order,
+            source: SourceSpan::new(path),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Table(TableBlock {
+                rows,
+                columns,
+                header_rows: 1,
+                cells: table_cells,
+                column_widths_pt: None,
+                detector: None,
+            }),
+        });
+        Ok(())
+    };
+
+    for index in 0..10_usize {
+        let cells = vec![
+            (0, 0, 1, 1, format!("key-{index:02}")),
+            (0, 1, 1, 1, format!("val-{index:02}")),
+            (1, 0, 1, 1, format!("unit-{index:02}")),
+            (1, 1, 1, 1, format!("count-{index:02}")),
+        ];
+        push_table(
+            &mut before_blocks,
+            &before_digest,
+            "before",
+            2,
+            2,
+            cells.clone(),
+        )?;
+        push_table(&mut after_blocks, &after_digest, "after", 2, 2, cells)?;
+    }
+    let moved_tables: Vec<Vec<TableCellSpec>> = (10..15_usize)
+        .map(|index| {
+            vec![
+                (0, 0, 1, 1, format!("moved-k-{index:02}")),
+                (0, 1, 1, 1, format!("moved-v-{index:02}")),
+            ]
+        })
+        .collect();
+    for cells in &moved_tables {
+        push_table(
+            &mut before_blocks,
+            &before_digest,
+            "before",
+            1,
+            2,
+            cells.clone(),
+        )?;
+    }
+    for cells in moved_tables.iter().rev() {
+        push_table(
+            &mut after_blocks,
+            &after_digest,
+            "after",
+            1,
+            2,
+            cells.clone(),
+        )?;
+    }
+    for index in 15..20_usize {
+        push_table(
+            &mut before_blocks,
+            &before_digest,
+            "before",
+            2,
+            2,
+            vec![
+                (0, 0, 1, 1, format!("mod-k-{index:02}")),
+                (0, 1, 1, 1, format!("mod-v-{index:02}")),
+                (1, 0, 1, 1, format!("mod-u-{index:02}")),
+                (1, 1, 1, 1, "100".to_owned()),
+            ],
+        )?;
+        push_table(
+            &mut after_blocks,
+            &after_digest,
+            "after",
+            2,
+            2,
+            vec![
+                (0, 0, 1, 1, format!("mod-k-{index:02}")),
+                (0, 1, 1, 2, format!("mod-v-{index:02}")),
+                (1, 0, 1, 1, format!("mod-u-{index:02}")),
+                (1, 1, 1, 1, "105".to_owned()),
+            ],
+        )?;
+    }
+
+    Ok((
+        wrap_side_document("before", before_digest, before_blocks)?,
+        wrap_side_document("after", after_digest, after_blocks)?,
+    ))
+}
+
+fn wrap_side_document(side: &str, digest: String, blocks: Vec<Block>) -> HotspotResult<Document> {
     let last_block_id = blocks
         .last()
         .map(|block| block.id.clone())
@@ -1127,6 +1323,25 @@ mod tests {
         let (spans, rulings) = ruled_table_input(100)?;
         assert_eq!(rulings.len(), 100);
         assert_eq!(detect_tables(1, &spans, &rulings, 400.0, 400.0)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_diff_benchmark_produces_non_empty_lineage() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut workload = prepare_semantic_diff()?;
+        let measurement = workload.measure()?;
+        let value: serde_json::Value = serde_json::from_slice(&measurement.result)?;
+        assert!(
+            value["lineage"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+        assert!(value["lineage_ambiguous"].as_u64().unwrap_or(0) > 0);
+        assert!(value["paragraphs"]["moved"].as_u64().unwrap_or(0) > 0);
+        assert!(value["paragraphs"]["modified"].as_u64().unwrap_or(0) > 0);
+        assert!(value["tables"]["modified"].as_u64().unwrap_or(0) > 0);
+        assert!(value["tables"]["moved"].as_u64().unwrap_or(0) > 0);
         Ok(())
     }
 }

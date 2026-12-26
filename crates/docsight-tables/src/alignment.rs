@@ -113,8 +113,18 @@ fn assign<'a>(run: &[&'a Row], seed: &Row) -> Option<Vec<GridRow<'a>>> {
     let mut grid = Vec::with_capacity(run.len());
     for row in run {
         if row.spans.len() == seed.spans.len() {
-            grid.push(row.spans.iter().enumerate().collect());
-            continue;
+            let aligned = row
+                .spans
+                .iter()
+                .zip(seed.spans.iter())
+                .all(|(span, anchor)| {
+                    edge_distance(span, anchor) <= span.font_size.max(anchor.font_size) * 0.65
+                });
+            if aligned {
+                grid.push(row.spans.iter().enumerate().collect());
+                continue;
+            }
+            return None;
         }
         let mut assigned = Vec::new();
         let mut first = 0;
