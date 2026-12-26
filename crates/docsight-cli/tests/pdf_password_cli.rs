@@ -269,3 +269,59 @@ fn direct_password_is_rejected_without_disclosure() -> Result<(), Box<dyn std::e
     assert_eq!(error["error"]["code"], "USAGE");
     Ok(())
 }
+
+#[test]
+fn password_file_unlocks_encrypted_object_stream_fixture() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial/encrypted_object_stream.pdf");
+    let password = directory.path().join("password.txt");
+    let wrong = directory.path().join("wrong.txt");
+    std::fs::write(&password, b"catalog-demo-key")?;
+    std::fs::write(&wrong, b"wrong-demo-key")?;
+
+    let inspect = docsight()
+        .args(["--agent", "--password-file"])
+        .arg(&password)
+        .arg("inspect")
+        .arg(&fixture)
+        .output()?;
+    assert!(
+        inspect.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    assert!(inspect.stderr.is_empty());
+    let repeated = docsight()
+        .args(["--agent", "--password-file"])
+        .arg(&password)
+        .arg("inspect")
+        .arg(&fixture)
+        .output()?;
+    assert_eq!(inspect.stdout, repeated.stdout);
+
+    let text = docsight()
+        .args(["--agent", "--password-file"])
+        .arg(&password)
+        .arg("text")
+        .arg(&fixture)
+        .output()?;
+    assert!(
+        text.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let text_stdout = String::from_utf8(text.stdout)?;
+    assert!(text_stdout.contains("Catalog report summary"));
+
+    let rejected = docsight()
+        .args(["--agent", "--password-file"])
+        .arg(&wrong)
+        .arg("inspect")
+        .arg(&fixture)
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(12));
+    assert!(rejected.stdout.is_empty());
+    Ok(())
+}

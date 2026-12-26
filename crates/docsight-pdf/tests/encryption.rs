@@ -1,7 +1,12 @@
+use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use docsight_core::{DocsightError, DocumentSource};
 use docsight_pdf::PdfDocument;
+use flate2::{Compression, write::ZlibEncoder};
 use md5::{Digest, Md5};
-use rc4::{KeyInit, Rc4, StreamCipher};
+use rc4::{Rc4, StreamCipher};
+use sha2::{Sha256, Sha384, Sha512};
+use std::io::Write;
+use std::path::PathBuf;
 
 const PADDING: [u8; 32] = [
     0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
@@ -232,5 +237,354 @@ fn reports_an_unknown_security_handler_as_unsupported() -> Result<(), Box<dyn st
             | Err(DocsightError::MalformedDocument { .. })
             | Err(DocsightError::MalformedDocumentAt { .. })
     ));
+    Ok(())
+}
+
+fn deflate(data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
+}
+
+fn aes_object_key(key: &[u8], number: u32, generation: u16) -> Vec<u8> {
+    let mut hasher = Md5::new();
+    hasher.update(key);
+    hasher.update(&number.to_le_bytes()[..3]);
+    hasher.update(&generation.to_le_bytes()[..2]);
+    hasher.update([0x73, 0x41, 0x6C, 0x54]);
+    let digest = hasher.finalize();
+    digest[..(key.len() + 5).min(16)].to_vec()
+}
+
+fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
+    let pad = 16 - (data.len() % 16);
+    let mut padded = data.to_vec();
+    padded.extend(std::iter::repeat_n(pad as u8, pad));
+    padded
+}
+
+fn encrypt_aes128_cbc_blockwise(
+    key: &[u8],
+    iv: &[u8; 16],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let cipher = aes::Aes128::new_from_slice(key)?;
+    let mut previous = *iv;
+    let mut out = Vec::with_capacity(plaintext.len());
+    for chunk in plaintext.chunks_exact(16) {
+        let mut block = [0_u8; 16];
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte = chunk[index] ^ previous[index];
+        }
+        let mut array = Array::from(block);
+        cipher.encrypt_block(&mut array);
+        previous.copy_from_slice(&array);
+        out.extend_from_slice(&array);
+    }
+    Ok(out)
+}
+
+fn encrypt_aes256_cbc_blockwise(
+    key: &[u8],
+    iv: &[u8; 16],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let cipher = aes::Aes256::new_from_slice(key)?;
+    let mut previous = *iv;
+    let mut out = Vec::with_capacity(plaintext.len());
+    for chunk in plaintext.chunks_exact(16) {
+        let mut block = [0_u8; 16];
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte = chunk[index] ^ previous[index];
+        }
+        let mut array = Array::from(block);
+        cipher.encrypt_block(&mut array);
+        previous.copy_from_slice(&array);
+        out.extend_from_slice(&array);
+    }
+    Ok(out)
+}
+
+fn encrypt_aes_stream(
+    key: &[u8],
+    iv: [u8; 16],
+    data: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let padded = pkcs7_pad(data);
+    let body = match key.len() {
+        16 => encrypt_aes128_cbc_blockwise(key, &iv, &padded)?,
+        32 => encrypt_aes256_cbc_blockwise(key, &iv, &padded)?,
+        other => return Err(format!("unsupported AES key length {other}").into()),
+    };
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(&iv);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn r6_hash(
+    password: &[u8],
+    salt: &[u8],
+    extra: &[u8],
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let mut hasher = Sha256::new();
+    hasher.update(password);
+    hasher.update(salt);
+    hasher.update(extra);
+    let mut digest = hasher.finalize().to_vec();
+    for round in 0_usize..287 {
+        let mut block = Vec::with_capacity((password.len() + digest.len() + extra.len()) * 64);
+        for _ in 0..64 {
+            block.extend_from_slice(password);
+            block.extend_from_slice(&digest);
+            block.extend_from_slice(extra);
+        }
+        let iv: [u8; 16] = digest[16..32].try_into()?;
+        let encrypted = encrypt_aes128_cbc_blockwise(&digest[..16], &iv, &block)?;
+        let modulo: u32 = encrypted[..16].iter().map(|byte| u32::from(*byte)).sum();
+        digest = match modulo % 3 {
+            0 => Sha256::digest(&encrypted).to_vec(),
+            1 => Sha384::digest(&encrypted).to_vec(),
+            _ => Sha512::digest(&encrypted).to_vec(),
+        };
+        let last = usize::from(*encrypted.last().ok_or("empty encrypted block")?);
+        let rounds = round + 1;
+        if rounds >= 64 && last <= rounds - 32 {
+            break;
+        }
+    }
+    Ok(digest[..32].try_into()?)
+}
+
+fn assemble_objstm_pdf(
+    encrypted_objstm: &[u8],
+    first: usize,
+    member_count: usize,
+    encrypted_content: &[u8],
+    encrypt_dict: &str,
+) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let objstm_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /ObjStm /N {member_count} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+            encrypted_objstm.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(encrypted_objstm);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let content_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Length {} >>\nstream\n",
+            encrypted_content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(encrypted_content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let encrypt_offset = pdf.len();
+    pdf.extend_from_slice(format!("8 0 obj\n{encrypt_dict}\nendobj\n").as_bytes());
+
+    let xref_offset = pdf.len();
+    let mut records = Vec::new();
+    records.extend_from_slice(&[0, 0, 0, 255]);
+    for index in 0..member_count {
+        records.extend_from_slice(&[2, 0, 6, index as u8]);
+    }
+    for offset in [objstm_offset, content_offset, encrypt_offset, xref_offset] {
+        records.push(1);
+        records.extend_from_slice(&(offset as u16).to_be_bytes());
+        records.push(0);
+    }
+    let id = FILE_ID
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    pdf.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Type /XRef /Size 10 /W [1 2 1] /Root 1 0 R /Info 5 0 R /Encrypt 8 0 R /ID [<{id}> <{id}>] /Length {} >>\nstream\n",
+            records.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&records);
+    pdf.extend_from_slice(
+        format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+fn objstm_payload() -> Result<(Vec<u8>, usize, usize), Box<dyn std::error::Error>> {
+    let members: [(u32, &str); 5] = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 120] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>",
+        ),
+        (4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        (5, "<< /Title (Annual Catalog Summary) >>"),
+    ];
+    let mut header = String::new();
+    let mut body = String::new();
+    for (number, object) in members {
+        header.push_str(&format!("{number} {} ", body.len()));
+        body.push_str(object);
+        body.push('\n');
+    }
+    let first = header.len();
+    let raw = deflate(format!("{header}{body}").as_bytes())?;
+    Ok((raw, first, members.len()))
+}
+
+fn build_v4_aes128_objstm_pdf(
+    password: &[u8],
+    cf_length_entry: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let key = file_key(password, 4, 16);
+    let (raw_objstm, first, member_count) = objstm_payload()?;
+    let encrypted_objstm =
+        encrypt_aes_stream(&aes_object_key(&key, 6, 0), [0x12; 16], &raw_objstm)?;
+    let content = b"BT /F1 12 Tf 20 70 Td (Catalog report summary) Tj ET";
+    let encrypted_content = encrypt_aes_stream(&aes_object_key(&key, 7, 0), [0x34; 16], content)?;
+    let encrypt_dict = format!(
+        "<< /Filter /Standard /V 4 /R 4 /Length 128 /P {PERMISSIONS} /CF << /StdCF << /CFM /AESV2{cf_length_entry} >> >> /StmF /StdCF /StrF /StdCF /O ({}) /U ({}) >>",
+        escape(&OWNER_VALUE),
+        escape(&user_value(&key, 4))
+    );
+    Ok(assemble_objstm_pdf(
+        &encrypted_objstm,
+        first,
+        member_count,
+        &encrypted_content,
+        &encrypt_dict,
+    ))
+}
+
+fn build_v5_r6_aes256_objstm_pdf(password: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let file_key = [0x5A_u8; 32];
+    let u_val_salt = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let u_key_salt = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+    let o_val_salt = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+    let o_key_salt = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+    let u_hash = r6_hash(password, &u_val_salt, &[])?;
+    let mut user = Vec::with_capacity(48);
+    user.extend_from_slice(&u_hash);
+    user.extend_from_slice(&u_val_salt);
+    user.extend_from_slice(&u_key_salt);
+    let ue_key = r6_hash(password, &u_key_salt, &[])?;
+    let ue = encrypt_aes256_cbc_blockwise(&ue_key, &[0_u8; 16], &file_key)?;
+
+    let o_hash = r6_hash(b"owner-demo-key", &o_val_salt, &user)?;
+    let mut owner = Vec::with_capacity(48);
+    owner.extend_from_slice(&o_hash);
+    owner.extend_from_slice(&o_val_salt);
+    owner.extend_from_slice(&o_key_salt);
+    let oe_key = r6_hash(b"owner-demo-key", &o_key_salt, &user)?;
+    let oe = encrypt_aes256_cbc_blockwise(&oe_key, &[0_u8; 16], &file_key)?;
+
+    let mut perms_plain = [0xff_u8; 16];
+    perms_plain[..4].copy_from_slice(&PERMISSIONS.to_le_bytes());
+    perms_plain[4..8].copy_from_slice(&[0xff; 4]);
+    perms_plain[8] = b'T';
+    perms_plain[9..12].copy_from_slice(b"adb");
+    let mut perms_block = Array::from(perms_plain);
+    aes::Aes256::new_from_slice(&file_key)?.encrypt_block(&mut perms_block);
+
+    let (raw_objstm, first, member_count) = objstm_payload()?;
+    let encrypted_objstm = encrypt_aes_stream(&file_key, [0x45; 16], &raw_objstm)?;
+    let content = b"BT /F1 12 Tf 20 70 Td (Catalog report summary) Tj ET";
+    let encrypted_content = encrypt_aes_stream(&file_key, [0x67; 16], content)?;
+    let encrypt_dict = format!(
+        "<< /Filter /Standard /V 5 /R 6 /Length 256 /P {PERMISSIONS} /O ({}) /U ({}) /OE ({}) /UE ({}) /Perms ({}) /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF >>",
+        escape(&owner),
+        escape(&user),
+        escape(&oe),
+        escape(&ue),
+        escape(&perms_block),
+    );
+    Ok(assemble_objstm_pdf(
+        &encrypted_objstm,
+        first,
+        member_count,
+        &encrypted_content,
+        &encrypt_dict,
+    ))
+}
+
+#[test]
+fn opens_rc4_encrypted_object_stream_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial/encrypted_object_stream.pdf");
+    let source = DocumentSource::open(&fixture)?;
+    let document = PdfDocument::open_with_password(&source, b"catalog-demo-key")?.to_document()?;
+    assert!(
+        document
+            .blocks
+            .iter()
+            .any(|block| block.text().contains("Catalog report summary"))
+    );
+    assert_eq!(
+        document.metadata.title.as_deref(),
+        Some("Annual Catalog Summary")
+    );
+    Ok(())
+}
+
+#[test]
+fn opens_aes128_v4_encrypted_object_stream() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = build_v4_aes128_objstm_pdf(b"catalog-demo-key", " /Length 16")?;
+    let source = DocumentSource::from_bytes(bytes)?;
+    let document = PdfDocument::open_with_password(&source, b"catalog-demo-key")?.to_document()?;
+    assert!(
+        document
+            .blocks
+            .iter()
+            .any(|block| block.text().contains("Catalog report summary"))
+    );
+    assert_eq!(
+        document.metadata.title.as_deref(),
+        Some("Annual Catalog Summary")
+    );
+    Ok(())
+}
+
+#[test]
+fn opens_aes256_r6_encrypted_object_stream() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = build_v5_r6_aes256_objstm_pdf(b"catalog-demo-key")?;
+    let source = DocumentSource::from_bytes(bytes)?;
+    let document = PdfDocument::open_with_password(&source, b"catalog-demo-key")?.to_document()?;
+    assert!(
+        document
+            .blocks
+            .iter()
+            .any(|block| block.text().contains("Catalog report summary"))
+    );
+    assert_eq!(
+        document.metadata.title.as_deref(),
+        Some("Annual Catalog Summary")
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_v4_aesv2_crypt_filter_with_bit_sized_or_nonpositive_length()
+-> Result<(), Box<dyn std::error::Error>> {
+    for entry in [" /Length 128", " /Length 0", " /Length -1", " /Length 5"] {
+        let bytes = build_v4_aes128_objstm_pdf(b"catalog-demo-key", entry)?;
+        let source = DocumentSource::from_bytes(bytes)?;
+        assert!(
+            matches!(
+                PdfDocument::open_with_password(&source, b"catalog-demo-key"),
+                Err(DocsightError::MalformedDocument { ref message })
+                    if message.contains("crypt filter")
+            ),
+            "expected crypt filter MalformedDocument for{entry}"
+        );
+    }
     Ok(())
 }

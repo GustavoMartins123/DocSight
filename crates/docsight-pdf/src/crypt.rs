@@ -15,7 +15,7 @@ const PADDING: [u8; 32] = [
 ];
 
 const MAX_KEY_BYTES: usize = 32;
-const MAX_HARDENED_ROUNDS: usize = 256;
+const MAX_HARDENED_ROUNDS: usize = 287;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Cipher {
@@ -201,17 +201,31 @@ fn crypt_filters(
             Some(Value::Name(method)) => method.as_str(),
             _ => return Err(malformed("crypt filter has no CFM method")),
         };
-        let length = match integer(filter, "Length")? {
-            Some(value) if value > 40 => usize::try_from(value / 8)
+        let explicit_length = integer(filter, "Length")?;
+        let length = match explicit_length {
+            Some(value) => usize::try_from(value)
                 .map_err(|_| malformed("crypt filter length is outside the supported range"))?,
-            Some(value) if value > 0 => usize::try_from(value)
-                .map_err(|_| malformed("crypt filter length is outside the supported range"))?,
-            _ => key_bytes,
+            None => key_bytes,
         };
         match method {
-            "V2" => Ok((Cipher::Rc4, length)),
-            "AESV2" => Ok((Cipher::Aes, 16)),
-            "None" => Ok((Cipher::None, length)),
+            "V2" => {
+                if !(5..=16).contains(&length) {
+                    return Err(malformed("crypt filter V2 length must be 5 to 16 bytes"));
+                }
+                Ok((Cipher::Rc4, length))
+            }
+            "AESV2" => {
+                if explicit_length.is_some() && length != 16 {
+                    return Err(malformed("crypt filter AESV2 length must be 16 bytes"));
+                }
+                Ok((Cipher::Aes, 16))
+            }
+            "None" => {
+                if explicit_length.is_some() && !(5..=16).contains(&length) {
+                    return Err(malformed("crypt filter None length must be 5 to 16 bytes"));
+                }
+                Ok((Cipher::None, length))
+            }
             other => Err(DocsightError::UnsupportedFeature {
                 feature: format!("PDF crypt filter method {other}"),
             }),
@@ -380,6 +394,22 @@ fn owner_file_key(
     decrypt_aes_cbc_no_iv(&intermediate, &encrypted)
 }
 
+fn run_hardened_rounds(
+    mut digest: Vec<u8>,
+    mut step: impl FnMut(&[u8]) -> Result<(Vec<u8>, u8), DocsightError>,
+) -> Result<Vec<u8>, DocsightError> {
+    for round in 0..MAX_HARDENED_ROUNDS {
+        let (next_digest, last_byte) = step(&digest)?;
+        digest = next_digest;
+        let rounds = round + 1;
+        if rounds >= 64 && usize::from(last_byte) <= rounds - 32 {
+            digest.truncate(32);
+            return Ok(digest);
+        }
+    }
+    Err(malformed("AES-256 hardened hash exceeded maximum rounds"))
+}
+
 fn hardened_hash(
     password: &[u8],
     salt: &[u8],
@@ -390,39 +420,36 @@ fn hardened_hash(
     hasher.update(password);
     hasher.update(salt);
     hasher.update(extra);
-    let mut digest = hasher.finalize().to_vec();
+    let digest = hasher.finalize().to_vec();
     if revision < 6 {
         return Ok(digest);
     }
 
-    for round in 0..MAX_HARDENED_ROUNDS {
-        if digest.len() < 32 {
+    run_hardened_rounds(digest, |current| {
+        if current.len() < 32 {
             return Err(malformed("AES-256 hardened hash produced a short digest"));
         }
-        let block_len = (password.len() + digest.len() + extra.len())
+        let block_len = (password.len() + current.len() + extra.len())
             .checked_mul(64)
             .ok_or_else(|| malformed("AES-256 hardened hash input overflowed"))?;
         let mut block = Vec::with_capacity(block_len);
         for _ in 0..64 {
             block.extend_from_slice(password);
-            block.extend_from_slice(&digest);
+            block.extend_from_slice(current);
             block.extend_from_slice(extra);
         }
-        let encrypted = encrypt_aes_cbc_no_padding(&digest[..16], &digest[16..32], &block)?;
+        let encrypted = encrypt_aes_cbc_no_padding(&current[..16], &current[16..32], &block)?;
         let modulo: u32 = encrypted[..16].iter().map(|byte| u32::from(*byte)).sum();
-        digest = match modulo % 3 {
+        let next_digest = match modulo % 3 {
             0 => Sha256::digest(&encrypted).to_vec(),
             1 => Sha384::digest(&encrypted).to_vec(),
             _ => Sha512::digest(&encrypted).to_vec(),
         };
-        let last = usize::from(*encrypted.last().unwrap_or(&0));
-        let rounds = round + 1;
-        if rounds >= 64 && last <= rounds - 32 {
-            break;
-        }
-    }
-    digest.truncate(32);
-    Ok(digest)
+        let last = *encrypted
+            .last()
+            .ok_or_else(|| malformed("AES-256 hardened hash produced empty ciphertext"))?;
+        Ok((next_digest, last))
+    })
 }
 
 type Aes128CbcDecryptor = cbc::Decryptor<aes::Aes128>;
@@ -567,5 +594,87 @@ mod tests {
             "8231416444c7498f51f1472f30ba8b37d2f0dd8ebbb1e6c0c0b39a330d4fad4b"
         );
         Ok(())
+    }
+
+    #[test]
+    fn r6_hardened_hash_continues_past_round_256_through_round_287()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut calls = 0_usize;
+        let digest = super::run_hardened_rounds(vec![0_u8; 32], |_| {
+            calls += 1;
+            Ok((vec![calls as u8; 48], 225))
+        })?;
+        assert_eq!(calls, 257);
+        assert_eq!(digest, vec![1_u8; 32]);
+
+        let mut max_calls = 0_usize;
+        let max_digest = super::run_hardened_rounds(vec![0_u8; 32], |_| {
+            max_calls += 1;
+            Ok((vec![(max_calls % 251) as u8; 48], 255))
+        })?;
+        assert_eq!(max_calls, 287);
+        assert_eq!(max_digest, vec![(287 % 251) as u8; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_crypt_filter_accepts_byte_lengths_and_rejects_bit_lengths() {
+        use super::{Cipher, crypt_filters};
+        use crate::syntax::Value;
+        use docsight_core::DocsightError;
+        use std::collections::BTreeMap;
+
+        let make_dict = |method: &str, length: Option<i64>| {
+            let mut filter = BTreeMap::new();
+            filter.insert("CFM".to_owned(), Value::Name(method.to_owned()));
+            if let Some(length) = length {
+                filter.insert("Length".to_owned(), Value::Int(length));
+            }
+            let mut cf = BTreeMap::new();
+            cf.insert("StdCF".to_owned(), Value::Dict(filter));
+            let mut dict = BTreeMap::new();
+            dict.insert("CF".to_owned(), Value::Dict(cf));
+            dict.insert("StmF".to_owned(), Value::Name("StdCF".to_owned()));
+            dict.insert("StrF".to_owned(), Value::Name("StdCF".to_owned()));
+            dict
+        };
+
+        assert_eq!(
+            crypt_filters(&make_dict("V2", Some(5)), 16).ok(),
+            Some((Cipher::Rc4, Cipher::Rc4, 5))
+        );
+        assert_eq!(
+            crypt_filters(&make_dict("V2", Some(16)), 16).ok(),
+            Some((Cipher::Rc4, Cipher::Rc4, 16))
+        );
+        assert_eq!(
+            crypt_filters(&make_dict("AESV2", Some(16)), 16).ok(),
+            Some((Cipher::Aes, Cipher::Aes, 16))
+        );
+        assert_eq!(
+            crypt_filters(&make_dict("AESV2", None), 5).ok(),
+            Some((Cipher::Aes, Cipher::Aes, 16))
+        );
+        for invalid in [
+            ("V2", Some(128)),
+            ("V2", Some(40)),
+            ("V2", Some(4)),
+            ("V2", Some(17)),
+            ("V2", Some(0)),
+            ("V2", Some(-8)),
+            ("AESV2", Some(128)),
+            ("AESV2", Some(8)),
+            ("AESV2", Some(0)),
+            ("None", Some(128)),
+            ("None", Some(0)),
+        ] {
+            assert!(
+                matches!(
+                    crypt_filters(&make_dict(invalid.0, invalid.1), 16),
+                    Err(DocsightError::MalformedDocument { .. })
+                ),
+                "expected MalformedDocument for {invalid:?}"
+            );
+        }
     }
 }

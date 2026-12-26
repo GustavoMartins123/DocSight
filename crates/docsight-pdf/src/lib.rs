@@ -2043,13 +2043,16 @@ impl ObjectStore<'_> {
                 )));
             }
         };
-        let value = parse_object(
+        let mut value = parse_object(
             self.bytes,
             offset,
             reference,
             &self.xref.entries,
             &self.xref.normalizations,
         )?;
+        if let Some(decryptor) = &self.decryptor {
+            decrypt_value(decryptor, reference, &mut value, 0)?;
+        }
         let Value::Stream(stream) = value else {
             return Err(malformed(format!("object {container} is not a stream")));
         };

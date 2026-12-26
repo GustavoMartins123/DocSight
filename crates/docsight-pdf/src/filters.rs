@@ -193,11 +193,13 @@ fn apply_predictor(
     {
         return Err(malformed("DecodeParms predictor geometry is out of range"));
     }
-    let colors = colors as usize;
-    let bits = bits as usize;
-    let columns = columns as usize;
-    let bytes_per_pixel = (colors * bits).div_ceil(8).max(1);
-    let row_length = (colors * bits * columns).div_ceil(8);
+    let colors =
+        usize::try_from(colors).map_err(|_| malformed("DecodeParms Colors is out of range"))?;
+    let bits = usize::try_from(bits)
+        .map_err(|_| malformed("DecodeParms BitsPerComponent is out of range"))?;
+    let columns =
+        usize::try_from(columns).map_err(|_| malformed("DecodeParms Columns is out of range"))?;
+    let (bytes_per_pixel, row_length) = predictor_geometry(colors, bits, columns)?;
 
     match predictor {
         2 => apply_tiff_predictor(data, colors, bits, row_length),
@@ -232,6 +234,22 @@ fn apply_tiff_predictor(
     Ok(data)
 }
 
+fn predictor_geometry(
+    colors: usize,
+    bits: usize,
+    columns: usize,
+) -> Result<(usize, usize), DocsightError> {
+    let bits_per_pixel = colors
+        .checked_mul(bits)
+        .ok_or_else(|| malformed("DecodeParms predictor bits per pixel overflows"))?;
+    let bytes_per_pixel = bits_per_pixel.div_ceil(8).max(1);
+    let bits_per_row = bits_per_pixel
+        .checked_mul(columns)
+        .ok_or_else(|| malformed("DecodeParms predictor row length overflows"))?;
+    let row_length = bits_per_row.div_ceil(8);
+    Ok((bytes_per_pixel, row_length))
+}
+
 fn apply_png_predictor(
     data: Vec<u8>,
     bytes_per_pixel: usize,
@@ -240,22 +258,29 @@ fn apply_png_predictor(
     if row_length == 0 {
         return Err(malformed("PNG predictor row length must be positive"));
     }
-    let stride = row_length + 1;
+    let stride = row_length
+        .checked_add(1)
+        .ok_or_else(|| malformed("PNG predictor row stride overflows"))?;
     if !data.len().is_multiple_of(stride) {
         return Err(malformed(
             "PNG predictor data is not a whole number of rows",
         ));
     }
     let rows = data.len() / stride;
-    let mut output = vec![0_u8; rows * row_length];
+    let output_len = rows
+        .checked_mul(row_length)
+        .ok_or_else(|| malformed("PNG predictor output size overflows"))?;
+    if output_len as u64 > MAX_FLATE_OUTPUT_BYTES {
+        return Err(output_limit(MAX_FLATE_OUTPUT_BYTES));
+    }
+    let mut output = vec![0_u8; output_len];
     let mut previous = vec![0_u8; row_length];
-    for row in 0..rows {
-        let tag = data[row * stride];
-        let source = &data[row * stride + 1..row * stride + stride];
-        let start = row * row_length;
-        let (done, current) = output.split_at_mut(start);
-        let _ = done;
-        let current = &mut current[..row_length];
+    for (row_bytes, current) in data
+        .chunks_exact(stride)
+        .zip(output.chunks_exact_mut(row_length))
+    {
+        let tag = row_bytes[0];
+        let source = &row_bytes[1..];
         current.copy_from_slice(source);
         match tag {
             0 => {}
@@ -503,7 +528,32 @@ fn ascii_hex_decode(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
     Ok(out)
 }
 
+fn output_limit(limit: u64) -> DocsightError {
+    DocsightError::ResourceLimit {
+        resource: "decoded PDF content bytes".to_owned(),
+        limit,
+    }
+}
+
+fn ensure_output_capacity(
+    current_len: usize,
+    added: usize,
+    max_output_bytes: u64,
+) -> Result<(), DocsightError> {
+    let next_len = current_len
+        .checked_add(added)
+        .ok_or_else(|| output_limit(max_output_bytes))?;
+    if next_len as u64 > max_output_bytes {
+        return Err(output_limit(max_output_bytes));
+    }
+    Ok(())
+}
+
 fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
+    ascii85_decode_with_limit(data, MAX_FLATE_OUTPUT_BYTES)
+}
+
+fn ascii85_decode_with_limit(data: &[u8], max_output_bytes: u64) -> Result<Vec<u8>, DocsightError> {
     let mut body = data;
     if body.starts_with(b"<~") {
         body = &body[2..];
@@ -520,10 +570,16 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
             continue;
         }
         if byte == b'~' {
+            if body.get(index) != Some(&b'>') {
+                return Err(malformed(
+                    "ASCII85Decode stream has an invalid end-of-data marker",
+                ));
+            }
             finished = true;
             break;
         }
         if byte == b'z' && filled == 0 {
+            ensure_output_capacity(out.len(), 4, max_output_bytes)?;
             out.extend_from_slice(&[0, 0, 0, 0]);
             continue;
         }
@@ -533,17 +589,16 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
         group[filled] = byte - b'!';
         filled += 1;
         if filled == 5 {
+            ensure_output_capacity(out.len(), 4, max_output_bytes)?;
             out.extend_from_slice(&ascii85_group(&group, 5)?);
             filled = 0;
         }
-        if out.len() as u64 > MAX_FLATE_OUTPUT_BYTES {
-            return Err(DocsightError::ResourceLimit {
-                resource: "decoded PDF content bytes".to_owned(),
-                limit: MAX_FLATE_OUTPUT_BYTES,
-            });
-        }
     }
-    let _ = finished;
+    if !finished {
+        return Err(malformed(
+            "ASCII85Decode stream is missing its ~> terminator",
+        ));
+    }
     if filled == 1 {
         return Err(malformed("ASCII85Decode stream ends with a single symbol"));
     }
@@ -553,6 +608,7 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, DocsightError> {
             *slot = 84;
         }
         let decoded = ascii85_group(&padded, 5)?;
+        ensure_output_capacity(out.len(), filled - 1, max_output_bytes)?;
         out.extend_from_slice(&decoded[..filled - 1]);
     }
     Ok(out)
@@ -627,5 +683,80 @@ mod tests {
             lzw_decode(&pack_lzw_codes(&codes), true),
             Err(DocsightError::MalformedDocument { .. })
         ));
+    }
+
+    #[test]
+    fn ascii85_rejects_missing_or_incomplete_terminator() {
+        assert!(matches!(
+            super::ascii85_decode(b"!!!!"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::ascii85_decode(b"!!!!~"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::ascii85_decode(b"!!!!~ "),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::ascii85_decode(b"!!!!~x"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::ascii85_decode(b"!z~>"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+    }
+
+    #[test]
+    fn ascii85_enforces_output_limit_for_zero_runs_and_groups() -> Result<(), DocsightError> {
+        assert_eq!(
+            super::ascii85_decode_with_limit(b"z~>", 4)?,
+            vec![0, 0, 0, 0]
+        );
+        assert!(matches!(
+            super::ascii85_decode_with_limit(b"z~>", 3),
+            Err(DocsightError::ResourceLimit { limit: 3, .. })
+        ));
+        assert!(matches!(
+            super::ascii85_decode_with_limit(b"zz~>", 4),
+            Err(DocsightError::ResourceLimit { limit: 4, .. })
+        ));
+        assert_eq!(
+            super::ascii85_decode_with_limit(b"!!!!!~>", 4)?,
+            vec![0, 0, 0, 0]
+        );
+        assert!(matches!(
+            super::ascii85_decode_with_limit(b"!!!!!\"\"~>", 4),
+            Err(DocsightError::ResourceLimit { limit: 4, .. })
+        ));
+        assert_eq!(
+            super::ascii85_decode_with_limit(b"!!!!!\"\"~>", 5)?.len(),
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn predictor_geometry_and_png_predictor_reject_overflow() -> Result<(), DocsightError> {
+        assert!(matches!(
+            super::predictor_geometry(usize::MAX, 2, 1),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::predictor_geometry(4, 8, usize::MAX),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            super::apply_png_predictor(vec![0, 1], 1, usize::MAX),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert_eq!(super::predictor_geometry(3, 8, 2)?, (3, 6));
+        assert_eq!(
+            super::apply_png_predictor(vec![1, 10, 20, 30, 2, 1, 2, 3], 1, 3)?,
+            vec![10, 30, 60, 11, 32, 63]
+        );
+        Ok(())
     }
 }

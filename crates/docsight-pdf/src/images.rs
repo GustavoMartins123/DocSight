@@ -559,6 +559,7 @@ pub(crate) fn decode_jpx(data: &[u8]) -> Result<CodecImage, DocsightError> {
 struct GrayCollector {
     pixels: Vec<u8>,
     limit: u64,
+    overflow: bool,
 }
 
 impl GrayCollector {
@@ -566,30 +567,90 @@ impl GrayCollector {
         Self {
             pixels: Vec::new(),
             limit,
+            overflow: false,
         }
     }
 
     fn push(&mut self, black: bool, count: u64) -> Result<(), DocsightError> {
-        let additional = usize::try_from(count).map_err(|_| image_limit())?;
-        if self.pixels.len() as u64 + count > self.limit {
+        if self.overflow {
             return Err(image_limit());
+        }
+        let current = u64::try_from(self.pixels.len()).map_err(|_| {
+            self.overflow = true;
+            image_limit()
+        })?;
+        let needed = current.checked_add(count).ok_or_else(|| {
+            self.overflow = true;
+            image_limit()
+        })?;
+        if needed > self.limit {
+            self.overflow = true;
+            return Err(image_limit());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let additional = usize::try_from(count).map_err(|_| {
+            self.overflow = true;
+            image_limit()
+        })?;
+        let needed_usize = usize::try_from(needed).map_err(|_| {
+            self.overflow = true;
+            image_limit()
+        })?;
+        if needed_usize > self.pixels.capacity() {
+            let max_cap = usize::try_from(self.limit).map_err(|_| {
+                self.overflow = true;
+                image_limit()
+            })?;
+            let doubled = self.pixels.capacity().saturating_mul(2);
+            let target = doubled.max(needed_usize).min(max_cap);
+            let extra = target.saturating_sub(self.pixels.len());
+            self.pixels.try_reserve_exact(extra).map_err(|_| {
+                self.overflow = true;
+                image_limit()
+            })?;
         }
         let value = if black { 0 } else { 255 };
         self.pixels.extend(std::iter::repeat_n(value, additional));
         Ok(())
     }
+
+    fn finish(self, decoder_name: &str) -> Result<Vec<u8>, DocsightError> {
+        if self.overflow {
+            return Err(image_limit());
+        }
+        let expected = usize::try_from(self.limit).map_err(|_| image_limit())?;
+        if self.pixels.len() > expected {
+            return Err(image_limit());
+        }
+        if self.pixels.len() < expected {
+            return Err(image_error(format!(
+                "{decoder_name} produced fewer samples than the image declares"
+            )));
+        }
+        Ok(self.pixels)
+    }
 }
 
 impl hayro_jbig2::Decoder for GrayCollector {
     fn push_pixel(&mut self, black: bool) {
-        let value = if black { 0 } else { 255 };
-        self.pixels.push(value);
+        if self.push(black, 1).is_err() {
+            self.overflow = true;
+        }
     }
 
     fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-        let value = if black { 0 } else { 255 };
-        self.pixels
-            .extend(std::iter::repeat_n(value, chunk_count as usize * 8));
+        if self.overflow {
+            return;
+        }
+        let Some(count) = u64::from(chunk_count).checked_mul(8) else {
+            self.overflow = true;
+            return;
+        };
+        if self.push(black, count).is_err() {
+            self.overflow = true;
+        }
     }
 
     fn next_line(&mut self) {}
@@ -611,23 +672,22 @@ pub(crate) fn decode_jbig2(
             "JBIG2Decode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
         )));
     }
-    let limit = u64::from(width) * u64::from(height);
+    let limit = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(image_limit)?;
+    let _ = usize::try_from(limit).map_err(|_| image_limit())?;
     let mut collector = GrayCollector::new(limit);
-    image
-        .decode(&mut collector)
-        .map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
-    let expected = usize::try_from(limit).map_err(|_| image_limit())?;
-    if collector.pixels.len() < expected {
-        return Err(image_error(
-            "JBIG2Decode produced fewer samples than the image declares",
-        ));
+    let decode_result = image.decode(&mut collector);
+    if collector.overflow {
+        return Err(image_limit());
     }
-    collector.pixels.truncate(expected);
+    decode_result.map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
+    let data = collector.finish("JBIG2Decode")?;
     Ok(CodecImage {
         width,
         height,
         components: 1,
-        data: collector.pixels,
+        data,
         alpha: None,
         color: CodecColor::Gray,
     })
@@ -635,7 +695,9 @@ pub(crate) fn decode_jbig2(
 
 impl hayro_ccitt::Decoder for GrayCollector {
     fn push_pixels(&mut self, white: bool, count: u32) {
-        let _ = self.push(!white, u64::from(count));
+        if self.push(!white, u64::from(count)).is_err() {
+            self.overflow = true;
+        }
     }
 
     fn next_line(&mut self) {}
@@ -655,23 +717,23 @@ pub(crate) fn decode_ccitt(
             "CCITTFaxDecode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
         )));
     }
-    let limit = u64::from(width) * u64::from(height);
+    let limit = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(image_limit)?;
+    let _ = usize::try_from(limit).map_err(|_| image_limit())?;
     let mut collector = GrayCollector::new(limit);
     let mut context = hayro_ccitt::DecoderContext::new(settings);
-    hayro_ccitt::decode(data, &mut collector, &mut context)
-        .map_err(|error| image_error(format!("CCITTFaxDecode failed: {error}")))?;
-    let expected = usize::try_from(limit).map_err(|_| image_limit())?;
-    if collector.pixels.len() < expected {
-        return Err(image_error(
-            "CCITTFaxDecode produced fewer samples than the image declares",
-        ));
+    let decode_result = hayro_ccitt::decode(data, &mut collector, &mut context);
+    if collector.overflow {
+        return Err(image_limit());
     }
-    collector.pixels.truncate(expected);
+    decode_result.map_err(|error| image_error(format!("CCITTFaxDecode failed: {error}")))?;
+    let data = collector.finish("CCITTFaxDecode")?;
     Ok(CodecImage {
         width,
         height,
         components: 1,
-        data: collector.pixels,
+        data,
         alpha: None,
         color: CodecColor::Gray,
     })
@@ -680,10 +742,12 @@ pub(crate) fn decode_ccitt(
 #[cfg(test)]
 mod tests {
     use super::{
-        CodecColor, CodecImage, DecodeRange, ImageColorSpace, SampleRender, codec_to_rgba,
-        default_decode_ranges, rgba_from_samples,
+        CodecColor, CodecImage, DecodeRange, GrayCollector, ImageColorSpace, SampleRender,
+        codec_to_rgba, default_decode_ranges, rgba_from_samples,
     };
     use docsight_core::DocsightError;
+    use hayro_ccitt::Decoder as CcittDecoder;
+    use hayro_jbig2::Decoder as Jbig2Decoder;
 
     #[test]
     fn codec_images_reject_short_and_long_alpha_buffers() {
@@ -792,5 +856,167 @@ mod tests {
         })?;
         assert_eq!(actual, [0, 64, 255, 255, 255, 128, 0, 128].repeat(4096));
         Ok(())
+    }
+
+    #[test]
+    fn jbig2_push_pixel_stops_at_limit() -> Result<(), DocsightError> {
+        let mut exact = GrayCollector::new(4);
+        for index in 0..4 {
+            Jbig2Decoder::push_pixel(&mut exact, index % 2 == 0);
+        }
+        assert!(exact.pixels.capacity() <= 4);
+        assert_eq!(exact.finish("JBIG2Decode")?, vec![0, 255, 0, 255]);
+
+        let mut collector = GrayCollector::new(4);
+        for _ in 0..4 {
+            Jbig2Decoder::push_pixel(&mut collector, true);
+        }
+        assert_eq!(collector.pixels.len(), 4);
+        Jbig2Decoder::push_pixel(&mut collector, false);
+        assert_eq!(collector.pixels.len(), 4);
+        assert!(collector.pixels.capacity() <= 4);
+        assert!(matches!(
+            collector.finish("JBIG2Decode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn jbig2_push_pixel_chunk_stops_at_limit() -> Result<(), DocsightError> {
+        let mut exact = GrayCollector::new(8);
+        Jbig2Decoder::push_pixel_chunk(&mut exact, true, 1);
+        assert!(exact.pixels.capacity() <= 8);
+        assert_eq!(exact.finish("JBIG2Decode")?, vec![0; 8]);
+
+        let mut collector = GrayCollector::new(8);
+        Jbig2Decoder::push_pixel_chunk(&mut collector, true, 1);
+        assert_eq!(collector.pixels.len(), 8);
+        Jbig2Decoder::push_pixel_chunk(&mut collector, false, 1);
+        assert_eq!(collector.pixels.len(), 8);
+        assert!(collector.pixels.capacity() <= 8);
+        assert!(matches!(
+            collector.finish("JBIG2Decode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn jbig2_push_pixel_chunk_rejects_huge_counts_without_allocating() {
+        for chunk_count in [0x2000_0000_u32, u32::MAX] {
+            let mut collector = GrayCollector::new(16);
+            Jbig2Decoder::push_pixel_chunk(&mut collector, true, chunk_count);
+            assert_eq!(collector.pixels.len(), 0);
+            assert_eq!(collector.pixels.capacity(), 0);
+            assert!(matches!(
+                collector.finish("JBIG2Decode"),
+                Err(DocsightError::ResourceLimit { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn gray_collector_zero_limit_and_exact_capacity_bounds() -> Result<(), DocsightError> {
+        let mut zero_ok = GrayCollector::new(0);
+        Jbig2Decoder::push_pixel_chunk(&mut zero_ok, true, 0);
+        CcittDecoder::push_pixels(&mut zero_ok, true, 0);
+        assert_eq!(zero_ok.finish("JBIG2Decode")?, Vec::<u8>::new());
+
+        let mut zero_pixel = GrayCollector::new(0);
+        Jbig2Decoder::push_pixel(&mut zero_pixel, false);
+        assert_eq!(zero_pixel.pixels.capacity(), 0);
+        assert!(matches!(
+            zero_pixel.finish("JBIG2Decode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+
+        let mut zero_chunk = GrayCollector::new(0);
+        Jbig2Decoder::push_pixel_chunk(&mut zero_chunk, false, 1);
+        assert_eq!(zero_chunk.pixels.capacity(), 0);
+        assert!(matches!(
+            zero_chunk.finish("JBIG2Decode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+
+        let mut zero_ccitt = GrayCollector::new(0);
+        CcittDecoder::push_pixels(&mut zero_ccitt, false, 1);
+        assert_eq!(zero_ccitt.pixels.capacity(), 0);
+        assert!(matches!(
+            zero_ccitt.finish("CCITTFaxDecode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+
+        let mut capped = GrayCollector::new(10);
+        for _ in 0..10 {
+            Jbig2Decoder::push_pixel(&mut capped, false);
+            assert!(capped.pixels.capacity() <= 10);
+        }
+        assert_eq!(capped.finish("JBIG2Decode")?.len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn gray_collector_push_rejects_u64_max_overflow() -> Result<(), DocsightError> {
+        let mut collector = GrayCollector::new(4);
+        collector.push(false, 1)?;
+        assert!(matches!(
+            collector.push(true, u64::MAX),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        assert_eq!(collector.pixels.len(), 1);
+        assert!(matches!(
+            collector.finish("CCITTFaxDecode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn ccitt_push_pixels_overflow_blocks_subsequent_runs() -> Result<(), DocsightError> {
+        let mut exact = GrayCollector::new(4);
+        CcittDecoder::push_pixels(&mut exact, true, 2);
+        CcittDecoder::push_pixels(&mut exact, false, 2);
+        assert_eq!(exact.finish("CCITTFaxDecode")?, vec![255, 255, 0, 0]);
+
+        let mut collector = GrayCollector::new(4);
+        CcittDecoder::push_pixels(&mut collector, true, 5);
+        CcittDecoder::push_pixels(&mut collector, false, 4);
+        assert_eq!(collector.pixels.len(), 0);
+        assert_eq!(collector.pixels.capacity(), 0);
+        assert!(matches!(
+            collector.finish("CCITTFaxDecode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+
+        let mut boundary_plus_one = GrayCollector::new(4);
+        CcittDecoder::push_pixels(&mut boundary_plus_one, true, 4);
+        CcittDecoder::push_pixels(&mut boundary_plus_one, false, 1);
+        assert_eq!(boundary_plus_one.pixels.len(), 4);
+        assert!(matches!(
+            boundary_plus_one.finish("CCITTFaxDecode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn gray_collector_finish_rejects_short_and_long_buffers() {
+        let mut short = GrayCollector::new(4);
+        Jbig2Decoder::push_pixel(&mut short, true);
+        assert!(matches!(
+            short.finish("JBIG2Decode"),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+
+        let long = GrayCollector {
+            pixels: vec![0; 5],
+            limit: 4,
+            overflow: false,
+        };
+        assert!(matches!(
+            long.finish("CCITTFaxDecode"),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
     }
 }

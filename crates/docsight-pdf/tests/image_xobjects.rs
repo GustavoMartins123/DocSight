@@ -775,3 +775,73 @@ fn jpx_cmyk_preserves_white_colors_and_midtone_channels() -> Result<(), Docsight
     );
     Ok(())
 }
+
+const CCITT_8X2_WHITE_THEN_BLACK: &[u8] = &[0x93, 0x51, 0x40, 0x04, 0x00, 0x40];
+
+const JBIG2_8X2_WHITE_THEN_BLACK: &[u8] = &[
+    0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x08, 0x00,
+    0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x93, 0x51, 0x40, 0x04, 0x00,
+    0x40,
+];
+
+#[test]
+fn valid_jbig2_image_decodes_pixels_deterministically() -> Result<(), DocsightError> {
+    let fields = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode";
+    let mut expected = vec![255_u8; 8 * 3];
+    expected.extend(std::iter::repeat_n(0_u8, 8 * 3));
+    assert_eq!(
+        raster_image_pixels(fields, JBIG2_8X2_WHITE_THEN_BLACK, 8, 2)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn valid_ccitt_group4_image_decodes_pixels_deterministically() -> Result<(), DocsightError> {
+    let fields = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 8 /Rows 2 >>";
+    let mut expected = vec![255_u8; 8 * 3];
+    expected.extend(std::iter::repeat_n(0_u8, 8 * 3));
+    assert_eq!(
+        raster_image_pixels(fields, CCITT_8X2_WHITE_THEN_BLACK, 8, 2)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn adversarial_jbig2_and_ccitt_fixtures_return_resource_limit() -> Result<(), DocsightError> {
+    let fixtures_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/adversarial");
+    for name in [
+        "jbig2_oversized_dimensions.pdf",
+        "ccitt_oversized_dimensions.pdf",
+    ] {
+        let path = fixtures_dir.join(name);
+        let source = DocumentSource::open(&path)?;
+        let document = PdfDocument::open(&source)?;
+        let result = document.rasterize(1, 72, None);
+        assert!(
+            matches!(result, Err(DocsightError::ResourceLimit { .. })),
+            "{name}: got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_jbig2_and_ccitt_streams_fail_closed() {
+    let jbig2_fields = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode";
+    let jbig2_truncated = &JBIG2_8X2_WHITE_THEN_BLACK[..JBIG2_8X2_WHITE_THEN_BLACK.len() - 4];
+    assert!(matches!(
+        raster_image_pixels(jbig2_fields, jbig2_truncated, 8, 2),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+    let ccitt_fields = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 8 /Rows 2 >>";
+    let ccitt_truncated = &CCITT_8X2_WHITE_THEN_BLACK[..1];
+    assert!(matches!(
+        raster_image_pixels(ccitt_fields, ccitt_truncated, 8, 2),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+}
