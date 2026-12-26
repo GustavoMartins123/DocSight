@@ -609,7 +609,7 @@ pub fn compute_evidence(
     glyph_coverage: f32,
 ) -> Result<EvidenceRecord, DocsightError> {
     let object =
-        doc.resolve_object(object_id.as_str())
+        doc.resolve_object(object_id.as_str())?
             .ok_or_else(|| DocsightError::ObjectNotFound {
                 object: object_id.to_string(),
             })?;

@@ -256,7 +256,7 @@ pub fn render_pdf_with_password(
 
 fn object_crop_target(document: &Document, id: &str) -> Result<(u32, Rect), DocsightError> {
     let object = document
-        .resolve_object(id)
+        .resolve_object(id)?
         .ok_or_else(|| DocsightError::ObjectNotFound {
             object: id.to_owned(),
         })?;

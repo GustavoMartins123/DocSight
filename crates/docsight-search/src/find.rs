@@ -163,7 +163,7 @@ pub fn find(document: &Document, request: &FindRequest) -> Result<FindResult, Do
     let warning_index = FindWarningIndex::new(&document.warnings);
     let mut objects = Vec::new();
     for block in &document.blocks {
-        collect_objects(block, None, &mut objects, 0);
+        collect_objects(block, None, &mut objects, 0)?;
     }
     for page in &document.pages {
         objects.extend(page.overlays.iter().map(DocumentObject::Overlay));
@@ -340,21 +340,25 @@ fn collect_objects<'a>(
     anchor: Option<&'a Block>,
     objects: &mut Vec<DocumentObject<'a>>,
     depth: usize,
-) {
+) -> Result<(), DocsightError> {
     if depth > MAX_FIND_NESTING {
-        return;
+        return Err(DocsightError::ResourceLimit {
+            resource: "find nested object depth".to_owned(),
+            limit: MAX_FIND_NESTING as u64,
+        });
     }
     let BlockContent::Table(table) = &block.content else {
         objects.push(DocumentObject::Block {
             block,
             container: anchor,
         });
-        return;
+        return Ok(());
     };
     let table_anchor = anchor.unwrap_or(block);
     for cell in &table.cells {
-        push_cell(table_anchor, cell, objects, depth);
+        push_cell(table_anchor, cell, objects, depth)?;
     }
+    Ok(())
 }
 
 fn push_cell<'a>(
@@ -362,10 +366,10 @@ fn push_cell<'a>(
     cell: &'a TableCell,
     objects: &mut Vec<DocumentObject<'a>>,
     depth: usize,
-) {
+) -> Result<(), DocsightError> {
     if cell.blocks.is_empty() {
         objects.push(DocumentObject::TableCell { table, cell });
-        return;
+        return Ok(());
     }
     let has_nested_table = cell
         .blocks
@@ -373,11 +377,12 @@ fn push_cell<'a>(
         .any(|nested| matches!(nested.content, BlockContent::Table(_)));
     if !has_nested_table {
         objects.push(DocumentObject::TableCell { table, cell });
-        return;
+        return Ok(());
     }
     for nested in &cell.blocks {
-        collect_objects(nested, Some(table), objects, depth + 1);
+        collect_objects(nested, Some(table), objects, depth + 1)?;
     }
+    Ok(())
 }
 
 fn find_kind(object: &DocumentObject<'_>) -> FindObjectKind {
@@ -423,4 +428,109 @@ fn tail_chars(text: &str, count: usize) -> String {
 
 fn head_chars(text: &str, count: usize) -> String {
     text.chars().take(count).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docsight_core::{
+        BlockKind, CellFormat, DocumentFormat, DocumentMetadata, IrVersion, LayoutFlags,
+        ParagraphBlock, ParagraphFormat, SourceSpan, TableBlock, TrackedChanges,
+    };
+
+    fn nested_table_document(levels: usize) -> Document {
+        let mut current = Block {
+            id: ObjectId::from_raw("p_leaf"),
+            kind: BlockKind::Paragraph,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new("leaf"),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: ParagraphFormat::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Paragraph(ParagraphBlock {
+                text: "quarterly target".to_owned(),
+                style_id: None,
+            }),
+        };
+        for level in 0..levels {
+            let cell = TableCell {
+                id: ObjectId::from_raw(format!("cell_{level}")),
+                row: 0,
+                column: 0,
+                row_span: 1,
+                column_span: 1,
+                bbox: None,
+                page: None,
+                continuations: Vec::new(),
+                format: CellFormat::default(),
+                text: "quarterly target".to_owned(),
+                blocks: vec![current],
+                source: SourceSpan::new(format!("cell_{level}")),
+            };
+            current = Block {
+                id: ObjectId::from_raw(format!("tbl_{level}")),
+                kind: BlockKind::Table,
+                page: None,
+                bbox: None,
+                z_index: 0,
+                reading_order: 1,
+                source: SourceSpan::new(format!("tbl_{level}")),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: ParagraphFormat::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Table(TableBlock {
+                    rows: 1,
+                    columns: 1,
+                    header_rows: 0,
+                    cells: vec![cell],
+                    column_widths_pt: None,
+                    detector: None,
+                }),
+            };
+        }
+        Document {
+            version: IrVersion::current(),
+            id: "doc_test".to_owned(),
+            sha256: "0".repeat(64),
+            format: DocumentFormat::Docx,
+            size_bytes: 0,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: Vec::new(),
+            pages: Vec::new(),
+            blocks: vec![current],
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn find_rejects_nesting_beyond_limit() {
+        let request = FindRequest {
+            pattern: "quarterly target".to_owned(),
+            mode: FindMode::Literal,
+            ignore_case: false,
+            kinds: BTreeSet::new(),
+            pages: None,
+            region: None,
+        };
+        let within_limit = nested_table_document(MAX_FIND_NESTING + 1);
+        assert!(matches!(find(&within_limit, &request), Ok(result) if result.total_matches == 1));
+
+        let too_deep = nested_table_document(MAX_FIND_NESTING + 2);
+        assert!(matches!(
+            find(&too_deep, &request),
+            Err(DocsightError::ResourceLimit { limit: 64, .. })
+        ));
+    }
 }

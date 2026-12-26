@@ -1,6 +1,6 @@
 use crate::{
-    Block, BlockContent, BlockKind, Document, Hyperlink, ObjectId, Overlay, OverlayKind, Rect,
-    SourceSpan, TableCell,
+    Block, BlockContent, BlockKind, DocsightError, Document, Hyperlink, ObjectId, Overlay,
+    OverlayKind, Rect, SourceSpan, TableCell,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,10 +206,10 @@ impl<'a> DocumentObject<'a> {
 }
 
 impl Document {
-    pub fn resolve_object(&self, id: &str) -> Option<DocumentObject<'_>> {
+    pub fn resolve_object(&self, id: &str) -> Result<Option<DocumentObject<'_>>, DocsightError> {
         for block in &self.blocks {
-            if let Some(found) = find_in_block(block, None, id, 0) {
-                return Some(found);
+            if let Some(found) = find_in_block(block, None, id, 0)? {
+                return Ok(Some(found));
             }
         }
         for page in &self.pages {
@@ -218,25 +218,26 @@ impl Document {
                 .iter()
                 .find(|overlay| overlay.id.as_str() == id)
             {
-                return Some(DocumentObject::Overlay(overlay));
+                return Ok(Some(DocumentObject::Overlay(overlay)));
             }
         }
-        self.links
+        Ok(self
+            .links
             .iter()
             .find(|link| link.id.as_str() == id)
-            .map(DocumentObject::Hyperlink)
+            .map(DocumentObject::Hyperlink))
     }
 
-    pub fn object_ids(&self) -> Vec<&ObjectId> {
+    pub fn object_ids(&self) -> Result<Vec<&ObjectId>, DocsightError> {
         let mut ids = Vec::new();
         for block in &self.blocks {
-            collect_block_ids(block, &mut ids, 0);
+            collect_block_ids(block, &mut ids, 0)?;
         }
         for page in &self.pages {
             ids.extend(page.overlays.iter().map(|overlay| &overlay.id));
         }
         ids.extend(self.links.iter().map(|link| &link.id));
-        ids
+        Ok(ids)
     }
 }
 
@@ -245,47 +246,157 @@ fn find_in_block<'a>(
     top_level: Option<&'a Block>,
     id: &str,
     depth: usize,
-) -> Option<DocumentObject<'a>> {
+) -> Result<Option<DocumentObject<'a>>, DocsightError> {
     if depth > MAX_OBJECT_NESTING {
-        return None;
-    }
-    if block.id.as_str() == id {
-        return Some(DocumentObject::Block {
-            block,
-            container: top_level,
+        return Err(DocsightError::ResourceLimit {
+            resource: "nested object depth".to_owned(),
+            limit: MAX_OBJECT_NESTING as u64,
         });
     }
+    if block.id.as_str() == id {
+        return Ok(Some(DocumentObject::Block {
+            block,
+            container: top_level,
+        }));
+    }
     let BlockContent::Table(table) = &block.content else {
-        return None;
+        return Ok(None);
     };
     let anchor = top_level.unwrap_or(block);
     for cell in &table.cells {
         if cell.id.as_str() == id {
-            return Some(DocumentObject::TableCell {
+            return Ok(Some(DocumentObject::TableCell {
                 table: anchor,
                 cell,
-            });
+            }));
         }
         for nested in &cell.blocks {
-            if let Some(found) = find_in_block(nested, Some(anchor), id, depth + 1) {
-                return Some(found);
+            if let Some(found) = find_in_block(nested, Some(anchor), id, depth + 1)? {
+                return Ok(Some(found));
             }
         }
     }
-    None
+    Ok(None)
 }
 
-fn collect_block_ids<'a>(block: &'a Block, ids: &mut Vec<&'a ObjectId>, depth: usize) {
+fn collect_block_ids<'a>(
+    block: &'a Block,
+    ids: &mut Vec<&'a ObjectId>,
+    depth: usize,
+) -> Result<(), DocsightError> {
     if depth > MAX_OBJECT_NESTING {
-        return;
+        return Err(DocsightError::ResourceLimit {
+            resource: "nested object depth".to_owned(),
+            limit: MAX_OBJECT_NESTING as u64,
+        });
     }
     ids.push(&block.id);
     if let BlockContent::Table(table) = &block.content {
         for cell in &table.cells {
             ids.push(&cell.id);
             for nested in &cell.blocks {
-                collect_block_ids(nested, ids, depth + 1);
+                collect_block_ids(nested, ids, depth + 1)?;
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocumentFormat, IrVersion, TableBlock, TrackedChanges};
+
+    fn nested_table_document(levels: usize) -> Document {
+        let mut current = Block {
+            id: ObjectId::from_raw("p_leaf"),
+            kind: BlockKind::Paragraph,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new("leaf"),
+            confidence: 1.0,
+            flags: crate::LayoutFlags::default(),
+            format: crate::ParagraphFormat::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Paragraph(crate::ParagraphBlock {
+                text: "deep value".to_owned(),
+                style_id: None,
+            }),
+        };
+        for level in 0..levels {
+            let cell = TableCell {
+                id: ObjectId::from_raw(format!("cell_{level}")),
+                row: 0,
+                column: 0,
+                row_span: 1,
+                column_span: 1,
+                bbox: None,
+                page: None,
+                continuations: Vec::new(),
+                format: crate::CellFormat::default(),
+                text: "deep value".to_owned(),
+                blocks: vec![current],
+                source: SourceSpan::new(format!("cell_{level}")),
+            };
+            current = Block {
+                id: ObjectId::from_raw(format!("tbl_{level}")),
+                kind: BlockKind::Table,
+                page: None,
+                bbox: None,
+                z_index: 0,
+                reading_order: 1,
+                source: SourceSpan::new(format!("tbl_{level}")),
+                confidence: 1.0,
+                flags: crate::LayoutFlags::default(),
+                format: crate::ParagraphFormat::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Table(TableBlock {
+                    rows: 1,
+                    columns: 1,
+                    header_rows: 0,
+                    cells: vec![cell],
+                    column_widths_pt: None,
+                    detector: None,
+                }),
+            };
+        }
+        Document {
+            version: IrVersion::current(),
+            id: "doc_test".to_owned(),
+            sha256: "0".repeat(64),
+            format: DocumentFormat::Docx,
+            size_bytes: 0,
+            metadata: crate::DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: Vec::new(),
+            pages: Vec::new(),
+            blocks: vec![current],
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn object_traversal_rejects_nesting_beyond_limit() {
+        let within_limit = nested_table_document(MAX_OBJECT_NESTING);
+        assert!(matches!(within_limit.resolve_object("p_leaf"), Ok(Some(_))));
+        assert!(within_limit.object_ids().is_ok());
+
+        let too_deep = nested_table_document(MAX_OBJECT_NESTING + 1);
+        assert!(matches!(
+            too_deep.resolve_object("p_leaf"),
+            Err(DocsightError::ResourceLimit { limit: 64, .. })
+        ));
+        assert!(matches!(
+            too_deep.object_ids(),
+            Err(DocsightError::ResourceLimit { limit: 64, .. })
+        ));
     }
 }

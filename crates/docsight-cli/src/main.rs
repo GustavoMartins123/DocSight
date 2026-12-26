@@ -698,10 +698,6 @@ impl CapabilityAssessment {
             fidelity: status.as_str(),
         }
     }
-
-    fn unsupported() -> Self {
-        Self::from_status(CoverageStatus::Unsupported)
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -718,14 +714,6 @@ impl InspectCapabilityDetails {
             structure: CapabilityAssessment::from_status(capabilities.structure),
             text: CapabilityAssessment::from_status(capabilities.text),
             render: CapabilityAssessment::from_status(capabilities.render),
-        }
-    }
-
-    fn unsupported() -> Self {
-        Self {
-            structure: CapabilityAssessment::unsupported(),
-            text: CapabilityAssessment::unsupported(),
-            render: CapabilityAssessment::unsupported(),
         }
     }
 
@@ -2944,7 +2932,16 @@ pub(crate) fn inspect_source(
                 figures: Some(document.figures().count()),
                 comments: Some(document.comments.len()),
                 tracked,
-                pages: (!document.pages.is_empty()).then_some(document.pages.len() as u32),
+                pages: (!document.pages.is_empty())
+                    .then(|| {
+                        u32::try_from(document.pages.len()).map_err(|_| {
+                            DocsightError::ResourceLimit {
+                                resource: "document pages".to_owned(),
+                                limit: u64::from(u32::MAX),
+                            }
+                        })
+                    })
+                    .transpose()?,
                 engine: None,
             };
             Ok((result, document.warnings))
@@ -2957,43 +2954,16 @@ fn inspect_pdf_source(
     source: &DocumentSource,
     loader: &DocumentLoader<'_>,
 ) -> Result<(InspectResult, Vec<Diagnostic>), DocsightError> {
-    let unavailable = |pages: Option<u32>, error: DocsightError| {
-        let mut diagnostic = error.diagnostic();
-        diagnostic.severity = DiagnosticSeverity::Warning;
-        let capability_details = InspectCapabilityDetails::unsupported();
-        let result = InspectResult {
-            format: DocumentFormat::Pdf,
-            size_bytes: source.size_bytes(),
-            capabilities: capability_details.available(),
-            source_faithful: capability_details.source_faithful(),
-            capability_details,
-            blocks_by_kind: BTreeMap::new(),
-            paragraphs: None,
-            headings: None,
-            tables: None,
-            figures: None,
-            comments: None,
-            tracked: None,
-            pages,
-            engine: Some(ENGINE_NAME),
-        };
-        (result, vec![diagnostic])
-    };
-
-    let mut page_count = None;
-    let loaded = loader.load_with(source, || {
-        let pdf = PdfDocument::open_with_password(source, loader.password())?;
-        page_count = Some(pdf.page_count());
-        pdf.to_document()
-    });
-    let document = match loaded {
-        Ok(document) => document,
-        Err(error @ DocsightError::UnsupportedFeature { .. }) => {
-            return Ok(unavailable(page_count, error));
-        }
-        Err(error) => return Err(error),
-    };
-    let pages = Some(document.pages.len() as u32);
+    let document = loader.load_with(source, || {
+        PdfDocument::open_with_password(source, loader.password())?.to_document()
+    })?;
+    let pages =
+        Some(
+            u32::try_from(document.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "document pages".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?,
+        );
     let warnings = document.warnings.clone();
     let capability_details = InspectCapabilityDetails::from_document(&document);
     let result = InspectResult {
@@ -5547,11 +5517,11 @@ fn build_context_package(
         .ok_or_else(|| DocsightError::ObjectNotFound {
             object: target_id.to_string(),
         })?;
-    let resolved = document.resolve_object(target_id.as_str()).ok_or_else(|| {
-        DocsightError::ObjectNotFound {
+    let resolved = document
+        .resolve_object(target_id.as_str())?
+        .ok_or_else(|| DocsightError::ObjectNotFound {
             object: target_id.to_string(),
-        }
-    })?;
+        })?;
     let page = target
         .page
         .and_then(|number| document.page(number))
@@ -6061,10 +6031,13 @@ fn object_evidence(
                 Some(digest_bytes(rendered.png()))
             }
             Err(error) => {
+                let error_code = error.diagnostic().code;
                 warnings.push(Diagnostic {
                     code: "RENDER_FINGERPRINT_UNAVAILABLE".to_owned(),
                     severity: DiagnosticSeverity::Warning,
-                    message: format!("render fingerprint was not computed for {object}: {error}"),
+                    message: format!(
+                        "render fingerprint was not computed for {object} ({error_code}): {error}"
+                    ),
                     effect: "visual provenance for this object is missing".to_owned(),
                     object: Some(object_id.clone()),
                     page: None,

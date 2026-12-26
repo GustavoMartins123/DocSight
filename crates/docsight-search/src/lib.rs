@@ -1779,7 +1779,7 @@ fn resolved_object_neighborhood(
 ) -> Result<SemanticViewport, DocsightError> {
     let object =
         document
-            .resolve_object(object_id)
+            .resolve_object(object_id)?
             .ok_or_else(|| DocsightError::ObjectNotFound {
                 object: object_id.to_owned(),
             })?;

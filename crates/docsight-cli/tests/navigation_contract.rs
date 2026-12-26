@@ -45,7 +45,7 @@ fn every_emitted_object_identifier_resolves_to_its_own_object()
 -> Result<(), Box<dyn std::error::Error>> {
     for name in FIXTURES {
         let document = ingest(&DocumentSource::open(fixture(name))?)?;
-        let ids = document.object_ids();
+        let ids = document.object_ids()?;
         assert!(!ids.is_empty(), "{name} exposes no object identifiers");
         let unique: BTreeSet<_> = ids.iter().collect();
         assert_eq!(
@@ -55,7 +55,7 @@ fn every_emitted_object_identifier_resolves_to_its_own_object()
         );
         for id in ids {
             let object = document
-                .resolve_object(id.as_str())
+                .resolve_object(id.as_str())?
                 .ok_or_else(|| format!("{name}: emitted identifier {id} does not resolve"))?;
             assert_eq!(object.id(), id, "{name}: {id} resolved to another object");
         }
@@ -69,7 +69,7 @@ fn every_object_identifier_is_accepted_by_evidence_and_context()
     for name in FIXTURES {
         let source = DocumentSource::open(fixture(name))?;
         let document = ingest(&source)?;
-        for id in document.object_ids() {
+        for id in document.object_ids()? {
             let evidence = compute_evidence(&document, &source, id, None, 1.0)
                 .map_err(|error| format!("{name}: evidence rejected {id}: {error}"))?;
             assert_eq!(&evidence.object_id, id);
@@ -89,8 +89,9 @@ fn table_cells_report_their_containing_table() -> Result<(), Box<dyn std::error:
     let source = DocumentSource::open(fixture("sample_tables.docx"))?;
     let document = ingest(&source)?;
     let mut checked = 0usize;
-    for id in document.object_ids() {
-        let Some(DocumentObject::TableCell { table, cell }) = document.resolve_object(id.as_str())
+    for id in document.object_ids()? {
+        let Some(DocumentObject::TableCell { table, cell }) =
+            document.resolve_object(id.as_str())?
         else {
             continue;
         };
@@ -119,7 +120,7 @@ fn find_returns_cells_instead_of_whole_tables() -> Result<(), Box<dyn std::error
     assert_eq!(found.matched.text, "Latency");
     let bbox = found.bbox.ok_or("cell match has no geometry")?;
     let table = document
-        .resolve_object(found.container_id.as_ref().ok_or("no container")?.as_str())
+        .resolve_object(found.container_id.as_ref().ok_or("no container")?.as_str())?
         .and_then(|table| table.bbox())
         .ok_or("table geometry missing")?;
     assert!(
@@ -135,7 +136,7 @@ fn find_reports_character_offsets_for_multibyte_text() -> Result<(), Box<dyn std
     let result = find(&document, &literal("native"))?;
     let found = result.matches.first().ok_or("no match")?;
     let object = document
-        .resolve_object(found.object_id.as_str())
+        .resolve_object(found.object_id.as_str())?
         .ok_or("match does not resolve")?;
     let text = object.text();
     let extracted: String = text

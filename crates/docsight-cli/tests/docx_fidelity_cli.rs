@@ -186,7 +186,7 @@ fn table_rows_keep_text_cell_pages_padding_and_fills() -> TestResult {
         assert!(bbox.y0 >= 72.0 && bbox.y1 <= 720.001);
         assert_eq!(
             laid.document
-                .resolve_object(cell.id.as_str())
+                .resolve_object(cell.id.as_str())?
                 .ok_or("cell object")?
                 .page(),
             Some(page)
@@ -389,7 +389,7 @@ fn oversized_cells_preserve_child_geometry_and_fragment_text() -> TestResult {
     assert!(!child.continuations.is_empty());
     let object = laid
         .document
-        .resolve_object(child.id.as_str())
+        .resolve_object(child.id.as_str())?
         .ok_or("child object")?;
     assert_eq!(object.fragments().len(), laid.pages.len());
     let mut cell_text = String::new();

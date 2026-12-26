@@ -630,9 +630,9 @@ fn build_ruled_table(
     }))
 }
 
-fn merge_contiguous_line_spans(spans: &[TextSpanItem]) -> Vec<TextSpanItem> {
+fn merge_contiguous_line_spans(spans: &[TextSpanItem]) -> Result<Vec<TextSpanItem>, DocsightError> {
     if spans.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut merged: Vec<TextSpanItem> = Vec::new();
     for span in spans {
@@ -647,21 +647,18 @@ fn merge_contiguous_line_spans(spans: &[TextSpanItem]) -> Vec<TextSpanItem> {
                 && !span.text.starts_with(char::is_whitespace);
             if is_intra_word {
                 last.text.push_str(&span.text);
-                last.bbox = match Rect::new(
+                last.bbox = Rect::new(
                     last.bbox.x0.min(span.bbox.x0),
                     last.bbox.y0.min(span.bbox.y0),
                     last.bbox.x1.max(span.bbox.x1),
                     last.bbox.y1.max(span.bbox.y1),
-                ) {
-                    Ok(r) => r,
-                    Err(_) => last.bbox,
-                };
+                )?;
                 continue;
             }
         }
         merged.push(span.clone());
     }
-    merged
+    Ok(merged)
 }
 
 pub fn table_to_tsv_string(table: &TableBlock) -> String {
@@ -1254,7 +1251,7 @@ mod tests {
                 bold: false,
             },
         ];
-        let merged = merge_contiguous_line_spans(&spans);
+        let merged = merge_contiguous_line_spans(&spans)?;
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "PRIMEIRA");
         assert_eq!(merged[1].text, "SEGUNDA");
@@ -1395,7 +1392,7 @@ mod tests {
                 bold: true,
             },
         ];
-        let merged_large = merge_contiguous_line_spans(&large_spans);
+        let merged_large = merge_contiguous_line_spans(&large_spans)?;
         assert_eq!(merged_large.len(), 1);
         assert_eq!(merged_large[0].text, "TITULO");
 
@@ -1413,10 +1410,42 @@ mod tests {
                 bold: false,
             },
         ];
-        let merged_small = merge_contiguous_line_spans(&small_spans);
+        let merged_small = merge_contiguous_line_spans(&small_spans)?;
         assert_eq!(merged_small.len(), 1);
         assert_eq!(merged_small[0].text, "SUBTITULO");
         Ok(())
+    }
+
+    #[test]
+    fn merge_contiguous_line_spans_rejects_invalid_rect() {
+        let spans = vec![
+            TextSpanItem {
+                text: "Hel".into(),
+                bbox: Rect {
+                    x0: 10.0,
+                    y0: 20.0,
+                    x1: 30.0,
+                    y1: 20.0,
+                },
+                font_size: 10.0,
+                bold: false,
+            },
+            TextSpanItem {
+                text: "lo".into(),
+                bbox: Rect {
+                    x0: 30.5,
+                    y0: 20.0,
+                    x1: 45.0,
+                    y1: 20.0,
+                },
+                font_size: 10.0,
+                bold: false,
+            },
+        ];
+        assert!(matches!(
+            merge_contiguous_line_spans(&spans),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
     }
 }
 

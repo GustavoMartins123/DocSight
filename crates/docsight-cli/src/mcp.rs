@@ -15,10 +15,18 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "docsight";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JsonRpcRequest {
     jsonrpc: String,
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     id: Option<Value>,
     method: String,
     params: Option<Value>,
@@ -47,16 +55,6 @@ struct ToolOutput {
 enum JobResult {
     Output(ToolOutput),
     Error(docsight_agent::AgentErrorRecord),
-}
-
-impl ToolOutput {
-    fn primary(value: Value) -> Self {
-        Self {
-            value,
-            diagnostics: Vec::new(),
-            artifact: None,
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -114,7 +112,10 @@ pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), Docsig
         let Some(id) = request.id else {
             continue;
         };
-        if !(id.is_null() || id.as_str().is_some_and(|id| id.len() <= 128) || id.as_i64().is_some())
+        if !(id.is_null()
+            || id.as_str().is_some_and(|id| id.len() <= 128)
+            || id.as_i64().is_some()
+            || id.as_u64().is_some())
             || request.jsonrpc != "2.0"
         {
             write_response(
@@ -159,18 +160,7 @@ pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), Docsig
             }
             _ => rpc_error(id, -32601, "Method not found", None),
         };
-        if let Err(error) = write_response(&mut writer, &response, policy.limits.max_response_bytes)
-        {
-            if matches!(error, DocsightError::ResourceLimit { .. }) {
-                write_response(
-                    &mut writer,
-                    &tool_error(response.id, &error),
-                    policy.limits.max_response_bytes,
-                )?;
-            } else {
-                return Err(error);
-            }
-        }
+        write_response_or_bounded_error(&mut writer, response, policy.limits.max_response_bytes)?;
     }
     Ok(())
 }
@@ -235,17 +225,72 @@ fn response_bytes(response: &JsonRpcResponse, maximum: usize) -> Result<Vec<u8>,
     Ok(output.finish())
 }
 
+fn write_frame_bytes(writer: &mut impl Write, bytes: &[u8]) -> Result<(), DocsightError> {
+    writer
+        .write_all(bytes)
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+        .map_err(io_error)
+}
+
 fn write_response(
     writer: &mut impl Write,
     response: &JsonRpcResponse,
     maximum: usize,
 ) -> Result<(), DocsightError> {
     let bytes = response_bytes(response, maximum)?;
-    writer
-        .write_all(&bytes)
-        .and_then(|()| writer.write_all(b"\n"))
-        .and_then(|()| writer.flush())
-        .map_err(io_error)
+    write_frame_bytes(writer, &bytes)
+}
+
+fn bounded_tool_error_bytes(
+    id: Value,
+    error: &DocsightError,
+    maximum: usize,
+) -> Result<Vec<u8>, DocsightError> {
+    if let Ok(bytes) = response_bytes(&tool_error(id.clone(), error), maximum) {
+        return Ok(bytes);
+    }
+    let diag = error.diagnostic();
+    let minimal = docsight_agent::AgentErrorRecord {
+        code: diag.code,
+        exit_code: error.exit_code(),
+        message: "MCP response exceeded byte limit".to_owned(),
+        effect: "the operation stopped at a declared resource limit".to_owned(),
+        object: None,
+        location: None,
+        required_font: None,
+    };
+    if let Ok(bytes) = response_bytes(&error_record_response(id, &minimal), maximum) {
+        return Ok(bytes);
+    }
+    if let Ok(bytes) = response_bytes(&error_record_response(Value::Null, &minimal), maximum) {
+        return Ok(bytes);
+    }
+    let compact = docsight_agent::AgentErrorRecord {
+        code: minimal.code,
+        exit_code: minimal.exit_code,
+        message: String::new(),
+        effect: String::new(),
+        object: None,
+        location: None,
+        required_font: None,
+    };
+    response_bytes(&error_record_response(Value::Null, &compact), maximum)
+}
+
+fn write_response_or_bounded_error(
+    writer: &mut impl Write,
+    response: JsonRpcResponse,
+    maximum: usize,
+) -> Result<(), DocsightError> {
+    let bytes = match response_bytes(&response, maximum) {
+        Ok(bytes) => bytes,
+        Err(error @ DocsightError::ResourceLimit { .. }) => {
+            bounded_tool_error_bytes(response.id, &error, maximum)?
+        }
+        Err(error) => return Err(error),
+    };
+    write_frame_bytes(writer, &bytes)
 }
 
 fn read_frame(reader: &mut impl BufRead, maximum: usize) -> Result<Option<Vec<u8>>, DocsightError> {
@@ -518,29 +563,24 @@ fn execute_tool(
 ) -> Result<ToolOutput, DocsightError> {
     match name {
         "inspect_document" => tool_inspect(arguments, loader),
-        "search_document" => Ok(ToolOutput::primary(tool_search(arguments, loader)?)),
-        "get_page" => Ok(ToolOutput::primary(tool_get_page(arguments, loader)?)),
-        "get_region" => Ok(ToolOutput::primary(tool_get_region(arguments, loader)?)),
-        "compare_documents" => Ok(ToolOutput::primary(tool_compare(
-            arguments,
-            loader,
-            before_password,
-            after_password,
-        )?)),
-        "verify_document" => Ok(ToolOutput::primary(tool_verify(arguments, loader)?)),
+        "search_document" => tool_search(arguments, loader),
+        "get_page" => tool_get_page(arguments, loader),
+        "get_region" => tool_get_region(arguments, loader),
+        "compare_documents" => tool_compare(arguments, loader, before_password, after_password),
+        "verify_document" => tool_verify(arguments, loader),
         "get_evidence" => tool_evidence(arguments, loader),
-        "replay_bundle" => Ok(ToolOutput::primary(tool_replay_bundle(arguments, loader)?)),
-        "get_overview" => Ok(ToolOutput::primary(tool_overview(arguments, loader)?)),
-        "get_outline" => Ok(ToolOutput::primary(tool_outline(arguments, loader)?)),
+        "replay_bundle" => tool_replay_bundle(arguments, loader),
+        "get_overview" => tool_overview(arguments, loader),
+        "get_outline" => tool_outline(arguments, loader),
         "get_text" => tool_text(arguments, loader),
         "get_images" => tool_images(arguments, loader),
         "get_links" => tool_links(arguments, loader),
-        "list_tables" => Ok(ToolOutput::primary(tool_list_tables(arguments, loader)?)),
-        "get_table" => Ok(ToolOutput::primary(tool_get_table(arguments, loader)?)),
+        "list_tables" => tool_list_tables(arguments, loader),
+        "get_table" => tool_get_table(arguments, loader),
         "get_context" => tool_context(arguments, loader),
-        "resolve_target" => Ok(ToolOutput::primary(tool_resolve(arguments, loader)?)),
-        "get_peek" => Ok(ToolOutput::primary(tool_peek(arguments, loader)?)),
-        "get_focus" => Ok(ToolOutput::primary(tool_focus(arguments, loader)?)),
+        "resolve_target" => tool_resolve(arguments, loader),
+        "get_peek" => tool_peek(arguments, loader),
+        "get_focus" => tool_focus(arguments, loader),
         "render_crop" => tool_render_crop(arguments, loader),
         "create_bundle" => tool_create_bundle(arguments, loader),
         _ => Err(DocsightError::InvalidArgument {
@@ -564,7 +604,10 @@ fn tool_inspect(
     })
 }
 
-fn tool_search(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_search(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let query_str = required_string(arguments, "query")?;
     let mode_str = arguments
@@ -584,6 +627,12 @@ fn tool_search(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, 
 
     if mode_str == "spatial" {
         let execution = execute_spatial_query(&document, query_str)?;
+        let mut diagnostics = document.warnings;
+        for warning in execution.warnings {
+            if !diagnostics.contains(&warning) {
+                diagnostics.push(warning);
+            }
+        }
         let mut result = execution.result;
         let total_matches = result.total_matches;
         let mut truncated = false;
@@ -597,7 +646,11 @@ fn tool_search(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, 
             obj.insert("returned_matches".to_owned(), json!(result.matches.len()));
             obj.insert("truncated".to_owned(), json!(truncated));
         }
-        Ok(val)
+        Ok(ToolOutput {
+            value: val,
+            diagnostics,
+            artifact: None,
+        })
     } else {
         let mode = match mode_str {
             "regex" => FindMode::Regex,
@@ -624,11 +677,18 @@ fn tool_search(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, 
             obj.insert("returned_matches".to_owned(), json!(result.matches.len()));
             obj.insert("truncated".to_owned(), json!(truncated));
         }
-        Ok(val)
+        Ok(ToolOutput {
+            value: val,
+            diagnostics: document.warnings,
+            artifact: None,
+        })
     }
 }
 
-fn tool_get_page(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_get_page(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let page_num = optional_integer::<u32>(arguments, "page")?
         .ok_or_else(|| security::usage("Missing required integer argument 'page'"))?;
@@ -668,10 +728,17 @@ fn tool_get_page(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value
         obj.insert("total_spans".to_owned(), json!(total_spans));
         obj.insert("spans_truncated".to_owned(), json!(truncated));
     }
-    Ok(val)
+    Ok(ToolOutput {
+        value: val,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
-fn tool_get_region(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_get_region(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let page_num = optional_integer::<u32>(arguments, "page")?
         .ok_or_else(|| security::usage("Missing required integer argument 'page'"))?;
@@ -710,7 +777,11 @@ fn tool_get_region(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Val
     let source = loader.open_source(&path)?;
     let document = loader.load(&source)?;
     let result = docsight_render::hit_test(&document, page_num, &query)?;
-    serde_json::to_value(result).map_err(serialization_error)
+    Ok(ToolOutput {
+        value: serde_json::to_value(result).map_err(serialization_error)?,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_compare(
@@ -718,7 +789,7 @@ fn tool_compare(
     loader: &DocumentLoader<'_>,
     before_password: &[u8],
     after_password: &[u8],
-) -> Result<Value, DocsightError> {
+) -> Result<ToolOutput, DocsightError> {
     let before_str = required_string(arguments, "before")?;
     let after_str = required_string(arguments, "after")?;
 
@@ -740,10 +811,18 @@ fn tool_compare(
         before_password,
         after_password,
     )?;
-    serde_json::to_value(diff).map_err(serialization_error)
+    let diagnostics = diff.warnings.clone();
+    Ok(ToolOutput {
+        value: serde_json::to_value(diff).map_err(serialization_error)?,
+        diagnostics,
+        artifact: None,
+    })
 }
 
-fn tool_verify(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_verify(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let path = PathBuf::from(path_str);
 
@@ -752,7 +831,11 @@ fn tool_verify(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, 
     let document = loader.load(&source)?;
     let glyph_coverage = docsight_render::document_glyph_coverage(&document, &source)?;
     let report = compute_coverage(&document, &source, page_num, true, glyph_coverage)?;
-    serde_json::to_value(report).map_err(serialization_error)
+    Ok(ToolOutput {
+        value: serde_json::to_value(report).map_err(serialization_error)?,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_evidence(
@@ -788,7 +871,7 @@ fn tool_evidence(
 fn tool_replay_bundle(
     arguments: &Value,
     loader: &DocumentLoader<'_>,
-) -> Result<Value, DocsightError> {
+) -> Result<ToolOutput, DocsightError> {
     let bundle_path_str = arguments
         .get("bundle_path")
         .and_then(Value::as_str)
@@ -809,10 +892,17 @@ fn tool_replay_bundle(
         bundle_name: crate::proof_bundle_name(&bundle_path)?,
         verification,
     };
-    serde_json::to_value(result).map_err(serialization_error)
+    Ok(ToolOutput {
+        value: serde_json::to_value(result).map_err(serialization_error)?,
+        diagnostics: bundle.manifest.trace.warnings,
+        artifact: None,
+    })
 }
 
-fn tool_overview(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_overview(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let max_items = optional_integer::<usize>(arguments, "max_items")?;
 
@@ -836,10 +926,17 @@ fn tool_overview(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value
         );
         obj.insert("truncated".to_owned(), json!(truncated));
     }
-    Ok(val)
+    Ok(ToolOutput {
+        value: val,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
-fn tool_outline(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_outline(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let max_items = optional_integer::<usize>(arguments, "max_items")?;
 
@@ -854,18 +951,22 @@ fn tool_outline(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value,
         headings.truncate(limit);
         truncated = true;
     }
-    Ok(json!({
-        "total_headings": total_headings,
-        "returned_headings": headings.len(),
-        "truncated": truncated,
-        "headings": headings
-    }))
+    Ok(ToolOutput {
+        value: json!({
+            "total_headings": total_headings,
+            "returned_headings": headings.len(),
+            "truncated": truncated,
+            "headings": headings
+        }),
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_list_tables(
     arguments: &Value,
     loader: &DocumentLoader<'_>,
-) -> Result<Value, DocsightError> {
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let max_items = optional_integer::<usize>(arguments, "max_items")?;
 
@@ -881,13 +982,17 @@ fn tool_list_tables(
         tables.truncate(limit);
         truncated = true;
     }
-    Ok(json!({
-        "total_tables": total_tables,
-        "returned_tables": tables.len(),
-        "truncated": truncated,
-        "page_fidelity": tables_res.page_fidelity,
-        "tables": tables
-    }))
+    Ok(ToolOutput {
+        value: json!({
+            "total_tables": total_tables,
+            "returned_tables": tables.len(),
+            "truncated": truncated,
+            "page_fidelity": tables_res.page_fidelity,
+            "tables": tables
+        }),
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_text(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutput, DocsightError> {
@@ -974,7 +1079,10 @@ fn tool_links(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutp
     })
 }
 
-fn tool_get_table(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_get_table(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let object_id = required_string(arguments, "object_id")?;
     let format_str = arguments
@@ -994,54 +1102,61 @@ fn tool_get_table(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Valu
             object: object_id.to_owned(),
         })?;
 
-    match format_str {
-        "json" => serde_json::to_value(target).map_err(serialization_error),
+    let value = match format_str {
+        "json" => serde_json::to_value(target).map_err(serialization_error)?,
         "markdown" => {
             let md = table_to_markdown(target)?;
-            Ok(json!({
+            json!({
                 "format": "markdown",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": md
-            }))
+            })
         }
         "csv" => {
             let csv = table_to_csv(target)?;
-            Ok(json!({
+            json!({
                 "format": "csv",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": csv
-            }))
+            })
         }
         "tsv" => {
             let tsv = table_to_tsv(target)?;
-            Ok(json!({
+            json!({
                 "format": "tsv",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": tsv
-            }))
+            })
         }
         "html" => {
             let html = table_to_html(target)?;
-            Ok(json!({
+            json!({
                 "format": "html",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": html
-            }))
+            })
         }
-        _ => Err(DocsightError::InvalidArgument {
-            message: format!(
-                "unsupported table format '{format_str}'; expected json, markdown, csv, tsv, or html"
-            ),
-        }),
-    }
+        _ => {
+            return Err(DocsightError::InvalidArgument {
+                message: format!(
+                    "unsupported table format '{format_str}'; expected json, markdown, csv, tsv, or html"
+                ),
+            });
+        }
+    };
+    Ok(ToolOutput {
+        value,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_context(
@@ -1068,7 +1183,10 @@ fn tool_context(
     })
 }
 
-fn tool_resolve(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_resolve(
+    arguments: &Value,
+    loader: &DocumentLoader<'_>,
+) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let text_str = required_string(arguments, "text")?;
     let kind = parse_optional_semantic_kind(arguments.get("kind").and_then(Value::as_str))?;
@@ -1095,10 +1213,14 @@ fn tool_resolve(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value,
         );
         obj.insert("truncated".to_owned(), json!(truncated));
     }
-    Ok(val)
+    Ok(ToolOutput {
+        value: val,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
-fn tool_peek(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_peek(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let page_opt = optional_integer::<u32>(arguments, "page")?;
     let pages_opt = parse_optional_pages(arguments.get("pages").and_then(Value::as_str))?;
@@ -1127,10 +1249,14 @@ fn tool_peek(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, Do
             });
         }
     };
-    serde_json::to_value(&result).map_err(serialization_error)
+    Ok(ToolOutput {
+        value: serde_json::to_value(&result).map_err(serialization_error)?,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
-fn tool_focus(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, DocsightError> {
+fn tool_focus(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<ToolOutput, DocsightError> {
     let path_str = required_string(arguments, "path")?;
     let object_opt = arguments.get("object_id").and_then(Value::as_str);
     let pages_opt = parse_optional_pages(arguments.get("pages").and_then(Value::as_str))?;
@@ -1165,7 +1291,11 @@ fn tool_focus(arguments: &Value, loader: &DocumentLoader<'_>) -> Result<Value, D
         obj.insert("returned_objects".to_owned(), json!(viewport.objects.len()));
         obj.insert("truncated".to_owned(), json!(truncated));
     }
-    Ok(val)
+    Ok(ToolOutput {
+        value: val,
+        diagnostics: document.warnings,
+        artifact: None,
+    })
 }
 
 fn tool_render_crop(
@@ -1310,7 +1440,7 @@ fn tool_create_bundle(
             "evidence_count": proof.manifest.evidence.len(),
             "crop_included": proof.manifest.crop.is_some()
         }),
-        diagnostics: Vec::new(),
+        diagnostics: proof.manifest.trace.warnings,
         artifact: Some(bytes),
     })
 }
@@ -1466,6 +1596,40 @@ mod transport_tests {
         assert!(output.write_all(b"45").is_err());
         output.write_all(b"4")?;
         assert_eq!(output.finish(), b"1234");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_tool_error_and_id_emit_bounded_valid_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let huge_error = DocsightError::ResourceLimit {
+            resource: "x".repeat(40_000),
+            limit: 32_768,
+        };
+        let u64_id = serde_json::json!(u64::MAX);
+        let bytes = super::bounded_tool_error_bytes(u64_id, &huge_error, 32_768)?;
+        assert!(bytes.len() < 32_768);
+        let raw = std::str::from_utf8(&bytes)?;
+        assert!(raw.contains(&format!(r#""id":{}"#, u64::MAX)));
+        let parsed: serde_json::Value = serde_json::from_str(raw)?;
+        assert_eq!(parsed["result"]["isError"], true);
+        assert!(parsed.to_string().contains("RESOURCE_LIMIT"));
+
+        let oversized_response =
+            super::tool_error(serde_json::Value::String("k".repeat(40_000)), &huge_error);
+        let mut output = Vec::new();
+        super::write_response_or_bounded_error(&mut output, oversized_response, 32_768)?;
+        assert!(output.len() <= 32_768);
+        let parsed_id: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(parsed_id["id"], serde_json::Value::Null);
+        assert_eq!(parsed_id["result"]["isError"], true);
+        assert!(parsed_id.to_string().contains("RESOURCE_LIMIT"));
+
+        let tight_bytes = super::bounded_tool_error_bytes(serde_json::json!(7), &huge_error, 300)?;
+        assert!(tight_bytes.len() < 300);
+        let tight: serde_json::Value = serde_json::from_slice(&tight_bytes)?;
+        assert_eq!(tight["result"]["isError"], true);
+        assert!(tight.to_string().contains("RESOURCE_LIMIT"));
         Ok(())
     }
 }

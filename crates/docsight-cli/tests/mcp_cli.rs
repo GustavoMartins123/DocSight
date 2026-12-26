@@ -1949,3 +1949,232 @@ fn mcp_inspection_preserves_identical_dictionary_normalization_diagnostics()
     );
     Ok(())
 }
+
+#[test]
+fn mcp_accepts_and_echoes_u64_max_request_id() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::start()?;
+    let request = format!(r#"{{"jsonrpc":"2.0","id":{},"method":"ping"}}"#, u64::MAX);
+    let stdin = client.child.stdin.as_mut().ok_or("stdin closed")?;
+    stdin.write_all(request.as_bytes())?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+    let mut raw_line = String::new();
+    client.reader.read_line(&mut raw_line)?;
+    assert!(
+        raw_line.contains(&format!(r#""id":{}"#, u64::MAX)),
+        "expected verbatim u64::MAX id, got: {raw_line}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw_line)?;
+    assert_eq!(parsed["id"].as_u64(), Some(u64::MAX));
+    assert!(parsed["result"].is_object());
+
+    let inspect_req = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"inspect_document","arguments":{{"path":{}}}}}}}"#,
+        u64::MAX,
+        serde_json::to_string(&sample_fixture())?
+    );
+    let stdin = client.child.stdin.as_mut().ok_or("stdin closed")?;
+    stdin.write_all(inspect_req.as_bytes())?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+    let mut inspect_line = String::new();
+    client.reader.read_line(&mut inspect_line)?;
+    assert!(
+        inspect_line.contains(&format!(r#""id":{}"#, u64::MAX)),
+        "expected verbatim u64::MAX id, got: {inspect_line}"
+    );
+    let inspect_val: serde_json::Value = serde_json::from_str(&inspect_line)?;
+    assert_eq!(inspect_val["id"].as_u64(), Some(u64::MAX));
+    assert_eq!(inspect_val["result"]["isError"], false);
+    Ok(())
+}
+
+#[test]
+fn mcp_oversized_response_emits_bounded_error_and_handles_followup()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let document = directory.path().join("wide.pdf");
+    let content = "B".repeat(40_000);
+    std::fs::write(
+        &document,
+        pdf_fixture::build_pdf(
+            &format!("BT /F1 12 Tf 10 50 Td ({content}) Tj ET"),
+            "[0 0 600 100]",
+            "",
+        ),
+    )?;
+    let max_response_bytes = 32_768_usize;
+    let mut client = McpClient::configured(
+        &[],
+        &[directory.path()],
+        Some(serde_json::json!({"max_response_bytes":max_response_bytes})),
+    )?;
+    let request = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"get_page","arguments":{{"path":{},"page":1}}}}}}"#,
+        u64::MAX,
+        serde_json::to_string(&document)?
+    );
+    let stdin = client.child.stdin.as_mut().ok_or("stdin closed")?;
+    stdin.write_all(request.as_bytes())?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+    let mut raw_line = String::new();
+    client.reader.read_line(&mut raw_line)?;
+    assert!(raw_line.len() <= max_response_bytes);
+    assert!(
+        raw_line.contains(&format!(r#""id":{}"#, u64::MAX)),
+        "expected verbatim u64::MAX id, got: {raw_line}"
+    );
+    let err_res: serde_json::Value = serde_json::from_str(&raw_line)?;
+    assert_eq!(err_res["result"]["isError"], true);
+    assert!(err_res.to_string().contains("RESOURCE_LIMIT"));
+
+    let followup = client
+        .request(&serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}).to_string())?;
+    assert_eq!(followup["id"], 9);
+    assert!(followup["result"]["tools"].is_array());
+    Ok(())
+}
+
+#[test]
+fn mcp_rejects_non_integer_and_oversized_string_ids() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::start()?;
+    let long_id = "z".repeat(129);
+    for raw_id in ["1.5", "true", "[]", &format!(r#""{long_id}""#)] {
+        let request = format!(r#"{{"jsonrpc":"2.0","id":{raw_id},"method":"ping"}}"#);
+        let response = client.request(&request)?;
+        assert_eq!(
+            response["id"],
+            serde_json::Value::Null,
+            "{raw_id}: {response}"
+        );
+        assert_eq!(response["error"]["code"], -32600, "{raw_id}: {response}");
+    }
+    for valid_id in [
+        "0".to_owned(),
+        "-1".to_owned(),
+        i64::MIN.to_string(),
+        i64::MAX.to_string(),
+        u64::MAX.to_string(),
+        r#""req-alpha""#.to_owned(),
+        "null".to_owned(),
+    ] {
+        let request = format!(r#"{{"jsonrpc":"2.0","id":{valid_id},"method":"ping"}}"#);
+        let response = client.request(&request)?;
+        assert!(response["result"].is_object(), "{valid_id}: {response}");
+        assert_eq!(
+            response["id"],
+            serde_json::from_str::<serde_json::Value>(&valid_id)?,
+            "{valid_id}: {response}"
+        );
+    }
+    let stdin = client.child.stdin.as_mut().ok_or("stdin closed")?;
+    stdin.write_all(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+    let after_notification = client
+        .request(&serde_json::json!({"jsonrpc":"2.0","id":42,"method":"ping"}).to_string())?;
+    assert_eq!(after_notification["id"], 42);
+    Ok(())
+}
+
+#[test]
+fn mcp_tools_preserve_diagnostics_from_table_cell_warning() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial/docx_table_cell_unknown_element.docx")
+        .canonicalize()?;
+    let fixture_root = fixture.parent().ok_or("fixture parent")?;
+    let bundle_dir = tempfile::tempdir()?;
+    let bundle_path = bundle_dir.path().join("table_proof.dse");
+    let bundle_output = docsight()
+        .args(["--agent", "bundle"])
+        .arg(&fixture)
+        .args(["--page", "1", "--out"])
+        .arg(&bundle_path)
+        .output()?;
+    assert!(
+        bundle_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundle_output.stderr)
+    );
+
+    let mut client = McpClient::configured(&[], &[fixture_root, bundle_dir.path()], None)?;
+    let list_tables = call_tool(
+        &mut client,
+        "list_tables",
+        serde_json::json!({"path": fixture}),
+    )?;
+    assert_eq!(list_tables["result"]["isError"], false, "{list_tables}");
+    let list_tables_text = list_tables["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("list_tables text")?;
+    let list_tables_val: serde_json::Value = serde_json::from_str(list_tables_text)?;
+    let table_id = list_tables_val["tables"][0]["id"]
+        .as_str()
+        .ok_or("table id")?
+        .to_owned();
+
+    let new_bundle = client.output.path().join("cell_proof.dse");
+    let calls = [
+        ("get_overview", serde_json::json!({"path": fixture})),
+        ("get_outline", serde_json::json!({"path": fixture})),
+        ("list_tables", serde_json::json!({"path": fixture})),
+        (
+            "get_table",
+            serde_json::json!({"path": fixture, "object_id": table_id}),
+        ),
+        (
+            "search_document",
+            serde_json::json!({"path": fixture, "query": "Quarterly"}),
+        ),
+        (
+            "get_focus",
+            serde_json::json!({"path": fixture, "pages": "1..1"}),
+        ),
+        ("get_peek", serde_json::json!({"path": fixture, "page": 1})),
+        (
+            "resolve_target",
+            serde_json::json!({"path": fixture, "text": "Quarterly"}),
+        ),
+        ("get_page", serde_json::json!({"path": fixture, "page": 1})),
+        (
+            "get_region",
+            serde_json::json!({"path": fixture, "page": 1, "point": "100,100"}),
+        ),
+        (
+            "compare_documents",
+            serde_json::json!({"before": fixture, "after": fixture}),
+        ),
+        ("verify_document", serde_json::json!({"path": fixture})),
+        (
+            "replay_bundle",
+            serde_json::json!({"bundle_path": bundle_path}),
+        ),
+        (
+            "create_bundle",
+            serde_json::json!({"path": fixture, "page": 1, "out": new_bundle}),
+        ),
+    ];
+
+    for (name, args) in calls {
+        let response = call_tool(&mut client, name, args)?;
+        assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+        let content = response["result"]["content"]
+            .as_array()
+            .ok_or("content array")?;
+        let diagnostics = content
+            .iter()
+            .skip(1)
+            .filter_map(|item| item["text"].as_str())
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .collect::<Vec<_>>();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry["code"] == "DOCX_RUN_ELEMENT_UNSUPPORTED"),
+            "{name} dropped DOCX_RUN_ELEMENT_UNSUPPORTED: {diagnostics:?}"
+        );
+    }
+    Ok(())
+}

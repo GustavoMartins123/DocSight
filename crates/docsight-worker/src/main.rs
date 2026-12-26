@@ -254,10 +254,15 @@ fn execute_worker(cli: &WorkerCli) -> Result<(), DocsightError> {
                 DocumentFormat::Docx => "docx",
                 DocumentFormat::Pdf => "pdf",
             };
+            let pages =
+                u32::try_from(doc.pages.len()).map_err(|_| DocsightError::ResourceLimit {
+                    resource: "document pages".to_owned(),
+                    limit: u64::from(u32::MAX),
+                })?;
             let result = WorkerInspectResult {
                 format: format_str,
                 sha256: source.sha256().to_owned(),
-                pages: doc.pages.len() as u32,
+                pages,
                 paragraphs: doc.paragraphs().count(),
                 headings: doc.headings().count(),
                 tables: doc.tables().count(),

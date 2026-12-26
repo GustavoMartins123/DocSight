@@ -156,11 +156,15 @@ fn evidence_pdf_without_glyph_outlines_reports_missing_render_fingerprint()
             .iter()
             .any(|warning| warning["code"] == "PDF_FONT_OUTLINE_MISSING")
     );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning["code"] == "RENDER_FINGERPRINT_UNAVAILABLE")
-    );
+    let unavailable = warnings
+        .iter()
+        .find(|warning| warning["code"] == "RENDER_FINGERPRINT_UNAVAILABLE")
+        .ok_or("RENDER_FINGERPRINT_UNAVAILABLE missing")?;
+    let message = unavailable["message"]
+        .as_str()
+        .ok_or("warning message missing")?;
+    assert!(message.contains("LAYOUT_PARTIAL"), "{message}");
+    assert!(message.contains("without glyph outlines"), "{message}");
 
     Ok(())
 }

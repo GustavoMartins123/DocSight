@@ -640,7 +640,7 @@ fn finish_measurement(
         ir_size_bytes,
         png_size_bytes,
         pages: u64::try_from(document.pages.len())?,
-        objects: u64::try_from(document.object_ids().len())?,
+        objects: u64::try_from(document.object_ids()?.len())?,
         peak_memory_bytes: 0,
     })
 }

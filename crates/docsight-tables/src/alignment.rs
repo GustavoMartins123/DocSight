@@ -69,7 +69,7 @@ fn cluster_rows(spans: &[TextSpanItem]) -> Result<Vec<Row>, DocsightError> {
     }
     for row in &mut rows {
         row.spans.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-        row.spans = merge_words(&merge_contiguous_line_spans(&row.spans))?;
+        row.spans = merge_words(&merge_contiguous_line_spans(&row.spans)?)?;
     }
     rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
     Ok(rows)
