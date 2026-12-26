@@ -994,3 +994,152 @@ fn lifecycle_receipts_satisfy_their_contract() -> TestResult {
     }
     Ok(())
 }
+
+fn workflow_on_lines(content: &str) -> Vec<&str> {
+    let mut inside = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        if line == "on:" {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if !line.trim().is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn toml_section_lines<'a>(content: &'a str, header: &str) -> Vec<&'a str> {
+    let mut inside = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == header {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            break;
+        }
+        lines.push(trimmed);
+    }
+    lines
+}
+
+#[test]
+fn release_profile_configures_optimization_abort_and_hot_dev_packages() -> TestResult {
+    let manifest = fs::read_to_string(workspace_root().join("Cargo.toml"))?;
+    let release = toml_section_lines(&manifest, "[profile.release]");
+    for setting in [
+        "opt-level = 3",
+        "lto = \"thin\"",
+        "codegen-units = 1",
+        "panic = \"abort\"",
+        "strip = \"symbols\"",
+    ] {
+        assert!(
+            release.contains(&setting),
+            "missing [profile.release] setting: {setting}"
+        );
+    }
+    for package in [
+        "sha2",
+        "rustybuzz",
+        "fontdue",
+        "\"ttf-parser:0.25.1\"",
+        "\"ttf-parser:0.21.1\"",
+        "zip",
+        "flate2",
+        "zlib-rs",
+        "roxmltree",
+        "zune-jpeg",
+        "hayro-ccitt",
+        "hayro-jbig2",
+        "hayro-jpeg2000",
+        "hayro-font",
+    ] {
+        let header = format!("[profile.dev.package.{package}]");
+        let section = toml_section_lines(&manifest, &header);
+        assert!(
+            section.contains(&"opt-level = 3"),
+            "missing opt-level = 3 in {header}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn continuous_workflows_trigger_on_push_and_pull_request_with_fuzz_campaign_gated() -> TestResult {
+    for workflow in ["conformance.yml", "fuzz.yml", "performance.yml"] {
+        let content =
+            fs::read_to_string(workspace_root().join(".github/workflows").join(workflow))?;
+        let trigger = workflow_on_lines(&content);
+        let push_index = trigger
+            .iter()
+            .position(|line| *line == "  push:")
+            .ok_or_else(|| format!("{workflow} missing push trigger"))?;
+        assert_eq!(
+            trigger.get(push_index + 1).copied(),
+            Some("    branches: [main]"),
+            "{workflow} push trigger must target main"
+        );
+        assert!(
+            trigger.contains(&"  pull_request:"),
+            "{workflow} missing pull_request trigger"
+        );
+        assert!(
+            trigger.contains(&"  schedule:"),
+            "{workflow} missing schedule trigger"
+        );
+        assert!(
+            trigger.contains(&"  workflow_dispatch:"),
+            "{workflow} missing workflow_dispatch trigger"
+        );
+    }
+
+    let fuzz = fs::read_to_string(workspace_root().join(".github/workflows/fuzz.yml"))?;
+    let fuzz_jobs = workflow_jobs(&fuzz);
+    let fuzz_build = fuzz_jobs.get("build").ok_or("fuzz build job missing")?;
+    let fuzz_campaign = fuzz_jobs
+        .get("campaign")
+        .ok_or("fuzz campaign job missing")?;
+    assert!(
+        !fuzz_build.contains("if: github.event_name =="),
+        "fuzz build job must run on push and pull_request"
+    );
+    assert!(
+        fuzz_build.contains("fuzz build"),
+        "fuzz build job must compile fuzz targets"
+    );
+    assert!(
+        fuzz_campaign.contains(
+            "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+        ),
+        "fuzz campaign job must remain gated to schedule and workflow_dispatch"
+    );
+    assert!(
+        fuzz_campaign.contains("fuzz run"),
+        "fuzz campaign job must execute fuzz targets"
+    );
+
+    let performance =
+        fs::read_to_string(workspace_root().join(".github/workflows/performance.yml"))?;
+    let perf_jobs = workflow_jobs(&performance);
+    let budget = perf_jobs
+        .get("ds9-budget")
+        .ok_or("performance ds9-budget job missing")?;
+    assert!(
+        budget.contains(
+            "cargo run --locked --release -p xtask --bin xtask -- benchmark --check --output target/ds9-performance.json"
+        )
+    );
+    Ok(())
+}

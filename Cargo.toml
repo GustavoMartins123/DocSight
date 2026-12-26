@@ -60,6 +60,13 @@ panic = "deny"
 todo = "deny"
 unwrap_used = "deny"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
 [profile.dev.package.sha2]
 opt-level = 3
 
@@ -73,4 +80,31 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package."ttf-parser:0.21.1"]
+opt-level = 3
+
+[profile.dev.package.zip]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.roxmltree]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.hayro-ccitt]
+opt-level = 3
+
+[profile.dev.package.hayro-jbig2]
+opt-level = 3
+
+[profile.dev.package.hayro-jpeg2000]
+opt-level = 3
+
+[profile.dev.package.hayro-font]
 opt-level = 3
