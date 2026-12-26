@@ -592,3 +592,256 @@ fn empty_table_paragraphs_anchor_once_when_rows_continue() -> TestResult {
     );
     Ok(())
 }
+
+fn synthetic_named_ttf(family: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut head = vec![0_u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    let mut hhea = vec![0_u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1_u16.to_be_bytes());
+    let maxp = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+    let hmtx = vec![0x01, 0xf4, 0x00, 0x00];
+    let encoded: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let length = u16::try_from(encoded.len())?;
+    let mut name_table = Vec::new();
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&18_u16.to_be_bytes());
+    name_table.extend_from_slice(&3_u16.to_be_bytes());
+    name_table.extend_from_slice(&1_u16.to_be_bytes());
+    name_table.extend_from_slice(&0x0409_u16.to_be_bytes());
+    name_table.extend_from_slice(&16_u16.to_be_bytes());
+    name_table.extend_from_slice(&length.to_be_bytes());
+    name_table.extend_from_slice(&0_u16.to_be_bytes());
+    name_table.extend_from_slice(&encoded);
+    let tables: [([u8; 4], Vec<u8>); 5] = [
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"maxp", maxp),
+        (*b"name", name_table),
+    ];
+    let mut output = Vec::new();
+    output.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    output.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    output.extend_from_slice(&64_u16.to_be_bytes());
+    output.extend_from_slice(&2_u16.to_be_bytes());
+    output.extend_from_slice(&16_u16.to_be_bytes());
+    let mut offset = 12_u32 + (tables.len() as u32) * 16;
+    for (tag, data) in &tables {
+        output.extend_from_slice(tag);
+        output.extend_from_slice(&0_u32.to_be_bytes());
+        output.extend_from_slice(&offset.to_be_bytes());
+        output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += data.len() as u32;
+        while !offset.is_multiple_of(4) {
+            offset += 1;
+        }
+    }
+    for (_, data) in &tables {
+        output.extend_from_slice(data);
+        while !output.len().is_multiple_of(4) {
+            output.push(0);
+        }
+    }
+    Ok(output)
+}
+
+#[test]
+fn external_font_dir_updates_fingerprint_and_fails_closed() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let source = package(
+        &format!("<w:p><w:r><w:t>Sample text</w:t></w:r></w:p>{SECTION}"),
+        STYLES,
+        None,
+    )?;
+    let docx_path = directory.path().join("sample.docx");
+    std::fs::write(&docx_path, source.bytes())?;
+    let missing_dir = directory.path().join("missing-fonts");
+    let png = directory.path().join("page.png");
+
+    let fail_flag = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "--font-dir"])
+        .arg(&missing_dir)
+        .args(["render"])
+        .arg(&docx_path)
+        .args(["--page", "1", "--out"])
+        .arg(&png)
+        .output()?;
+    assert!(!fail_flag.status.success());
+
+    let fail_env = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &missing_dir)
+        .args(["--agent", "render"])
+        .arg(&docx_path)
+        .args(["--page", "1", "--out"])
+        .arg(&png)
+        .output()?;
+    assert!(!fail_env.status.success());
+
+    let fonts_dir = directory.path().join("fonts");
+    std::fs::create_dir(&fonts_dir)?;
+    std::fs::write(
+        fonts_dir.join("extra.ttf"),
+        synthetic_named_ttf("Sample Custom Face")?,
+    )?;
+
+    let baseline = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let baseline_json: serde_json::Value = serde_json::from_slice(&baseline.stdout)?;
+
+    let with_flag = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "--font-dir"])
+        .arg(&fonts_dir)
+        .args(["fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        with_flag.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    let with_flag_json: serde_json::Value = serde_json::from_slice(&with_flag.stdout)?;
+
+    let with_env = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &fonts_dir)
+        .args(["--agent", "fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        with_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_env.stderr)
+    );
+    let with_env_json: serde_json::Value = serde_json::from_slice(&with_env.stdout)?;
+
+    let with_sandbox = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "--sandbox", "--font-dir"])
+        .arg(&fonts_dir)
+        .args(["fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        with_sandbox.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_sandbox.stderr)
+    );
+    let with_sandbox_json: serde_json::Value = serde_json::from_slice(&with_sandbox.stdout)?;
+
+    assert_ne!(
+        baseline_json["result"]["result_fingerprint"],
+        with_flag_json["result"]["result_fingerprint"]
+    );
+    assert_eq!(
+        with_flag_json["result"]["result_fingerprint"],
+        with_env_json["result"]["result_fingerprint"]
+    );
+    assert_eq!(
+        with_flag_json["result"]["result_fingerprint"],
+        with_sandbox_json["result"]["result_fingerprint"]
+    );
+
+    let with_sandbox_env = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &fonts_dir)
+        .args(["--agent", "--sandbox", "fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        with_sandbox_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_sandbox_env.stderr)
+    );
+    let with_sandbox_env_json: serde_json::Value =
+        serde_json::from_slice(&with_sandbox_env.stdout)?;
+    assert_eq!(
+        with_flag_json["result"]["result_fingerprint"],
+        with_sandbox_env_json["result"]["result_fingerprint"]
+    );
+
+    let fail_sandbox_env_fingerprint = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &missing_dir)
+        .args(["--agent", "--sandbox", "fingerprint"])
+        .arg(&docx_path)
+        .output()?;
+    assert_eq!(fail_sandbox_env_fingerprint.status.code(), Some(40));
+
+    let fail_sandbox_env_render = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &missing_dir)
+        .args(["--agent", "--sandbox", "render"])
+        .arg(&docx_path)
+        .args(["--page", "1", "--out"])
+        .arg(&png)
+        .output()?;
+    assert_eq!(fail_sandbox_env_render.status.code(), Some(40));
+
+    let sandbox_render = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &fonts_dir)
+        .args(["--agent", "--sandbox", "render"])
+        .arg(&docx_path)
+        .args(["--page", "1", "--out"])
+        .arg(&png)
+        .output()?;
+    assert!(
+        sandbox_render.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sandbox_render.stderr)
+    );
+    assert!(png.is_file());
+
+    let cache_dir = directory.path().join("cache");
+    let bundled_inspect = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["inspect"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        bundled_inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundled_inspect.stderr)
+    );
+    let custom_inspect = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .env("DOCSIGHT_FONT_DIR", &fonts_dir)
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["inspect"])
+        .arg(&docx_path)
+        .output()?;
+    assert!(
+        custom_inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&custom_inspect.stderr)
+    );
+    let bundled_stats = Command::new(env!("CARGO_BIN_EXE_docsight"))
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["cache", "stats"])
+        .output()?;
+    assert!(
+        bundled_stats.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundled_stats.stderr)
+    );
+    let bundled_stats_json: serde_json::Value = serde_json::from_slice(&bundled_stats.stdout)?;
+    assert_eq!(bundled_stats_json["result"]["stats"]["entries"], 2);
+    assert_eq!(
+        bundled_stats_json["result"]["stats"]["current_engine_entries"],
+        1
+    );
+    assert_eq!(
+        bundled_stats_json["result"]["stats"]["other_engine_entries"],
+        1
+    );
+    Ok(())
+}

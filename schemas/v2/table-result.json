@@ -42,6 +42,9 @@
             },
             "additionalProperties": false
           },
+          "page": { "type": ["integer", "null"], "minimum": 1 },
+          "continuations": { "type": "array" },
+          "format": { "type": "object" },
           "text": { "type": "string" },
           "blocks": { "type": "array" },
           "source": { "$ref": "#/$defs/source_span" }
@@ -53,7 +56,8 @@
       "type": ["array", "null"],
       "items": { "type": "number" }
     },
-    "detector": { "type": ["string", "null"] }
+    "detector": { "type": ["string", "null"] },
+    "geometry_status": { "type": "string", "enum": ["semantic_only"] }
   },
   "$defs": {
     "source_span": {

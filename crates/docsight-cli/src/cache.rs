@@ -136,7 +136,13 @@ impl<'a> DocumentLoader<'a> {
     }
 
     pub(crate) fn load(&self, source: &DocumentSource) -> Result<Document, DocsightError> {
-        let document = self.load_semantic(source)?;
+        let document = self.load_with(source, || {
+            docsight_ingest::ingest_semantic_with_media_policy(
+                source,
+                self.password,
+                docsight_ingest::MediaPolicy::HashAndLoad,
+            )
+        })?;
         match source.format() {
             docsight_core::DocumentFormat::Docx => {
                 Ok(docsight_layout::layout_docx(document)?.document)
@@ -146,8 +152,13 @@ impl<'a> DocumentLoader<'a> {
     }
 
     pub(crate) fn load_semantic(&self, source: &DocumentSource) -> Result<Document, DocsightError> {
+        let media_policy = if self.cache.is_some() {
+            docsight_ingest::MediaPolicy::HashAndLoad
+        } else {
+            docsight_ingest::MediaPolicy::Skip
+        };
         self.load_with(source, || {
-            docsight_ingest::ingest_semantic_with_password(source, self.password)
+            docsight_ingest::ingest_semantic_with_media_policy(source, self.password, media_policy)
         })
     }
 

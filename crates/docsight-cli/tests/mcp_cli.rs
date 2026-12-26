@@ -126,7 +126,7 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        drop(self.child.stdin.take());
         let _ = self.child.wait();
     }
 }
@@ -2176,5 +2176,404 @@ fn mcp_tools_preserve_diagnostics_from_table_cell_warning() -> Result<(), Box<dy
             "{name} dropped DOCX_RUN_ELEMENT_UNSUPPORTED: {diagnostics:?}"
         );
     }
+    Ok(())
+}
+
+struct TracedMcpClient {
+    child: std::process::Child,
+    reader: BufReader<std::process::ChildStdout>,
+    output: tempfile::TempDir,
+    _policy: tempfile::NamedTempFile,
+}
+
+impl TracedMcpClient {
+    fn start(
+        args: &[&str],
+        roots: &[&std::path::Path],
+        extra_policy: Option<serde_json::Value>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let output = tempfile::tempdir()?;
+        let mut policy = tempfile::NamedTempFile::new()?;
+        let mut read_roots = vec![
+            sample_fixture()
+                .parent()
+                .ok_or("fixture parent")?
+                .canonicalize()?,
+        ];
+        read_roots.extend(
+            roots
+                .iter()
+                .map(|root| root.canonicalize())
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let tools: serde_json::Value = serde_json::from_str(include_str!("../src/mcp/tools.json"))?;
+        let allowed_tools: Vec<&str> = tools
+            .as_array()
+            .ok_or("tool catalog")?
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        let mut configuration = serde_json::json!({
+            "schema": "docsight.mcp-policy/v1",
+            "read_roots": read_roots,
+            "write_root": output.path(),
+            "allowed_tools": allowed_tools
+        });
+        if let Some(extra) = extra_policy
+            && let Some(extra_obj) = extra.as_object()
+            && let Some(config_obj) = configuration.as_object_mut()
+        {
+            for (key, value) in extra_obj {
+                config_obj.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::to_writer(policy.as_file_mut(), &configuration)?;
+        policy.flush()?;
+        let mut child = docsight()
+            .args(args)
+            .arg("mcp")
+            .arg("--policy")
+            .arg(policy.path())
+            .env("DOCSIGHT_MCP_TRACE_STDERR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("failed to take child stdout")?;
+        Ok(Self {
+            child,
+            reader: BufReader::new(stdout),
+            output,
+            _policy: policy,
+        })
+    }
+
+    fn call(
+        &mut self,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let stdin = self.child.stdin.as_mut().ok_or("stdin closed")?;
+        stdin.write_all(req.to_string().as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        let mut line = String::new();
+        self.reader.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn finish(mut self) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        drop(self.child.stdin.take());
+        let mut stderr_text = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            std::io::Read::read_to_string(&mut stderr, &mut stderr_text)?;
+        }
+        let status = self.child.wait()?;
+        assert!(status.success(), "mcp server failed: {stderr_text}");
+        let mut events = Vec::new();
+        for line in stderr_text.lines() {
+            if !line.trim().is_empty() {
+                events.push(serde_json::from_str(line)?);
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[test]
+fn mcp_warm_session_reuses_single_worker_cache_and_binary_artifact_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = TracedMcpClient::start(&[], &[], None)?;
+    let path = sample_fixture();
+    let path_str = path.to_str().ok_or("invalid path")?;
+    let crop_path = client.output.path().join("warm_crop.png");
+    let crop_str = crop_path.to_str().ok_or("invalid out path")?;
+
+    let calls = [
+        ("inspect_document", serde_json::json!({"path": path_str})),
+        ("get_overview", serde_json::json!({"path": path_str})),
+        ("get_outline", serde_json::json!({"path": path_str})),
+        (
+            "search_document",
+            serde_json::json!({"path": path_str, "query": "Architecture"}),
+        ),
+        ("list_tables", serde_json::json!({"path": path_str})),
+        (
+            "get_focus",
+            serde_json::json!({"path": path_str, "pages": "1..1"}),
+        ),
+        ("get_page", serde_json::json!({"path": path_str, "page": 1})),
+        (
+            "get_region",
+            serde_json::json!({"path": path_str, "page": 1, "point": "100,100"}),
+        ),
+        (
+            "render_crop",
+            serde_json::json!({"path": path_str, "page": 1, "dpi": 72, "out": crop_str}),
+        ),
+    ];
+
+    for (index, (name, args)) in calls.into_iter().enumerate() {
+        let response = client.call((index + 1) as u64, name, args)?;
+        assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing response text")?;
+        assert!(
+            !text.contains('\n'),
+            "{name} should emit compact single-line JSON"
+        );
+        if name == "render_crop" {
+            let meta: serde_json::Value = serde_json::from_str(text)?;
+            let png_bytes = std::fs::read(&crop_path)?;
+            assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(meta["output_bytes"].as_u64(), Some(png_bytes.len() as u64));
+        }
+    }
+
+    let events = client.finish()?;
+    assert_eq!(events.len(), 9);
+    let first_pid = events[0]["worker_pid"]
+        .as_u64()
+        .ok_or("missing worker_pid")?;
+    assert_eq!(events[0]["spawned"], true);
+    assert_eq!(events[0]["spawn_count"], 1);
+    assert_eq!(events[0]["cache_misses"], 1);
+    assert_eq!(events[0]["cache_hits"], 0);
+    for (idx, event) in events.iter().enumerate() {
+        assert_eq!(event["worker_pid"].as_u64(), Some(first_pid), "{event}");
+        assert_eq!(event["spawn_count"], 1, "{event}");
+        assert_eq!(event["worker_request_count"], (idx + 1) as u64, "{event}");
+        if idx > 0 {
+            assert_eq!(event["spawned"], false, "{event}");
+            assert_eq!(event["recycled_before"], false, "{event}");
+            assert_eq!(event["recycled_after"], false, "{event}");
+        }
+    }
+    let last = &events[8];
+    assert_eq!(last["cache_misses"], 1);
+    assert_eq!(last["cache_hits"], 8);
+    let artifact_bytes = last["artifact_bytes"]
+        .as_u64()
+        .ok_or("missing artifact_bytes")?;
+    let frame_bytes = last["frame_bytes"].as_u64().ok_or("missing frame_bytes")?;
+    assert!(artifact_bytes > 0);
+    assert!(
+        frame_bytes < artifact_bytes + 4096,
+        "expected raw 1x binary artifact framing, got frame_bytes={frame_bytes} artifact_bytes={artifact_bytes}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_session_cache_invalidates_when_document_changes_on_disk()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let doc = dir.path().join("mutable.pdf");
+    let first = pdf_fixture::build_pdf(
+        "BT /F1 12 Tf 10 50 Td (VersionAlpha) Tj ET",
+        "[0 0 300 100]",
+        "",
+    );
+    let second = pdf_fixture::build_pdf(
+        "BT /F1 12 Tf 10 50 Td (VersionBravos) Tj ET",
+        "[0 0 300 100]",
+        "",
+    );
+    std::fs::write(&doc, first)?;
+
+    let mut client = TracedMcpClient::start(&[], &[dir.path()], None)?;
+    let r1 = client.call(1, "get_page", serde_json::json!({"path": doc, "page": 1}))?;
+    assert!(r1.to_string().contains("VersionAlpha"), "{r1}");
+    let r2 = client.call(2, "get_page", serde_json::json!({"path": doc, "page": 1}))?;
+    assert!(r2.to_string().contains("VersionAlpha"), "{r2}");
+
+    std::fs::write(&doc, second)?;
+    let r3 = client.call(3, "get_page", serde_json::json!({"path": doc, "page": 1}))?;
+    assert!(r3.to_string().contains("VersionBravos"), "{r3}");
+    assert!(!r3.to_string().contains("VersionAlpha"), "{r3}");
+
+    let events = client.finish()?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["spawn_count"], 1);
+    assert_eq!(events[1]["spawn_count"], 1);
+    assert_eq!(events[2]["spawn_count"], 1);
+    assert_eq!(events[0]["cache_misses"], 1);
+    assert_eq!(events[1]["cache_hits"], 1);
+    assert_eq!(events[2]["cache_misses"], 2);
+    assert_eq!(events[2]["cache_hits"], 1);
+    Ok(())
+}
+
+#[test]
+fn mcp_worker_recycles_on_error_affinity_password_request_limit_and_fresh_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = sample_fixture();
+    let path_str = path.to_str().ok_or("invalid path")?;
+
+    let mut fresh = TracedMcpClient::start(
+        &[],
+        &[],
+        Some(serde_json::json!({"fresh_worker_per_call": true})),
+    )?;
+    let _ = fresh.call(1, "inspect_document", serde_json::json!({"path": path_str}))?;
+    let _ = fresh.call(2, "get_overview", serde_json::json!({"path": path_str}))?;
+    let fresh_events = fresh.finish()?;
+    assert_eq!(fresh_events[0]["spawn_count"], 1);
+    assert_eq!(fresh_events[0]["recycled_after"], true);
+    assert_eq!(fresh_events[0]["recycle_reason"], "fresh_worker_per_call");
+    assert_eq!(fresh_events[1]["spawn_count"], 2);
+    assert_eq!(fresh_events[1]["recycled_after"], true);
+
+    let mut capped = TracedMcpClient::start(
+        &[],
+        &[],
+        Some(serde_json::json!({"max_worker_requests": 2})),
+    )?;
+    for id in 1..=4 {
+        let res = capped.call(
+            id,
+            "inspect_document",
+            serde_json::json!({"path": path_str}),
+        )?;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+    }
+    let capped_events = capped.finish()?;
+    assert_eq!(
+        capped_events[0]["worker_pid"],
+        capped_events[1]["worker_pid"]
+    );
+    assert_eq!(capped_events[1]["recycle_reason"], "max_worker_requests");
+    assert_eq!(
+        capped_events[2]["worker_pid"],
+        capped_events[3]["worker_pid"]
+    );
+    assert_ne!(
+        capped_events[1]["worker_pid"],
+        capped_events[2]["worker_pid"]
+    );
+    assert_eq!(capped_events[3]["spawn_count"], 2);
+
+    let mut recycled = TracedMcpClient::start(&[], &[], None)?;
+    let bundle_path = recycled.output.path().join("recycle.dse");
+    let _ = recycled.call(1, "inspect_document", serde_json::json!({"path": path_str}))?;
+    let err_res = recycled.call(
+        2,
+        "get_evidence",
+        serde_json::json!({"path": path_str, "object_id": "missing_object"}),
+    )?;
+    assert_eq!(err_res["result"]["isError"], true);
+    let _ = recycled.call(
+        3,
+        "create_bundle",
+        serde_json::json!({"path": path_str, "page": 1, "out": bundle_path}),
+    )?;
+    let replay_res = recycled.call(
+        4,
+        "replay_bundle",
+        serde_json::json!({"bundle_path": bundle_path}),
+    )?;
+    assert_eq!(replay_res["result"]["isError"], false, "{replay_res}");
+    let _ = recycled.call(5, "inspect_document", serde_json::json!({"path": path_str}))?;
+    let recycled_events = recycled.finish()?;
+    assert_eq!(recycled_events[1]["recycled_after"], true);
+    assert_eq!(recycled_events[1]["recycle_reason"], "worker_error");
+    assert_eq!(recycled_events[2]["spawn_count"], 2);
+    assert_eq!(recycled_events[3]["recycled_before"], true);
+    assert_eq!(recycled_events[3]["spawn_count"], 3);
+    assert_eq!(recycled_events[4]["recycled_before"], true);
+    assert_eq!(recycled_events[4]["spawn_count"], 4);
+
+    let doc_dir = tempfile::tempdir()?;
+    let encrypted = doc_dir.path().join("enc.pdf");
+    let cred_dir = tempfile::tempdir()?;
+    let pw_file = cred_dir.path().join("pw.txt");
+    std::fs::write(&encrypted, encrypted_pdf::build(b"secret-pass"))?;
+    std::fs::write(&pw_file, b"secret-pass")?;
+    let mut credentialed = TracedMcpClient::start(
+        &["--password-file", pw_file.to_str().ok_or("pw path")?],
+        &[doc_dir.path()],
+        None,
+    )?;
+    let r1 = credentialed.call(
+        1,
+        "inspect_document",
+        serde_json::json!({"path": encrypted}),
+    )?;
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    let r2 = credentialed.call(
+        2,
+        "inspect_document",
+        serde_json::json!({"path": encrypted}),
+    )?;
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    let cred_events = credentialed.finish()?;
+    assert_eq!(cred_events[0]["spawn_count"], 1);
+    assert_eq!(cred_events[0]["recycled_after"], true);
+    assert_eq!(cred_events[0]["recycle_reason"], "credential_boundary");
+    assert_eq!(cred_events[0]["cache_hits"], 0);
+    assert_eq!(cred_events[0]["cache_misses"], 0);
+    assert_eq!(cred_events[1]["spawn_count"], 2);
+    assert_eq!(cred_events[1]["recycled_after"], true);
+    Ok(())
+}
+
+#[test]
+fn mcp_rejects_unisolated_worker_mode_and_enforces_exact_artifact_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let client = McpClient::start()?;
+    let unisolated = docsight()
+        .args(["mcp", "--policy"])
+        .arg(client._policy.path())
+        .env("DOCSIGHT_MCP_WORKER", "1")
+        .output()?;
+    assert_eq!(unisolated.status.code(), Some(2));
+    assert!(unisolated.stdout.is_empty());
+
+    let mut probe = McpClient::start()?;
+    let sample_png = probe.output.path().join("measure.png");
+    let ok = call_tool(
+        &mut probe,
+        "render_crop",
+        serde_json::json!({"path": sample_fixture(), "page": 1, "dpi": 36, "out": sample_png}),
+    )?;
+    assert_eq!(ok["result"]["isError"], false, "{ok}");
+    let exact_len = std::fs::metadata(&sample_png)?.len();
+
+    let mut at_limit = McpClient::configured(
+        &[],
+        &[],
+        Some(serde_json::json!({"max_artifact_bytes": exact_len})),
+    )?;
+    let pass_png = at_limit.output.path().join("exact.png");
+    let pass = call_tool(
+        &mut at_limit,
+        "render_crop",
+        serde_json::json!({"path": sample_fixture(), "page": 1, "dpi": 36, "out": pass_png}),
+    )?;
+    assert_eq!(pass["result"]["isError"], false, "{pass}");
+    assert_eq!(std::fs::metadata(&pass_png)?.len(), exact_len);
+
+    let mut below_limit = McpClient::configured(
+        &[],
+        &[],
+        Some(serde_json::json!({"max_artifact_bytes": exact_len - 1})),
+    )?;
+    let fail_png = below_limit.output.path().join("too_big.png");
+    let fail = call_tool(
+        &mut below_limit,
+        "render_crop",
+        serde_json::json!({"path": sample_fixture(), "page": 1, "dpi": 36, "out": fail_png}),
+    )?;
+    assert_eq!(fail["result"]["isError"], true, "{fail}");
+    assert!(fail.to_string().contains("RESOURCE_LIMIT"), "{fail}");
+    assert!(!fail_png.exists());
     Ok(())
 }

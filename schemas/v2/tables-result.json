@@ -65,6 +65,12 @@
     },
     "page_fidelity": {
       "$ref": "#/$defs/page_fidelity"
+    },
+    "geometry_status": {
+      "type": "string",
+      "enum": [
+        "semantic_only"
+      ]
     }
   },
   "additionalProperties": false,

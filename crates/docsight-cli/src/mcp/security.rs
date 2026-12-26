@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) const JOB_ENV: &str = "DOCSIGHT_MCP_REQUEST";
+pub(super) const WORKER_ENV: &str = "DOCSIGHT_MCP_WORKER";
 pub(super) const CONTRACT: &str = "docsight.mcp/v2";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,8 +55,7 @@ impl Limits {
 
     pub fn job_output_bytes(&self) -> Result<u64, DocsightError> {
         self.max_artifact_bytes
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(self.max_response_bytes as u64))
+            .checked_add(self.max_response_bytes as u64)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(|| usage("MCP worker output limit overflows"))
     }
@@ -71,6 +71,14 @@ pub(super) struct Policy {
     pub allowed_tools: BTreeSet<String>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub fresh_worker_per_call: bool,
+    #[serde(default)]
+    pub max_worker_requests: Option<u64>,
+    #[serde(default)]
+    pub allow_inline_images: bool,
+    #[serde(default)]
+    pub max_inline_image_bytes: Option<u64>,
 }
 
 fn tool_set<'de, D: serde::Deserializer<'de>>(
@@ -82,15 +90,6 @@ fn tool_set<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("duplicate MCP tool permission"));
     }
     Ok(set)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Job {
-    pub schema: String,
-    pub name: String,
-    pub arguments: Value,
-    pub limits: Limits,
 }
 
 pub(super) fn usage(message: impl Into<String>) -> DocsightError {
@@ -215,11 +214,20 @@ impl Policy {
             {
                 return Err(usage("MCP policy names an unknown tool"));
             }
-            if writes_artifact(name) && policy.write_root.is_none() {
+            if writes_artifact(name)
+                && policy.write_root.is_none()
+                && !(name == "render_crop" && policy.allow_inline_images)
+            {
                 return Err(usage("MCP artifact tools require write_root"));
             }
         }
         policy.limits.validate()?;
+        if policy.max_worker_requests == Some(0) {
+            return Err(usage("MCP max_worker_requests must be at least 1"));
+        }
+        if policy.max_inline_image_bytes == Some(0) {
+            return Err(usage("MCP max_inline_image_bytes must be at least 1"));
+        }
         Ok(policy)
     }
 
@@ -264,6 +272,19 @@ impl Policy {
                     return Err(denied("input path"));
                 }
                 authorized[key] = Value::String(path_string(&canonical)?);
+            }
+        }
+        if name == "render_crop" {
+            let has_out = arguments.get("out").is_some();
+            let inline_image = arguments
+                .get("inline_image")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_out && !inline_image {
+                return Err(usage("render_crop requires 'out' or 'inline_image': true"));
+            }
+            if inline_image && !self.allow_inline_images {
+                return Err(denied("inline images"));
             }
         }
         if let Some(raw) = arguments.get("out").and_then(Value::as_str) {
@@ -512,6 +533,105 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_image_policy_gates_authorization_and_supports_inline_only_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let input = directory.path().join("input");
+        std::fs::create_dir(&input)?;
+        let doc = input.join("doc.pdf");
+        std::fs::write(&doc, b"%PDF-1.4\n")?;
+        let catalog = super::super::list_tools()?;
+
+        let mut denied_file = tempfile::NamedTempFile::new_in(directory.path())?;
+        serde_json::to_writer(
+            denied_file.as_file_mut(),
+            &json!({
+                "schema": "docsight.mcp-policy/v1",
+                "read_roots": [input],
+                "allowed_tools": ["render_crop"]
+            }),
+        )?;
+        denied_file.flush()?;
+        assert!(Policy::load(denied_file.path(), &catalog).is_err());
+
+        let mut zero_limit = tempfile::NamedTempFile::new_in(directory.path())?;
+        serde_json::to_writer(
+            zero_limit.as_file_mut(),
+            &json!({
+                "schema": "docsight.mcp-policy/v1",
+                "read_roots": [input],
+                "allowed_tools": ["render_crop"],
+                "allow_inline_images": true,
+                "max_inline_image_bytes": 0
+            }),
+        )?;
+        zero_limit.flush()?;
+        assert!(Policy::load(zero_limit.path(), &catalog).is_err());
+
+        let mut inline_only = tempfile::NamedTempFile::new_in(directory.path())?;
+        serde_json::to_writer(
+            inline_only.as_file_mut(),
+            &json!({
+                "schema": "docsight.mcp-policy/v1",
+                "read_roots": [input],
+                "allowed_tools": ["render_crop"],
+                "allow_inline_images": true,
+                "max_inline_image_bytes": 4096
+            }),
+        )?;
+        inline_only.flush()?;
+        let policy = Policy::load(inline_only.path(), &catalog)?;
+        assert!(policy.allow_inline_images);
+        assert_eq!(policy.max_inline_image_bytes, Some(4096));
+        assert!(
+            policy
+                .authorize(
+                    "render_crop",
+                    &json!({"path": doc, "page": 1, "inline_image": true}),
+                    &catalog,
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            policy.authorize("render_crop", &json!({"path": doc, "page": 1}), &catalog),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            policy.authorize(
+                "render_crop",
+                &json!({"path": doc, "page": 1, "out": "crop.png"}),
+                &catalog,
+            ),
+            Err(DocsightError::AccessDenied { .. })
+        ));
+
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output)?;
+        let mut disabled_file = tempfile::NamedTempFile::new_in(directory.path())?;
+        serde_json::to_writer(
+            disabled_file.as_file_mut(),
+            &json!({
+                "schema": "docsight.mcp-policy/v1",
+                "read_roots": [input],
+                "write_root": output,
+                "allowed_tools": ["render_crop"]
+            }),
+        )?;
+        disabled_file.flush()?;
+        let disabled = Policy::load(disabled_file.path(), &catalog)?;
+        assert!(!disabled.allow_inline_images);
+        assert!(matches!(
+            disabled.authorize(
+                "render_crop",
+                &json!({"path": doc, "page": 1, "inline_image": true}),
+                &catalog,
+            ),
+            Err(DocsightError::AccessDenied { .. })
+        ));
         Ok(())
     }
 

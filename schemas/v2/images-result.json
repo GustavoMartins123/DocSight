@@ -24,6 +24,10 @@
         },
         "additionalProperties": false
       }
+    },
+    "geometry_status": {
+      "type": "string",
+      "enum": ["semantic_only"]
     }
   },
   "additionalProperties": false

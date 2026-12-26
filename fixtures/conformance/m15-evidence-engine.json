@@ -701,7 +701,7 @@
     {
       "file": "diff-result.json",
       "id": "https://docsight.dev/schemas/v2/diff-result.json",
-      "sha256": "6cffed48fbb3cd81d0def8119ef035370604ce047ed2f3c27b573c5c9cbcbc38"
+      "sha256": "5a2daa9fc39a3ef14c16fee280b9edc21ab5e6852781a8edaee1caf1aebc6e24"
     },
     {
       "file": "error-envelope.json",
@@ -731,7 +731,7 @@
     {
       "file": "images-result.json",
       "id": "https://docsight.dev/schemas/v2/images-result.json",
-      "sha256": "1c2e37844566bae3713f7066b4783d485c8cd6cf6eb8abf2317d3905b2f6d046"
+      "sha256": "1d84f683a2fc98fdb18887ce7db39fa42ad89125c11fe5750c576464b382dca1"
     },
     {
       "file": "inspect-result.json",
@@ -741,12 +741,17 @@
     {
       "file": "links-result.json",
       "id": "https://docsight.dev/schemas/v2/links-result.json",
-      "sha256": "db1c6cc5177f30c5591708a56bf9d7a42b3b0944b4a53c4d12a2e9aa0a1d8d67"
+      "sha256": "25275b613934ed361ede323938c7805941bdb2c0aac0cc0f4b50af9d77ba7332"
+    },
+    {
+      "file": "mcp-output-schemas.json",
+      "id": "https://docsight.dev/schemas/v2/mcp-output-schemas.json",
+      "sha256": "1d3439998d4dd2554fb5fd6bde6c63741dd2fb5083755e36c466a8d4a0b40006"
     },
     {
       "file": "mcp-policy.json",
       "id": "https://docsight.dev/schemas/v2/mcp-policy.json",
-      "sha256": "bca3057f051b512fc33c09db94b5c481d65dc5dd9d0bf58da00040e60a3d6341"
+      "sha256": "c9f94bc50388f413036af3deb71dc94affb3482cb6b102a25ae8906578340ac8"
     },
     {
       "file": "mcp-tool-error.json",
@@ -756,7 +761,7 @@
     {
       "file": "mcp-tool-result.json",
       "id": "https://docsight.dev/schemas/v2/mcp-tool-result.json",
-      "sha256": "d68cb174cbe6def6867cce2b834634b5ba8ac147e1948f0a221c262dbd3397bc"
+      "sha256": "53ec27bbfe934ae9475b2eafe6e4f9918555c7eea5347b25bdf2cfefb0c38c1b"
     },
     {
       "file": "ndjson-event.json",
@@ -831,12 +836,12 @@
     {
       "file": "table-result.json",
       "id": "https://docsight.dev/schemas/v2/table-result.json",
-      "sha256": "93076f3c0538d4949a0006bb79ab0bd26acbecc6c6fe388382b4ffa7c8df67a7"
+      "sha256": "fa1204919b2fd8532c63807b49f48e589fbca6389b59690489e9b15cb4e97e3b"
     },
     {
       "file": "tables-result.json",
       "id": "https://docsight.dev/schemas/v2/tables-result.json",
-      "sha256": "e96fd12e2ae34d8e1198798f157be8cd8b2c19a4fdbaac6fa28cfa7a15481f93"
+      "sha256": "95bf0a9abb53920f8158c883b28ad057e5306b1034378d5222bdb4a42575bdad"
     },
     {
       "file": "text-result.json",

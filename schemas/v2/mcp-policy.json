@@ -104,6 +104,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "fresh_worker_per_call": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_worker_requests": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "default": null
+    },
+    "allow_inline_images": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_inline_image_bytes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "default": null
     }
   },
   "additionalProperties": false

@@ -1,4 +1,5 @@
 mod artifacts;
+mod batch;
 mod cache;
 pub(crate) mod mcp;
 
@@ -8,8 +9,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Generator, Shell};
 use docsight_agent::{
     AgentEnvelope, AgentErrorEnvelope, NdjsonWriter, OutputLimits, ProjectionProfile, QueryLimits,
-    adaptive_agent_envelope, apply_bounded_collection, project_json, truncate_json_text_fields,
-    validate_projection,
+    WarningMode, adaptive_agent_envelope, apply_bounded_collection, encode_envelope,
+    encode_envelope_with_formatted_warnings, format_warnings_json, project_json,
+    truncate_json_text_fields, validate_projection,
 };
 use docsight_core::{
     BlockContent, CoverageStatus, Diagnostic, DiagnosticSeverity, DocsightError, Document,
@@ -21,12 +23,12 @@ use docsight_diff::{
 };
 use docsight_pdf::{ENGINE_NAME, PdfDocument};
 use docsight_render::{
-    ContactSheetRequest, HitQuery, RenderRequest, RenderTarget, render_contact_sheet_with_password,
-    render_document_with_password,
+    ContactSheetRequest, HitQuery, PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget,
+    render_contact_sheet_with_password, render_prepared,
     trace::{
         ArtifactLimits, ProofVerification, TraceDecisionCoverage, TraceTarget,
         create_proof_bundle_with_password, read_proof_bundle_with_limits, read_trace_with_limits,
-        record_trace_with_password, reproduction_fingerprint, verify_proof_bundle_with_password,
+        record_trace_prepared, reproduction_fingerprint, verify_proof_bundle_with_password,
         verify_trace_with_password,
     },
 };
@@ -115,6 +117,15 @@ struct Cli {
     #[arg(
         long,
         global = true,
+        value_enum,
+        default_value_t = WarningModeArg::Full,
+        help = "Diagnostic warning verbosity: full, summary or codes"
+    )]
+    warning_mode: WarningModeArg,
+
+    #[arg(
+        long,
+        global = true,
         value_delimiter = ',',
         help = "Project selected result fields"
     )]
@@ -172,6 +183,14 @@ struct Cli {
     )]
     cache_max_entries: Option<u64>,
 
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Load additional OpenType fonts deterministically from a directory"
+    )]
+    font_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -192,6 +211,7 @@ impl Cli {
             select: self.select.clone(),
             budget_bytes: self.budget,
             budget_profile: self.budget_profile.map(Into::into),
+            warning_mode: self.warning_mode.into(),
         }
     }
 
@@ -275,6 +295,8 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        semantic_only: bool,
     },
     #[command(about = SUMMARY_TABLE)]
     Table {
@@ -282,6 +304,8 @@ enum Command {
         object: String,
         #[arg(long, value_enum, default_value_t = TableFormat::Markdown)]
         format: TableFormat,
+        #[arg(long)]
+        semantic_only: bool,
     },
     #[command(about = SUMMARY_PAGE)]
     Page {
@@ -331,12 +355,16 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        semantic_only: bool,
     },
     #[command(about = SUMMARY_LINKS)]
     Links {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        semantic_only: bool,
     },
     #[command(about = SUMMARY_DIFF)]
     Diff {
@@ -516,6 +544,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = SUMMARY_BATCH)]
+    Batch,
     #[command(about = SUMMARY_MCP)]
     Mcp {
         #[arg(long, help = "Path to the mandatory docsight.mcp-policy/v1 policy")]
@@ -567,6 +597,24 @@ enum TableFormat {
     Csv,
     Html,
     Tsv,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum WarningModeArg {
+    #[default]
+    Full,
+    Summary,
+    Codes,
+}
+
+impl From<WarningModeArg> for WarningMode {
+    fn from(value: WarningModeArg) -> Self {
+        match value {
+            WarningModeArg::Full => Self::Full,
+            WarningModeArg::Summary => Self::Summary,
+            WarningModeArg::Codes => Self::Codes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -783,7 +831,6 @@ struct TextResult {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct TableSummary {
     pub(crate) id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) page: Option<u32>,
     pub(crate) rows: u32,
     pub(crate) columns: u32,
@@ -799,6 +846,8 @@ pub(crate) struct TableSummary {
 pub(crate) struct TablesResult {
     pub(crate) tables: Vec<TableSummary>,
     pub(crate) page_fidelity: PageFidelity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) geometry_status: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -846,6 +895,8 @@ pub(crate) struct ImageRecord {
 #[derive(Clone, Debug, Serialize)]
 struct ImagesResult {
     images: Vec<ImageRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry_status: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -860,6 +911,8 @@ pub(crate) struct LinkRecord {
 #[derive(Clone, Debug, Serialize)]
 struct LinksResult {
     links: Vec<LinkRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry_status: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1286,9 +1339,9 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
-    let mut cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) if machine_error_mode => {
+    let mut cli = match parse_cli() {
+        Ok(Ok(cli)) => cli,
+        Ok(Err(error)) if machine_error_mode => {
             let docsight_error = DocsightError::InvalidArgument {
                 message: error.to_string(),
             };
@@ -1298,10 +1351,27 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(exit_code);
         }
-        Err(error) => error.exit(),
+        Ok(Err(error)) => error.exit(),
+        Err(error) => {
+            let exit_code = error.exit_code();
+            if emit_error(&error, sandbox_json_errors, machine_error_mode).is_err() {
+                return ExitCode::from(40);
+            }
+            return ExitCode::from(exit_code);
+        }
     };
     if agent_env && !cli.agent {
         cli.agent = true;
+    }
+    if let Some(font_dir) = &cli.font_dir
+        && let Err(error) = docsight_layout::set_font_dir_override(font_dir)
+    {
+        let exit_code = error.exit_code();
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(exit_code)
+        } else {
+            ExitCode::from(40)
+        };
     }
     if std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV).is_none()
         && let Err(error) = validate_command_artifacts(&cli.command)
@@ -1323,8 +1393,96 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
+    if cli.sandbox && matches!(cli.command, Command::Batch) {
+        return batch::run_sandboxed(&cli);
+    }
     if cli.sandbox {
-        if let Err(error) = validate_cache_arguments(&cli) {
+        return run_sandboxed(&cli);
+    }
+    match execute(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let exit_code = error.exit_code();
+            if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err() {
+                return ExitCode::from(40);
+            }
+            ExitCode::from(exit_code)
+        }
+    }
+}
+
+#[inline(never)]
+fn parse_cli() -> Result<Result<Box<Cli>, clap::Error>, DocsightError> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let handle = std::thread::Builder::new()
+        .name("docsight-cli-parse".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || Cli::try_parse_from(args).map(Box::new))
+        .map_err(|error| DocsightError::BackendFailure {
+            backend: "docsight-cli".to_owned(),
+            message: format!("failed to spawn CLI parser thread: {error}"),
+        })?;
+    handle.join().map_err(|_| DocsightError::BackendFailure {
+        backend: "docsight-cli".to_owned(),
+        message: "CLI parser thread panicked".to_owned(),
+    })
+}
+
+#[inline(never)]
+fn append_font_dir_read_grant(
+    cli: &Cli,
+    environment: &mut Vec<(String, String)>,
+) -> Result<(), DocsightError> {
+    let env_font_dir = std::env::var_os(docsight_layout::FONT_DIR_ENV).map(PathBuf::from);
+    let selected = cli.font_dir.as_ref().or(env_font_dir.as_ref());
+    if let Some(font_dir) = selected {
+        let font_dir_text = font_dir
+            .to_str()
+            .ok_or_else(|| DocsightError::InvalidArgument {
+                message: format!(
+                    "font directory path is not valid UTF-8: {}",
+                    font_dir.display()
+                ),
+            })?;
+        if cli.font_dir.is_none() {
+            environment.push((
+                docsight_layout::FONT_DIR_ENV.to_owned(),
+                font_dir_text.to_owned(),
+            ));
+        }
+        if font_dir.is_dir() {
+            let grants = serde_json::to_string(&[font_dir_text]).map_err(|error| {
+                DocsightError::BackendFailure {
+                    backend: "docsight-cli".to_owned(),
+                    message: error.to_string(),
+                }
+            })?;
+            environment.push((docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(), grants));
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_sandboxed(cli: &Cli) -> ExitCode {
+    if let Err(error) = validate_cache_arguments(cli) {
+        let exit_code = error.exit_code();
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(exit_code)
+        } else {
+            ExitCode::from(40)
+        };
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            let error = DocsightError::Io {
+                path: std::env::args()
+                    .next()
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                source: error,
+            };
             let exit_code = error.exit_code();
             return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
                 .is_ok()
@@ -1334,125 +1492,82 @@ fn main() -> ExitCode {
                 ExitCode::from(40)
             };
         }
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(error) => {
-                let error = DocsightError::Io {
-                    path: std::env::args()
-                        .next()
-                        .map(PathBuf::from)
-                        .unwrap_or_default(),
-                    source: error,
-                };
-                let exit_code = error.exit_code();
-                return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                    .is_ok()
-                {
-                    ExitCode::from(exit_code)
-                } else {
-                    ExitCode::from(40)
-                };
-            }
-        };
-        let handoff = match (cli.cache_settings(), cached_document_path(&cli.command)) {
-            (Some(settings), Some(document)) => cache::SandboxCacheHandoff::prepare(
-                &settings,
-                document,
-                &exe,
-                cli.reporting(),
-                cli.max_document_bytes(),
-            ),
-            _ => Ok(None),
-        };
-        let environment = handoff.and_then(|handoff| {
-            let mut environment = vec![(
-                docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
-                "1".to_owned(),
-            )];
-            if let Some(handoff) = &handoff {
-                environment.extend(handoff.environment()?);
-            }
-            Ok((handoff, environment))
-        });
-        let (handoff, environment) = match environment {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let exit_code = error.exit_code();
-                return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                    .is_ok()
-                {
-                    ExitCode::from(exit_code)
-                } else {
-                    ExitCode::from(40)
-                };
-            }
-        };
-        let artifact_handoff = match prepare_artifact_handoff(&cli.command) {
-            Ok(handoff) => handoff,
-            Err(error) => {
-                let exit_code = error.exit_code();
-                return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                    .is_ok()
-                {
-                    ExitCode::from(exit_code)
-                } else {
-                    ExitCode::from(40)
-                };
-            }
-        };
-        let mut environment = environment;
-        if let Some(handoff) = &artifact_handoff {
-            environment.extend(handoff.environment.iter().cloned());
+    };
+    let handoff = match (cli.cache_settings(), cached_document_path(&cli.command)) {
+        (Some(settings), Some(document)) => cache::SandboxCacheHandoff::prepare(
+            &settings,
+            document,
+            &exe,
+            cli.reporting(),
+            cli.max_document_bytes(),
+        ),
+        _ => Ok(None),
+    };
+    let environment = handoff.and_then(|handoff| {
+        let mut environment = vec![(
+            docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
+            "1".to_owned(),
+        )];
+        if let Some(handoff) = &handoff {
+            environment.extend(handoff.environment()?);
         }
-        let raw_args = cache::strip_cache_arguments(
-            std::env::args()
-                .skip(1)
-                .filter(|arg| arg != "--sandbox")
-                .collect(),
-        );
-        if cli.ndjson && artifact_handoff.is_none() {
-            match docsight_worker::run_in_sandbox_streaming_with_env(
-                Some(&exe),
-                &docsight_worker::SandboxPolicy::default(),
-                &raw_args,
-                &environment,
-                io::stdout(),
-                io::stderr(),
-            ) {
-                Ok(output) => {
-                    if output.exit_code == 0
-                        && let Some(handoff) = handoff
-                        && let Err(error) = handoff.commit(cli.reporting())
-                    {
-                        let exit_code = error.exit_code();
-                        if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                            .is_err()
-                        {
-                            return ExitCode::from(40);
-                        }
-                        return ExitCode::from(exit_code);
-                    }
-                    return ExitCode::from(output.exit_code);
-                }
-                Err(error) => {
-                    let exit_code = error.exit_code();
-                    if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                        .is_err()
-                    {
-                        return ExitCode::from(40);
-                    }
-                    return ExitCode::from(exit_code);
-                }
-            }
+        Ok((handoff, environment))
+    });
+    let (handoff, mut environment) = match environment {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let exit_code = error.exit_code();
+            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                .is_ok()
+            {
+                ExitCode::from(exit_code)
+            } else {
+                ExitCode::from(40)
+            };
         }
-        match docsight_worker::run_in_sandbox_with_env(
+    };
+    let artifact_handoff = match prepare_artifact_handoff(&cli.command) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            let exit_code = error.exit_code();
+            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
+                .is_ok()
+            {
+                ExitCode::from(exit_code)
+            } else {
+                ExitCode::from(40)
+            };
+        }
+    };
+    if let Some(handoff) = &artifact_handoff {
+        environment.extend(handoff.environment.iter().cloned());
+    }
+    if let Err(error) = append_font_dir_read_grant(cli, &mut environment) {
+        let exit_code = error.exit_code();
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(exit_code)
+        } else {
+            ExitCode::from(40)
+        };
+    }
+    let raw_args = cache::strip_cache_arguments(
+        std::env::args()
+            .skip(1)
+            .filter(|arg| arg != "--sandbox")
+            .collect(),
+    );
+    if cli.ndjson && artifact_handoff.is_none() {
+        match docsight_worker::run_in_sandbox_streaming_with_env(
             Some(&exe),
             &docsight_worker::SandboxPolicy::default(),
             &raw_args,
             &environment,
+            io::stdout(),
+            io::stderr(),
         ) {
             Ok(output) => {
-                if let Some(handoff) = handoff
+                if output.exit_code == 0
+                    && let Some(handoff) = handoff
                     && let Err(error) = handoff.commit(cli.reporting())
                 {
                     let exit_code = error.exit_code();
@@ -1462,26 +1577,6 @@ fn main() -> ExitCode {
                         return ExitCode::from(40);
                     }
                     return ExitCode::from(exit_code);
-                }
-                if output.exit_code == 0
-                    && let Some(artifact) = &artifact_handoff
-                    && let Err(error) = docsight_core::publish_staged_artifacts(
-                        artifact.directory.path(),
-                        &artifact.allowed,
-                    )
-                {
-                    let exit_code = error.exit_code();
-                    if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                        .is_err()
-                    {
-                        return ExitCode::from(40);
-                    }
-                    return ExitCode::from(exit_code);
-                }
-                if io::stdout().write_all(&output.stdout).is_err()
-                    || io::stderr().write_all(&output.stderr).is_err()
-                {
-                    return ExitCode::from(40);
                 }
                 return ExitCode::from(output.exit_code);
             }
@@ -1495,8 +1590,44 @@ fn main() -> ExitCode {
             }
         }
     }
-    match execute(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    match docsight_worker::run_in_sandbox_with_env(
+        Some(&exe),
+        &docsight_worker::SandboxPolicy::default(),
+        &raw_args,
+        &environment,
+    ) {
+        Ok(output) => {
+            if let Some(handoff) = handoff
+                && let Err(error) = handoff.commit(cli.reporting())
+            {
+                let exit_code = error.exit_code();
+                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err()
+                {
+                    return ExitCode::from(40);
+                }
+                return ExitCode::from(exit_code);
+            }
+            if output.exit_code == 0
+                && let Some(artifact) = &artifact_handoff
+                && let Err(error) = docsight_core::publish_staged_artifacts(
+                    artifact.directory.path(),
+                    &artifact.allowed,
+                )
+            {
+                let exit_code = error.exit_code();
+                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err()
+                {
+                    return ExitCode::from(40);
+                }
+                return ExitCode::from(exit_code);
+            }
+            if io::stdout().write_all(&output.stdout).is_err()
+                || io::stderr().write_all(&output.stderr).is_err()
+            {
+                return ExitCode::from(40);
+            }
+            ExitCode::from(output.exit_code)
+        }
         Err(error) => {
             let exit_code = error.exit_code();
             if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err() {
@@ -1621,6 +1752,7 @@ fn cached_document_path(command: &Command) -> Option<&Path> {
         | Command::Replay { .. }
         | Command::Verify { .. }
         | Command::Cache { .. }
+        | Command::Batch
         | Command::Mcp { .. } => None,
     }
 }
@@ -1855,11 +1987,16 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             quiet,
             json_errors,
         ),
-        Command::Tables { path, json } => tables(
+        Command::Tables {
+            path,
+            json,
+            semantic_only,
+        } => tables(
             path,
             &loader,
             cli.is_agent_json(*json),
             cli.ndjson,
+            *semantic_only,
             &limits,
             quiet,
             json_errors,
@@ -1868,11 +2005,13 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             path,
             object,
             format,
+            semantic_only,
         } => table(TableCommandArgs {
             path,
             loader: &loader,
             object,
             format: *format,
+            semantic_only: *semantic_only,
             json: cli.is_agent_json(*format == TableFormat::Json),
             ndjson: cli.ndjson,
             limits: &limits,
@@ -1966,20 +2105,30 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
                 max_document_bytes: cli.max_document_bytes(),
             })
         }
-        Command::Images { path, json } => images(
+        Command::Images {
+            path,
+            json,
+            semantic_only,
+        } => images(
             path,
             &loader,
             cli.is_agent_json(*json),
             cli.ndjson,
+            *semantic_only,
             &limits,
             quiet,
             json_errors,
         ),
-        Command::Links { path, json } => links(
+        Command::Links {
+            path,
+            json,
+            semantic_only,
+        } => links(
             path,
             &loader,
             cli.is_agent_json(*json),
             cli.ndjson,
+            *semantic_only,
             &limits,
             quiet,
             json_errors,
@@ -2247,6 +2396,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             quiet,
             json_errors,
         }),
+        Command::Batch => batch::run_batch(cli),
         Command::Mcp { policy } => mcp::run_mcp_server(cli, policy),
     }
 }
@@ -2254,6 +2404,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
 const ERROR_ENVELOPE_SCHEMA: &str = "https://docsight.dev/schemas/v2/error-envelope.json";
 
 const SUMMARY_CAPABILITIES: &str = "discover the machine contract and command surface";
+const SUMMARY_BATCH: &str = "execute NDJSON inspection operations against a shared session cache";
 const SUMMARY_MCP: &str = "run Model Context Protocol (MCP) server on stdio";
 const SUMMARY_COMPLETIONS: &str = "generate a shell completion script for interactive use";
 const SUMMARY_INSPECT: &str = "summarize format, counts, capabilities and fidelity";
@@ -2306,6 +2457,7 @@ const AGENT_LIMITS: &[&str] = &[
     "--select",
     "--budget",
     "--budget-profile",
+    "--warning-mode",
 ];
 const DEFAULT_QUERY_ITEMS: usize = 100;
 const DEFAULT_VIEWPORT_ITEMS: usize = 64;
@@ -2453,7 +2605,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "tables",
                 summary: SUMMARY_TABLES,
-                invocation: "tables <path>",
+                invocation: "tables <path> [--semantic-only]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &["table"],
@@ -2464,7 +2616,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "table",
                 summary: SUMMARY_TABLE,
-                invocation: "table <path> <object> [--format json|markdown|csv|html|tsv]",
+                invocation: "table <path> <object> [--format json|markdown|csv|html|tsv] [--semantic-only]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &["table"],
@@ -2486,7 +2638,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "images",
                 summary: SUMMARY_IMAGES,
-                invocation: "images <path>",
+                invocation: "images <path> [--semantic-only]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &["image"],
@@ -2497,7 +2649,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "links",
                 summary: SUMMARY_LINKS,
-                invocation: "links <path>",
+                invocation: "links <path> [--semantic-only]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &["link"],
@@ -2721,6 +2873,17 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
                 result_root: None,
             },
             CommandCapability {
+                name: "batch",
+                summary: SUMMARY_BATCH,
+                invocation: "batch",
+                formats: DOCX_PDF_FORMATS,
+                ndjson: true,
+                ndjson_events: &["result", "error"],
+                bounded: false,
+                result_schema: None,
+                result_root: None,
+            },
+            CommandCapability {
                 name: "mcp",
                 summary: SUMMARY_MCP,
                 invocation: "mcp --policy <file>",
@@ -2914,18 +3077,30 @@ pub(crate) fn inspect_source(
     match source.format() {
         DocumentFormat::Docx => {
             let document = loader.load(source)?;
+            inspect_result_from_document(source, &document)
+        }
+        DocumentFormat::Pdf => inspect_pdf_source(source, loader),
+    }
+}
+
+pub(crate) fn inspect_result_from_document(
+    source: &DocumentSource,
+    document: &Document,
+) -> Result<(InspectResult, Vec<Diagnostic>), DocsightError> {
+    match source.format() {
+        DocumentFormat::Docx => {
             let paragraphs = document.paragraphs().count() + document.list_items().count();
             let tracked = (document.tracked_changes.insertions > 0
                 || document.tracked_changes.deletions > 0)
                 .then_some(document.tracked_changes);
-            let capability_details = InspectCapabilityDetails::from_document(&document);
+            let capability_details = InspectCapabilityDetails::from_document(document);
             let result = InspectResult {
                 format: source.format(),
                 size_bytes: source.size_bytes(),
                 capabilities: capability_details.available(),
                 source_faithful: capability_details.source_faithful(),
                 capability_details,
-                blocks_by_kind: text_blocks_by_kind(&document),
+                blocks_by_kind: text_blocks_by_kind(document),
                 paragraphs: Some(paragraphs),
                 headings: Some(document.headings().count()),
                 tables: Some(document.tables().count()),
@@ -2944,9 +3119,35 @@ pub(crate) fn inspect_source(
                     .transpose()?,
                 engine: None,
             };
-            Ok((result, document.warnings))
+            Ok((result, document.warnings.clone()))
         }
-        DocumentFormat::Pdf => inspect_pdf_source(source, loader),
+        DocumentFormat::Pdf => {
+            let pages = Some(u32::try_from(document.pages.len()).map_err(|_| {
+                DocsightError::ResourceLimit {
+                    resource: "document pages".to_owned(),
+                    limit: u64::from(u32::MAX),
+                }
+            })?);
+            let warnings = document.warnings.clone();
+            let capability_details = InspectCapabilityDetails::from_document(document);
+            let result = InspectResult {
+                format: DocumentFormat::Pdf,
+                size_bytes: source.size_bytes(),
+                capabilities: capability_details.available(),
+                source_faithful: capability_details.source_faithful(),
+                capability_details,
+                blocks_by_kind: text_blocks_by_kind(document),
+                paragraphs: Some(document.paragraphs().count()),
+                headings: Some(document.headings().count()),
+                tables: Some(document.tables().count()),
+                figures: Some(document.figures().count()),
+                comments: None,
+                tracked: None,
+                pages,
+                engine: Some(ENGINE_NAME),
+            };
+            Ok((result, warnings))
+        }
     }
 }
 
@@ -2957,32 +3158,7 @@ fn inspect_pdf_source(
     let document = loader.load_with(source, || {
         PdfDocument::open_with_password(source, loader.password())?.to_document()
     })?;
-    let pages =
-        Some(
-            u32::try_from(document.pages.len()).map_err(|_| DocsightError::ResourceLimit {
-                resource: "document pages".to_owned(),
-                limit: u64::from(u32::MAX),
-            })?,
-        );
-    let warnings = document.warnings.clone();
-    let capability_details = InspectCapabilityDetails::from_document(&document);
-    let result = InspectResult {
-        format: DocumentFormat::Pdf,
-        size_bytes: source.size_bytes(),
-        capabilities: capability_details.available(),
-        source_faithful: capability_details.source_faithful(),
-        capability_details,
-        blocks_by_kind: text_blocks_by_kind(&document),
-        paragraphs: Some(document.paragraphs().count()),
-        headings: Some(document.headings().count()),
-        tables: Some(document.tables().count()),
-        figures: Some(document.figures().count()),
-        comments: None,
-        tracked: None,
-        pages,
-        engine: Some(ENGINE_NAME),
-    };
-    Ok((result, warnings))
+    inspect_result_from_document(source, &document)
 }
 
 pub(crate) fn document_outline(document: &Document) -> Vec<HeadingRecord> {
@@ -3007,7 +3183,7 @@ fn outline(
     json_errors: bool,
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
-    let document = loader.load(&source)?;
+    let document = loader.load_semantic(&source)?;
     let headings = document_outline(&document);
 
     if ndjson {
@@ -3043,7 +3219,7 @@ fn outline(
                     .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -3228,7 +3404,7 @@ fn page_command(args: PageCommandArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -3344,7 +3520,7 @@ fn document_text(
             apply_bounded_collection(&blocks, limits, "text", &source, document.warnings, |b| {
                 serde_json::to_value(TextResult { blocks: b }).map_err(output_serialization_error)
             })?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -3380,7 +3556,28 @@ pub(crate) fn document_tables(document: &Document, source: &DocumentSource) -> T
     TablesResult {
         tables,
         page_fidelity,
+        geometry_status: None,
     }
+}
+
+pub(crate) fn document_tables_semantic(
+    document: &Document,
+    source: &DocumentSource,
+) -> TablesResult {
+    let mut result = document_tables(document, source);
+    if source.format() == DocumentFormat::Docx {
+        for table in &mut result.tables {
+            table.page = None;
+        }
+        result.page_fidelity = PageFidelity {
+            pagination: docsight_core::Pagination::Computed,
+            authoritative: false,
+            evidence_status: docsight_core::EvidenceStatus::EvidenceLimited,
+            reason_codes: vec!["SEMANTIC_ONLY_NO_LAYOUT".to_owned()],
+        };
+        result.geometry_status = Some("semantic_only");
+    }
+    result
 }
 
 pub(crate) fn document_images(document: &Document) -> Vec<ImageRecord> {
@@ -3412,19 +3609,29 @@ pub(crate) fn document_links(document: &Document) -> Vec<LinkRecord> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tables(
     path: &PathBuf,
     loader: &DocumentLoader<'_>,
     json: bool,
     ndjson: bool,
+    semantic_only: bool,
     limits: &QueryLimits,
     quiet: bool,
     json_errors: bool,
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
-    let document = loader.load(&source)?;
-    let tables_res = document_tables(&document, &source);
+    let (document, tables_res) = if semantic_only {
+        let document = loader.load_semantic(&source)?;
+        let tables_res = document_tables_semantic(&document, &source);
+        (document, tables_res)
+    } else {
+        let document = loader.load(&source)?;
+        let tables_res = document_tables(&document, &source);
+        (document, tables_res)
+    };
     let page_fidelity = tables_res.page_fidelity.clone();
+    let geometry_status = tables_res.geometry_status;
     let tables = tables_res.tables;
 
     if ndjson {
@@ -3459,11 +3666,12 @@ fn tables(
                 serde_json::to_value(TablesResult {
                     tables: tbls,
                     page_fidelity: page_fidelity.clone(),
+                    geometry_status,
                 })
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -3503,6 +3711,7 @@ struct TableCommandArgs<'a> {
     loader: &'a DocumentLoader<'a>,
     object: &'a str,
     format: TableFormat,
+    semantic_only: bool,
     json: bool,
     ndjson: bool,
     limits: &'a QueryLimits,
@@ -3512,7 +3721,13 @@ struct TableCommandArgs<'a> {
 
 fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
-    let document = args.loader.load(&source)?;
+    let use_semantic =
+        args.semantic_only || (!args.ndjson && !args.json && args.format != TableFormat::Json);
+    let document = if use_semantic {
+        args.loader.load_semantic(&source)?
+    } else {
+        args.loader.load(&source)?
+    };
     let target = document
         .tables()
         .find(|(block, _)| block.id.to_string() == args.object)
@@ -3520,27 +3735,50 @@ fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
         .ok_or_else(|| DocsightError::ObjectNotFound {
             object: args.object.to_owned(),
         })?;
+    let json_target = || -> Result<serde_json::Value, DocsightError> {
+        let mut value = serde_json::to_value(target).map_err(output_serialization_error)?;
+        if use_semantic
+            && source.format() == DocumentFormat::Docx
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert(
+                "geometry_status".to_owned(),
+                serde_json::json!("semantic_only"),
+            );
+        }
+        Ok(value)
+    };
 
     if args.ndjson {
         return write_single_ndjson(
             &source,
             "table",
             "table",
-            target,
+            &json_target()?,
             &document.warnings,
             args.limits,
         );
     }
 
     if args.json {
-        return write_single_json(&source, target, document.warnings.clone(), args.limits);
+        return write_single_json(
+            &source,
+            &json_target()?,
+            document.warnings.clone(),
+            args.limits,
+        );
     }
 
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     match args.format {
         TableFormat::Json => {
-            return write_single_json(&source, target, document.warnings.clone(), args.limits);
+            return write_single_json(
+                &source,
+                &json_target()?,
+                document.warnings.clone(),
+                args.limits,
+            );
         }
         TableFormat::Markdown => {
             let md = table_to_markdown(target)?;
@@ -3584,14 +3822,14 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
         target: args.target,
         dpi: args.dpi,
     };
-    let rendered = render_document_with_password(&source, &request, args.password)?;
+    let prepared = PreparedDocument::open_with_password(&source, args.password)?;
+    let rendered = render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels)?;
     let trace = args
         .trace
         .map(|path| {
-            let trace = record_trace_with_password(
-                &source,
+            let trace = record_trace_prepared(
+                &prepared,
                 &request,
-                args.password,
                 ArtifactLimits {
                     max_document_bytes: args.max_document_bytes,
                 },
@@ -4115,17 +4353,25 @@ fn verify(args: VerifyArgs<'_>) -> Result<(), DocsightError> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn images(
     path: &PathBuf,
     loader: &DocumentLoader<'_>,
     json: bool,
     ndjson: bool,
+    semantic_only: bool,
     limits: &QueryLimits,
     quiet: bool,
     json_errors: bool,
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
-    let document = loader.load(&source)?;
+    let document = if semantic_only {
+        loader.load_semantic(&source)?
+    } else {
+        loader.load(&source)?
+    };
+    let geometry_status =
+        (semantic_only && source.format() == DocumentFormat::Docx).then_some("semantic_only");
     let images = document_images(&document);
 
     if ndjson {
@@ -4157,11 +4403,14 @@ fn images(
             &source,
             document.warnings,
             |imgs| {
-                serde_json::to_value(ImagesResult { images: imgs })
-                    .map_err(output_serialization_error)
+                serde_json::to_value(ImagesResult {
+                    images: imgs,
+                    geometry_status,
+                })
+                .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -4187,17 +4436,25 @@ fn images(
     emit_warnings(&document.warnings, quiet, json_errors)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn links(
     path: &PathBuf,
     loader: &DocumentLoader<'_>,
     json: bool,
     ndjson: bool,
+    semantic_only: bool,
     limits: &QueryLimits,
     quiet: bool,
     json_errors: bool,
 ) -> Result<(), DocsightError> {
     let source = loader.open_source(path)?;
-    let document = loader.load(&source)?;
+    let document = if semantic_only {
+        loader.load_semantic(&source)?
+    } else {
+        loader.load(&source)?
+    };
+    let geometry_status =
+        (semantic_only && source.format() == DocumentFormat::Docx).then_some("semantic_only");
     let links = document_links(&document);
 
     if ndjson {
@@ -4229,11 +4486,14 @@ fn links(
             &source,
             document.warnings,
             |lnks| {
-                serde_json::to_value(LinksResult { links: lnks })
-                    .map_err(output_serialization_error)
+                serde_json::to_value(LinksResult {
+                    links: lnks,
+                    geometry_status,
+                })
+                .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -4281,15 +4541,30 @@ fn build_single_json<T: Serialize>(
         val = project_json(&val, select);
     }
     let warnings = docsight_agent::consolidate_warnings(warnings);
-    let total_warnings = warnings.len();
-    let mut selected_warnings = warnings;
+    let total_warnings = if limits.warning_mode == WarningMode::Full {
+        warnings.len()
+    } else {
+        format_warnings_json(&warnings, limits.warning_mode)?.len()
+    };
+    let mut selected_warnings = warnings.clone();
+    let mut selected_formatted = if limits.warning_mode == WarningMode::Full {
+        Vec::new()
+    } else {
+        format_warnings_json(&warnings, limits.warning_mode)?
+    };
     let mut warnings_truncated = false;
     loop {
         let limits_record = OutputLimits {
             text_truncated,
             warnings_truncated,
             total_warnings: warnings_truncated.then_some(total_warnings),
-            returned_warnings: warnings_truncated.then_some(selected_warnings.len()),
+            returned_warnings: warnings_truncated.then_some(
+                if limits.warning_mode == WarningMode::Full {
+                    selected_warnings.len()
+                } else {
+                    selected_formatted.len()
+                },
+            ),
             ..OutputLimits::default()
         };
         let envelope = adaptive_agent_envelope(
@@ -4299,22 +4574,34 @@ fn build_single_json<T: Serialize>(
             limits_record,
             limits,
         )?;
-        if let Some(max_bytes) = limits.max_bytes {
-            let serialized =
-                serde_json::to_string(&envelope).map_err(output_serialization_error)?;
-            if serialized.len().saturating_add(1) > max_bytes {
-                if selected_warnings.pop().is_some() {
-                    warnings_truncated = true;
-                    continue;
-                }
-                return Err(DocsightError::InvalidArgument {
-                    message: format!(
-                        "--max-bytes {max_bytes} is smaller than the requested single-result payload; increase the cap or use --select to reduce the output"
-                    ),
-                });
+        let mut bytes = if limits.warning_mode == WarningMode::Full {
+            encode_envelope(&envelope, WarningMode::Full)?
+        } else {
+            encode_envelope_with_formatted_warnings(
+                source,
+                &envelope.result,
+                &selected_formatted,
+                &envelope.limits,
+            )?
+        };
+        if let Some(max_bytes) = limits.max_bytes
+            && bytes.len().saturating_add(1) > max_bytes
+        {
+            let popped = if limits.warning_mode == WarningMode::Full {
+                selected_warnings.pop().is_some()
+            } else {
+                selected_formatted.pop().is_some()
+            };
+            if popped {
+                warnings_truncated = true;
+                continue;
             }
+            return Err(DocsightError::InvalidArgument {
+                message: format!(
+                    "--max-bytes {max_bytes} is smaller than the requested single-result payload; increase the cap or use --select to reduce the output"
+                ),
+            });
         }
-        let mut bytes = serde_json::to_vec(&envelope).map_err(output_serialization_error)?;
         bytes.push(b'\n');
         return Ok(bytes);
     }
@@ -4356,11 +4643,13 @@ fn build_single_ndjson<T: Serialize>(
     Ok(bytes)
 }
 
-fn write_envelope<T: Serialize>(envelope: &AgentEnvelope<T>) -> Result<(), DocsightError> {
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    serde_json::to_writer(&mut writer, envelope).map_err(output_serialization_error)?;
-    writer.write_all(b"\n").map_err(stdout_error)
+fn write_envelope_mode<T: Serialize>(
+    envelope: &AgentEnvelope<T>,
+    mode: WarningMode,
+) -> Result<(), DocsightError> {
+    let mut bytes = encode_envelope(envelope, mode)?;
+    bytes.push(b'\n');
+    write_stdout_bytes(&bytes)
 }
 
 fn write_stdout_bytes(bytes: &[u8]) -> Result<(), DocsightError> {
@@ -4684,7 +4973,7 @@ fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
                 })
                 .map_err(output_serialization_error)
             })?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -4798,7 +5087,7 @@ fn query(args: QueryArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -4904,7 +5193,7 @@ fn overview(args: OverviewArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -5036,7 +5325,7 @@ fn focus(args: FocusArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -5169,7 +5458,7 @@ fn peek(args: PeekArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -5266,7 +5555,7 @@ fn resolve(args: ResolveArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -5475,7 +5764,7 @@ fn context(args: ContextArgs<'_>) -> Result<(), DocsightError> {
                 .map_err(output_serialization_error)
             },
         )?;
-        return write_envelope(&envelope);
+        return write_envelope_mode(&envelope, args.limits.warning_mode);
     }
 
     let stdout = io::stdout();
@@ -5596,7 +5885,8 @@ fn build_context_package(
     let fidelity = if include.contains(&ContextInclude::Fidelity) {
         match resolved.anchor_block() {
             Some(_) => {
-                let glyph_coverage = docsight_render::document_glyph_coverage(document, source)?;
+                let prepared = PreparedDocument::open(source, None)?;
+                let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
                 let evidence = compute_evidence(document, source, target_id, None, glyph_coverage)?;
                 Some(ContextFidelity {
                     available: true,
@@ -6024,8 +6314,9 @@ fn object_evidence(
         },
         dpi: render_dpi,
     };
+    let prepared = PreparedDocument::open_with_password(&source, loader.password())?;
     let render_fingerprint =
-        match render_document_with_password(&source, &request, loader.password()) {
+        match render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels) {
             Ok(rendered) => {
                 warnings.extend(rendered.warnings.iter().cloned());
                 Some(digest_bytes(rendered.png()))
@@ -6046,7 +6337,7 @@ fn object_evidence(
                 None
             }
         };
-    let glyph_coverage = docsight_render::document_glyph_coverage(&document, &source)?;
+    let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
     let record = compute_evidence(
         &document,
         &source,
@@ -6162,7 +6453,8 @@ struct CoverageArgs<'a> {
 fn coverage(args: CoverageArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
     let doc = args.loader.load(&source)?;
-    let glyph_coverage = docsight_render::document_glyph_coverage(&doc, &source)?;
+    let prepared = PreparedDocument::open_with_password(&source, args.loader.password())?;
+    let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
     let report = compute_coverage(&doc, &source, args.page, args.regions, glyph_coverage)?;
     let scope = continuation_scope(
         "coverage",

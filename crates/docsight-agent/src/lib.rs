@@ -271,6 +271,44 @@ fn validate_continuation_offset(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningMode {
+    #[default]
+    Full,
+    Summary,
+    Codes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WarningSummaryRecord {
+    pub code: String,
+    pub severity: docsight_core::DiagnosticSeverity,
+    pub count: u64,
+    pub sample_message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_object: Option<docsight_core::ObjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_page: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WarningCodeRecord {
+    pub code: String,
+    pub severity: docsight_core::DiagnosticSeverity,
+    pub count: u64,
+}
+
+#[derive(Serialize)]
+struct FormattedAgentEnvelope<'a, T: Serialize> {
+    schema: &'static str,
+    engine: &'static str,
+    document: &'a DocumentReference,
+    result: &'a T,
+    warnings: &'a [serde_json::Value],
+    limits: &'a OutputLimits,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct QueryLimits {
     pub max_bytes: Option<usize>,
@@ -280,6 +318,121 @@ pub struct QueryLimits {
     pub select: Option<Vec<String>>,
     pub budget_bytes: Option<usize>,
     pub budget_profile: Option<ProjectionProfile>,
+    pub warning_mode: WarningMode,
+}
+
+fn severity_sort_key(severity: docsight_core::DiagnosticSeverity) -> u8 {
+    match severity {
+        docsight_core::DiagnosticSeverity::Warning => 0,
+        docsight_core::DiagnosticSeverity::Error => 1,
+    }
+}
+
+pub fn summarize_warnings(warnings: &[Diagnostic]) -> Vec<WarningSummaryRecord> {
+    let mut grouped: BTreeMap<(String, u8), WarningSummaryRecord> = BTreeMap::new();
+    for warning in warnings {
+        let count = u64::from(warning.occurrences.unwrap_or(1));
+        let key = (warning.code.clone(), severity_sort_key(warning.severity));
+        grouped
+            .entry(key)
+            .and_modify(|entry| {
+                entry.count = entry.count.saturating_add(count);
+            })
+            .or_insert_with(|| WarningSummaryRecord {
+                code: warning.code.clone(),
+                severity: warning.severity,
+                count,
+                sample_message: warning.message.clone(),
+                sample_object: warning.object.clone(),
+                sample_page: warning.page,
+            });
+    }
+    grouped.into_values().collect()
+}
+
+pub fn warning_codes(warnings: &[Diagnostic]) -> Vec<WarningCodeRecord> {
+    let mut grouped: BTreeMap<(String, u8), WarningCodeRecord> = BTreeMap::new();
+    for warning in warnings {
+        let count = u64::from(warning.occurrences.unwrap_or(1));
+        let key = (warning.code.clone(), severity_sort_key(warning.severity));
+        grouped
+            .entry(key)
+            .and_modify(|entry| {
+                entry.count = entry.count.saturating_add(count);
+            })
+            .or_insert_with(|| WarningCodeRecord {
+                code: warning.code.clone(),
+                severity: warning.severity,
+                count,
+            });
+    }
+    grouped.into_values().collect()
+}
+
+pub fn format_warnings_json(
+    warnings: &[Diagnostic],
+    mode: WarningMode,
+) -> Result<Vec<serde_json::Value>, DocsightError> {
+    let map_err = |error: serde_json::Error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    };
+    match mode {
+        WarningMode::Full => consolidate_warnings(warnings.to_vec())
+            .into_iter()
+            .map(|warning| serde_json::to_value(warning).map_err(map_err))
+            .collect(),
+        WarningMode::Summary => summarize_warnings(warnings)
+            .into_iter()
+            .map(|warning| serde_json::to_value(warning).map_err(map_err))
+            .collect(),
+        WarningMode::Codes => warning_codes(warnings)
+            .into_iter()
+            .map(|warning| serde_json::to_value(warning).map_err(map_err))
+            .collect(),
+    }
+}
+
+pub fn encode_envelope<T: Serialize>(
+    envelope: &AgentEnvelope<T>,
+    mode: WarningMode,
+) -> Result<Vec<u8>, DocsightError> {
+    if mode == WarningMode::Full {
+        return serde_json::to_vec(envelope).map_err(|error| DocsightError::MalformedDocument {
+            message: error.to_string(),
+        });
+    }
+    let formatted = format_warnings_json(&envelope.warnings, mode)?;
+    let wire = FormattedAgentEnvelope {
+        schema: envelope.schema,
+        engine: envelope.engine,
+        document: &envelope.document,
+        result: &envelope.result,
+        warnings: &formatted,
+        limits: &envelope.limits,
+    };
+    serde_json::to_vec(&wire).map_err(|error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    })
+}
+
+pub fn encode_envelope_with_formatted_warnings<T: Serialize>(
+    source: &DocumentSource,
+    result: &T,
+    warnings: &[serde_json::Value],
+    limits: &OutputLimits,
+) -> Result<Vec<u8>, DocsightError> {
+    let doc_ref = DocumentReference::from(source);
+    let wire = FormattedAgentEnvelope {
+        schema: AGENT_SCHEMA,
+        engine: env!("CARGO_PKG_VERSION"),
+        document: &doc_ref,
+        result,
+        warnings,
+        limits,
+    };
+    serde_json::to_vec(&wire).map_err(|error| DocsightError::MalformedDocument {
+        message: error.to_string(),
+    })
 }
 
 /// Merges diagnostics that repeat the same code, severity, message, effect and page, as happens
@@ -737,10 +890,7 @@ fn try_adaptive_agent_envelope(
         let envelope =
             AgentEnvelope::with_limits(source, projected, warnings.to_vec(), projected_limits);
         let fits = if let Some(budget_bytes) = limits.budget_bytes {
-            serde_json::to_vec(&envelope)
-                .map_err(|error| DocsightError::MalformedDocument {
-                    message: error.to_string(),
-                })?
+            encode_envelope(&envelope, limits.warning_mode)?
                 .len()
                 .checked_add(1)
                 .is_some_and(|bytes| bytes <= budget_bytes)
@@ -906,8 +1056,17 @@ where
             None
         };
 
-        let total_warnings = warnings.len();
+        let total_warnings = if limits.warning_mode == WarningMode::Full {
+            warnings.len()
+        } else {
+            format_warnings_json(&warnings, limits.warning_mode)?.len()
+        };
         let mut selected_warnings = warnings.clone();
+        let mut selected_formatted = if limits.warning_mode == WarningMode::Full {
+            Vec::new()
+        } else {
+            format_warnings_json(&warnings, limits.warning_mode)?
+        };
         let mut warnings_truncated = false;
         loop {
             let output_limits = OutputLimits {
@@ -918,7 +1077,13 @@ where
                 total_items: Some(total_items),
                 returned_items: Some(count),
                 total_warnings: warnings_truncated.then_some(total_warnings),
-                returned_warnings: warnings_truncated.then_some(selected_warnings.len()),
+                returned_warnings: warnings_truncated.then_some(
+                    if limits.warning_mode == WarningMode::Full {
+                        selected_warnings.len()
+                    } else {
+                        selected_formatted.len()
+                    },
+                ),
                 projection: None,
                 selected_fields: limits.select.clone(),
             };
@@ -938,13 +1103,25 @@ where
             };
 
             if let Some(max_bytes) = limits.max_bytes {
-                let serialized = serde_json::to_string(&envelope).map_err(|e| {
-                    DocsightError::MalformedDocument {
+                let encoded = if limits.warning_mode == WarningMode::Full {
+                    serde_json::to_vec(&envelope).map_err(|e| DocsightError::MalformedDocument {
                         message: e.to_string(),
-                    }
-                })?;
-                if serialized.len().saturating_add(1) > max_bytes {
-                    if selected_warnings.pop().is_some() {
+                    })?
+                } else {
+                    encode_envelope_with_formatted_warnings(
+                        source,
+                        &envelope.result,
+                        &selected_formatted,
+                        &envelope.limits,
+                    )?
+                };
+                if encoded.len().saturating_add(1) > max_bytes {
+                    let popped = if limits.warning_mode == WarningMode::Full {
+                        selected_warnings.pop().is_some()
+                    } else {
+                        selected_formatted.pop().is_some()
+                    };
+                    if popped {
                         warnings_truncated = true;
                         continue;
                     }
@@ -1206,10 +1383,33 @@ impl<W: Write> NdjsonWriter<W> {
     /// Writes the consolidated form of `warnings`, so a condition that affects many objects is
     /// one record with an occurrence count.
     pub fn write_warnings(&mut self, warnings: &[Diagnostic]) -> Result<(), DocsightError> {
-        for warning in consolidate_warnings(warnings.to_vec()) {
-            self.write_warning(&warning)?;
+        if self.limits.warning_mode == WarningMode::Full {
+            for warning in consolidate_warnings(warnings.to_vec()) {
+                self.write_warning(&warning)?;
+            }
+            return Ok(());
+        }
+        for formatted in format_warnings_json(warnings, self.limits.warning_mode)? {
+            self.write_formatted_warning(&formatted)?;
         }
         Ok(())
+    }
+
+    fn write_formatted_warning(&mut self, diag: &serde_json::Value) -> Result<bool, DocsightError> {
+        self.warnings_seen += 1;
+        let seq = self.seq.saturating_add(1);
+        let line = serde_json::json!({
+            "seq": seq,
+            "type": "warning",
+            "diagnostic": diag,
+        });
+        if self.write_optional_line(&line)? {
+            self.seq = seq;
+            self.warnings_emitted += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn write_warning(&mut self, diag: &Diagnostic) -> Result<bool, DocsightError> {
@@ -1790,6 +1990,64 @@ mod tests {
         assert_eq!(envelope.error.code, "OBJECT_NOT_FOUND");
         assert_eq!(envelope.error.object.as_deref(), Some("tbl_1"));
         assert!(envelope.error.location.is_none());
+    }
+
+    #[test]
+    fn warning_modes_preserve_counts_and_shrink_payloads() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut warnings = Vec::new();
+        for index in 0..12_u32 {
+            warnings.push(diagnostic(
+                "PDF_EXTGSTATE_IGNORED",
+                &format!("page {} entry OP_{index}", index + 1),
+                Some(index + 1),
+                Some(&format!("p_{index}")),
+            ));
+        }
+        warnings.push(diagnostic(
+            "DOCX_FONT_NORMALIZED",
+            "normalized font metrics",
+            Some(1),
+            None,
+        ));
+        let mut repeated = diagnostic("PDF_EXTGSTATE_IGNORED", "merged entry", Some(20), None);
+        repeated.occurrences = Some(5);
+        warnings.push(repeated);
+
+        let full = format_warnings_json(&warnings, WarningMode::Full)?;
+        let summary = summarize_warnings(&warnings);
+        let codes = warning_codes(&warnings);
+
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0].code, "DOCX_FONT_NORMALIZED");
+        assert_eq!(summary[0].count, 1);
+        assert_eq!(summary[1].code, "PDF_EXTGSTATE_IGNORED");
+        assert_eq!(summary[1].count, 17);
+        assert_eq!(summary[1].sample_page, Some(1));
+        assert_eq!(
+            summary[1].sample_object.as_ref().map(|id| id.as_str()),
+            Some("p_0")
+        );
+
+        assert_eq!(codes.len(), 2);
+        assert_eq!(codes[0].code, "DOCX_FONT_NORMALIZED");
+        assert_eq!(codes[0].count, 1);
+        assert_eq!(codes[1].code, "PDF_EXTGSTATE_IGNORED");
+        assert_eq!(codes[1].count, 17);
+
+        let full_bytes = serde_json::to_vec(&full)?.len();
+        let summary_bytes = serde_json::to_vec(&summary)?.len();
+        let codes_bytes = serde_json::to_vec(&codes)?.len();
+        assert!(summary_bytes < full_bytes);
+        assert!(codes_bytes < summary_bytes);
+
+        let source = DocumentSource::from_bytes(b"%PDF-1.7\n".to_vec())?;
+        let env = AgentEnvelope::with_warnings(&source, ResultValue { pages: 1 }, warnings);
+        assert_eq!(
+            encode_envelope(&env, WarningMode::Full)?,
+            serde_json::to_vec(&env)?
+        );
+        Ok(())
     }
 
     #[test]

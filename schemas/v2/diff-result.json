@@ -300,6 +300,51 @@
         "evidence": {
           "type": "array",
           "items": { "$ref": "#/$defs/diff_evidence" }
+        },
+        "table_diff": { "$ref": "#/$defs/table_diff" }
+      }
+    },
+    "table_cell_snapshot": {
+      "type": "object",
+      "required": ["row_span", "column_span", "text"],
+      "properties": {
+        "row_span": { "type": "integer", "minimum": 0 },
+        "column_span": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" }
+      }
+    },
+    "table_cell_delta": {
+      "type": "object",
+      "required": ["row", "column", "kind"],
+      "properties": {
+        "row": { "type": "integer", "minimum": 0 },
+        "column": { "type": "integer", "minimum": 0 },
+        "kind": { "enum": ["added", "removed", "modified"] },
+        "before": { "$ref": "#/$defs/table_cell_snapshot" },
+        "after": { "$ref": "#/$defs/table_cell_snapshot" }
+      }
+    },
+    "table_diff": {
+      "type": "object",
+      "required": [
+        "rows_before",
+        "rows_after",
+        "columns_before",
+        "columns_after",
+        "header_rows_before",
+        "header_rows_after",
+        "deltas"
+      ],
+      "properties": {
+        "rows_before": { "type": "integer", "minimum": 0 },
+        "rows_after": { "type": "integer", "minimum": 0 },
+        "columns_before": { "type": "integer", "minimum": 0 },
+        "columns_after": { "type": "integer", "minimum": 0 },
+        "header_rows_before": { "type": "integer", "minimum": 0 },
+        "header_rows_after": { "type": "integer", "minimum": 0 },
+        "deltas": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/table_cell_delta" }
         }
       }
     }
