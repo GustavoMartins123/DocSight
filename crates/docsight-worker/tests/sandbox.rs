@@ -107,12 +107,16 @@ fn cpu_budget_terminates_busy_worker() -> Result<(), Box<dyn std::error::Error>>
             return Err(std::io::Error::other("busy worker stayed within its CPU budget").into());
         }
     };
-    assert_eq!(error.exit_code(), 30);
     #[cfg(unix)]
-    assert!(
-        error.to_string().contains("CPU time limit of 1 seconds"),
-        "{error}"
-    );
+    {
+        assert_eq!(error.exit_code(), 13);
+        assert!(
+            error.to_string().contains("CPU time limit of 1 seconds"),
+            "{error}"
+        );
+    }
+    #[cfg(not(unix))]
+    assert_eq!(error.exit_code(), 30);
     Ok(())
 }
 
@@ -253,6 +257,63 @@ fn declared_write_paths_stay_writable_inside_the_sandbox() -> Result<(), Box<dyn
     );
     assert!(!handoff.path().join("probe.partial").exists());
     assert!(!denied.path().join("probe.denied").exists());
+    Ok(())
+}
+
+#[test]
+fn staged_artifact_env_blocks_direct_write_to_out_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let worker = Path::new(env!("CARGO_BIN_EXE_docsight-worker"));
+    let handoff = tempfile::tempdir()?;
+    let user_output_dir = tempfile::tempdir()?;
+    let input = handoff.path().join("probe.input");
+    std::fs::write(&input, b"key")?;
+    let declared_reads = serde_json::to_string(&[input.to_string_lossy()])?;
+    let declared_writes = serde_json::to_string(&[handoff.path().to_string_lossy()])?;
+    let staged_out = user_output_dir.path().join("rendered.png");
+
+    let output = run_in_sandbox_with_env(
+        Some(worker),
+        &SandboxPolicy::default(),
+        &[
+            "--filesystem-write-probe-for-test".to_owned(),
+            "render".to_owned(),
+            "unused".to_owned(),
+            "--page".to_owned(),
+            "1".to_owned(),
+            "--out".to_owned(),
+            staged_out.to_string_lossy().into_owned(),
+        ],
+        &[
+            (SANDBOX_CHILD_ENV.to_owned(), "1".to_owned()),
+            (
+                docsight_core::SANDBOX_ARTIFACT_STAGE_ENV.to_owned(),
+                handoff.path().to_string_lossy().into_owned(),
+            ),
+            (SANDBOX_READ_PATHS_ENV.to_owned(), declared_reads),
+            (SANDBOX_WRITE_PATHS_ENV.to_owned(), declared_writes),
+            (
+                "DOCSIGHT_FILESYSTEM_WRITE_PROBE_DIR".to_owned(),
+                handoff.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "DOCSIGHT_FILESYSTEM_WRITE_PROBE_INPUT".to_owned(),
+                input.to_string_lossy().into_owned(),
+            ),
+            (
+                "DOCSIGHT_FILESYSTEM_WRITE_PROBE_DENIED".to_owned(),
+                user_output_dir.path().to_string_lossy().into_owned(),
+            ),
+        ],
+    )?;
+
+    assert_eq!(
+        output.exit_code,
+        0,
+        "worker unexpectedly gained write access to user output dir: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!user_output_dir.path().join("probe.denied").exists());
     Ok(())
 }
 

@@ -35,6 +35,10 @@ impl IsolatedChild {
     pub fn terminate(&mut self) -> Result<(), DocsightError> {
         match self.never {}
     }
+
+    pub fn cleanup(self) -> Result<(), DocsightError> {
+        match self.never {}
+    }
 }
 
 fn unsupported() -> DocsightError {

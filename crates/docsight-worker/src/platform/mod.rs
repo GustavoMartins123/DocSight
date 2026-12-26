@@ -6,6 +6,9 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod posix;
 
+#[cfg(any(target_os = "linux", test))]
+mod seccomp_policy;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

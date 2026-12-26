@@ -182,3 +182,30 @@ fn cli_writes_bounded_contact_sheet_with_agent_metadata() -> Result<(), Box<dyn 
     assert!(cached.stdout.is_empty());
     Ok(())
 }
+
+#[test]
+fn cli_rejects_embedded_png_with_oversized_ihdr() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let docx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/adversarial/png_oversized_ihdr_embedded.docx");
+    let out_png = dir.path().join("blocked.png");
+    let output = docsight()
+        .args([
+            "--agent",
+            "render",
+            docx.to_str().ok_or("invalid fixture path")?,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            out_png.to_str().ok_or("invalid output path")?,
+        ])
+        .output()?;
+    assert_eq!(output.status.code(), Some(13));
+    assert!(output.stdout.is_empty());
+    assert!(!out_png.exists());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("RESOURCE_LIMIT"), "{stderr}");
+    Ok(())
+}

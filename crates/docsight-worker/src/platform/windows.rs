@@ -9,9 +9,9 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_ABANDONED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
@@ -22,13 +22,16 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-    TOKEN_QUERY, TokenCapabilities, TokenIsAppContainer,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid,
+    GENERIC_MAPPING, GetAce, GetAclInformation, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid,
+    MapGenericMask, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TokenCapabilities,
+    TokenIsAppContainer, WinBuiltinAnyPackageSid, WinWorldSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -42,9 +45,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 const CONTAINER_NAME_PREFIX: &str = "DocSight.Sandbox";
@@ -56,7 +59,16 @@ const REQUIRED_JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_PROCESS_MEMORY
     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
     | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const WRITE_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+const BINARY_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 const DIRECTORY_INHERITANCE: u32 = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
+const ACE_TYPE_ACCESS_DENIED: u8 = 1;
+const FILE_GENERIC_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
+    GenericRead: FILE_GENERIC_READ,
+    GenericWrite: FILE_GENERIC_WRITE,
+    GenericExecute: FILE_GENERIC_EXECUTE,
+    GenericAll: FILE_ALL_ACCESS,
+};
 
 static CONTAINER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -226,7 +238,31 @@ pub fn spawn_isolated(
     policy: &SandboxPolicy,
 ) -> Result<IsolatedChild, DocsightError> {
     let mut confinement = Confinement::new(AppContainer::create()?);
-    confinement.grant(request.binary, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, 0)?;
+    let mut child = match prepare_and_start(request, policy, &mut confinement) {
+        Ok(child) => child,
+        Err(error) => return Err(combine_cleanup_error(error, confinement.revoke())),
+    };
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    Ok(IsolatedChild {
+        process: child.process,
+        thread: child.thread,
+        job: child.job,
+        standard_input: child.standard_input,
+        stdout,
+        stderr,
+        confinement,
+    })
+}
+
+fn prepare_and_start(
+    request: &SpawnRequest<'_>,
+    policy: &SandboxPolicy,
+    confinement: &mut Confinement,
+) -> Result<ConfinedProcess, DocsightError> {
+    if !has_any_package_access(request.binary, BINARY_ACCESS)? {
+        confinement.grant_binary(request.binary, BINARY_ACCESS)?;
+    }
     for path in request.read_paths {
         let path = Path::new(path);
         let inheritance = if path.is_dir() {
@@ -247,18 +283,17 @@ pub fn spawn_isolated(
         confinement.grant(temp_dir, WRITE_ACCESS, DIRECTORY_INHERITANCE)?;
     }
 
-    let mut child = ConfinedProcess::start(request, policy, confinement.container())?;
-    let stdout = child.take_stdout();
-    let stderr = child.take_stderr();
-    Ok(IsolatedChild {
-        process: child.process,
-        thread: child.thread,
-        job: child.job,
-        standard_input: child.standard_input,
-        stdout,
-        stderr,
-        confinement,
-    })
+    ConfinedProcess::start(request, policy, confinement.container())
+}
+
+fn combine_cleanup_error(
+    primary: DocsightError,
+    cleanup: Result<(), DocsightError>,
+) -> DocsightError {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup_error) => sandbox_failure(format!("{primary}; {cleanup_error}")),
+    }
 }
 
 struct Confinement {
@@ -283,20 +318,47 @@ impl Confinement {
         self.granted.push(path.to_path_buf());
         Ok(())
     }
-}
 
-impl Confinement {
-    fn revoke(&mut self) {
+    fn grant_binary(&mut self, path: &Path, access: u32) -> Result<(), DocsightError> {
+        match set_path_access_raw(path, self.container.sid(), access, 0, SET_ACCESS) {
+            Ok(()) => {
+                self.granted.push(path.to_path_buf());
+                Ok(())
+            }
+            Err((ERROR_ACCESS_DENIED, _)) => Err(sandbox_failure(format!(
+                "cannot grant AppContainer read and execute access to {} (error {ERROR_ACCESS_DENIED}: access denied); grant 'ALL APPLICATION PACKAGES' (S-1-15-2-1) Read & Execute permission on the executable or its install directory",
+                path.display()
+            ))),
+            Err((_, error)) => Err(error),
+        }
+    }
+
+    fn revoke(mut self) -> Result<(), DocsightError> {
+        self.revoke_remaining()
+    }
+
+    fn revoke_remaining(&mut self) -> Result<(), DocsightError> {
+        let mut failures = Vec::new();
         for path in std::mem::take(&mut self.granted) {
-            let _ = set_path_access(&path, self.container.sid(), 0, 0, REVOKE_ACCESS);
+            if let Err(error) = set_path_access(&path, self.container.sid(), 0, 0, REVOKE_ACCESS) {
+                failures.push(error.to_string());
+            }
         }
         self.container.release();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(sandbox_failure(format!(
+                "failed to revoke sandbox access control entries: {}",
+                failures.join("; ")
+            )))
+        }
     }
 }
 
 impl Drop for Confinement {
     fn drop(&mut self) {
-        self.revoke();
+        let _ = self.revoke_remaining();
     }
 }
 
@@ -319,7 +381,12 @@ impl ConfinedProcess {
         let (stderr_reader, stderr_writer) = create_pipe()?;
         let standard_input = open_null_device()?;
 
-        let mut attributes = ProcThreadAttributeList::with_capacity(1)?;
+        let mut inherited_handles = [
+            standard_input.raw(),
+            stdout_writer.raw(),
+            stderr_writer.raw(),
+        ];
+        let mut attributes = ProcThreadAttributeList::with_capacity(2)?;
         let mut capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: container.sid(),
             Capabilities: std::ptr::null_mut(),
@@ -327,6 +394,7 @@ impl ConfinedProcess {
             Reserved: 0,
         };
         attributes.set_security_capabilities(&mut capabilities)?;
+        attributes.set_handle_list(&mut inherited_handles)?;
 
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>())
@@ -449,17 +517,25 @@ impl IsolatedChild {
         }
         Ok(())
     }
-}
+    pub fn cleanup(mut self) -> Result<(), DocsightError> {
+        self.close_handles();
+        self.confinement.revoke_remaining()
+    }
 
-impl Drop for IsolatedChild {
-    fn drop(&mut self) {
+    fn close_handles(&mut self) {
         self.stdout.take();
         self.stderr.take();
         self.standard_input.close();
         self.thread.close();
         self.process.close();
         self.job.close();
-        self.confinement.revoke();
+    }
+}
+
+impl Drop for IsolatedChild {
+    fn drop(&mut self) {
+        self.close_handles();
+        let _ = self.confinement.revoke_remaining();
     }
 }
 
@@ -622,6 +698,28 @@ impl ProcThreadAttributeList {
         }
         Ok(())
     }
+
+    fn set_handle_list(&mut self, handles: &mut [HANDLE]) -> Result<(), DocsightError> {
+        let size = std::mem::size_of_val(handles);
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.raw(),
+                0,
+                usize::try_from(PROC_THREAD_ATTRIBUTE_HANDLE_LIST).unwrap_or_default(),
+                handles.as_mut_ptr().cast(),
+                size,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(sandbox_failure(format!(
+                "failed to restrict inherited handles for the isolated worker: {}",
+                last_error()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ProcThreadAttributeList {
@@ -733,6 +831,91 @@ fn set_path_access(
     inheritance: u32,
     mode: ACCESS_MODE,
 ) -> Result<(), DocsightError> {
+    set_path_access_raw(path, sid, access, inheritance, mode).map_err(|(_, error)| error)
+}
+
+fn set_path_access_raw(
+    path: &Path,
+    sid: PSID,
+    access: u32,
+    inheritance: u32,
+    mode: ACCESS_MODE,
+) -> Result<(), (u32, DocsightError)> {
+    let _serialized = AccessControlLock::acquire().map_err(|error| (0, error))?;
+    let wide_path = wide(path.as_os_str());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err((
+            status,
+            sandbox_failure(format!(
+                "failed to read the access control list of {}: error {status}",
+                path.display()
+            )),
+        ));
+    }
+    let descriptor = LocalAllocation::new(descriptor);
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access,
+        grfAccessMode: mode,
+        grfInheritance: inheritance,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.cast(),
+        },
+    };
+    let mut updated: *mut ACL = std::ptr::null_mut();
+    let status = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut updated) };
+    if status != 0 {
+        return Err((
+            status,
+            sandbox_failure(format!(
+                "failed to build the sandbox access control list for {}: error {status}",
+                path.display()
+            )),
+        ));
+    }
+    let updated = LocalAllocation::new(updated.cast());
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr() as *mut u16,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            updated.raw().cast(),
+            std::ptr::null_mut(),
+        )
+    };
+    drop(descriptor);
+    if status != 0 {
+        return Err((
+            status,
+            sandbox_failure(format!(
+                "failed to update the sandbox access control list for {}: error {status}",
+                path.display()
+            )),
+        ));
+    }
+    Ok(())
+}
+
+fn has_any_package_access(path: &Path, required: u32) -> Result<bool, DocsightError> {
     let _serialized = AccessControlLock::acquire()?;
     let wide_path = wide(path.as_os_str());
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -751,51 +934,132 @@ fn set_path_access(
     };
     if status != 0 {
         return Err(sandbox_failure(format!(
-            "failed to read the access control list of {}: error {status}",
+            "failed to inspect the access control list of {}: error {status}",
             path.display()
         )));
     }
-    let descriptor = LocalAllocation::new(descriptor);
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: access,
-        grfAccessMode: mode,
-        grfInheritance: inheritance,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.cast(),
-        },
-    };
-    let mut updated: *mut ACL = std::ptr::null_mut();
-    let status = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut updated) };
-    if status != 0 {
-        return Err(sandbox_failure(format!(
-            "failed to build the sandbox access control list for {}: error {status}",
-            path.display()
-        )));
+    let _descriptor = LocalAllocation::new(descriptor);
+    if dacl.is_null() {
+        return Ok(false);
     }
-    let updated = LocalAllocation::new(updated.cast());
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr() as *mut u16,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+    let mut any_package = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut any_package_len = SECURITY_MAX_SID_SIZE;
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            updated.raw().cast(),
-            std::ptr::null_mut(),
+            any_package.as_mut_ptr().cast(),
+            &mut any_package_len,
         )
-    };
-    drop(descriptor);
-    if status != 0 {
+    } == 0
+    {
         return Err(sandbox_failure(format!(
-            "failed to grant the isolated worker access to {}: error {status}",
-            path.display()
+            "failed to construct the ALL APPLICATION PACKAGES SID: {}",
+            last_error()
         )));
     }
-    Ok(())
+    let mut world = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut world_len = SECURITY_MAX_SID_SIZE;
+    if unsafe {
+        CreateWellKnownSid(
+            WinWorldSid,
+            std::ptr::null_mut(),
+            world.as_mut_ptr().cast(),
+            &mut world_len,
+        )
+    } == 0
+    {
+        return Err(sandbox_failure(format!(
+            "failed to construct the Everyone SID: {}",
+            last_error()
+        )));
+    }
+    dacl_grants_sid_access(
+        dacl,
+        any_package.as_mut_ptr().cast(),
+        world.as_mut_ptr().cast(),
+        required,
+    )
+}
+
+fn dacl_grants_sid_access(
+    dacl: *const ACL,
+    any_package_sid: PSID,
+    world_sid: PSID,
+    required: u32,
+) -> Result<bool, DocsightError> {
+    let mut info = ACL_SIZE_INFORMATION::default();
+    let info_len = u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>())
+        .map_err(|_| sandbox_failure("the ACL size information structure is too large"))?;
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            info_len,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(sandbox_failure(format!(
+            "failed to read ACL entry count: {}",
+            last_error()
+        )));
+    }
+    let min_ace_size = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    let mut allowed = 0u32;
+    let mut denied = 0u32;
+    for index in 0..info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(sandbox_failure(format!(
+                "failed to read ACL entry {index}: {}",
+                last_error()
+            )));
+        }
+        let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
+        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        let ace_size = usize::from(header.AceSize);
+        let Some(min_sid_header_end) = min_ace_size.checked_add(8) else {
+            continue;
+        };
+        if ace_size < min_sid_header_end {
+            continue;
+        }
+        if header.AceType != ACE_TYPE_ACCESS_ALLOWED && header.AceType != ACE_TYPE_ACCESS_DENIED {
+            continue;
+        }
+        let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+        let sid_ptr = unsafe { std::ptr::addr_of!((*ace).SidStart) }
+            .cast_mut()
+            .cast::<c_void>();
+        let sub_authority_count = unsafe { *sid_ptr.cast::<u8>().add(1) };
+        let Some(sid_len) = usize::from(sub_authority_count)
+            .checked_mul(4)
+            .and_then(|sub_bytes| 8usize.checked_add(sub_bytes))
+        else {
+            continue;
+        };
+        let Some(required_ace_size) = min_ace_size.checked_add(sid_len) else {
+            continue;
+        };
+        if ace_size < required_ace_size || unsafe { IsValidSid(sid_ptr) } == 0 {
+            continue;
+        }
+        let mut mask = unsafe { (*ace).Mask };
+        unsafe { MapGenericMask(&mut mask, &FILE_GENERIC_MAPPING) };
+        if header.AceType == ACE_TYPE_ACCESS_ALLOWED {
+            if unsafe { EqualSid(sid_ptr, any_package_sid) } != 0 {
+                allowed |= mask;
+            }
+        } else if unsafe { EqualSid(sid_ptr, any_package_sid) } != 0
+            || unsafe { EqualSid(sid_ptr, world_sid) } != 0
+        {
+            denied |= mask;
+        }
+    }
+    Ok(((allowed & !denied) & required) == required)
 }
 
 struct AccessControlLock {
@@ -804,7 +1068,11 @@ struct AccessControlLock {
 
 impl AccessControlLock {
     fn acquire() -> Result<Self, DocsightError> {
-        let name = wide(OsStr::new(ACCESS_CONTROL_LOCK_NAME));
+        Self::acquire_named(ACCESS_CONTROL_LOCK_NAME)
+    }
+
+    fn acquire_named(lock_name: &str) -> Result<Self, DocsightError> {
+        let name = wide(OsStr::new(lock_name));
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
             return Err(sandbox_failure(format!(
@@ -814,7 +1082,13 @@ impl AccessControlLock {
         }
         let handle = OwnedHandle::new(handle);
         match unsafe { WaitForSingleObject(handle.raw(), ACCESS_CONTROL_LOCK_TIMEOUT_MS) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle }),
+            WAIT_OBJECT_0 => Ok(Self { handle }),
+            WAIT_ABANDONED => {
+                unsafe { ReleaseMutex(handle.raw()) };
+                Err(sandbox_failure(
+                    "the sandbox access control lock was abandoned by a previous process; refusing to modify ACLs over unknown state",
+                ))
+            }
             WAIT_TIMEOUT => Err(sandbox_failure(
                 "timed out waiting for the sandbox access control lock",
             )),
@@ -976,4 +1250,215 @@ fn wide(value: &OsStr) -> Vec<u16> {
 
 fn last_error() -> std::io::Error {
     std::io::Error::from_raw_os_error(i32::from_ne_bytes(unsafe { GetLastError() }.to_ne_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, GetHandleInformation};
+
+    #[test]
+    fn abandoned_access_control_lock_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let lock_name = format!(
+            r"Local\DocSight.Sandbox.TestAbandoned.{}.{}",
+            std::process::id(),
+            CONTAINER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let owner_name = wide(OsStr::new(&lock_name));
+        let keeper =
+            OwnedHandle::new(unsafe { CreateMutexW(std::ptr::null(), 0, owner_name.as_ptr()) });
+        assert!(!keeper.raw().is_null());
+        let thread_name = lock_name.clone();
+        let handle = std::thread::spawn(move || {
+            let wide_name = wide(OsStr::new(&thread_name));
+            let mutex =
+                OwnedHandle::new(unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) });
+            assert!(!mutex.raw().is_null());
+            let wait = unsafe { WaitForSingleObject(mutex.raw(), 5_000) };
+            assert_eq!(wait, WAIT_OBJECT_0);
+        });
+        handle.join().map_err(|_| "owner thread panicked")?;
+
+        let result = AccessControlLock::acquire_named(&lock_name);
+        assert!(
+            result.is_err(),
+            "WAIT_ABANDONED must fail closed instead of succeeding"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handle_inheritance_excludes_extra_parent_handles() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let dir = tempfile::tempdir()?;
+        let probe_file = dir.path().join("secret.txt");
+        std::fs::write(&probe_file, b"parent-only")?;
+        let attributes = inheritable_attributes();
+        let wide_path = wide(probe_file.as_os_str());
+        let extra = OwnedHandle::new(unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &attributes,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        });
+        assert_ne!(extra.raw(), INVALID_HANDLE_VALUE);
+        let mut flags = 0u32;
+        assert_ne!(unsafe { GetHandleInformation(extra.raw(), &mut flags) }, 0);
+        assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
+        let mut parent_info = BY_HANDLE_FILE_INFORMATION::default();
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(extra.raw(), &mut parent_info) },
+            0
+        );
+
+        let exe = std::env::current_exe()?;
+        let args = vec![
+            "--exact".to_owned(),
+            "platform::windows::tests::inherited_handle_child".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+        let env = vec![
+            (
+                "DOCSIGHT_PROBE_EXTRA_HANDLE".to_owned(),
+                (extra.raw() as usize).to_string(),
+            ),
+            (
+                "DOCSIGHT_PROBE_FILE_ID".to_owned(),
+                format!(
+                    "{}:{}:{}",
+                    parent_info.dwVolumeSerialNumber,
+                    parent_info.nFileIndexHigh,
+                    parent_info.nFileIndexLow
+                ),
+            ),
+        ];
+        let request = SpawnRequest {
+            binary: &exe,
+            args: &args,
+            environment: &env,
+            read_paths: &[],
+            write_paths: &[],
+            temp_dir: None,
+        };
+        let mut child = spawn_isolated(&request, &SandboxPolicy::default())?;
+        let mut stderr_text = String::new();
+        if let Some(mut stderr) = child.take_stderr() {
+            stderr.read_to_string(&mut stderr_text)?;
+        }
+        let mut stdout_text = String::new();
+        if let Some(mut stdout) = child.take_stdout() {
+            stdout.read_to_string(&mut stdout_text)?;
+        }
+        let exit = loop {
+            if let Some(exit) = child.try_wait()? {
+                break exit;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        const STATUS_INVALID_HANDLE: i64 = 0xC000_0008;
+        let cleanup = child.cleanup();
+        cleanup?;
+        match exit {
+            ProcessExit::Code(0) => Ok(()),
+            ProcessExit::Code(STATUS_INVALID_HANDLE)
+                if stderr_text.contains("CHECKING_INHERITED_HANDLE") =>
+            {
+                Ok(())
+            }
+            ProcessExit::Code(code) => Err(format!(
+                "child failed with exit code {code:#x}: stdout={stdout_text:?} stderr={stderr_text:?}"
+            )
+            .into()),
+        }
+    }
+
+    #[test]
+    fn confinement_revoke_propagates_acl_failure() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut confinement = Confinement::new(AppContainer::create()?);
+        confinement.granted.push(directory.path().join("missing"));
+        let result = confinement.revoke();
+        assert!(result.is_err());
+        let message = match result {
+            Err(error) => error.to_string(),
+            Ok(()) => String::new(),
+        };
+        assert!(message.contains("failed to revoke sandbox access control entries"));
+        Ok(())
+    }
+
+    #[test]
+    fn any_package_access_check_reflects_granted_and_revoked_dacl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("probe.bin");
+        std::fs::write(&file, b"binary")?;
+        let mut any_package = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut len = SECURITY_MAX_SID_SIZE;
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinBuiltinAnyPackageSid,
+                    std::ptr::null_mut(),
+                    any_package.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            },
+            0
+        );
+        let sid = any_package.as_mut_ptr().cast();
+        let before = has_any_package_access(&file, BINARY_ACCESS)?;
+        set_path_access(&file, sid, BINARY_ACCESS, 0, SET_ACCESS)?;
+        let granted = has_any_package_access(&file, BINARY_ACCESS)?;
+        set_path_access(&file, sid, 0, 0, REVOKE_ACCESS)?;
+        let after = has_any_package_access(&file, BINARY_ACCESS)?;
+        assert!(!before);
+        assert!(granted);
+        assert!(!after);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Invoked as a subprocess fixture by handle_inheritance_excludes_extra_parent_handles"]
+    fn inherited_handle_child() -> Result<(), Box<dyn std::error::Error>> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        };
+        let raw = std::env::var("DOCSIGHT_PROBE_EXTRA_HANDLE")?.parse::<usize>()?;
+        let expected_id = std::env::var("DOCSIGHT_PROBE_FILE_ID")?;
+        std::io::Write::write_all(&mut std::io::stderr(), b"CHECKING_INHERITED_HANDLE\n")?;
+        let handle = raw as HANDLE;
+        let mut flags = 0u32;
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+            return Ok(());
+        }
+        let file_type = unsafe { GetFileType(handle) };
+        if file_type != FILE_TYPE_DISK {
+            return Ok(());
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Ok(());
+        }
+        let actual_id = format!(
+            "{}:{}:{}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        );
+        assert_ne!(
+            actual_id, expected_id,
+            "extra parent file handle {raw:#x} was inherited into AppContainer child"
+        );
+        Ok(())
+    }
 }

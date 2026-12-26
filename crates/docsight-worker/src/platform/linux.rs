@@ -2,6 +2,7 @@
 
 use super::posix::{apply_cpu_limit, parse_paths};
 use super::sandbox_failure;
+use super::seccomp_policy::{SeccompArch, build_allowlist_filter};
 use crate::{
     SANDBOX_READ_PATHS_ENV, SANDBOX_TEMP_PATH_ENV, SANDBOX_WRITE_PATHS_ENV, SandboxLimitsReport,
     SandboxPolicy,
@@ -11,28 +12,25 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsReport, DocsightError> {
-    let mut report = SandboxLimitsReport {
+    let report = SandboxLimitsReport {
         memory_enforced: apply_address_space_limit(policy.max_memory_bytes),
         cpu_enforced: apply_cpu_limit(policy),
         network_isolated: false,
         filesystem_isolated: false,
     };
-
-    install_network_filter()?;
-    report.network_isolated = true;
-    install_filesystem_filter()?;
-    report.filesystem_isolated = true;
-
-    if !report.memory_enforced
-        || !report.cpu_enforced
-        || !report.network_isolated
-        || !report.filesystem_isolated
-    {
+    if !report.memory_enforced || !report.cpu_enforced {
         return Err(sandbox_failure(
-            "failed to enforce memory, CPU, network, or filesystem isolation on this platform",
+            "failed to enforce memory or CPU limits before sandbox installation",
         ));
     }
-    Ok(report)
+
+    install_filesystem_filter()?;
+    install_seccomp_filter()?;
+    Ok(SandboxLimitsReport {
+        network_isolated: true,
+        filesystem_isolated: true,
+        ..report
+    })
 }
 
 fn apply_address_space_limit(limit_bytes: u64) -> bool {
@@ -43,21 +41,19 @@ fn apply_address_space_limit(limit_bytes: u64) -> bool {
     unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 }
 }
 
-fn install_network_filter() -> Result<(), DocsightError> {
-    let architecture = audit_architecture()?;
-    let mut filter = vec![
-        statement(0x20, 4),
-        jump(0x15, architecture, 1, 0),
-        statement(0x06, 0x8000_0000),
-        statement(0x20, 0),
-    ];
-    for syscall in network_syscalls().into_iter().chain(process_syscalls()) {
-        filter.push(jump(0x15, syscall, 0, 1));
-        filter.push(statement(0x06, 0x0005_0000 | u32::from(libc::EPERM as u16)));
-    }
-    filter.push(statement(0x06, 0x7fff_0000));
+fn install_seccomp_filter() -> Result<(), DocsightError> {
+    let architecture = target_architecture()?;
+    let mut filter: Vec<libc::sock_filter> = build_allowlist_filter(architecture)
+        .into_iter()
+        .map(|insn| libc::sock_filter {
+            code: insn.code,
+            jt: insn.jt,
+            jf: insn.jf,
+            k: insn.k,
+        })
+        .collect();
     let len = u16::try_from(filter.len()).map_err(|_| {
-        sandbox_failure("network syscall filter exceeds the platform instruction limit")
+        sandbox_failure("seccomp syscall allowlist exceeds the platform instruction limit")
     })?;
     let program = libc::sock_fprog {
         len,
@@ -77,7 +73,7 @@ fn install_network_filter() -> Result<(), DocsightError> {
     } != 0
     {
         return Err(sandbox_failure(
-            "failed to install the network syscall filter",
+            "failed to install the seccomp syscall allowlist",
         ));
     }
     Ok(())
@@ -107,11 +103,13 @@ fn install_filesystem_filter() -> Result<(), DocsightError> {
     };
     let ruleset_fd = landlock_create_ruleset(&ruleset)?;
     for path in SYSTEM_READ_PATHS {
-        add_path_rule(
-            ruleset_fd,
-            Path::new(path),
-            ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR,
-        )?;
+        let path = Path::new(path);
+        let access = if path.is_dir() {
+            ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR
+        } else {
+            ACCESS_FS_READ_FILE
+        };
+        add_path_rule(ruleset_fd, path, access)?;
     }
     for path in read_paths {
         let path = PathBuf::from(path);
@@ -243,7 +241,16 @@ fn close_fd(fd: i32) {
     }
 }
 
-const SYSTEM_READ_PATHS: [&str; 6] = ["/bin", "/etc", "/lib", "/lib64", "/sbin", "/usr"];
+const SYSTEM_READ_PATHS: [&str; 8] = [
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/localtime",
+];
 const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
 const LANDLOCK_ADD_RULE: libc::c_long = 445;
 const LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
@@ -277,91 +284,19 @@ struct PathBeneathAttr {
     parent_fd: i32,
 }
 
-fn statement(code: u16, value: u32) -> libc::sock_filter {
-    libc::sock_filter {
-        code,
-        jt: 0,
-        jf: 0,
-        k: value,
-    }
-}
-
-fn jump(code: u16, value: u32, yes: u8, no: u8) -> libc::sock_filter {
-    libc::sock_filter {
-        code,
-        jt: yes,
-        jf: no,
-        k: value,
-    }
-}
-
-fn network_syscalls() -> [u32; 18] {
-    [
-        libc::SYS_socket as u32,
-        libc::SYS_socketpair as u32,
-        libc::SYS_connect as u32,
-        libc::SYS_bind as u32,
-        libc::SYS_listen as u32,
-        libc::SYS_accept as u32,
-        libc::SYS_accept4 as u32,
-        libc::SYS_sendto as u32,
-        libc::SYS_recvfrom as u32,
-        libc::SYS_sendmsg as u32,
-        libc::SYS_recvmsg as u32,
-        libc::SYS_shutdown as u32,
-        libc::SYS_setsockopt as u32,
-        libc::SYS_getsockopt as u32,
-        libc::SYS_getpeername as u32,
-        libc::SYS_getsockname as u32,
-        libc::SYS_sendmmsg as u32,
-        libc::SYS_recvmmsg as u32,
-    ]
-}
-
-fn process_syscalls() -> Vec<u32> {
-    let calls = vec![
-        libc::SYS_clone as u32,
-        libc::SYS_clone3 as u32,
-        libc::SYS_execve as u32,
-        libc::SYS_execveat as u32,
-    ];
-    #[cfg(not(target_arch = "aarch64"))]
-    let calls = {
-        let mut calls = calls;
-        calls.extend([libc::SYS_fork as u32, libc::SYS_vfork as u32]);
-        calls
-    };
-    calls
-}
-
 #[cfg(target_arch = "x86_64")]
-fn audit_architecture() -> Result<u32, DocsightError> {
-    Ok(0xc000_003e)
+fn target_architecture() -> Result<SeccompArch, DocsightError> {
+    Ok(SeccompArch::X86_64)
 }
 
 #[cfg(target_arch = "aarch64")]
-fn audit_architecture() -> Result<u32, DocsightError> {
-    Ok(0xc000_00b7)
+fn target_architecture() -> Result<SeccompArch, DocsightError> {
+    Ok(SeccompArch::Aarch64)
 }
 
-#[cfg(target_arch = "x86")]
-fn audit_architecture() -> Result<u32, DocsightError> {
-    Ok(0x4000_0003)
-}
-
-#[cfg(target_arch = "arm")]
-fn audit_architecture() -> Result<u32, DocsightError> {
-    Ok(0x4000_0028)
-}
-
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "x86",
-    target_arch = "arm"
-)))]
-fn audit_architecture() -> Result<u32, DocsightError> {
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn target_architecture() -> Result<SeccompArch, DocsightError> {
     Err(sandbox_failure(
-        "network syscall filtering is unavailable for this CPU architecture",
+        "seccomp syscall allowlist is unavailable for this CPU architecture",
     ))
 }

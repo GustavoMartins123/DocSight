@@ -92,4 +92,8 @@ impl IsolatedChild {
             .map_err(|error| worker_failure(format!("failed to reap isolated worker: {error}")))?;
         Ok(())
     }
+
+    pub fn cleanup(self) -> Result<(), DocsightError> {
+        Ok(())
+    }
 }

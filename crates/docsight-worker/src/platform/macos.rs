@@ -13,15 +13,35 @@ use std::time::Duration;
 
 const MEMORY_WATCHDOG_INTERVAL: Duration = Duration::from_millis(20);
 
-const SYSTEM_READ_PATHS: [&str; 8] = [
-    "/bin",
-    "/etc",
+const SYSTEM_READ_PATHS: [&str; 6] = [
     "/Library",
-    "/private/etc",
+    "/private/etc/localtime",
     "/private/var/db/dyld",
-    "/sbin",
     "/System",
-    "/usr",
+    "/usr/lib",
+    "/usr/share",
+];
+
+const ALLOWED_SYSCTL_NAMES: [&str; 13] = [
+    "hw.activecpu",
+    "hw.cachelinesize",
+    "hw.logicalcpu",
+    "hw.logicalcpu_max",
+    "hw.memsize",
+    "hw.ncpu",
+    "hw.pagesize",
+    "hw.physicalcpu",
+    "kern.maxfilesperproc",
+    "kern.osproductversion",
+    "kern.osrelease",
+    "kern.ostype",
+    "kern.osversion",
+];
+
+const ALLOWED_MACH_SERVICES: [&str; 3] = [
+    "com.apple.system.logger",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
 ];
 
 const SYSTEM_READ_DEVICES: [&str; 3] = ["/dev/null", "/dev/random", "/dev/urandom"];
@@ -38,27 +58,20 @@ unsafe extern "C" {
 
 pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsReport, DocsightError> {
     let memory_enforced = arm_memory_watchdog(policy)?;
-    let mut report = SandboxLimitsReport {
-        memory_enforced,
-        cpu_enforced: apply_cpu_limit(policy),
-        network_isolated: false,
-        filesystem_isolated: false,
-    };
-
-    install_seatbelt_profile()?;
-    report.network_isolated = true;
-    report.filesystem_isolated = true;
-
-    if !report.memory_enforced
-        || !report.cpu_enforced
-        || !report.network_isolated
-        || !report.filesystem_isolated
-    {
+    let cpu_enforced = apply_cpu_limit(policy);
+    if !memory_enforced || !cpu_enforced {
         return Err(sandbox_failure(
-            "failed to enforce memory, CPU, network, or filesystem isolation on this platform",
+            "failed to enforce memory or CPU limits before sandbox installation",
         ));
     }
-    Ok(report)
+
+    install_seatbelt_profile()?;
+    Ok(SandboxLimitsReport {
+        memory_enforced,
+        cpu_enforced,
+        network_isolated: true,
+        filesystem_isolated: true,
+    })
 }
 
 fn arm_memory_watchdog(policy: &SandboxPolicy) -> Result<bool, DocsightError> {
@@ -128,29 +141,10 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
     let write_paths = parse_paths(SANDBOX_WRITE_PATHS_ENV)?;
     let temp_path = std::env::var_os(SANDBOX_TEMP_PATH_ENV).map(PathBuf::from);
 
-    let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n");
-    profile.push_str("(allow file-read-metadata)\n");
-    profile.push_str("(allow sysctl-read)\n");
-    profile.push_str("(allow mach-lookup)\n");
-    profile.push_str("(allow signal (target self))\n");
-    profile.push_str("(allow process-info* (target self))\n");
-    profile.push_str("(allow file-read*\n");
-    for path in SYSTEM_READ_PATHS {
-        profile.push_str(&format!("    (subpath {})\n", quote(path)?));
-    }
-    for path in SYSTEM_READ_DEVICES {
-        profile.push_str(&format!("    (literal {})\n", quote(path)?));
-    }
+    let mut canonical_reads = Vec::with_capacity(read_paths.len());
     for path in &read_paths {
-        let canonical = canonical_existing(Path::new(path))?;
-        let rule = if canonical.is_dir() {
-            "subpath"
-        } else {
-            "literal"
-        };
-        profile.push_str(&format!("    ({rule} {})\n", quote_path(&canonical)?));
+        canonical_reads.push(canonical_existing(Path::new(path))?);
     }
-    profile.push_str(")\n");
 
     let mut writable = Vec::new();
     for path in &write_paths {
@@ -159,6 +153,81 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
     if let Some(temp_path) = temp_path {
         writable.push(canonical_existing(&temp_path)?);
     }
+
+    let mut metadata_ancestors = std::collections::BTreeSet::new();
+    metadata_ancestors.insert(PathBuf::from("/"));
+    for path in SYSTEM_READ_PATHS {
+        collect_ancestors(Path::new(path), &mut metadata_ancestors);
+    }
+    for raw in read_paths.iter().chain(write_paths.iter()) {
+        collect_ancestors(Path::new(raw), &mut metadata_ancestors);
+    }
+    for path in canonical_reads.iter().chain(writable.iter()) {
+        collect_ancestors(path, &mut metadata_ancestors);
+    }
+
+    let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n");
+    profile.push_str("(allow signal (target self))\n");
+    profile.push_str("(allow process-info* (target self))\n");
+    profile.push_str("(allow sysctl-read\n");
+    for name in ALLOWED_SYSCTL_NAMES {
+        profile.push_str(&format!("    (sysctl-name {})\n", quote(name)?));
+    }
+    profile.push_str(")\n");
+    profile.push_str("(allow mach-lookup\n");
+    for service in ALLOWED_MACH_SERVICES {
+        profile.push_str(&format!("    (global-name {})\n", quote(service)?));
+    }
+    profile.push_str(")\n");
+    profile.push_str("(allow file-read-metadata\n");
+    for path in &metadata_ancestors {
+        profile.push_str(&format!("    (literal {})\n", quote_path(path)?));
+    }
+    for path in SYSTEM_READ_PATHS {
+        let path_ref = Path::new(path);
+        let rule = if path_ref.is_dir() {
+            "subpath"
+        } else {
+            "literal"
+        };
+        profile.push_str(&format!("    ({rule} {})\n", quote(path)?));
+    }
+    for path in SYSTEM_READ_DEVICES {
+        profile.push_str(&format!("    (literal {})\n", quote(path)?));
+    }
+    for canonical in &canonical_reads {
+        let rule = if canonical.is_dir() {
+            "subpath"
+        } else {
+            "literal"
+        };
+        profile.push_str(&format!("    ({rule} {})\n", quote_path(canonical)?));
+    }
+    for path in &writable {
+        profile.push_str(&format!("    (subpath {})\n", quote_path(path)?));
+    }
+    profile.push_str(")\n");
+    profile.push_str("(allow file-read*\n");
+    for path in SYSTEM_READ_PATHS {
+        let rule = if Path::new(path).is_dir() {
+            "subpath"
+        } else {
+            "literal"
+        };
+        profile.push_str(&format!("    ({rule} {})\n", quote(path)?));
+    }
+    for path in SYSTEM_READ_DEVICES {
+        profile.push_str(&format!("    (literal {})\n", quote(path)?));
+    }
+    for canonical in &canonical_reads {
+        let rule = if canonical.is_dir() {
+            "subpath"
+        } else {
+            "literal"
+        };
+        profile.push_str(&format!("    ({rule} {})\n", quote_path(canonical)?));
+    }
+    profile.push_str(")\n");
     if !writable.is_empty() {
         profile.push_str("(allow file-read* file-write*\n");
         for path in &writable {
@@ -167,6 +236,14 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
         profile.push_str(")\n");
     }
     Ok(profile)
+}
+
+fn collect_ancestors(path: &Path, out: &mut std::collections::BTreeSet<PathBuf>) {
+    for ancestor in path.ancestors() {
+        if !ancestor.as_os_str().is_empty() {
+            out.insert(ancestor.to_path_buf());
+        }
+    }
 }
 
 fn canonical_existing(path: &Path) -> Result<PathBuf, DocsightError> {

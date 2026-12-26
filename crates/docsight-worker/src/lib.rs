@@ -159,6 +159,7 @@ pub fn run_in_sandbox_with_env(
         None
     };
 
+    let oom_before = read_cgroup_oom_kill_count();
     let mut child = platform::spawn_isolated(
         &SpawnRequest {
             binary: &binary,
@@ -171,14 +172,45 @@ pub fn run_in_sandbox_with_env(
         policy,
     )?;
 
-    let stdout = child
-        .take_stdout()
-        .ok_or_else(|| worker_failure("isolated worker stdout pipe was not created"))?;
-    let stderr = child
-        .take_stderr()
-        .ok_or_else(|| worker_failure("isolated worker stderr pipe was not created"))?;
-    let stdout_reader = spawn_pipe_reader(stdout, policy.max_output_bytes)?;
-    let stderr_reader = spawn_pipe_reader(stderr, policy.max_output_bytes)?;
+    let stdout = match child.take_stdout() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stdout pipe was not created"),
+                cleanup,
+            ));
+        }
+    };
+    let stderr = match child.take_stderr() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stderr pipe was not created"),
+                cleanup,
+            ));
+        }
+    };
+    let stdout_reader = match spawn_pipe_reader(stdout, policy.max_output_bytes) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.terminate();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(error, cleanup));
+        }
+    };
+    let stderr_reader = match spawn_pipe_reader(stderr, policy.max_output_bytes) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.terminate();
+            let _ = stdout_reader.join();
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(error, cleanup));
+        }
+    };
 
     let timeout = Duration::from_secs(policy.wall_timeout_secs);
     let start = Instant::now();
@@ -186,9 +218,14 @@ pub fn run_in_sandbox_with_env(
     loop {
         match child.try_wait() {
             Ok(Some(exit)) => {
-                let stdout = join_pipe_reader(stdout_reader, "stdout")?;
-                let stderr = join_pipe_reader(stderr_reader, "stderr")?;
-                return collect_output(exit, stdout, stderr, policy);
+                let stdout = join_pipe_reader(stdout_reader, "stdout");
+                let stderr = join_pipe_reader(stderr_reader, "stderr");
+                let cleanup = child.cleanup();
+                let result = stdout.and_then(|stdout| {
+                    stderr
+                        .and_then(|stderr| collect_output(exit, stdout, stderr, policy, oom_before))
+                });
+                return finish_with_cleanup(result, cleanup);
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
@@ -246,6 +283,7 @@ pub fn run_in_sandbox_streaming_with_env(
     } else {
         None
     };
+    let oom_before = read_cgroup_oom_kill_count();
     let mut child = platform::spawn_isolated(
         &SpawnRequest {
             binary: &binary,
@@ -261,8 +299,10 @@ pub fn run_in_sandbox_streaming_with_env(
         Some(pipe) => pipe,
         None => {
             let _ = child.terminate();
-            return Err(worker_failure(
-                "isolated worker stdout pipe was not created",
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stdout pipe was not created"),
+                cleanup,
             ));
         }
     };
@@ -270,8 +310,10 @@ pub fn run_in_sandbox_streaming_with_env(
         Some(pipe) => pipe,
         None => {
             let _ = child.terminate();
-            return Err(worker_failure(
-                "isolated worker stderr pipe was not created",
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(
+                worker_failure("isolated worker stderr pipe was not created"),
+                cleanup,
             ));
         }
     };
@@ -291,7 +333,8 @@ pub fn run_in_sandbox_streaming_with_env(
         Ok(reader) => reader,
         Err(error) => {
             let _ = child.terminate();
-            return Err(error);
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(error, cleanup));
         }
     };
     let stderr_reader = match spawn_relay_reader(
@@ -307,7 +350,8 @@ pub fn run_in_sandbox_streaming_with_env(
         Err(error) => {
             let _ = child.terminate();
             let _ = stdout_reader.join();
-            return Err(error);
+            let cleanup = child.cleanup();
+            return Err(combine_cleanup_error(error, cleanup));
         }
     };
     drop(event_sender);
@@ -333,6 +377,7 @@ pub fn run_in_sandbox_streaming_with_env(
             Ok(Some(exit)) => {
                 let stdout_result = stdout_reader.join();
                 let stderr_result = stderr_reader.join();
+                let cleanup = child.cleanup();
                 while let Ok(event) = events.try_recv()
                     && failure.is_none()
                 {
@@ -344,17 +389,19 @@ pub fn run_in_sandbox_streaming_with_env(
                         }
                     }
                 }
-                if let Some(failure) = failure {
-                    return Err(stream_failure_to_error(failure, policy));
-                }
-                join_relay_result(stdout_result, "stdout")?;
-                join_relay_result(stderr_result, "stderr")?;
-                let exit_code = map_process_exit(exit, policy)?;
-                return Ok(StreamOutput {
-                    exit_code,
-                    stdout_bytes: stdout_count.load(Ordering::Acquire),
-                    stderr_bytes: stderr_count.load(Ordering::Acquire),
-                });
+                let result = if let Some(failure) = failure {
+                    Err(stream_failure_to_error(failure, policy))
+                } else {
+                    join_relay_result(stdout_result, "stdout")
+                        .and_then(|()| join_relay_result(stderr_result, "stderr"))
+                        .and_then(|()| map_process_exit(exit, policy, oom_before))
+                        .map(|exit_code| StreamOutput {
+                            exit_code,
+                            stdout_bytes: stdout_count.load(Ordering::Acquire),
+                            stderr_bytes: stderr_count.load(Ordering::Acquire),
+                        })
+                };
+                return finish_with_cleanup(result, cleanup);
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
@@ -459,10 +506,35 @@ fn terminate_and_join_relays(
     stdout: std::thread::JoinHandle<io::Result<()>>,
     stderr: std::thread::JoinHandle<io::Result<()>>,
 ) -> Result<(), DocsightError> {
-    child.terminate()?;
-    join_relay_result(stdout.join(), "stdout")?;
-    join_relay_result(stderr.join(), "stderr")?;
-    Ok(())
+    let terminated = child.terminate();
+    let stdout_result = join_relay_result(stdout.join(), "stdout");
+    let stderr_result = join_relay_result(stderr.join(), "stderr");
+    let cleanup = child.cleanup();
+    let combined = terminated.and(stdout_result).and(stderr_result);
+    finish_with_cleanup(combined, cleanup)
+}
+
+fn finish_with_cleanup<T>(
+    result: Result<T, DocsightError>,
+    cleanup: Result<(), DocsightError>,
+) -> Result<T, DocsightError> {
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(primary), Err(cleanup_error)) => {
+            Err(combine_cleanup_error(primary, Err(cleanup_error)))
+        }
+    }
+}
+
+fn combine_cleanup_error(
+    primary: DocsightError,
+    cleanup: Result<(), DocsightError>,
+) -> DocsightError {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup_error) => worker_failure(format!("{primary}; {cleanup_error}")),
+    }
 }
 
 fn join_relay_result(
@@ -482,6 +554,7 @@ fn collect_output(
     stdout: BoundedPipeOutput,
     stderr: BoundedPipeOutput,
     policy: &SandboxPolicy,
+    oom_before: Option<u64>,
 ) -> Result<WorkerOutput, DocsightError> {
     if stdout.exceeded || stderr.exceeded {
         return Err(output_limit(policy.max_output_bytes));
@@ -497,7 +570,7 @@ fn collect_output(
         return Err(output_limit(policy.max_output_bytes));
     }
 
-    let exit_code = map_process_exit(exit, policy)?;
+    let exit_code = map_process_exit(exit, policy, oom_before)?;
 
     Ok(WorkerOutput {
         exit_code,
@@ -506,22 +579,121 @@ fn collect_output(
     })
 }
 
-fn map_process_exit(exit: ProcessExit, policy: &SandboxPolicy) -> Result<u8, DocsightError> {
+#[cfg(unix)]
+const UNIX_SIGKILL: i32 = libc::SIGKILL;
+#[cfg(all(not(unix), test))]
+const UNIX_SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+const UNIX_SIGXCPU: i32 = libc::SIGXCPU;
+#[cfg(all(not(unix), test))]
+const UNIX_SIGXCPU: i32 = 24;
+
+#[cfg(any(unix, test))]
+fn classify_unix_signal(signal: i32, policy: &SandboxPolicy, oom_killed: bool) -> DocsightError {
+    if signal == UNIX_SIGXCPU {
+        return DocsightError::ResourceLimit {
+            resource: format!(
+                "isolated worker CPU time limit of {} seconds",
+                policy.cpu_timeout_secs
+            ),
+            limit: policy.cpu_timeout_secs,
+        };
+    }
+    if signal == UNIX_SIGKILL {
+        if oom_killed {
+            return DocsightError::ResourceLimit {
+                resource: "isolated worker memory limit".to_owned(),
+                limit: policy.max_memory_bytes,
+            };
+        }
+        return worker_failure(format!(
+            "isolated worker was terminated by SIGKILL (signal {signal}); possible memory limit (OOM) or external termination"
+        ));
+    }
+    worker_failure(format!("isolated worker killed by signal {signal}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_v2_path(proc_cgroup: &str) -> Option<&str> {
+    for line in proc_cgroup.lines() {
+        if let Some(raw_path) = line.strip_prefix("0::") {
+            let relative = raw_path.trim_start_matches('/');
+            if Path::new(relative)
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            return Some(relative);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_oom_kill_count(memory_events: &str) -> Option<u64> {
+    for line in memory_events.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("oom_kill") {
+            return fields.next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(any(unix, test))]
+fn oom_kill_increased(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(prev), Some(curr)) if curr > prev)
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_oom_kill_count() -> Option<u64> {
+    let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = parse_cgroup_v2_path(&proc_cgroup)?;
+    let events_path = if relative.is_empty() {
+        PathBuf::from("/sys/fs/cgroup/memory.events")
+    } else {
+        Path::new("/sys/fs/cgroup")
+            .join(relative)
+            .join("memory.events")
+    };
+    let events = std::fs::read_to_string(events_path).ok()?;
+    parse_cgroup_oom_kill_count(&events)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_cgroup_oom_kill_count() -> Option<u64> {
+    None
+}
+
+fn map_process_exit(
+    exit: ProcessExit,
+    policy: &SandboxPolicy,
+    oom_before: Option<u64>,
+) -> Result<u8, DocsightError> {
     match exit {
         #[cfg(unix)]
-        ProcessExit::Signal(signal) if signal == libc::SIGXCPU || signal == libc::SIGKILL => {
+        ProcessExit::Signal(signal) => {
+            let oom_killed = signal == UNIX_SIGKILL
+                && oom_kill_increased(oom_before, read_cgroup_oom_kill_count());
+            Err(classify_unix_signal(signal, policy, oom_killed))
+        }
+        #[cfg(target_os = "windows")]
+        ProcessExit::Code(WINDOWS_JOB_QUOTA_EXIT_CODE) => {
+            let _ = oom_before;
             Err(cpu_limit(policy))
         }
-        #[cfg(unix)]
-        ProcessExit::Signal(signal) => Err(worker_failure(format!(
-            "isolated worker killed by signal {signal}"
-        ))),
-        #[cfg(target_os = "windows")]
-        ProcessExit::Code(WINDOWS_JOB_QUOTA_EXIT_CODE) => Err(cpu_limit(policy)),
-        ProcessExit::Code(code) if (0..=255).contains(&code) => Ok(code as u8),
-        ProcessExit::Code(_) => Err(worker_failure(
-            "isolated worker terminated abnormally with non-standard code",
-        )),
+        ProcessExit::Code(code) if (0..=255).contains(&code) => {
+            let _ = oom_before;
+            Ok(code as u8)
+        }
+        ProcessExit::Code(_) => {
+            let _ = oom_before;
+            Err(worker_failure(
+                "isolated worker terminated abnormally with non-standard code",
+            ))
+        }
     }
 }
 
@@ -529,6 +701,7 @@ fn map_process_exit(exit: ProcessExit, policy: &SandboxPolicy) -> Result<u8, Doc
 #[cfg(target_os = "windows")]
 const WINDOWS_JOB_QUOTA_EXIT_CODE: i64 = 1816;
 
+#[cfg(target_os = "windows")]
 fn cpu_limit(policy: &SandboxPolicy) -> DocsightError {
     worker_failure(format!(
         "isolated worker exceeded its CPU time limit of {} seconds",
@@ -547,8 +720,15 @@ fn sandbox_paths(
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<(Vec<String>, Vec<String>), DocsightError> {
+    let staged_artifacts = extra_env
+        .iter()
+        .any(|(key, value)| key == docsight_core::SANDBOX_ARTIFACT_STAGE_ENV && !value.is_empty());
     let mut read_paths = infer_read_paths(args);
-    let mut write_paths = infer_write_paths(args);
+    let mut write_paths = if staged_artifacts {
+        Vec::new()
+    } else {
+        infer_write_paths(args)
+    };
     for (key, value) in extra_env {
         if key == SANDBOX_READ_PATHS_ENV {
             read_paths.extend(declared_paths(SANDBOX_READ_PATHS_ENV, value)?);
@@ -679,10 +859,12 @@ fn terminate_and_drain(
     stdout_reader: JoinHandle<io::Result<BoundedPipeOutput>>,
     stderr_reader: JoinHandle<io::Result<BoundedPipeOutput>>,
 ) -> Result<(), DocsightError> {
-    child.terminate()?;
-    join_pipe_reader(stdout_reader, "stdout")?;
-    join_pipe_reader(stderr_reader, "stderr")?;
-    Ok(())
+    let terminated = child.terminate();
+    let stdout = join_pipe_reader(stdout_reader, "stdout");
+    let stderr = join_pipe_reader(stderr_reader, "stderr");
+    let cleanup = child.cleanup();
+    let combined = terminated.and(stdout).and(stderr).map(|_| ());
+    finish_with_cleanup(combined, cleanup)
 }
 
 #[cfg(test)]
@@ -886,5 +1068,114 @@ mod tests {
             })?;
         assert_eq!(writes, vec![canonical.display().to_string()]);
         Ok(())
+    }
+
+    #[test]
+    fn staged_artifacts_exclude_output_directories_from_worker_write_paths()
+    -> Result<(), DocsightError> {
+        let output_dir = tempfile::tempdir().map_err(|error| DocsightError::Io {
+            path: PathBuf::from("<output>"),
+            source: error,
+        })?;
+        let stage_dir = tempfile::tempdir().map_err(|error| DocsightError::Io {
+            path: PathBuf::from("<stage>"),
+            source: error,
+        })?;
+        let output = output_dir.path().join("page.png");
+        let trace = output_dir.path().join("page.trace");
+        let stage = stage_dir
+            .path()
+            .canonicalize()
+            .map_err(|source| DocsightError::Io {
+                path: stage_dir.path().to_owned(),
+                source,
+            })?;
+        let stage_text = stage.display().to_string();
+        let grants = serde_json::to_string(&[&stage_text]).map_err(|error| {
+            platform::sandbox_failure(format!("failed to serialize test grants: {error}"))
+        })?;
+        let args = [
+            "render".to_owned(),
+            "input.pdf".to_owned(),
+            "--out".to_owned(),
+            output.display().to_string(),
+            "--trace".to_owned(),
+            trace.display().to_string(),
+        ];
+        let env = [
+            (
+                docsight_core::SANDBOX_ARTIFACT_STAGE_ENV.to_owned(),
+                stage_text.clone(),
+            ),
+            (SANDBOX_WRITE_PATHS_ENV.to_owned(), grants),
+        ];
+        let (_, writes) = sandbox_paths(&args, &env)?;
+        assert_eq!(writes, vec![stage_text]);
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_unix_signals_accurately() {
+        let policy = SandboxPolicy {
+            max_memory_bytes: 256 * 1024 * 1024,
+            cpu_timeout_secs: 5,
+            ..SandboxPolicy::default()
+        };
+
+        let xcpu = classify_unix_signal(UNIX_SIGXCPU, &policy, false);
+        assert!(matches!(
+            xcpu,
+            DocsightError::ResourceLimit { limit: 5, .. }
+        ));
+        assert_eq!(xcpu.exit_code(), 13);
+        assert!(xcpu.to_string().contains("CPU time limit of 5 seconds"));
+
+        let oom = classify_unix_signal(UNIX_SIGKILL, &policy, true);
+        assert!(matches!(
+            oom,
+            DocsightError::ResourceLimit { limit, .. } if limit == policy.max_memory_bytes
+        ));
+        assert_eq!(oom.exit_code(), 13);
+        assert!(oom.to_string().contains("memory limit"));
+        assert!(!oom.to_string().contains("CPU time limit"));
+
+        let sigkill_unknown = classify_unix_signal(UNIX_SIGKILL, &policy, false);
+        assert!(matches!(
+            sigkill_unknown,
+            DocsightError::BackendFailure { .. }
+        ));
+        assert_eq!(sigkill_unknown.exit_code(), 30);
+        assert!(sigkill_unknown.to_string().contains("SIGKILL"));
+        assert!(!sigkill_unknown.to_string().contains("CPU time limit"));
+
+        for signal in [15_i32, 11_i32] {
+            let error = classify_unix_signal(signal, &policy, false);
+            assert!(matches!(error, DocsightError::BackendFailure { .. }));
+            assert_eq!(error.exit_code(), 30);
+            assert!(error.to_string().contains(&format!("signal {signal}")));
+            assert!(!error.to_string().contains("CPU time limit"));
+        }
+    }
+
+    #[test]
+    fn parses_cgroup_v2_oom_events() {
+        assert_eq!(parse_cgroup_v2_path("0::/\n"), Some(""));
+        assert_eq!(
+            parse_cgroup_v2_path("12:memory:/legacy\n0::/user.slice/app.scope\n"),
+            Some("user.slice/app.scope")
+        );
+        assert_eq!(parse_cgroup_v2_path("0::/../escape\n"), None);
+        assert_eq!(parse_cgroup_v2_path("1:name=systemd:/x\n"), None);
+
+        let events = "low 0\nhigh 3\nmax 1\noom 2\noom_kill 7\n";
+        assert_eq!(parse_cgroup_oom_kill_count(events), Some(7));
+        assert_eq!(parse_cgroup_oom_kill_count("low 0\noom 1\n"), None);
+        assert_eq!(parse_cgroup_oom_kill_count("oom_kill invalid\n"), None);
+
+        assert!(oom_kill_increased(Some(2), Some(3)));
+        assert!(!oom_kill_increased(Some(3), Some(3)));
+        assert!(!oom_kill_increased(Some(4), Some(3)));
+        assert!(!oom_kill_increased(None, Some(1)));
+        assert!(!oom_kill_increased(Some(0), None));
     }
 }
