@@ -128,9 +128,7 @@ impl TextMetrics {
                     top + before + self.line_height,
                 )?,
                 color_argb: self.color_argb,
-                baseline: top
-                    + before
-                    + fonts.resolve(family, bold, italic)?.shape("", size)?.ascent,
+                baseline: top + before + fonts.resolve(family, bold, italic)?.ascent(size)?,
                 underline: None,
             });
         }
@@ -153,8 +151,7 @@ impl TextMetrics {
                                 run.format.bold.unwrap_or(self.bold),
                                 run.format.italic.unwrap_or(self.italic),
                             )?
-                            .shape("", run.format.font_size_pt.unwrap_or(self.font_size))?
-                            .ascent,
+                            .ascent(run.format.font_size_pt.unwrap_or(self.font_size))?,
                         ),
                     )
                 })?;
@@ -170,7 +167,7 @@ impl TextMetrics {
                     let italic = run.format.italic.unwrap_or(self.italic);
                     let width = book
                         .resolve(family, bold, italic)?
-                        .shape(&run.text, size)?
+                        .shape_cached(&run.text, size)?
                         .width;
                     runs.push(TextRunLayout {
                         text: run.text.clone(),
@@ -210,8 +207,7 @@ impl TextMetrics {
                 color_argb: self.color_argb,
                 baseline: y + fonts
                     .resolve(&self.font_family, self.bold, self.italic)?
-                    .shape("", self.font_size)?
-                    .ascent,
+                    .ascent(self.font_size)?,
                 underline: None,
             });
             y += line.height;
@@ -256,7 +252,7 @@ pub(crate) fn measure_block(
     let content_width = geometry.content_width();
     let margin_left = geometry.margin_left;
     if !block.inline_runs.is_empty() {
-        return Ok(Measured::Text(rich_text(block, geometry, fonts)?));
+        return Ok(Measured::Text(rich_text(block, geometry, styles, fonts)?));
     }
     match &block.content {
         BlockContent::Paragraph(paragraph) => {
@@ -325,42 +321,54 @@ pub(crate) fn measure_block(
         BlockContent::ListItem(item) => {
             let style = find_style(styles, item.style_id.as_deref());
             let font_size = style.and_then(|value| value.font_size_pt).unwrap_or(11.0);
+            let bold = style.and_then(|value| value.bold).unwrap_or(false);
+            let italic = style.and_then(|value| value.italic).unwrap_or(false);
+            let font_family = style
+                .and_then(|value| value.font_family.clone())
+                .unwrap_or_else(|| DEFAULT_FAMILY.to_owned());
+            let face = fonts.resolve(&font_family, bold, italic)?;
             let indent = (item.level as f32 + 1.0) * 18.0;
             let item_width = (content_width - indent).max(50.0);
-            let wrapped = crate::font::wrap_with_face(
-                &item.text,
-                font_size,
-                item_width,
-                item_width,
-                &fonts.resolve(DEFAULT_FAMILY, false, false)?,
-            )?;
+            let wrapped =
+                crate::font::wrap_with_face(&item.text, font_size, item_width, item_width, &face)?;
             let marker = item
                 .marker
                 .as_deref()
                 .map(|marker_text| {
+                    let marker_format = item.marker_format.clone().unwrap_or_default();
+                    let marker_family =
+                        marker_format.font_family.as_deref().unwrap_or(&font_family);
+                    let marker_size = marker_format.font_size_pt.unwrap_or(font_size);
+                    let marker_bold = marker_format.bold.unwrap_or(bold);
+                    let marker_italic = marker_format.italic.unwrap_or(italic);
                     Ok::<_, DocsightError>(Marker {
                         text: marker_text.to_owned(),
                         x: margin_left + indent - 14.0,
                         width: fonts
-                            .resolve(DEFAULT_FAMILY, false, false)?
-                            .shape(marker_text, font_size)?
+                            .resolve(marker_family, marker_bold, marker_italic)?
+                            .shape_cached(marker_text, marker_size)?
                             .width,
-                        format: item.marker_format.clone().unwrap_or_default(),
+                        format: marker_format,
                     })
                 })
                 .transpose()?;
+            let default_line_height = (font_size * 1.27).max(font_size + 2.0);
+            let line_height = resolved_line_height(&block.format, default_line_height);
+            let mut lines =
+                positioned_lines(wrapped, font_size, 0, |_, _| margin_left + indent, &face)?;
+            for line in &mut lines {
+                line.height = line_height;
+            }
             Ok(Measured::Text(TextMetrics {
                 font_size,
-                bold: style.and_then(|value| value.bold).unwrap_or(false),
-                italic: style.and_then(|value| value.italic).unwrap_or(false),
-                font_family: style
-                    .and_then(|value| value.font_family.clone())
-                    .unwrap_or_else(|| DEFAULT_FAMILY.to_owned()),
+                bold,
+                italic,
+                font_family,
                 color_argb: BODY_COLOR,
-                line_height: (font_size * 1.27).max(font_size + 2.0),
-                space_before: 0.0,
-                space_after: 3.0,
-                lines: positioned_lines(wrapped, font_size, 0, |_, _| margin_left + indent, fonts)?,
+                line_height,
+                space_before: block.format.space_before_pt.unwrap_or(0.0).max(0.0),
+                space_after: block.format.space_after_pt.unwrap_or(3.0).max(0.0),
+                lines,
                 marker,
             }))
         }
@@ -371,13 +379,24 @@ pub(crate) fn measure_block(
             };
             let font_size = 9.0_f32;
             let displayed = format!("{prefix}{}", note.text);
+            let face = fonts.resolve(DEFAULT_FAMILY, false, false)?;
             let wrapped = crate::font::wrap_with_face(
                 &displayed,
                 font_size,
                 content_width,
                 content_width,
-                &fonts.resolve(DEFAULT_FAMILY, false, false)?,
+                &face,
             )?;
+            let mut lines = positioned_lines(
+                wrapped,
+                font_size,
+                prefix.chars().count(),
+                |_, _| margin_left,
+                &face,
+            )?;
+            for line in &mut lines {
+                line.height = 12.0;
+            }
             Ok(Measured::Text(TextMetrics {
                 font_size,
                 bold: false,
@@ -387,13 +406,7 @@ pub(crate) fn measure_block(
                 line_height: 12.0,
                 space_before: 0.0,
                 space_after: 3.0,
-                lines: positioned_lines(
-                    wrapped,
-                    font_size,
-                    prefix.chars().count(),
-                    |_, _| margin_left,
-                    fonts,
-                )?,
+                lines,
                 marker: None,
             }))
         }
@@ -422,6 +435,82 @@ struct ParagraphSpacing {
     space_after: f32,
 }
 
+fn resolved_line_height(format: &ParagraphFormat, default_line_height: f32) -> f32 {
+    match format.line_height_pt {
+        Some(height) if format.exact_line_height => height,
+        Some(height) => height.max(default_line_height),
+        None => match format.line_spacing {
+            Some(multiple) if multiple.is_finite() && multiple > 0.0 => {
+                default_line_height * multiple
+            }
+            _ => default_line_height,
+        },
+    }
+    .max(0.1)
+}
+
+fn block_base_style(block: &Block, styles: &[Style]) -> TextStyle {
+    match &block.content {
+        BlockContent::Paragraph(paragraph) => {
+            let style = find_style(styles, paragraph.style_id.as_deref());
+            TextStyle {
+                font_size: style.and_then(|value| value.font_size_pt).unwrap_or(11.0),
+                bold: style.and_then(|value| value.bold).unwrap_or(false),
+                italic: style.and_then(|value| value.italic).unwrap_or(false),
+                font_family: style
+                    .and_then(|value| value.font_family.clone())
+                    .unwrap_or_else(|| DEFAULT_FAMILY.to_owned()),
+                color_argb: BODY_COLOR,
+            }
+        }
+        BlockContent::Heading(heading) => {
+            let default_font_size = match heading.level {
+                1 => 16.0_f32,
+                2 => 13.0_f32,
+                _ => 12.0_f32,
+            };
+            let style = find_style(styles, heading.style_id.as_deref());
+            TextStyle {
+                font_size: style
+                    .and_then(|value| value.font_size_pt)
+                    .unwrap_or(default_font_size),
+                bold: style.and_then(|value| value.bold).unwrap_or(true),
+                italic: style.and_then(|value| value.italic).unwrap_or(false),
+                font_family: style
+                    .and_then(|value| value.font_family.clone())
+                    .unwrap_or_else(|| DEFAULT_FAMILY.to_owned()),
+                color_argb: BODY_COLOR,
+            }
+        }
+        BlockContent::ListItem(item) => {
+            let style = find_style(styles, item.style_id.as_deref());
+            TextStyle {
+                font_size: style.and_then(|value| value.font_size_pt).unwrap_or(11.0),
+                bold: style.and_then(|value| value.bold).unwrap_or(false),
+                italic: style.and_then(|value| value.italic).unwrap_or(false),
+                font_family: style
+                    .and_then(|value| value.font_family.clone())
+                    .unwrap_or_else(|| DEFAULT_FAMILY.to_owned()),
+                color_argb: BODY_COLOR,
+            }
+        }
+        BlockContent::Note(_) => TextStyle {
+            font_size: 9.0,
+            bold: false,
+            italic: false,
+            font_family: DEFAULT_FAMILY.to_owned(),
+            color_argb: NOTE_COLOR,
+        },
+        _ => TextStyle {
+            font_size: 11.0,
+            bold: false,
+            italic: false,
+            font_family: DEFAULT_FAMILY.to_owned(),
+            color_argb: BODY_COLOR,
+        },
+    }
+}
+
 fn formatted_text(
     text: &str,
     format: &ParagraphFormat,
@@ -431,16 +520,7 @@ fn formatted_text(
     content_width: f32,
     fonts: &FontBook,
 ) -> Result<TextMetrics, DocsightError> {
-    let line_height = match format.line_height_pt {
-        Some(height) if format.exact_line_height => height,
-        Some(height) => height.max(defaults.line_height),
-        None => match format.line_spacing {
-            Some(multiple) if multiple.is_finite() && multiple > 0.0 => {
-                defaults.line_height * multiple
-            }
-            _ => defaults.line_height,
-        },
-    };
+    let line_height = resolved_line_height(format, defaults.line_height);
     let indent_left = format.indent_left_pt.unwrap_or(0.0).max(0.0);
     let indent_right = format.indent_right_pt.unwrap_or(0.0).max(0.0);
     let indent_first_line = format.indent_first_line_pt.unwrap_or(0.0);
@@ -465,7 +545,7 @@ fn formatted_text(
                 TextAlignment::Right => left + (available - width).max(0.0),
             }
         },
-        fonts,
+        &face,
     )?;
     for line in &mut lines {
         line.height = line_height;
@@ -495,17 +575,13 @@ fn positioned_lines(
     font_size: f32,
     displayed_prefix_chars: usize,
     x_for: impl Fn(usize, f32) -> f32,
-    fonts: &FontBook,
+    face: &docsight_fonts::FontFace,
 ) -> Result<Vec<TextLine>, DocsightError> {
     wrapped
         .into_iter()
         .enumerate()
         .map(|(index, line)| {
-            let width = fonts
-                .resolve(DEFAULT_FAMILY, false, false)?
-                .shape(&line.text, font_size)?
-                .width
-                .max(1.0);
+            let width = face.shape_cached(&line.text, font_size)?.width.max(1.0);
             Ok(TextLine {
                 x: x_for(index, width),
                 width,
@@ -521,6 +597,7 @@ fn positioned_lines(
 fn rich_text(
     block: &Block,
     geometry: &SectionGeometry,
+    styles: &[Style],
     fonts: &FontBook,
 ) -> Result<TextMetrics, DocsightError> {
     let text = block.text();
@@ -535,6 +612,7 @@ fn rich_text(
             message: format!("inline runs disagree with the text of {}", block.id),
         });
     }
+    let base_style = block_base_style(block, styles);
     let book = fonts;
     let characters: Vec<char> = text.chars().collect();
     let mut widths = vec![0.0_f32; characters.len()];
@@ -543,19 +621,23 @@ fn rich_text(
     let mut line_height = 0.0_f32;
     let mut largest_size = 0.0_f32;
     for run in &block.inline_runs {
-        let family = run.format.font_family.as_deref().unwrap_or(DEFAULT_FAMILY);
-        let size = run.format.font_size_pt.unwrap_or(11.0);
+        let family = run
+            .format
+            .font_family
+            .as_deref()
+            .unwrap_or(&base_style.font_family);
+        let size = run.format.font_size_pt.unwrap_or(base_style.font_size);
         let shaped = book
             .resolve(
                 family,
-                run.format.bold.unwrap_or(false),
-                run.format.italic.unwrap_or(false),
+                run.format.bold.unwrap_or(base_style.bold),
+                run.format.italic.unwrap_or(base_style.italic),
             )?
-            .shape(&run.text, size)?;
+            .shape_cached(&run.text, size)?;
         line_height = line_height.max(shaped.ascent + shaped.descent + shaped.line_gap);
         largest_size = largest_size.max(size);
         let offsets: Vec<usize> = run.text.char_indices().map(|(offset, _)| offset).collect();
-        for glyph in &shaped.glyphs {
+        for glyph in shaped.glyphs.iter() {
             let index = offsets
                 .partition_point(|offset| *offset <= glyph.cluster as usize)
                 .saturating_sub(1);
@@ -568,12 +650,7 @@ fn rich_text(
         start = end;
     }
     let format = &block.format;
-    line_height = match format.line_height_pt {
-        Some(height) if format.exact_line_height => height,
-        Some(height) => height.max(line_height),
-        None => line_height * format.line_spacing.unwrap_or(1.0),
-    }
-    .max(0.1);
+    line_height = resolved_line_height(format, line_height);
     let list = match &block.content {
         BlockContent::ListItem(list) => Some(list),
         _ => None,
@@ -634,12 +711,14 @@ fn rich_text(
                     .format
                     .font_family
                     .as_deref()
-                    .unwrap_or(DEFAULT_FAMILY),
-                fragment.format.bold.unwrap_or(false),
-                fragment.format.italic.unwrap_or(false),
+                    .unwrap_or(&base_style.font_family),
+                fragment.format.bold.unwrap_or(base_style.bold),
+                fragment.format.italic.unwrap_or(base_style.italic),
             )?;
-            let shaped =
-                face.shape(&fragment.text, fragment.format.font_size_pt.unwrap_or(11.0))?;
+            let shaped = face.shape_cached(
+                &fragment.text,
+                fragment.format.font_size_pt.unwrap_or(base_style.font_size),
+            )?;
             width += shaped.width;
             height = height.max(shaped.ascent + shaped.descent + shaped.line_gap);
             runs.push(fragment);
@@ -658,12 +737,7 @@ fn rich_text(
             width: width.max(0.01),
             start_char: start,
             runs,
-            height: match format.line_height_pt {
-                Some(value) if format.exact_line_height => value,
-                Some(value) => value.max(height),
-                None => height * format.line_spacing.unwrap_or(1.0),
-            }
-            .max(0.1),
+            height: resolved_line_height(format, height),
         });
         start = end;
         if start < characters.len() && characters[start] == '\n' {
@@ -692,7 +766,7 @@ fn rich_text(
                         .first()
                         .and_then(|run| run.format.font_family.as_deref())
                 })
-                .unwrap_or(DEFAULT_FAMILY);
+                .unwrap_or(&base_style.font_family);
             let size = marker_format.font_size_pt.unwrap_or(largest_size);
             let family = family.to_owned();
             marker_format.font_family = Some(family.clone());
@@ -702,13 +776,15 @@ fn rich_text(
                 marker_format.italic = marker_format.italic.or(first.format.italic);
                 marker_format.color_argb = marker_format.color_argb.or(first.format.color_argb);
             }
+            marker_format.bold = marker_format.bold.or(Some(base_style.bold));
+            marker_format.italic = marker_format.italic.or(Some(base_style.italic));
             let shaped = book
                 .resolve(
                     &family,
-                    marker_format.bold.unwrap_or(false),
-                    marker_format.italic.unwrap_or(false),
+                    marker_format.bold.unwrap_or(base_style.bold),
+                    marker_format.italic.unwrap_or(base_style.italic),
                 )?
-                .shape(text, size)?;
+                .shape_cached(text, size)?;
             Some(Marker {
                 text: text.clone(),
                 x: geometry.margin_left + left + format.indent_first_line_pt.unwrap_or(-18.0),
@@ -723,10 +799,10 @@ fn rich_text(
     };
     Ok(TextMetrics {
         font_size: largest_size,
-        bold: false,
-        italic: false,
-        font_family: DEFAULT_FAMILY.to_owned(),
-        color_argb: BODY_COLOR,
+        bold: base_style.bold,
+        italic: base_style.italic,
+        font_family: base_style.font_family,
+        color_argb: base_style.color_argb,
         line_height,
         space_before: format.space_before_pt.unwrap_or(0.0),
         space_after: format.space_after_pt.unwrap_or(0.0),
@@ -736,14 +812,14 @@ fn rich_text(
 }
 
 pub(crate) fn emit_atomic(
-    block: &mut Block,
+    block: &Block,
     geometry: &SectionGeometry,
     base_y: f32,
     resources: &[Resource],
 ) -> Result<EmittedBlock, DocsightError> {
     let margin_left = geometry.margin_left;
     let block_id = block.id.clone();
-    match &mut block.content {
+    match &block.content {
         BlockContent::Table(_) => Err(DocsightError::BackendFailure {
             backend: "docsight-layout".to_owned(),
             message: "table emission requires measured row fragments".to_owned(),

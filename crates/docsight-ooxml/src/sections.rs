@@ -1,32 +1,27 @@
 use crate::parser::{
-    child_element, normalize_internal_target, on_off_value, parse_xml, twips_to_points, word_value,
+    count_element_rounded_measures, normalize_internal_target, on_off_value, twips_to_points,
 };
+use crate::xml_stream::{StartElement, XmlEvent, XmlReader};
 use docsight_core::{
-    Diagnostic, DiagnosticSeverity, DocsightError, DocumentSource, HeaderFooterKind,
+    Block, Diagnostic, DiagnosticSeverity, DocsightError, DocumentSource, HeaderFooterKind,
     HeaderFooterVariant, ObjectId, Section, SectionHeaderFooter, SectionStart,
 };
-use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
+pub const MAX_SECTION_COLUMNS: u32 = 64;
 pub(crate) const PAGE_PLACEHOLDER: &str = "[PAGE]";
 pub(crate) const NUMPAGES_PLACEHOLDER: &str = "[NUMPAGES]";
 pub(crate) const SECTIONPAGES_PLACEHOLDER: &str = "[SECTIONPAGES]";
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HeaderFooterPart {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParsedHeaderFooter {
     pub text: String,
     pub cached_fields: BTreeSet<String>,
-    pub paragraphs: Vec<Vec<(usize, String)>>,
-}
-
-pub(crate) struct SectionInputs<'a> {
-    pub source: &'a DocumentSource,
-    pub rels: &'a BTreeMap<String, (String, String)>,
-    pub parts: &'a BTreeMap<String, HeaderFooterPart>,
-    pub even_and_odd_headers: bool,
+    pub blocks: Vec<Block>,
 }
 
 pub(crate) struct SectionLocation<'a> {
@@ -36,118 +31,78 @@ pub(crate) struct SectionLocation<'a> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum FieldPhase {
+pub(crate) enum FieldPhase {
     Instruction,
     Result,
 }
 
-struct OpenField {
-    instruction: String,
-    phase: FieldPhase,
-    placeholder: Option<&'static str>,
+pub(crate) struct OpenField {
+    pub instruction: String,
+    pub phase: FieldPhase,
+    pub placeholder: Option<&'static str>,
 }
 
-pub(crate) fn header_footer_parts(
-    headers: &[(String, String)],
-    footers: &[(String, String)],
-) -> Result<BTreeMap<String, HeaderFooterPart>, DocsightError> {
-    let mut parts = BTreeMap::new();
-    for (name, xml) in headers.iter().chain(footers) {
-        parts.insert(name.clone(), header_footer_part(xml)?);
-    }
-    Ok(parts)
+pub(crate) struct HeaderFooterRef {
+    kind: HeaderFooterKind,
+    variant: HeaderFooterVariant,
+    rel_id: Option<String>,
+}
+
+pub(crate) struct SectionSpec {
+    start: SectionStart,
+    title_page: bool,
+    columns: u32,
+    column_spacing_pt: Option<f32>,
+    page_width_pt: Option<f32>,
+    page_height_pt: Option<f32>,
+    margin_top_raw: Option<f32>,
+    margin_right_pt: Option<f32>,
+    margin_bottom_raw: Option<f32>,
+    margin_left_pt: Option<f32>,
+    header_distance_raw: Option<f32>,
+    footer_distance_raw: Option<f32>,
+    gutter_pt: f32,
+    page_number_start: Option<u32>,
+    page_number_format: Option<String>,
+    references: Vec<HeaderFooterRef>,
 }
 
 pub(crate) fn even_and_odd_headers(settings: Option<&str>) -> Result<bool, DocsightError> {
     let Some(xml) = settings else {
         return Ok(false);
     };
-    let document = parse_xml(xml)?;
-    Ok(child_element(document.root_element(), "evenAndOddHeaders")
-        .is_some_and(|flag| on_off_value(word_value(flag).as_deref())))
-}
-
-pub(crate) fn header_footer_part(xml: &str) -> Result<HeaderFooterPart, DocsightError> {
-    let document = parse_xml(xml)?;
-    let mut fields: Vec<OpenField> = Vec::new();
-    let mut cached_fields = BTreeSet::new();
-    let mut paragraphs = Vec::new();
-    let mut paragraph_tokens = Vec::new();
-    for paragraph in document
-        .descendants()
-        .filter(|node| node.has_tag_name((W_NS, "p")))
-    {
-        let mut text = String::new();
-        let mut tokens = Vec::new();
-        for node in paragraph
-            .descendants()
-            .filter(|node| node.is_element() && owning_paragraph(*node) == Some(paragraph))
-        {
-            if is_deleted(node, paragraph) || inside_placeholder_simple_field(node, paragraph) {
-                continue;
+    let mut reader = XmlReader::new(xml);
+    let mut depth = 0_usize;
+    let mut enabled = false;
+    loop {
+        match reader.next_event()? {
+            XmlEvent::Start(el) => {
+                depth += 1;
+                if depth == 2 && el.has_name(W_NS, "evenAndOddHeaders") {
+                    enabled = on_off_value(el.attr(W_NS, "val"));
+                }
             }
-            let previous_length = text.len();
-            match node.tag_name().name() {
-                "fldSimple" if node.tag_name().namespace() == Some(W_NS) => {
-                    let instruction = node.attribute((W_NS, "instr")).unwrap_or_default();
-                    match field_placeholder(instruction) {
-                        Some(placeholder) => text.push_str(placeholder),
-                        None => record_cached_field(instruction, &mut cached_fields),
-                    }
+            XmlEvent::Empty(el) => {
+                if depth == 1 && el.has_name(W_NS, "evenAndOddHeaders") {
+                    enabled = on_off_value(el.attr(W_NS, "val"));
                 }
-                "fldChar" if node.tag_name().namespace() == Some(W_NS) => {
-                    handle_field_character(node, &mut fields, &mut cached_fields, &mut text)?;
-                }
-                "instrText" if node.tag_name().namespace() == Some(W_NS) => {
-                    if let Some(field) = fields.last_mut()
-                        && field.phase == FieldPhase::Instruction
-                    {
-                        field.instruction.push_str(node.text().unwrap_or_default());
-                    }
-                }
-                "t" if node.tag_name().namespace() == Some(W_NS) && !suppresses_text(&fields) => {
-                    text.push_str(node.text().unwrap_or_default());
-                }
-                "tab" if node.tag_name().namespace() == Some(W_NS) && !suppresses_text(&fields) => {
-                    text.push('\t');
-                }
-                "br" | "cr"
-                    if node.tag_name().namespace() == Some(W_NS) && !suppresses_text(&fields) =>
-                {
-                    text.push('\n');
-                }
-                _ => {}
             }
-            if text.len() > previous_length {
-                let source = node
-                    .ancestors()
-                    .find(|ancestor| ancestor.has_tag_name((W_NS, "r")))
-                    .unwrap_or(node);
-                tokens.push((source.range().start, text[previous_length..].to_owned()));
+            XmlEvent::End { .. } => {
+                depth = depth.saturating_sub(1);
             }
+            XmlEvent::Text(_) => {}
+            XmlEvent::Eof => return Ok(enabled),
         }
-        paragraphs.push(text);
-        paragraph_tokens.push(tokens);
     }
-    if !fields.is_empty() {
-        return Err(DocsightError::MalformedDocument {
-            message: "header or footer contains an unterminated field".to_owned(),
-        });
-    }
-    Ok(HeaderFooterPart {
-        text: paragraphs.join("\n"),
-        cached_fields,
-        paragraphs: paragraph_tokens,
-    })
 }
 
-fn handle_field_character(
-    node: Node<'_, '_>,
+pub(crate) fn handle_field_character(
+    el: &StartElement<'_>,
     fields: &mut Vec<OpenField>,
     cached_fields: &mut BTreeSet<String>,
     text: &mut String,
 ) -> Result<(), DocsightError> {
-    match node.attribute((W_NS, "fldCharType")) {
+    match el.attr(W_NS, "fldCharType") {
         Some("begin") => fields.push(OpenField {
             instruction: String::new(),
             phase: FieldPhase::Instruction,
@@ -189,14 +144,14 @@ fn handle_field_character(
     Ok(())
 }
 
-fn suppresses_text(fields: &[OpenField]) -> bool {
+pub(crate) fn suppresses_text(fields: &[OpenField]) -> bool {
     fields.iter().any(|field| {
         field.phase == FieldPhase::Instruction
             || (field.phase == FieldPhase::Result && field.placeholder.is_some())
     })
 }
 
-fn field_placeholder(instruction: &str) -> Option<&'static str> {
+pub(crate) fn field_placeholder(instruction: &str) -> Option<&'static str> {
     let keyword = instruction.split_whitespace().next()?.to_ascii_uppercase();
     match keyword.as_str() {
         "PAGE" => Some(PAGE_PLACEHOLDER),
@@ -212,70 +167,264 @@ fn record_cached_field(instruction: &str, cached_fields: &mut BTreeSet<String>) 
     }
 }
 
-fn owning_paragraph<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
-    node.ancestors()
-        .find(|ancestor| ancestor.has_tag_name((W_NS, "p")))
+impl Default for SectionSpec {
+    fn default() -> Self {
+        Self {
+            start: SectionStart::NextPage,
+            title_page: false,
+            columns: 1,
+            column_spacing_pt: None,
+            page_width_pt: None,
+            page_height_pt: None,
+            margin_top_raw: None,
+            margin_right_pt: None,
+            margin_bottom_raw: None,
+            margin_left_pt: None,
+            header_distance_raw: None,
+            footer_distance_raw: None,
+            gutter_pt: 0.0,
+            page_number_start: None,
+            page_number_format: None,
+            references: Vec::new(),
+        }
+    }
 }
 
-fn is_deleted(node: Node<'_, '_>, paragraph: Node<'_, '_>) -> bool {
-    node.ancestors()
-        .take_while(|ancestor| *ancestor != paragraph)
-        .any(|ancestor| ancestor.has_tag_name((W_NS, "del")))
+pub(crate) fn stream_section_spec(
+    reader: &mut XmlReader<'_>,
+    rounded_measures: &mut usize,
+) -> Result<SectionSpec, DocsightError> {
+    let mut spec = SectionSpec::default();
+    let mut depth = 1_usize;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(spec);
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed sectPr element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        if depth == 1 {
+            apply_section_child(&mut spec, &el)?;
+        }
+        if !is_empty {
+            depth += 1;
+        }
+    }
 }
 
-fn inside_placeholder_simple_field(node: Node<'_, '_>, paragraph: Node<'_, '_>) -> bool {
-    node.ancestors()
-        .skip(1)
-        .take_while(|ancestor| *ancestor != paragraph)
-        .any(|ancestor| {
-            ancestor.has_tag_name((W_NS, "fldSimple"))
-                && field_placeholder(ancestor.attribute((W_NS, "instr")).unwrap_or_default())
-                    .is_some()
-        })
+fn apply_section_child(spec: &mut SectionSpec, el: &StartElement<'_>) -> Result<(), DocsightError> {
+    if el.name.namespace.as_deref() != Some(W_NS) {
+        return Ok(());
+    }
+    match el.name.local {
+        "type" => {
+            if let Some(value) = el.attr(W_NS, "val") {
+                spec.start = match value {
+                    "nextPage" => SectionStart::NextPage,
+                    "continuous" => SectionStart::Continuous,
+                    "evenPage" => SectionStart::EvenPage,
+                    "oddPage" => SectionStart::OddPage,
+                    "nextColumn" => SectionStart::NextColumn,
+                    other => {
+                        return Err(DocsightError::MalformedDocument {
+                            message: format!("section break type {other} is not defined"),
+                        });
+                    }
+                };
+            }
+        }
+        "titlePg" => {
+            spec.title_page = on_off_value(el.attr(W_NS, "val"));
+        }
+        "cols" => {
+            if let Some(value) = el.attr(W_NS, "num") {
+                spec.columns = match value.trim().parse::<u32>() {
+                    Ok(columns) if (1..=MAX_SECTION_COLUMNS).contains(&columns) => columns,
+                    _ => {
+                        return Err(DocsightError::MalformedDocument {
+                            message: format!(
+                                "section column count {value} is not a positive integer"
+                            ),
+                        });
+                    }
+                };
+            }
+            if let Some(value) = el.attr(W_NS, "space") {
+                spec.column_spacing_pt = Some(twips_to_points(value, "section column spacing")?);
+            }
+        }
+        "pgSz" => {
+            spec.page_width_pt = el
+                .attr(W_NS, "w")
+                .map(|value| twips_to_points(value, "section page width"))
+                .transpose()?;
+            spec.page_height_pt = el
+                .attr(W_NS, "h")
+                .map(|value| twips_to_points(value, "section page height"))
+                .transpose()?;
+        }
+        "pgMar" => {
+            spec.margin_top_raw = el
+                .attr(W_NS, "top")
+                .map(|value| twips_to_points(value, "section top margin"))
+                .transpose()?;
+            spec.margin_right_pt = el
+                .attr(W_NS, "right")
+                .map(|value| twips_to_points(value, "section right margin"))
+                .transpose()?;
+            spec.margin_bottom_raw = el
+                .attr(W_NS, "bottom")
+                .map(|value| twips_to_points(value, "section bottom margin"))
+                .transpose()?;
+            spec.margin_left_pt = el
+                .attr(W_NS, "left")
+                .map(|value| twips_to_points(value, "section left margin"))
+                .transpose()?;
+            spec.header_distance_raw = el
+                .attr(W_NS, "header")
+                .map(|value| twips_to_points(value, "section header distance"))
+                .transpose()?;
+            spec.footer_distance_raw = el
+                .attr(W_NS, "footer")
+                .map(|value| twips_to_points(value, "section footer distance"))
+                .transpose()?;
+            spec.gutter_pt = el
+                .attr(W_NS, "gutter")
+                .map(|value| twips_to_points(value, "section gutter"))
+                .transpose()?
+                .unwrap_or(0.0);
+            if spec.gutter_pt < 0.0 {
+                return Err(DocsightError::MalformedDocument {
+                    message: "section gutter must not be negative".to_owned(),
+                });
+            }
+        }
+        "pgNumType" => {
+            if let Some(value) = el.attr(W_NS, "start") {
+                spec.page_number_start = Some(value.trim().parse::<u32>().map_err(|_| {
+                    DocsightError::MalformedDocument {
+                        message: format!("section page number start {value} is not an integer"),
+                    }
+                })?);
+            }
+            spec.page_number_format = el.attr(W_NS, "fmt").map(str::to_owned);
+        }
+        "headerReference" => {
+            spec.references.push(HeaderFooterRef {
+                kind: HeaderFooterKind::Header,
+                variant: reference_variant(el)?,
+                rel_id: el.attr(R_NS, "id").map(str::to_owned),
+            });
+        }
+        "footerReference" => {
+            spec.references.push(HeaderFooterRef {
+                kind: HeaderFooterKind::Footer,
+                variant: reference_variant(el)?,
+                rel_id: el.attr(R_NS, "id").map(str::to_owned),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
-pub(crate) fn parse_section(
-    node: Node<'_, '_>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_section(
+    spec: SectionSpec,
     location: SectionLocation<'_>,
     previous: Option<&Section>,
-    inputs: &SectionInputs<'_>,
+    source: &DocumentSource,
+    rels: &BTreeMap<String, (String, String)>,
+    even_and_odd: bool,
+    resolve_part: &mut impl FnMut(&str) -> Result<Option<Arc<ParsedHeaderFooter>>, DocsightError>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Section, DocsightError> {
-    let id = inputs.source.object_id("sect", location.source_path);
+    let id = source.object_id("sect", location.source_path);
     let mut section = Section {
         id: id.clone(),
         section_index: location.index,
-        page_width_pt: None,
-        page_height_pt: None,
-        margin_top_pt: None,
-        margin_right_pt: None,
-        margin_bottom_pt: None,
-        margin_left_pt: None,
+        page_width_pt: spec.page_width_pt,
+        page_height_pt: spec.page_height_pt,
+        margin_top_pt: normalize_vertical_measure(
+            spec.margin_top_raw,
+            &id,
+            location.index,
+            "pgMar/@top",
+            warnings,
+        ),
+        margin_right_pt: spec.margin_right_pt,
+        margin_bottom_pt: normalize_vertical_measure(
+            spec.margin_bottom_raw,
+            &id,
+            location.index,
+            "pgMar/@bottom",
+            warnings,
+        ),
+        margin_left_pt: spec.margin_left_pt,
         header_text: None,
         footer_text: None,
-        start: section_start(node)?,
-        title_page: child_element(node, "titlePg")
-            .is_some_and(|flag| on_off_value(word_value(flag).as_deref())),
-        even_and_odd_headers: inputs.even_and_odd_headers,
-        header_distance_pt: None,
-        footer_distance_pt: None,
-        columns: section_columns(node)?,
-        column_spacing_pt: None,
-        gutter_pt: 0.0,
-        page_number_start: None,
-        page_number_format: None,
+        start: spec.start,
+        title_page: spec.title_page,
+        even_and_odd_headers: even_and_odd,
+        header_distance_pt: normalize_vertical_measure(
+            spec.header_distance_raw,
+            &id,
+            location.index,
+            "pgMar/@header",
+            warnings,
+        ),
+        footer_distance_pt: normalize_vertical_measure(
+            spec.footer_distance_raw,
+            &id,
+            location.index,
+            "pgMar/@footer",
+            warnings,
+        ),
+        columns: spec.columns,
+        column_spacing_pt: spec.column_spacing_pt,
+        gutter_pt: spec.gutter_pt,
+        page_number_start: spec.page_number_start,
+        page_number_format: spec.page_number_format,
         headers_footers: Vec::new(),
         last_block_id: location.last_block_id,
     };
     let mut missing = Vec::new();
-    read_page_size(node, &mut section, &mut missing)?;
-    read_page_margins(node, &mut section, &mut missing)?;
-    section.column_spacing_pt = child_element(node, "cols")
-        .map(|columns| optional_points(Some(columns), "space", "section column spacing"))
-        .transpose()?
-        .flatten();
-    read_page_numbering(node, &mut section)?;
-    section.headers_footers = section_headers_footers(node, &id, previous, inputs, warnings)?;
+    if section.page_width_pt.is_none() {
+        missing.push("pgSz/@w");
+    }
+    if section.page_height_pt.is_none() {
+        missing.push("pgSz/@h");
+    }
+    for (value, name) in [
+        (section.margin_top_pt, "pgMar/@top"),
+        (section.margin_right_pt, "pgMar/@right"),
+        (section.margin_bottom_pt, "pgMar/@bottom"),
+        (section.margin_left_pt, "pgMar/@left"),
+    ] {
+        if value.is_none() {
+            missing.push(name);
+        }
+    }
+    section.headers_footers = section_headers_footers(
+        &spec.references,
+        &id,
+        previous,
+        rels,
+        resolve_part,
+        warnings,
+    )?;
     section.header_text = default_text(&section, HeaderFooterKind::Header);
     section.footer_text = default_text(&section, HeaderFooterKind::Footer);
     if section
@@ -294,11 +443,7 @@ pub(crate) fn parse_section(
         warnings.push(section_warning(
             "DOCX_SECTION_GEOMETRY_DEFAULTED",
             &id,
-            format!(
-                "section {} omits {}",
-                location.index,
-                missing.join(", ")
-            ),
+            format!("section {} omits {}", location.index, missing.join(", ")),
             "omitted page size uses Letter 612x792 pt, omitted margins use 72 pt and omitted header or footer distances use 36 pt",
         ));
     }
@@ -310,7 +455,7 @@ pub(crate) fn defaulted_section(
     index: u32,
     source_path: &str,
     last_block_id: Option<ObjectId>,
-    even_and_odd_headers: bool,
+    even_and_odd: bool,
 ) -> Section {
     Section {
         id: source.object_id("sect", source_path),
@@ -325,7 +470,7 @@ pub(crate) fn defaulted_section(
         footer_text: None,
         start: SectionStart::NextPage,
         title_page: false,
-        even_and_odd_headers,
+        even_and_odd_headers: even_and_odd,
         header_distance_pt: None,
         footer_distance_pt: None,
         columns: 1,
@@ -338,145 +483,64 @@ pub(crate) fn defaulted_section(
     }
 }
 
-fn section_start(node: Node<'_, '_>) -> Result<SectionStart, DocsightError> {
-    let Some(value) = child_element(node, "type").and_then(word_value) else {
-        return Ok(SectionStart::NextPage);
-    };
-    match value.as_str() {
-        "nextPage" => Ok(SectionStart::NextPage),
-        "continuous" => Ok(SectionStart::Continuous),
-        "evenPage" => Ok(SectionStart::EvenPage),
-        "oddPage" => Ok(SectionStart::OddPage),
-        "nextColumn" => Ok(SectionStart::NextColumn),
-        other => Err(DocsightError::MalformedDocument {
-            message: format!("section break type {other} is not defined"),
-        }),
-    }
-}
-
-fn section_columns(node: Node<'_, '_>) -> Result<u32, DocsightError> {
-    let Some(value) = child_element(node, "cols").and_then(|cols| cols.attribute((W_NS, "num")))
-    else {
-        return Ok(1);
-    };
-    match value.trim().parse::<u32>() {
-        Ok(columns) if (1..=64).contains(&columns) => Ok(columns),
-        _ => Err(DocsightError::MalformedDocument {
-            message: format!("section column count {value} is not a positive integer"),
-        }),
-    }
-}
-
-fn read_page_size(
-    node: Node<'_, '_>,
-    section: &mut Section,
-    missing: &mut Vec<&'static str>,
-) -> Result<(), DocsightError> {
-    let size = child_element(node, "pgSz");
-    section.page_width_pt = optional_points(size, "w", "section page width")?;
-    section.page_height_pt = optional_points(size, "h", "section page height")?;
-    if section.page_width_pt.is_none() {
-        missing.push("pgSz/@w");
-    }
-    if section.page_height_pt.is_none() {
-        missing.push("pgSz/@h");
-    }
-    Ok(())
-}
-
-fn read_page_margins(
-    node: Node<'_, '_>,
-    section: &mut Section,
-    missing: &mut Vec<&'static str>,
-) -> Result<(), DocsightError> {
-    let margins = child_element(node, "pgMar");
-    section.margin_top_pt = optional_points(margins, "top", "section top margin")?.map(f32::abs);
-    section.margin_right_pt = optional_points(margins, "right", "section right margin")?;
-    section.margin_bottom_pt =
-        optional_points(margins, "bottom", "section bottom margin")?.map(f32::abs);
-    section.margin_left_pt = optional_points(margins, "left", "section left margin")?;
-    section.header_distance_pt = optional_points(margins, "header", "section header distance")?;
-    section.footer_distance_pt = optional_points(margins, "footer", "section footer distance")?;
-    for (value, name) in [
-        (section.margin_top_pt, "pgMar/@top"),
-        (section.margin_right_pt, "pgMar/@right"),
-        (section.margin_bottom_pt, "pgMar/@bottom"),
-        (section.margin_left_pt, "pgMar/@left"),
-    ] {
-        if value.is_none() {
-            missing.push(name);
-        }
-    }
-    section.gutter_pt = optional_points(margins, "gutter", "section gutter")?.unwrap_or(0.0);
-    if section.gutter_pt < 0.0 {
-        return Err(DocsightError::MalformedDocument {
-            message: "section gutter must not be negative".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn read_page_numbering(node: Node<'_, '_>, section: &mut Section) -> Result<(), DocsightError> {
-    let Some(numbering) = child_element(node, "pgNumType") else {
-        return Ok(());
-    };
-    if let Some(value) = numbering.attribute((W_NS, "start")) {
-        section.page_number_start =
-            Some(
-                value
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| DocsightError::MalformedDocument {
-                        message: format!("section page number start {value} is not an integer"),
-                    })?,
-            );
-    }
-    section.page_number_format = numbering.attribute((W_NS, "fmt")).map(str::to_owned);
-    Ok(())
-}
-
-fn optional_points(
-    node: Option<Node<'_, '_>>,
+fn normalize_vertical_measure(
+    value: Option<f32>,
+    section_id: &ObjectId,
+    section_index: u32,
     attribute: &str,
-    field: &str,
-) -> Result<Option<f32>, DocsightError> {
-    node.and_then(|node| node.attribute((W_NS, attribute)))
-        .map(|value| twips_to_points(value, field))
-        .transpose()
+    warnings: &mut Vec<Diagnostic>,
+) -> Option<f32> {
+    value.map(|raw| {
+        if raw < 0.0 {
+            let normalized = raw.abs();
+            warnings.push(section_warning(
+                "DOCX_SECTION_NEGATIVE_MARGIN_NORMALIZED",
+                section_id,
+                format!(
+                    "section {section_index} has negative {attribute} ({raw} pt); using {normalized} pt"
+                ),
+                "the negative vertical margin or header/footer distance was normalized to its absolute value",
+            ));
+            normalized
+        } else {
+            raw
+        }
+    })
 }
 
 fn section_headers_footers(
-    node: Node<'_, '_>,
+    references: &[HeaderFooterRef],
     section_id: &ObjectId,
     previous: Option<&Section>,
-    inputs: &SectionInputs<'_>,
+    rels: &BTreeMap<String, (String, String)>,
+    resolve_part: &mut impl FnMut(&str) -> Result<Option<Arc<ParsedHeaderFooter>>, DocsightError>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<SectionHeaderFooter>, DocsightError> {
     let mut entries: BTreeMap<(HeaderFooterKind, HeaderFooterVariant), SectionHeaderFooter> =
         BTreeMap::new();
-    for reference in node.children().filter(Node::is_element) {
-        let kind = if reference.has_tag_name((W_NS, "headerReference")) {
-            HeaderFooterKind::Header
-        } else if reference.has_tag_name((W_NS, "footerReference")) {
-            HeaderFooterKind::Footer
-        } else {
-            continue;
+    for reference in references {
+        let resolved_name = reference
+            .rel_id
+            .as_deref()
+            .and_then(|rel_id| rels.get(rel_id))
+            .and_then(|(_, target)| normalize_internal_target("word", target));
+        let resolved_part = match resolved_name.as_deref() {
+            Some(part_name) => resolve_part(part_name)?.map(|parsed| (part_name, parsed)),
+            None => None,
         };
-        let variant = reference_variant(reference)?;
-        let Some(part) = resolve_reference(reference, inputs) else {
+        let Some((part_name, content)) = resolved_part else {
             warnings.push(section_warning(
                 "DOCX_HEADER_FOOTER_UNRESOLVED",
                 section_id,
                 format!(
                     "a {} reference in section {} does not resolve to a package part",
-                    kind_name(kind),
+                    kind_name(reference.kind),
                     section_id
                 ),
                 "the header or footer content of this reference is unavailable and is not projected onto pages",
             ));
             continue;
         };
-        let (part_name, content) = part;
         if !content.cached_fields.is_empty() {
             warnings.push(section_warning(
                 "DOCX_HEADER_FOOTER_FIELD_CACHED",
@@ -494,22 +558,22 @@ fn section_headers_footers(
             ));
         }
         let replaced = entries.insert(
-            (kind, variant),
+            (reference.kind, reference.variant),
             SectionHeaderFooter {
-                kind,
-                variant,
+                kind: reference.kind,
+                variant: reference.variant,
                 part: format!("/{part_name}"),
                 text: content.text.clone(),
                 inherited: false,
-                blocks: Vec::new(),
+                blocks: content.blocks.clone(),
             },
         );
         if replaced.is_some() {
             return Err(DocsightError::MalformedDocument {
                 message: format!(
                     "section {section_id} declares duplicate {} {} references",
-                    kind_name(kind),
-                    variant_name(variant)
+                    kind_name(reference.kind),
+                    variant_name(reference.variant)
                 ),
             });
         }
@@ -520,7 +584,6 @@ fn section_headers_footers(
                 .entry((inherited.kind, inherited.variant))
                 .or_insert_with(|| SectionHeaderFooter {
                     inherited: true,
-                    blocks: Vec::new(),
                     ..inherited.clone()
                 });
         }
@@ -528,8 +591,8 @@ fn section_headers_footers(
     Ok(entries.into_values().collect())
 }
 
-fn reference_variant(reference: Node<'_, '_>) -> Result<HeaderFooterVariant, DocsightError> {
-    match reference.attribute((W_NS, "type")) {
+fn reference_variant(el: &StartElement<'_>) -> Result<HeaderFooterVariant, DocsightError> {
+    match el.attr(W_NS, "type") {
         None | Some("default") => Ok(HeaderFooterVariant::Default),
         Some("first") => Ok(HeaderFooterVariant::First),
         Some("even") => Ok(HeaderFooterVariant::Even),
@@ -537,16 +600,6 @@ fn reference_variant(reference: Node<'_, '_>) -> Result<HeaderFooterVariant, Doc
             message: format!("header or footer reference type {other} is not defined"),
         }),
     }
-}
-
-fn resolve_reference<'a>(
-    reference: Node<'_, '_>,
-    inputs: &'a SectionInputs<'_>,
-) -> Option<(&'a String, &'a HeaderFooterPart)> {
-    let relationship = reference.attribute((R_NS, "id"))?;
-    let (_, target) = inputs.rels.get(relationship)?;
-    let name = normalize_internal_target("word", target)?;
-    inputs.parts.get_key_value(&name)
 }
 
 fn default_text(section: &Section, kind: HeaderFooterKind) -> Option<String> {

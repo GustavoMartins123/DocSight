@@ -1,6 +1,7 @@
 use docsight_core::{DocsightError, Document, DocumentFormat, DocumentSource};
 use docsight_layout::{LaidOutDocument, layout_docx};
-use docsight_ooxml::parse_docx;
+pub use docsight_ooxml::{DocxArchive, MediaPolicy};
+use docsight_ooxml::{parse_docx, parse_docx_from_archive, parse_docx_with_media_policy};
 use docsight_pdf::PdfDocument;
 
 pub fn ingest(source: &DocumentSource) -> Result<Document, DocsightError> {
@@ -24,9 +25,26 @@ pub fn ingest_docx(source: &DocumentSource) -> Result<LaidOutDocument, DocsightE
     layout_docx(parse_docx(source)?)
 }
 
+pub fn ingest_docx_with_archive<'a>(
+    source: &'a DocumentSource,
+) -> Result<(LaidOutDocument, DocxArchive<'a>), DocsightError> {
+    let mut archive = DocxArchive::open(source.bytes())?;
+    let document = parse_docx_from_archive(source, &mut archive, MediaPolicy::HashAndLoad)?;
+    let laid_out = layout_docx(document)?;
+    Ok((laid_out, archive))
+}
+
 pub fn ingest_semantic_with_password(
     source: &DocumentSource,
     password: &[u8],
+) -> Result<Document, DocsightError> {
+    ingest_semantic_with_media_policy(source, password, MediaPolicy::Skip)
+}
+
+pub fn ingest_semantic_with_media_policy(
+    source: &DocumentSource,
+    password: &[u8],
+    media_policy: MediaPolicy,
 ) -> Result<Document, DocsightError> {
     let document = match source.format() {
         DocumentFormat::Docx if !password.is_empty() => {
@@ -34,7 +52,7 @@ pub fn ingest_semantic_with_password(
                 message: "a PDF password cannot be applied to a DOCX document".to_owned(),
             });
         }
-        DocumentFormat::Docx => parse_docx(source)?,
+        DocumentFormat::Docx => parse_docx_with_media_policy(source, media_policy)?,
         DocumentFormat::Pdf => PdfDocument::open_with_password(source, password)?.to_document()?,
     };
     docsight_core::validate_canonical(&document)?;
@@ -101,13 +119,6 @@ pub const INGESTION_LIMITS: &[IngestionLimit] = &[
         effect: "the part is rejected and the document is not parsed",
     },
     IngestionLimit {
-        name: "xml_nodes",
-        applies_to: "docx",
-        value: docsight_ooxml::MAX_XML_NODES as u64,
-        unit: "nodes",
-        effect: "the part is rejected and the document is not parsed",
-    },
-    IngestionLimit {
         name: "xml_token_bytes",
         applies_to: "docx",
         value: docsight_ooxml::MAX_XML_TOKEN_BYTES as u64,
@@ -115,11 +126,81 @@ pub const INGESTION_LIMITS: &[IngestionLimit] = &[
         effect: "the part is rejected and the document is not parsed",
     },
     IngestionLimit {
+        name: "docx_style_depth",
+        applies_to: "docx",
+        value: docsight_ooxml::MAX_STYLE_DEPTH as u64,
+        unit: "styles",
+        effect: "style inheritance resolution stops and the document is rejected",
+    },
+    IngestionLimit {
+        name: "docx_table_depth",
+        applies_to: "docx",
+        value: docsight_ooxml::MAX_TABLE_DEPTH as u64,
+        unit: "tables",
+        effect: "nested table parsing stops and the document is rejected",
+    },
+    IngestionLimit {
+        name: "docx_section_columns",
+        applies_to: "docx",
+        value: docsight_ooxml::MAX_SECTION_COLUMNS as u64,
+        unit: "columns",
+        effect: "the section property is rejected as malformed",
+    },
+    IngestionLimit {
+        name: "docx_table_rows",
+        applies_to: "docx",
+        value: docsight_layout::MAX_TABLE_ROWS as u64,
+        unit: "rows",
+        effect: "table layout stops and the document is rejected",
+    },
+    IngestionLimit {
+        name: "docx_table_columns",
+        applies_to: "docx",
+        value: docsight_layout::MAX_TABLE_COLUMNS as u64,
+        unit: "columns",
+        effect: "table layout stops and the document is rejected",
+    },
+    IngestionLimit {
         name: "layout_pages",
         applies_to: "docx",
         value: docsight_layout::MAX_LAYOUT_PAGES as u64,
         unit: "pages",
         effect: "layout stops and the document is rejected",
+    },
+    IngestionLimit {
+        name: "layout_stabilization_passes",
+        applies_to: "docx",
+        value: docsight_layout::MAX_LAYOUT_STABILIZATION_PASSES as u64,
+        unit: "passes",
+        effect: "pagination stabilization stops and the document is rejected",
+    },
+    IngestionLimit {
+        name: "font_bytes",
+        applies_to: "docx,pdf",
+        value: docsight_fonts::MAX_FONT_BYTES,
+        unit: "bytes",
+        effect: "the font file is rejected before parsing",
+    },
+    IngestionLimit {
+        name: "font_files",
+        applies_to: "docx,pdf",
+        value: docsight_fonts::MAX_FONT_FILES as u64,
+        unit: "files",
+        effect: "external font directory loading stops and fails explicitly",
+    },
+    IngestionLimit {
+        name: "shaping_characters",
+        applies_to: "docx,pdf",
+        value: docsight_fonts::MAX_SHAPING_CHARACTERS as u64,
+        unit: "characters",
+        effect: "text shaping stops and fails explicitly",
+    },
+    IngestionLimit {
+        name: "glyph_raster_pixels",
+        applies_to: "docx,pdf",
+        value: docsight_fonts::MAX_GLYPH_RASTER_PIXELS as u64,
+        unit: "pixels",
+        effect: "glyph rasterization stops before allocating the bitmap buffer",
     },
     IngestionLimit {
         name: "pdf_pages",

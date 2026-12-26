@@ -909,3 +909,156 @@ fn layout_of_formatted_paragraphs_is_deterministic() -> Result<(), Box<dyn std::
     assert_eq!(first.pages[0].runs, second.pages[0].runs);
     Ok(())
 }
+
+#[test]
+fn rich_text_inherits_heading_and_paragraph_styles_and_list_font_metrics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let heading_path = "/word/document.xml::body/p[1]";
+    let heading = Block {
+        id: ObjectId::new("h", DIGEST, heading_path),
+        kind: docsight_core::BlockKind::Heading,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 1,
+        source: SourceSpan::new(heading_path),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: Default::default(),
+        continuations: Vec::new(),
+        inline_runs: vec![docsight_core::InlineRun {
+            text: "Title".to_owned(),
+            format: Default::default(),
+            source: SourceSpan::new(format!("{heading_path}/r[1]")),
+        }],
+        content: BlockContent::Heading(HeadingBlock {
+            level: 1,
+            text: "Title".to_owned(),
+            style_id: Some("Heading1".to_owned()),
+        }),
+    };
+    let styled_path = "/word/document.xml::body/p[2]";
+    let styled_para = Block {
+        id: ObjectId::new("p", DIGEST, styled_path),
+        kind: docsight_core::BlockKind::Paragraph,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 2,
+        source: SourceSpan::new(styled_path),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: docsight_core::ParagraphFormat {
+            line_spacing: Some(-1.0),
+            ..Default::default()
+        },
+        continuations: Vec::new(),
+        inline_runs: vec![docsight_core::InlineRun {
+            text: "Styled body".to_owned(),
+            format: Default::default(),
+            source: SourceSpan::new(format!("{styled_path}/r[1]")),
+        }],
+        content: BlockContent::Paragraph(ParagraphBlock {
+            text: "Styled body".to_owned(),
+            style_id: Some("BodyItalic".to_owned()),
+        }),
+    };
+    let list_item = |style_id: &str| {
+        let path = "/word/document.xml::body/p[3]";
+        Block {
+            id: ObjectId::new("li", DIGEST, path),
+            kind: docsight_core::BlockKind::ListItem,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 3,
+            source: SourceSpan::new(path),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::ListItem(docsight_core::ListItemBlock {
+                numbering_id: Some("1".to_owned()),
+                marker_format: None,
+                level: 0,
+                marker: Some("-".to_owned()),
+                format: Some("bullet".to_owned()),
+                pattern: Some("-".to_owned()),
+                ordered: Some(false),
+                text: "Wide item text".to_owned(),
+                style_id: Some(style_id.to_owned()),
+            }),
+        }
+    };
+    let mut doc = dummy_document(vec![heading, styled_para, list_item("BoldList")], None);
+    doc.styles = vec![
+        docsight_core::Style {
+            id: "BodyItalic".to_owned(),
+            name: None,
+            based_on: None,
+            font_family: None,
+            font_size_pt: Some(14.0),
+            bold: Some(false),
+            italic: Some(true),
+        },
+        docsight_core::Style {
+            id: "BoldList".to_owned(),
+            name: None,
+            based_on: None,
+            font_family: None,
+            font_size_pt: Some(12.0),
+            bold: Some(true),
+            italic: Some(false),
+        },
+        docsight_core::Style {
+            id: "RegularList".to_owned(),
+            name: None,
+            based_on: None,
+            font_family: None,
+            font_size_pt: Some(12.0),
+            bold: Some(false),
+            italic: Some(false),
+        },
+    ];
+    let laid_out = layout_docx(doc)?;
+    let title_run = laid_out.pages[0]
+        .runs
+        .iter()
+        .find(|run| run.text == "Title")
+        .ok_or("title run missing")?;
+    assert_eq!(title_run.font_size, 16.0);
+    assert!(title_run.bold);
+    let body_run = laid_out.pages[0]
+        .runs
+        .iter()
+        .find(|run| run.text == "Styled body")
+        .ok_or("styled run missing")?;
+    assert_eq!(body_run.font_size, 14.0);
+    assert!(body_run.italic);
+    assert!(body_run.bbox.height() > 12.0);
+    let bold_list_run = laid_out.pages[0]
+        .runs
+        .iter()
+        .find(|run| run.text == "Wide item text")
+        .ok_or("bold list run missing")?;
+
+    let mut reg_doc = dummy_document(vec![list_item("RegularList")], None);
+    reg_doc.styles = vec![docsight_core::Style {
+        id: "RegularList".to_owned(),
+        name: None,
+        based_on: None,
+        font_family: None,
+        font_size_pt: Some(12.0),
+        bold: Some(false),
+        italic: Some(false),
+    }];
+    let reg_laid_out = layout_docx(reg_doc)?;
+    let reg_list_run = reg_laid_out.pages[0]
+        .runs
+        .iter()
+        .find(|run| run.text == "Wide item text")
+        .ok_or("regular list run missing")?;
+    assert!(bold_list_run.bbox.width() > reg_list_run.bbox.width());
+    Ok(())
+}

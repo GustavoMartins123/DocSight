@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 const MINIMUM_SPLIT_LINES: usize = 2;
-const KEEP_CHAIN_FAST_GUARD: f32 = 0.01;
+const KEEP_CHAIN_FAST_GUARD: f64 = 0.01;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PageRecord {
@@ -42,9 +42,9 @@ pub(crate) struct Pagination {
 }
 
 #[derive(Clone)]
-struct KeepChainInfo {
+pub(crate) struct KeepChainInfo {
     end: usize,
-    fast_height: f32,
+    fast_height: f64,
     follower_page_break: bool,
 }
 
@@ -52,7 +52,7 @@ struct Paginator<'a> {
     document: &'a Document,
     geometries: &'a [SectionGeometry],
     measured: &'a [Measured],
-    keep_chains: Vec<KeepChainInfo>,
+    keep_chains: &'a [KeepChainInfo],
     pages: Vec<PageRecord>,
     placements: Vec<Placement>,
     warnings: Vec<Diagnostic>,
@@ -64,17 +64,20 @@ struct Paginator<'a> {
     column: u32,
     fonts: &'a docsight_fonts::FontBook,
     hints: &'a crate::headers::LayoutHints,
+    header_cache: &'a mut crate::headers::HeaderFooterCache,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paginate(
     document: &Document,
     ranges: &[SectionRange],
     geometries: &[SectionGeometry],
     measured: &[Measured],
+    keep_chains: &[KeepChainInfo],
     fonts: &docsight_fonts::FontBook,
     hints: &crate::headers::LayoutHints,
+    header_cache: &mut crate::headers::HeaderFooterCache,
 ) -> Result<Pagination, DocsightError> {
-    let keep_chains = build_keep_chains(document, measured, ranges);
     let mut paginator = Paginator {
         document,
         geometries,
@@ -91,6 +94,7 @@ pub(crate) fn paginate(
         column: 0,
         fonts,
         hints,
+        header_cache,
     };
     let last_range = ranges.len().saturating_sub(1);
     for (position, range) in ranges.iter().enumerate() {
@@ -109,12 +113,12 @@ pub(crate) fn paginate(
     })
 }
 
-fn keep_boundary_near(value: f32, boundary: f32) -> bool {
+fn keep_boundary_near(value: f64, boundary: f64) -> bool {
     let scale = value.abs().max(boundary.abs()).max(1.0);
     (value - boundary).abs() <= KEEP_CHAIN_FAST_GUARD * scale
 }
 
-fn build_keep_chains(
+pub(crate) fn build_keep_chains(
     document: &Document,
     measured: &[Measured],
     ranges: &[SectionRange],
@@ -159,7 +163,7 @@ fn build_keep_chains(
             }
             infos[index] = KeepChainInfo {
                 end,
-                fast_height: total as f32,
+                fast_height: total,
                 follower_page_break,
             };
         }
@@ -175,6 +179,7 @@ impl Paginator<'_> {
             return self.open_page(section, true);
         };
         let current_section = current.section;
+        let current_columns = current.geometry.columns;
         let same_page_size = current.geometry.same_page_size(&geometry);
         match start {
             SectionStart::Continuous if !self.pending_break && same_page_size => {
@@ -189,6 +194,9 @@ impl Paginator<'_> {
                 self.cursor = self.cursor.max(geometry.margin_top);
                 self.top = geometry.margin_top;
                 self.bottom = geometry.content_bottom();
+                if geometry.columns < current_columns || self.column >= geometry.columns {
+                    self.column = 0;
+                }
                 Ok(())
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
@@ -255,6 +263,7 @@ impl Paginator<'_> {
             self.document,
             self.fonts,
             self.hints,
+            self.header_cache,
         )?;
         let geometry = record.geometry;
         self.pages.push(record);
@@ -338,26 +347,28 @@ impl Paginator<'_> {
             return Ok(());
         }
         let mut height = info.fast_height;
+        let remaining = self.remaining() as f64;
+        let content_height = self.content_height() as f64;
         if self.has_content
             && (!height.is_finite()
-                || keep_boundary_near(height, self.remaining())
-                || keep_boundary_near(height, self.content_height()))
+                || keep_boundary_near(height, remaining)
+                || keep_boundary_near(height, content_height))
         {
             height = self.exact_keep_height(index, range);
         }
-        if self.has_content && height > self.remaining() && height <= self.content_height() {
+        if self.has_content && height > remaining && height <= content_height {
             self.continue_on_new_page(range.section)?;
         }
         Ok(())
     }
 
-    fn exact_keep_height(&self, index: usize, range: &SectionRange) -> f32 {
+    fn exact_keep_height(&self, index: usize, range: &SectionRange) -> f64 {
         let blocks = &self.document.blocks;
         let end = self.keep_chains[index].end;
-        let mut height = 0.0_f32;
+        let mut height = 0.0_f64;
         let mut next = index;
         while next < end {
-            height += self.measured[next].full_height();
+            height += self.measured[next].full_height() as f64;
             next += 1;
         }
         if end < range.blocks.end {
@@ -367,10 +378,10 @@ impl Paginator<'_> {
                         MINIMUM_SPLIT_LINES
                     } else {
                         1
-                    })
+                    }) as f64
                 }
-                Measured::Table(table) => table.height,
-                Measured::Atomic { height } => *height,
+                Measured::Table(table) => table.height as f64,
+                Measured::Atomic { height } => *height as f64,
             };
         }
         height
@@ -497,26 +508,13 @@ impl Paginator<'_> {
             }
             let end = match end {
                 Some(end) => end,
-                None => table
-                    .emitted
-                    .runs
-                    .iter()
-                    .map(|run| run.bbox.y1)
-                    .filter(|cut| {
-                        *cut > start + 0.001
-                            && *cut <= limit
-                            && !table
-                                .emitted
-                                .runs
-                                .iter()
-                                .any(|run| run.bbox.y0 < *cut - 0.001 && run.bbox.y1 > *cut + 0.001)
-                    })
-                    .max_by(f32::total_cmp)
-                    .ok_or_else(|| DocsightError::UnsupportedFeature {
+                None => table.max_legal_cut(start, limit).ok_or_else(|| {
+                    DocsightError::UnsupportedFeature {
                         feature:
                             "DOCX table row has no legal line boundary within the page content area"
                                 .to_owned(),
-                    })?,
+                    }
+                })?,
             };
             fragments.push(Fragment {
                 page: self.current_page()?,
@@ -589,5 +587,126 @@ fn page_limit() -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "layout page count".to_owned(),
         limit: u64::from(MAX_LAYOUT_PAGES),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docsight_core::{
+        Block, BlockContent, BlockKind, DocumentFormat, DocumentMetadata, IrVersion, LayoutFlags,
+        ParagraphBlock, Section, SectionStart, SourceSpan, TrackedChanges,
+    };
+
+    #[test]
+    fn keep_chain_math_uses_f64_without_f32_rounding_drift() -> Result<(), DocsightError> {
+        let digest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let make_block = |index: u32, keep_with_next: bool| {
+            let path = format!("/word/document.xml::body/p[{index}]");
+            Block {
+                id: ObjectId::new("p", digest, &path),
+                kind: BlockKind::Paragraph,
+                page: None,
+                bbox: None,
+                z_index: 0,
+                reading_order: index,
+                source: SourceSpan::new(path),
+                confidence: 1.0,
+                flags: LayoutFlags {
+                    keep_with_next,
+                    ..Default::default()
+                },
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Paragraph(ParagraphBlock {
+                    text: "Sample".to_owned(),
+                    style_id: None,
+                }),
+            }
+        };
+        let document = Document {
+            version: IrVersion::current(),
+            id: "doc_test".to_owned(),
+            sha256: digest.to_owned(),
+            format: DocumentFormat::Docx,
+            size_bytes: 1,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: vec![Section {
+                id: ObjectId::new("sect", digest, "section[1]"),
+                section_index: 1,
+                page_width_pt: Some(612.0),
+                page_height_pt: Some(792.0),
+                margin_top_pt: Some(72.0),
+                margin_right_pt: Some(72.0),
+                margin_bottom_pt: Some(72.0),
+                margin_left_pt: Some(72.0),
+                header_text: None,
+                footer_text: None,
+                start: SectionStart::NextPage,
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: Some(36.0),
+                footer_distance_pt: Some(36.0),
+                columns: 1,
+                column_spacing_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: Vec::new(),
+                last_block_id: None,
+            }],
+            pages: Vec::new(),
+            blocks: vec![
+                make_block(1, true),
+                make_block(2, true),
+                make_block(3, false),
+            ],
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+        };
+        let measured = vec![
+            Measured::Atomic {
+                height: 16_777_216.0,
+            },
+            Measured::Atomic { height: 1.0 },
+            Measured::Atomic { height: 1.0 },
+        ];
+        let ranges = vec![SectionRange {
+            section: 0,
+            blocks: 0..3,
+        }];
+        let keep_chains = build_keep_chains(&document, &measured, &ranges);
+        assert_eq!(keep_chains[0].fast_height, 16_777_218.0_f64);
+        let fonts = docsight_fonts::FontBook::normalized()?;
+        let hints = crate::headers::LayoutHints {
+            total: 1,
+            sections: vec![1],
+        };
+        let mut header_cache = crate::headers::HeaderFooterCache::default();
+        let paginator = Paginator {
+            document: &document,
+            geometries: &[],
+            measured: &measured,
+            keep_chains: &keep_chains,
+            pages: Vec::new(),
+            placements: Vec::new(),
+            warnings: Vec::new(),
+            cursor: 0.0,
+            top: 0.0,
+            bottom: 0.0,
+            has_content: false,
+            pending_break: false,
+            column: 0,
+            fonts: &fonts,
+            hints: &hints,
+            header_cache: &mut header_cache,
+        };
+        assert_eq!(paginator.exact_keep_height(0, &ranges[0]), 16_777_218.0_f64);
+        Ok(())
     }
 }

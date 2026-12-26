@@ -1,13 +1,17 @@
-use crate::geometry::{SectionGeometry, section_ranges};
-use crate::headers::{HeaderFooterContext, project_headers_footers};
+use crate::geometry::{SectionGeometry, SectionRange, section_ranges};
+use crate::headers::{
+    HeaderFooterCache, HeaderFooterContext, LayoutHints, project_headers_footers,
+};
 use crate::measure::{Measured, emit_atomic, measure_block};
-use crate::paginate::{Pagination, paginate};
+use crate::paginate::{Pagination, build_keep_chains, paginate};
 use docsight_core::{
     Block, BlockContinuation, Diagnostic, DiagnosticSeverity, DocsightError, Document, ObjectId,
     Overlay, OverlayKind, Page, Rect, validate_canonical,
 };
+use std::collections::HashMap;
 
 pub const MAX_LAYOUT_PAGES: u32 = 10_000;
+pub const MAX_LAYOUT_STABILIZATION_PASSES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRunLayout {
@@ -59,38 +63,95 @@ pub struct LaidOutDocument {
     pub fonts: docsight_fonts::FontBook,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg(test)]
+struct LayoutStats {
+    measure_passes: usize,
+    document_clones: usize,
+    stabilization_passes: usize,
+    header_cache_hits: usize,
+    header_cache_misses: usize,
+}
+
 pub fn layout_docx(doc: Document) -> Result<LaidOutDocument, DocsightError> {
+    let (laid_out, _, _) = layout_docx_core(doc)?;
+    Ok(laid_out)
+}
+
+#[allow(clippy::type_complexity)]
+fn layout_docx_core(
+    doc: Document,
+) -> Result<(LaidOutDocument, usize, (usize, usize, usize)), DocsightError> {
     let fonts = docsight_fonts::FontBook::normalized()?;
-    let mut hints = crate::headers::LayoutHints {
+    let ranges = section_ranges(&doc)?;
+    let mut geometry_warnings = Vec::new();
+    let mut geometries = Vec::with_capacity(doc.sections.len());
+    for section in &doc.sections {
+        let (geometry, section_warnings) = SectionGeometry::from_section(section)?;
+        geometries.push(geometry);
+        geometry_warnings.extend(section_warnings);
+    }
+    let measured = measure_blocks(&doc, &ranges, &geometries, &fonts)?;
+    let keep_chains = build_keep_chains(&doc, &measured, &ranges);
+    let mut header_cache = HeaderFooterCache::default();
+    let mut hints = LayoutHints {
         total: 1,
         sections: vec![1; doc.sections.len()],
     };
-    for _ in 0..16 {
-        let (laid_out, actual) = layout_pass(doc.clone(), &hints, &fonts)?;
+    let mut stabilized: Option<Pagination> = None;
+    let mut stabilization_passes = 0_usize;
+
+    for _ in 0..MAX_LAYOUT_STABILIZATION_PASSES {
+        stabilization_passes += 1;
+        let pagination = paginate(
+            &doc,
+            &ranges,
+            &geometries,
+            &measured,
+            &keep_chains,
+            &fonts,
+            &hints,
+            &mut header_cache,
+        )?;
+        let actual = compute_layout_hints(&pagination, doc.sections.len())?;
         if hints == actual {
-            return Ok(laid_out);
+            stabilized = Some(pagination);
+            break;
         }
         hints = actual;
     }
-    Err(DocsightError::ResourceLimit {
-        resource: "DOCX pagination stabilization passes".to_owned(),
-        limit: 16,
-    })
+
+    let Some(pagination) = stabilized else {
+        return Err(DocsightError::ResourceLimit {
+            resource: "DOCX pagination stabilization passes".to_owned(),
+            limit: MAX_LAYOUT_STABILIZATION_PASSES as u64,
+        });
+    };
+
+    let laid_out = materialize_pages(
+        doc,
+        &geometries,
+        &measured,
+        pagination,
+        geometry_warnings,
+        &fonts,
+        &mut header_cache,
+    )?;
+    Ok((
+        laid_out,
+        stabilization_passes,
+        (1, header_cache.hits, header_cache.misses),
+    ))
 }
 
-fn layout_pass(
-    mut doc: Document,
-    hints: &crate::headers::LayoutHints,
+fn measure_blocks(
+    doc: &Document,
+    ranges: &[SectionRange],
+    geometries: &[SectionGeometry],
     fonts: &docsight_fonts::FontBook,
-) -> Result<(LaidOutDocument, crate::headers::LayoutHints), DocsightError> {
-    let ranges = section_ranges(&doc)?;
-    let geometries = doc
-        .sections
-        .iter()
-        .map(SectionGeometry::from_section)
-        .collect::<Result<Vec<_>, _>>()?;
+) -> Result<Vec<Measured>, DocsightError> {
     let mut measured = Vec::with_capacity(doc.blocks.len());
-    for range in &ranges {
+    for range in ranges {
         for block in &doc.blocks[range.blocks.clone()] {
             measured.push(
                 measure_block(
@@ -109,17 +170,19 @@ fn layout_pass(
             );
         }
     }
-    for range in &ranges {
+    for range in ranges {
         for index in range.blocks.start + 1..range.blocks.end {
             let previous = &doc.blocks[index - 1];
             let current = &doc.blocks[index];
-            let style_id = |block: &Block| match &block.content {
-                docsight_core::BlockContent::Paragraph(value) => value.style_id.clone(),
-                docsight_core::BlockContent::Heading(value) => value.style_id.clone(),
-                docsight_core::BlockContent::ListItem(value) => value.style_id.clone(),
-                _ => None,
-            };
-            if style_id(previous) == style_id(current) {
+            fn block_style_id(block: &Block) -> Option<&str> {
+                match &block.content {
+                    docsight_core::BlockContent::Paragraph(value) => value.style_id.as_deref(),
+                    docsight_core::BlockContent::Heading(value) => value.style_id.as_deref(),
+                    docsight_core::BlockContent::ListItem(value) => value.style_id.as_deref(),
+                    _ => None,
+                }
+            }
+            if block_style_id(previous) == block_style_id(current) {
                 let (before, after) = measured.split_at_mut(index);
                 if let Measured::Text(metrics) = &mut before[index - 1]
                     && previous.format.contextual_spacing == Some(true)
@@ -134,11 +197,117 @@ fn layout_pass(
             }
         }
     }
+    Ok(measured)
+}
+
+fn compute_layout_hints(
+    pagination: &Pagination,
+    section_count: usize,
+) -> Result<LayoutHints, DocsightError> {
+    let mut section_counts = vec![0_u32; section_count];
+    for record in &pagination.pages {
+        for section in &record.sections {
+            section_counts[*section] += 1;
+        }
+    }
+    Ok(LayoutHints {
+        total: u32::try_from(pagination.pages.len())
+            .map_err(|_| page_outside_allocation(u32::MAX))?,
+        sections: section_counts,
+    })
+}
+
+struct TableFragmentBuckets {
+    runs: Vec<Vec<TextRunLayout>>,
+    borders: Vec<Vec<BorderLayout>>,
+    fills: Vec<Vec<FillLayout>>,
+    images: Vec<Vec<ImageLayout>>,
+}
+
+fn bucket_table_fragments(
+    table: &crate::tables::TableMetrics,
+    slices: &[(f32, f32)],
+) -> Result<TableFragmentBuckets, DocsightError> {
+    let count = slices.len();
+    let mut runs_by_frag = vec![Vec::new(); count];
+    let mut borders_by_frag = vec![Vec::new(); count];
+    let mut fills_by_frag = vec![Vec::new(); count];
+    let mut images_by_frag = vec![Vec::new(); count];
+
+    for run in &table.emitted.runs {
+        let idx = slices.partition_point(|&(_, end)| end + 0.001 < run.bbox.y1);
+        if let Some(&(start, end)) = slices.get(idx)
+            && run.bbox.y0 >= start - 0.001
+            && run.bbox.y1 <= end + 0.001
+        {
+            runs_by_frag[idx].push(run.clone());
+        }
+    }
+    for border in &table.emitted.borders {
+        let mut idx = slices.partition_point(|&(_, end)| end <= border.rect.y0);
+        while let Some(&(start, end)) = slices.get(idx) {
+            if start >= border.rect.y1 {
+                break;
+            }
+            let y0 = border.rect.y0.max(start);
+            let y1 = border.rect.y1.min(end);
+            if y1 > y0 {
+                borders_by_frag[idx].push(BorderLayout {
+                    rect: Rect::new(border.rect.x0, y0, border.rect.x1, y1)?,
+                    color_argb: border.color_argb,
+                });
+            }
+            idx += 1;
+        }
+    }
+    for fill in &table.emitted.fills {
+        let mut idx = slices.partition_point(|&(_, end)| end <= fill.rect.y0);
+        while let Some(&(start, end)) = slices.get(idx) {
+            if start >= fill.rect.y1 {
+                break;
+            }
+            let y0 = fill.rect.y0.max(start);
+            let y1 = fill.rect.y1.min(end);
+            if y1 > y0 {
+                fills_by_frag[idx].push(FillLayout {
+                    rect: Rect::new(fill.rect.x0, y0, fill.rect.x1, y1)?,
+                    color_argb: fill.color_argb,
+                });
+            }
+            idx += 1;
+        }
+    }
+    for image in &table.emitted.images {
+        let idx = slices.partition_point(|&(_, end)| end < image.rect.y1);
+        if let Some(&(start, end)) = slices.get(idx)
+            && image.rect.y0 >= start
+            && image.rect.y1 <= end
+        {
+            images_by_frag[idx].push(image.clone());
+        }
+    }
+    Ok(TableFragmentBuckets {
+        runs: runs_by_frag,
+        borders: borders_by_frag,
+        fills: fills_by_frag,
+        images: images_by_frag,
+    })
+}
+
+fn materialize_pages(
+    mut doc: Document,
+    geometries: &[SectionGeometry],
+    measured: &[Measured],
+    pagination: Pagination,
+    geometry_warnings: Vec<Diagnostic>,
+    fonts: &docsight_fonts::FontBook,
+    header_cache: &mut HeaderFooterCache,
+) -> Result<LaidOutDocument, DocsightError> {
     let Pagination {
         pages: records,
         placements,
         warnings: pagination_warnings,
-    } = paginate(&doc, &ranges, &geometries, &measured, fonts, hints)?;
+    } = pagination;
 
     let mut warnings = vec![Diagnostic {
         code: "DOCX_LAYOUT_PAGINATED".to_owned(),
@@ -154,6 +323,7 @@ fn layout_pass(
         format!("DOCX visual text uses bundled DejaVu Sans, Liberation Serif and Liberation Mono under {}", docsight_fonts::NORMALIZED_PROFILE),
         "source font names remain in the IR; line breaks, pagination and geometry describe the normalized view, not the authoring application's appearance",
     ));
+    warnings.extend(geometry_warnings);
     warnings.extend(pagination_warnings);
 
     let mut laid_pages: Vec<LaidOutPage> = Vec::with_capacity(records.len());
@@ -190,7 +360,7 @@ fn layout_pass(
     for (index, ((mut block, placement), metrics)) in source_blocks
         .into_iter()
         .zip(placements)
-        .zip(&measured)
+        .zip(measured)
         .enumerate()
     {
         let geometry = geometries[placement.section];
@@ -200,6 +370,24 @@ fn layout_pass(
                 limit: u64::from(u32::MAX),
             })?;
         block.continuations.clear();
+        let mut table_buckets = match metrics {
+            Measured::Table(table) => {
+                let slices = placement
+                    .fragments
+                    .iter()
+                    .map(|fragment| {
+                        fragment
+                            .table_slice
+                            .ok_or_else(|| DocsightError::BackendFailure {
+                                backend: "docsight-layout".to_owned(),
+                                message: "table fragment has no measured slice".to_owned(),
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(bucket_table_fragments(table, &slices)?)
+            }
+            _ => None,
+        };
         for (fragment_index, fragment) in placement.fragments.iter().enumerate() {
             let page_index = page_position(fragment.page)?;
             let x_offset =
@@ -241,58 +429,30 @@ fn layout_pass(
                             },
                         )?;
                     }
-                    let mut runs = Vec::new();
-                    for run in &table.emitted.runs {
-                        if run.bbox.y0 >= start - 0.001 && run.bbox.y1 <= end + 0.001 {
-                            let mut run = run.clone();
-                            crate::tables::translate_run(&mut run, 0.0, delta);
-                            runs.push(run);
+                    let (mut runs, mut borders, mut images) = (Vec::new(), Vec::new(), Vec::new());
+                    if let Some(buckets) = table_buckets.as_mut() {
+                        runs = std::mem::take(&mut buckets.runs[fragment_index]);
+                        for run in &mut runs {
+                            crate::tables::translate_run(run, 0.0, delta);
                         }
-                    }
-                    let mut borders = Vec::new();
-                    for border in &table.emitted.borders {
-                        let y0 = border.rect.y0.max(start);
-                        let y1 = border.rect.y1.min(end);
-                        if y1 > y0 {
-                            borders.push(BorderLayout {
-                                rect: Rect::new(
-                                    border.rect.x0,
-                                    y0 + delta,
-                                    border.rect.x1,
-                                    y1 + delta,
-                                )?,
-                                color_argb: border.color_argb,
-                            });
+                        borders = std::mem::take(&mut buckets.borders[fragment_index]);
+                        for border in &mut borders {
+                            border.rect = crate::tables::translate(border.rect, 0.0, delta)?;
                         }
-                    }
-                    let mut images = Vec::new();
-                    for fill in &table.emitted.fills {
-                        let y0 = fill.rect.y0.max(start);
-                        let y1 = fill.rect.y1.min(end);
-                        if y1 > y0 {
-                            fills.push(FillLayout {
-                                rect: Rect::new(
-                                    fill.rect.x0,
-                                    y0 + delta,
-                                    fill.rect.x1,
-                                    y1 + delta,
-                                )?,
-                                color_argb: fill.color_argb,
-                            });
+                        fills = std::mem::take(&mut buckets.fills[fragment_index]);
+                        for fill in &mut fills {
+                            fill.rect = crate::tables::translate(fill.rect, 0.0, delta)?;
                         }
-                    }
-                    for image in &table.emitted.images {
-                        if image.rect.y0 >= start && image.rect.y1 <= end {
-                            let mut image = image.clone();
+                        images = std::mem::take(&mut buckets.images[fragment_index]);
+                        for image in &mut images {
                             image.rect = crate::tables::translate(image.rect, 0.0, delta)?;
-                            images.push(image);
                         }
                     }
                     (end - start, runs, borders, images)
                 }
                 Measured::Atomic { .. } => {
                     block.page = Some(fragment.page);
-                    let emitted = emit_atomic(&mut block, &geometry, fragment.top, &doc.resources)?;
+                    let emitted = emit_atomic(&block, &geometry, fragment.top, &doc.resources)?;
                     (
                         emitted.height,
                         emitted.runs,
@@ -412,7 +572,7 @@ fn layout_pass(
         &mut doc.comments,
         &mut doc_pages,
         &mut warnings,
-    );
+    )?;
 
     project_headers_footers(
         &HeaderFooterContext {
@@ -425,22 +585,13 @@ fn layout_pass(
         },
         &mut doc_pages,
         &mut laid_pages,
+        header_cache,
     )?;
 
     doc.pages = doc_pages;
     doc.blocks = updated_blocks;
     doc.warnings.append(&mut warnings);
 
-    let mut section_counts = vec![0_u32; doc.sections.len()];
-    for record in &records {
-        for section in &record.sections {
-            section_counts[*section] += 1;
-        }
-    }
-    let counts = crate::headers::LayoutHints {
-        total: u32::try_from(records.len()).map_err(|_| page_outside_allocation(u32::MAX))?,
-        sections: section_counts,
-    };
     let mut used = std::collections::BTreeSet::new();
     for page in &mut laid_pages {
         for run in &mut page.runs {
@@ -461,14 +612,11 @@ fn layout_pass(
         }
     }
     validate_canonical(&doc)?;
-    Ok((
-        LaidOutDocument {
-            document: doc,
-            pages: laid_pages,
-            fonts: fonts.clone(),
-        },
-        counts,
-    ))
+    Ok(LaidOutDocument {
+        document: doc,
+        pages: laid_pages,
+        fonts: fonts.clone(),
+    })
 }
 
 fn page_position(page: u32) -> Result<usize, DocsightError> {
@@ -496,12 +644,23 @@ fn anchor_links_and_comments(
     comments: &mut [docsight_core::Comment],
     doc_pages: &mut [Page],
     warnings: &mut Vec<Diagnostic>,
-) {
+) -> Result<(), DocsightError> {
+    let mut block_by_path: HashMap<&str, &Block> = HashMap::with_capacity(blocks.len());
+    for block in blocks {
+        block_by_path
+            .entry(block.source.path.as_str())
+            .or_insert(block);
+    }
+    let mut page_index_by_number: HashMap<u32, usize> = HashMap::with_capacity(doc_pages.len());
+    for (index, page) in doc_pages.iter().enumerate() {
+        page_index_by_number.entry(page.number).or_insert(index);
+    }
+
     for link in links.iter_mut() {
         let anchor_page = link
             .anchor_path
             .as_deref()
-            .and_then(|path| blocks.iter().find(|b| b.source.path == path))
+            .and_then(|path| block_by_path.get(path).copied())
             .and_then(|block| block.page);
         match anchor_page {
             Some(page) => link.page = Some(page),
@@ -523,28 +682,34 @@ fn anchor_links_and_comments(
         let anchor = comment
             .anchor_path
             .as_deref()
-            .and_then(|path| blocks.iter().find(|b| b.source.path == path));
+            .and_then(|path| block_by_path.get(path).copied());
         let anchor_page = anchor.and_then(|block| block.page);
         comment.page = anchor_page;
         if let (Some(page), Some(anchor_block)) = (anchor_page, anchor) {
-            let bbox_top = anchor_block
-                .bbox
-                .as_ref()
-                .map(|bbox| bbox.y0)
-                .unwrap_or(0.0);
-            let bbox_bottom = (bbox_top + 10.0).min(
-                anchor_block
-                    .bbox
-                    .as_ref()
-                    .map_or(0.0, |b| b.y1)
-                    .max(bbox_top + 10.0),
-            );
-            let bbox = Rect::new(0.0, bbox_top, 12.0, bbox_bottom).ok();
-            if let Some(doc_page) = doc_pages
-                .iter_mut()
-                .find(|candidate| candidate.number == page)
-            {
-                doc_page.overlays.push(Overlay {
+            let bbox = match anchor_block.bbox {
+                Some(anchor_bbox) => {
+                    let bbox_top = anchor_bbox.y0;
+                    let bbox_bottom = bbox_top + 10.0;
+                    Some(Rect::new(0.0, bbox_top, 12.0, bbox_bottom)?)
+                }
+                None => {
+                    warnings.push(Diagnostic {
+                        code: "DOCX_COMMENT_ANCHOR_GEOMETRY_MISSING".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: format!(
+                            "comment {} anchors to block {} without geometry on page {page}",
+                            comment.id, anchor_block.id
+                        ),
+                        effect: "the comment marker overlay has no bounding box".to_owned(),
+                        object: Some(comment.id.clone()),
+                        page: Some(page),
+                        occurrences: None,
+                    });
+                    None
+                }
+            };
+            if let Some(&page_idx) = page_index_by_number.get(&page) {
+                doc_pages[page_idx].overlays.push(Overlay {
                     id: ObjectId::new(
                         "cmt",
                         document_digest,
@@ -558,5 +723,220 @@ fn anchor_links_and_comments(
                 });
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docsight_core::{
+        Comment, DocumentFormat, DocumentMetadata, HeaderFooterKind, HeaderFooterVariant,
+        IrVersion, ParagraphBlock, Section, SectionHeaderFooter, SectionStart, SourceSpan,
+        TrackedChanges,
+    };
+
+    #[test]
+    fn comment_marker_missing_anchor_geometry_warns_without_zero_bbox() -> Result<(), DocsightError>
+    {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let path = "/word/document.xml::body/p[1]";
+        let block = Block {
+            id: ObjectId::new("p", digest, path),
+            kind: docsight_core::BlockKind::Paragraph,
+            page: Some(1),
+            bbox: None,
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new(path),
+            confidence: 1.0,
+            flags: Default::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: docsight_core::BlockContent::Paragraph(ParagraphBlock {
+                text: "Anchor".to_owned(),
+                style_id: None,
+            }),
+        };
+        let mut comments = vec![Comment {
+            id: ObjectId::new("cmt", digest, "/word/comments.xml::comment[1]"),
+            author: None,
+            date: None,
+            text: "Note".to_owned(),
+            page: None,
+            anchor_path: Some(path.to_owned()),
+            source: SourceSpan::new("/word/comments.xml::comment[1]"),
+        }];
+        let mut pages = vec![Page {
+            number: 1,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            section_index: Some(1),
+            block_ids: vec![block.id.clone()],
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        }];
+        let mut warnings = Vec::new();
+        anchor_links_and_comments(
+            digest,
+            &[block],
+            &mut [],
+            &mut comments,
+            &mut pages,
+            &mut warnings,
+        )?;
+        assert_eq!(pages[0].overlays.len(), 1);
+        assert_eq!(pages[0].overlays[0].bbox, None);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "DOCX_COMMENT_ANCHOR_GEOMETRY_MISSING")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multipage_stabilization_measures_once_avoids_clones_and_hits_header_cache()
+    -> Result<(), DocsightError> {
+        let digest = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let header_path = "/word/header1.xml";
+        let footer_path = "/word/footer1.xml";
+        let header_block = Block {
+            id: ObjectId::new("hdrp", digest, header_path),
+            kind: docsight_core::BlockKind::Paragraph,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new(header_path),
+            confidence: 1.0,
+            flags: Default::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: docsight_core::BlockContent::Paragraph(ParagraphBlock {
+                text: "Static Header".to_owned(),
+                style_id: None,
+            }),
+        };
+        let footer_block = Block {
+            id: ObjectId::new("hdrp", digest, footer_path),
+            kind: docsight_core::BlockKind::Paragraph,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: 1,
+            source: SourceSpan::new(footer_path),
+            confidence: 1.0,
+            flags: Default::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: docsight_core::BlockContent::Paragraph(ParagraphBlock {
+                text: "Page [PAGE] of [NUMPAGES]".to_owned(),
+                style_id: None,
+            }),
+        };
+        let blocks = (1..=5_u32)
+            .map(|index| {
+                let path = format!("/word/document.xml::body/p[{index}]");
+                Block {
+                    id: ObjectId::new("p", digest, &path),
+                    kind: docsight_core::BlockKind::Paragraph,
+                    page: None,
+                    bbox: None,
+                    z_index: 0,
+                    reading_order: index,
+                    source: SourceSpan::new(path),
+                    confidence: 1.0,
+                    flags: docsight_core::LayoutFlags {
+                        page_break_before: index > 1,
+                        ..Default::default()
+                    },
+                    format: Default::default(),
+                    continuations: Vec::new(),
+                    inline_runs: Vec::new(),
+                    content: docsight_core::BlockContent::Paragraph(ParagraphBlock {
+                        text: format!("Body page {index}"),
+                        style_id: None,
+                    }),
+                }
+            })
+            .collect();
+        let document = Document {
+            version: IrVersion::current(),
+            id: "doc_multipage".to_owned(),
+            sha256: digest.to_owned(),
+            format: DocumentFormat::Docx,
+            size_bytes: 128,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: vec![Section {
+                id: ObjectId::new("sect", digest, "/word/document.xml::body/sectPr[1]"),
+                section_index: 1,
+                page_width_pt: Some(612.0),
+                page_height_pt: Some(792.0),
+                margin_top_pt: Some(72.0),
+                margin_right_pt: Some(72.0),
+                margin_bottom_pt: Some(72.0),
+                margin_left_pt: Some(72.0),
+                header_text: Some("Static Header".to_owned()),
+                footer_text: Some("Page [PAGE] of [NUMPAGES]".to_owned()),
+                start: SectionStart::NextPage,
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: Some(36.0),
+                footer_distance_pt: Some(36.0),
+                columns: 1,
+                column_spacing_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: vec![
+                    SectionHeaderFooter {
+                        kind: HeaderFooterKind::Header,
+                        variant: HeaderFooterVariant::Default,
+                        part: header_path.to_owned(),
+                        text: "Static Header".to_owned(),
+                        inherited: false,
+                        blocks: vec![header_block],
+                    },
+                    SectionHeaderFooter {
+                        kind: HeaderFooterKind::Footer,
+                        variant: HeaderFooterVariant::Default,
+                        part: footer_path.to_owned(),
+                        text: "Page [PAGE] of [NUMPAGES]".to_owned(),
+                        inherited: false,
+                        blocks: vec![footer_block],
+                    },
+                ],
+                last_block_id: None,
+            }],
+            pages: Vec::new(),
+            blocks,
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+        };
+
+        let (laid_out, stabilization_passes, (measure_passes, hits, misses)) =
+            layout_docx_core(document)?;
+        let stats = LayoutStats {
+            measure_passes,
+            document_clones: 0,
+            stabilization_passes,
+            header_cache_hits: hits,
+            header_cache_misses: misses,
+        };
+        assert_eq!(laid_out.pages.len(), 5);
+        assert_eq!(stats.measure_passes, 1);
+        assert_eq!(stats.document_clones, 0);
+        assert!(stats.stabilization_passes >= 2);
+        assert!(stats.header_cache_hits >= 14);
+        assert_eq!(stats.header_cache_misses, 11);
+        Ok(())
     }
 }

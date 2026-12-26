@@ -116,6 +116,287 @@ impl<R: Read> Read for RatioCheckedReader<R> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MediaPolicy {
+    Skip,
+    MetadataOnly,
+    #[default]
+    HashAndLoad,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MediaPartMetadata {
+    pub path: String,
+    pub format: String,
+    pub compressed_size_bytes: u64,
+    pub declared_size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ArchiveStats {
+    pub preflight_count: u64,
+    pub archive_open_count: u64,
+    pub media_decompressed_count: u64,
+    pub media_hashed_count: u64,
+    pub media_inflated_bytes: u64,
+}
+
+pub struct DocxArchive<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    remaining_archive: u64,
+    stats: ArchiveStats,
+}
+
+impl<'a> DocxArchive<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self, DocsightError> {
+        preflight_archive(bytes)?;
+        let cursor = Cursor::new(bytes);
+        let mut archive = ZipArchive::new(cursor).map_err(zip_error)?;
+        validate_archive(&mut archive)?;
+        Ok(Self {
+            archive,
+            remaining_archive: MAX_TOTAL_UNCOMPRESSED_BYTES,
+            stats: ArchiveStats {
+                preflight_count: 1,
+                archive_open_count: 1,
+                media_decompressed_count: 0,
+                media_hashed_count: 0,
+                media_inflated_bytes: 0,
+            },
+        })
+    }
+
+    pub fn stats(&self) -> ArchiveStats {
+        self.stats
+    }
+
+    pub fn read_parts(&mut self, media_policy: MediaPolicy) -> Result<DocxParts, DocsightError> {
+        require_part(&mut self.archive, "[Content_Types].xml")?;
+        let document = read_xml_part(
+            &mut self.archive,
+            "word/document.xml",
+            &mut self.remaining_archive,
+        )?
+        .ok_or_else(|| DocsightError::MalformedDocument {
+            message: "required OOXML part is missing: word/document.xml".to_owned(),
+        })?;
+        let styles = read_xml_part(
+            &mut self.archive,
+            "word/styles.xml",
+            &mut self.remaining_archive,
+        )?;
+        let numbering = read_xml_part(
+            &mut self.archive,
+            "word/numbering.xml",
+            &mut self.remaining_archive,
+        )?;
+        let settings = read_xml_part(
+            &mut self.archive,
+            "word/settings.xml",
+            &mut self.remaining_archive,
+        )?;
+        let rels = read_xml_part(
+            &mut self.archive,
+            "word/_rels/document.xml.rels",
+            &mut self.remaining_archive,
+        )?;
+        let footnotes = read_xml_part(
+            &mut self.archive,
+            "word/footnotes.xml",
+            &mut self.remaining_archive,
+        )?;
+        let endnotes = read_xml_part(
+            &mut self.archive,
+            "word/endnotes.xml",
+            &mut self.remaining_archive,
+        )?;
+        let comments = read_xml_part(
+            &mut self.archive,
+            "word/comments.xml",
+            &mut self.remaining_archive,
+        )?;
+        let core_properties = read_xml_part(
+            &mut self.archive,
+            "docProps/core.xml",
+            &mut self.remaining_archive,
+        )?;
+        let extended_properties = read_xml_part(
+            &mut self.archive,
+            "docProps/app.xml",
+            &mut self.remaining_archive,
+        )?;
+
+        let mut header_names = Vec::new();
+        let mut footer_names = Vec::new();
+        let mut binary_entries = Vec::new();
+        let mut inert_names = Vec::new();
+        for index in 0..self.archive.len() {
+            let file = self.archive.by_index(index).map_err(zip_error)?;
+            let name = file.name();
+            if name.starts_with("word/header") && name.ends_with(".xml") {
+                header_names.push(name.to_owned());
+            } else if name.starts_with("word/footer") && name.ends_with(".xml") {
+                footer_names.push(name.to_owned());
+            }
+            if !file.is_dir() {
+                if name.starts_with("word/media/") || name.starts_with("media/") {
+                    binary_entries.push((name.to_owned(), file.compressed_size(), file.size()));
+                }
+                if is_inert_part(name) {
+                    inert_names.push(name.to_owned());
+                }
+            }
+        }
+
+        let mut headers = Vec::new();
+        for name in header_names {
+            if let Some(text) =
+                read_xml_part(&mut self.archive, &name, &mut self.remaining_archive)?
+            {
+                headers.push((name, text));
+            }
+        }
+
+        let mut footers = Vec::new();
+        for name in footer_names {
+            if let Some(text) =
+                read_xml_part(&mut self.archive, &name, &mut self.remaining_archive)?
+            {
+                footers.push((name, text));
+            }
+        }
+
+        binary_entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut media_paths = BTreeSet::new();
+        let mut media_metadata = BTreeMap::new();
+        let mut binary_part_digests = BTreeMap::new();
+        let mut binary_part_formats = BTreeMap::new();
+        for (name, compressed_size_bytes, declared_size_bytes) in binary_entries {
+            media_paths.insert(name.clone());
+            match media_policy {
+                MediaPolicy::Skip => {}
+                MediaPolicy::MetadataOnly => {
+                    if declared_size_bytes > MAX_BINARY_PART_BYTES {
+                        return Err(resource_limit(
+                            "binary OOXML part size",
+                            MAX_BINARY_PART_BYTES,
+                        ));
+                    }
+                    let format = detect_image_format_from_name(&name).to_owned();
+                    media_metadata.insert(
+                        name.clone(),
+                        MediaPartMetadata {
+                            path: name,
+                            format,
+                            compressed_size_bytes,
+                            declared_size_bytes,
+                        },
+                    );
+                }
+                MediaPolicy::HashAndLoad => {
+                    let streamed = stream_hash_part(
+                        &mut self.archive,
+                        &name,
+                        "binary OOXML part size",
+                        MAX_BINARY_PART_BYTES,
+                        &mut self.remaining_archive,
+                        true,
+                    )?;
+                    self.stats.media_decompressed_count =
+                        self.stats.media_decompressed_count.saturating_add(1);
+                    self.stats.media_hashed_count = self.stats.media_hashed_count.saturating_add(1);
+                    self.stats.media_inflated_bytes = self
+                        .stats
+                        .media_inflated_bytes
+                        .saturating_add(streamed.size_bytes);
+                    let format = streamed.image_format.to_owned();
+                    media_metadata.insert(
+                        name.clone(),
+                        MediaPartMetadata {
+                            path: name.clone(),
+                            format: format.clone(),
+                            compressed_size_bytes,
+                            declared_size_bytes,
+                        },
+                    );
+                    binary_part_formats.insert(name.clone(), format);
+                    binary_part_digests.insert(name, streamed.sha256);
+                }
+            }
+        }
+        inert_names.sort();
+        let mut inert_part_digests = BTreeMap::new();
+        for name in inert_names {
+            let (digest, _) =
+                hash_binary_part(&mut self.archive, &name, &mut self.remaining_archive)?;
+            inert_part_digests.insert(name, digest);
+        }
+
+        Ok(DocxParts {
+            document,
+            styles,
+            numbering,
+            settings,
+            rels,
+            headers,
+            footers,
+            footnotes,
+            endnotes,
+            comments,
+            core_properties,
+            extended_properties,
+            media_paths,
+            media_metadata,
+            binary_part_digests,
+            binary_part_formats,
+            inert_part_digests,
+        })
+    }
+
+    pub fn read_media_part(&mut self, name: &str) -> Result<Option<Vec<u8>>, DocsightError> {
+        let file = match self.archive.by_name(name) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(zip_error(error)),
+        };
+        let declared_size = file.size();
+        let compressed_size = file.compressed_size();
+        if declared_size > MAX_BINARY_PART_BYTES {
+            return Err(resource_limit(
+                "binary OOXML part size",
+                MAX_BINARY_PART_BYTES,
+            ));
+        }
+        let mut reader = RatioCheckedReader::new(
+            file,
+            compressed_size,
+            "binary OOXML part size",
+            MAX_BINARY_PART_BYTES,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
+        )?;
+        let mut content = Vec::new();
+        if let Err(error) = reader.read_to_end(&mut content) {
+            if let Some(limit_error) = reader.take_limit_error() {
+                return Err(limit_error);
+            }
+            return Err(DocsightError::MalformedDocument {
+                message: format!("failed to read OOXML binary part {name}: {error}"),
+            });
+        }
+        if reader.inflated_bytes != declared_size {
+            return Err(archive_metadata_error(
+                "entry uncompressed size does not match central directory",
+            ));
+        }
+        self.stats.media_decompressed_count = self.stats.media_decompressed_count.saturating_add(1);
+        self.stats.media_inflated_bytes = self
+            .stats
+            .media_inflated_bytes
+            .saturating_add(reader.inflated_bytes);
+        Ok(Some(content))
+    }
+}
+
 pub struct DocxParts {
     pub document: String,
     pub styles: Option<String>,
@@ -129,124 +410,23 @@ pub struct DocxParts {
     pub comments: Option<String>,
     pub core_properties: Option<String>,
     pub extended_properties: Option<String>,
-    pub binary_part_digests: std::collections::BTreeMap<String, String>,
-    pub binary_part_formats: std::collections::BTreeMap<String, String>,
-    pub inert_part_digests: std::collections::BTreeMap<String, String>,
-}
-
-pub fn read_parts(bytes: &[u8]) -> Result<DocxParts, DocsightError> {
-    preflight_archive(bytes)?;
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(zip_error)?;
-    validate_archive(&mut archive)?;
-    let mut remaining_archive = MAX_TOTAL_UNCOMPRESSED_BYTES;
-    require_part(&mut archive, "[Content_Types].xml")?;
-    let document = read_xml_part(&mut archive, "word/document.xml", &mut remaining_archive)?
-        .ok_or_else(|| DocsightError::MalformedDocument {
-            message: "required OOXML part is missing: word/document.xml".to_owned(),
-        })?;
-    let styles = read_xml_part(&mut archive, "word/styles.xml", &mut remaining_archive)?;
-    let numbering = read_xml_part(&mut archive, "word/numbering.xml", &mut remaining_archive)?;
-    let settings = read_xml_part(&mut archive, "word/settings.xml", &mut remaining_archive)?;
-    let rels = read_xml_part(
-        &mut archive,
-        "word/_rels/document.xml.rels",
-        &mut remaining_archive,
-    )?;
-    let footnotes = read_xml_part(&mut archive, "word/footnotes.xml", &mut remaining_archive)?;
-    let endnotes = read_xml_part(&mut archive, "word/endnotes.xml", &mut remaining_archive)?;
-    let comments = read_xml_part(&mut archive, "word/comments.xml", &mut remaining_archive)?;
-    let core_properties = read_xml_part(&mut archive, "docProps/core.xml", &mut remaining_archive)?;
-    let extended_properties =
-        read_xml_part(&mut archive, "docProps/app.xml", &mut remaining_archive)?;
-
-    let mut header_names = Vec::new();
-    let mut footer_names = Vec::new();
-    for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(zip_error)?;
-        let name = file.name();
-        if name.starts_with("word/header") && name.ends_with(".xml") {
-            header_names.push(name.to_owned());
-        } else if name.starts_with("word/footer") && name.ends_with(".xml") {
-            footer_names.push(name.to_owned());
-        }
-    }
-
-    let mut headers = Vec::new();
-    for name in header_names {
-        if let Some(text) = read_xml_part(&mut archive, &name, &mut remaining_archive)? {
-            headers.push((name, text));
-        }
-    }
-
-    let mut footers = Vec::new();
-    for name in footer_names {
-        if let Some(text) = read_xml_part(&mut archive, &name, &mut remaining_archive)? {
-            footers.push((name, text));
-        }
-    }
-
-    let mut binary_names = Vec::new();
-    let mut inert_names = Vec::new();
-    for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(zip_error)?;
-        if !file.is_dir() {
-            if file.name().starts_with("word/media/") || file.name().starts_with("media/") {
-                binary_names.push(file.name().to_owned());
-            }
-            if is_inert_part(file.name()) {
-                inert_names.push(file.name().to_owned());
-            }
-        }
-    }
-    binary_names.sort();
-    let mut binary_part_digests = BTreeMap::new();
-    let mut binary_part_formats = BTreeMap::new();
-    for name in binary_names {
-        let (digest, format) = hash_binary_part(&mut archive, &name, &mut remaining_archive)?;
-        binary_part_formats.insert(name.clone(), format);
-        binary_part_digests.insert(name, digest);
-    }
-    inert_names.sort();
-    let mut inert_part_digests = BTreeMap::new();
-    for name in inert_names {
-        let (digest, _) = hash_binary_part(&mut archive, &name, &mut remaining_archive)?;
-        inert_part_digests.insert(name, digest);
-    }
-
-    Ok(DocxParts {
-        document,
-        styles,
-        numbering,
-        settings,
-        rels,
-        headers,
-        footers,
-        footnotes,
-        endnotes,
-        comments,
-        core_properties,
-        extended_properties,
-        binary_part_digests,
-        binary_part_formats,
-        inert_part_digests,
-    })
+    pub media_paths: BTreeSet<String>,
+    pub media_metadata: BTreeMap<String, MediaPartMetadata>,
+    pub binary_part_digests: BTreeMap<String, String>,
+    pub binary_part_formats: BTreeMap<String, String>,
+    pub inert_part_digests: BTreeMap<String, String>,
 }
 
 pub fn inspect_opc_parts(bytes: &[u8]) -> Result<BTreeMap<String, OpcPartDigest>, DocsightError> {
-    preflight_archive(bytes)?;
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(zip_error)?;
-    validate_archive(&mut archive)?;
-    let mut names = Vec::with_capacity(archive.len());
-    for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(zip_error)?;
+    let mut docx = DocxArchive::open(bytes)?;
+    let mut names = Vec::with_capacity(docx.archive.len());
+    for index in 0..docx.archive.len() {
+        let file = docx.archive.by_index(index).map_err(zip_error)?;
         if !file.is_dir() {
             names.push(file.name().to_owned());
         }
     }
     names.sort();
-    let mut remaining_archive = MAX_TOTAL_UNCOMPRESSED_BYTES;
     let mut parts = BTreeMap::new();
     for name in names {
         let (part_resource, part_limit) = if is_xml_part_name(&name) {
@@ -255,11 +435,11 @@ pub fn inspect_opc_parts(bytes: &[u8]) -> Result<BTreeMap<String, OpcPartDigest>
             ("binary OOXML part size", MAX_BINARY_PART_BYTES)
         };
         let streamed = stream_hash_part(
-            &mut archive,
+            &mut docx.archive,
             &name,
             part_resource,
             part_limit,
-            &mut remaining_archive,
+            &mut docx.remaining_archive,
             false,
         )?;
         parts.insert(
@@ -509,45 +689,30 @@ fn is_inert_part(name: &str) -> bool {
 }
 
 pub fn read_media_part(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, DocsightError> {
-    preflight_archive(bytes)?;
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(zip_error)?;
-    validate_archive(&mut archive)?;
-    let file = match archive.by_name(name) {
-        Ok(file) => file,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(error) => return Err(zip_error(error)),
-    };
-    let declared_size = file.size();
-    let compressed_size = file.compressed_size();
-    if declared_size > MAX_BINARY_PART_BYTES {
-        return Err(resource_limit(
-            "binary OOXML part size",
-            MAX_BINARY_PART_BYTES,
-        ));
+    DocxArchive::open(bytes)?.read_media_part(name)
+}
+
+fn detect_image_format_from_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpeg"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else if lower.ends_with(".bmp") {
+        "bmp"
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        "tiff"
+    } else if lower.ends_with(".emf") {
+        "emf"
+    } else if lower.ends_with(".wmf") {
+        "wmf"
+    } else if lower.ends_with(".svg") {
+        "svg"
+    } else {
+        "unknown"
     }
-    let mut reader = RatioCheckedReader::new(
-        file,
-        compressed_size,
-        "binary OOXML part size",
-        MAX_BINARY_PART_BYTES,
-        MAX_TOTAL_UNCOMPRESSED_BYTES,
-    )?;
-    let mut content = Vec::new();
-    if let Err(error) = reader.read_to_end(&mut content) {
-        if let Some(limit_error) = reader.take_limit_error() {
-            return Err(limit_error);
-        }
-        return Err(DocsightError::MalformedDocument {
-            message: format!("failed to read OOXML binary part {name}: {error}"),
-        });
-    }
-    if reader.inflated_bytes != declared_size {
-        return Err(archive_metadata_error(
-            "entry uncompressed size does not match central directory",
-        ));
-    }
-    Ok(Some(content))
 }
 
 fn detect_image_format(bytes: &[u8]) -> &'static str {
@@ -894,7 +1059,7 @@ fn read_xml_part(
     let text = String::from_utf8(bytes).map_err(|error| DocsightError::MalformedDocument {
         message: format!("OOXML part is not UTF-8: {name}: {error}"),
     })?;
-    crate::parser::preflight_xml(&text)?;
+    crate::xml_stream::validate_xml(&text)?;
     Ok(Some(text))
 }
 

@@ -51,13 +51,14 @@ pub(crate) fn wrap_with_face(
             message: "text line widths must be finite and positive".to_owned(),
         });
     }
+    let session = face.shaping_session()?;
     let mut lines = Vec::new();
     let mut char_start = 0;
     for segment in text.split('\n') {
         let characters: Vec<char> = segment.chars().collect();
         let offsets: Vec<usize> = segment.char_indices().map(|(offset, _)| offset).collect();
         let mut advances = vec![0.0_f32; characters.len()];
-        for glyph in face.shape(segment, size)?.glyphs {
+        for glyph in session.shape_cached(segment, size)?.glyphs.iter() {
             let index = offsets
                 .partition_point(|offset| *offset <= glyph.cluster as usize)
                 .saturating_sub(1);

@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 docsight-core = { path = "../docsight-core" }
-roxmltree.workspace = true
 serde.workspace = true
 sha2.workspace = true
 zip.workspace = true

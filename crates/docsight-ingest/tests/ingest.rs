@@ -113,47 +113,84 @@ fn declared_limits_match_the_enforced_constants() {
             .find(|limit| limit.name == name)
             .map(|limit| limit.value)
     };
-    assert_eq!(
-        declared("document_bytes"),
-        Some(docsight_core::MAX_INSPECT_BYTES)
-    );
-    assert_eq!(
-        declared("package_entries"),
-        Some(docsight_ooxml::MAX_PACKAGE_ENTRIES as u64)
-    );
-    assert_eq!(
-        declared("package_compression_ratio"),
-        Some(docsight_ooxml::MAX_COMPRESSION_RATIO)
-    );
-    assert_eq!(
-        declared("xml_element_depth"),
-        Some(docsight_ooxml::MAX_XML_DEPTH as u64)
-    );
-    assert_eq!(
-        declared("layout_pages"),
-        Some(docsight_layout::MAX_LAYOUT_PAGES as u64)
-    );
-    assert_eq!(declared("pdf_pages"), Some(docsight_pdf::MAX_PAGES as u64));
-    assert_eq!(
-        declared("pdf_identical_dictionary_duplicates"),
-        Some(docsight_pdf::PDF_MAX_DICTIONARY_NORMALIZATIONS as u64)
-    );
-    assert_eq!(
-        declared("pdf_inferred_table_cells"),
-        Some(docsight_pdf::PDF_MAX_INFERRED_TABLE_CELLS as u64)
-    );
-    assert_eq!(
-        declared("pdf_page_annotations"),
-        Some(docsight_pdf::MAX_ANNOTATIONS as u64)
-    );
-    assert_eq!(
-        declared("embedded_image_pixels"),
-        Some(docsight_core::MAX_IMAGE_PIXELS)
-    );
+    let expected: [(&str, u64); 28] = [
+        ("document_bytes", docsight_core::MAX_INSPECT_BYTES),
+        (
+            "package_entries",
+            docsight_ooxml::MAX_PACKAGE_ENTRIES as u64,
+        ),
+        (
+            "package_uncompressed_bytes",
+            docsight_ooxml::MAX_TOTAL_UNCOMPRESSED_BYTES,
+        ),
+        (
+            "package_compression_ratio",
+            docsight_ooxml::MAX_COMPRESSION_RATIO,
+        ),
+        ("xml_part_bytes", docsight_ooxml::MAX_XML_PART_BYTES),
+        ("binary_part_bytes", docsight_ooxml::MAX_BINARY_PART_BYTES),
+        ("xml_element_depth", docsight_ooxml::MAX_XML_DEPTH as u64),
+        (
+            "xml_token_bytes",
+            docsight_ooxml::MAX_XML_TOKEN_BYTES as u64,
+        ),
+        ("docx_style_depth", docsight_ooxml::MAX_STYLE_DEPTH as u64),
+        ("docx_table_depth", docsight_ooxml::MAX_TABLE_DEPTH as u64),
+        (
+            "docx_section_columns",
+            docsight_ooxml::MAX_SECTION_COLUMNS as u64,
+        ),
+        ("docx_table_rows", docsight_layout::MAX_TABLE_ROWS as u64),
+        (
+            "docx_table_columns",
+            docsight_layout::MAX_TABLE_COLUMNS as u64,
+        ),
+        ("layout_pages", docsight_layout::MAX_LAYOUT_PAGES as u64),
+        (
+            "layout_stabilization_passes",
+            docsight_layout::MAX_LAYOUT_STABILIZATION_PASSES as u64,
+        ),
+        ("font_bytes", docsight_fonts::MAX_FONT_BYTES),
+        ("font_files", docsight_fonts::MAX_FONT_FILES as u64),
+        (
+            "shaping_characters",
+            docsight_fonts::MAX_SHAPING_CHARACTERS as u64,
+        ),
+        (
+            "glyph_raster_pixels",
+            docsight_fonts::MAX_GLYPH_RASTER_PIXELS as u64,
+        ),
+        ("pdf_pages", docsight_pdf::MAX_PAGES as u64),
+        ("pdf_page_annotations", docsight_pdf::MAX_ANNOTATIONS as u64),
+        (
+            "pdf_content_operations",
+            docsight_pdf::PDF_MAX_CONTENT_OPERATIONS as u64,
+        ),
+        ("pdf_font_bytes", docsight_pdf::PDF_MAX_FONT_BYTES as u64),
+        (
+            "pdf_postscript_glyph_outline_points",
+            docsight_pdf::PDF_MAX_GLYPH_OUTLINE_POINTS as u64,
+        ),
+        (
+            "pdf_identical_dictionary_duplicates",
+            docsight_pdf::PDF_MAX_DICTIONARY_NORMALIZATIONS as u64,
+        ),
+        (
+            "pdf_inferred_table_cells",
+            docsight_pdf::PDF_MAX_INFERRED_TABLE_CELLS as u64,
+        ),
+        ("raster_pixels", docsight_pdf::PDF_MAX_RASTER_PIXELS),
+        ("embedded_image_pixels", docsight_core::MAX_IMAGE_PIXELS),
+    ];
+    for (name, value) in expected {
+        assert_eq!(declared(name), Some(value), "{name}");
+    }
     assert_eq!(
         declared("jpeg_progressive_scans"),
         Some(docsight_core::MAX_JPEG_SCANS as u64)
     );
+    assert_eq!(declared("xml_nodes"), None);
+    assert_eq!(INGESTION_LIMITS.len(), expected.len() + 1);
 }
 
 #[test]

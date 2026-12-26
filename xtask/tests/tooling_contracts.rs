@@ -1059,7 +1059,6 @@ fn release_profile_configures_optimization_abort_and_hot_dev_packages() -> TestR
         "zip",
         "flate2",
         "zlib-rs",
-        "roxmltree",
         "zune-jpeg",
         "hayro-ccitt",
         "hayro-jbig2",

@@ -421,3 +421,24 @@ fn layout_flags_cascade_through_defaults_styles_and_direct_formatting() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn negative_vertical_margins_and_distances_emit_warning() -> TestResult {
+    let document = body(
+        r#"<w:p><w:r><w:t>sample</w:t></w:r></w:p>
+        <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="-1440" w:right="1440" w:bottom="-720" w:left="1440" w:header="-360" w:footer="-240"/></w:sectPr>"#,
+    );
+    let (_, parsed) = parse(&[("word/document.xml", document)])?;
+    let section = &parsed.sections[0];
+    assert_eq!(section.margin_top_pt, Some(72.0));
+    assert_eq!(section.margin_bottom_pt, Some(36.0));
+    assert_eq!(section.header_distance_pt, Some(18.0));
+    assert_eq!(section.footer_distance_pt, Some(12.0));
+    let warnings: Vec<_> = parsed
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == "DOCX_SECTION_NEGATIVE_MARGIN_NORMALIZED")
+        .collect();
+    assert_eq!(warnings.len(), 4);
+    Ok(())
+}

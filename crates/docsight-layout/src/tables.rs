@@ -3,18 +3,31 @@ use crate::layout::{FillLayout, TextRunLayout};
 use crate::measure::{EmittedBlock, Measured, emit_atomic, measure_block};
 use docsight_core::{Block, BlockContent, DocsightError, Rect, Resource, Style, TableBlock};
 
+pub const MAX_TABLE_ROWS: usize = 65_536;
+pub const MAX_TABLE_COLUMNS: usize = 1_024;
+
 #[derive(Clone, Debug)]
 pub(crate) struct TableMetrics {
     pub height: f32,
     pub rows: Vec<f32>,
     pub table: TableBlock,
     pub emitted: EmittedBlock,
+    pub legal_cuts: Vec<f32>,
     pub text_lines: Vec<(usize, usize, Rect)>,
     pub cell_offsets: Vec<usize>,
     pub block_lines: std::collections::BTreeMap<docsight_core::ObjectId, Vec<(usize, Rect)>>,
 }
 
 impl TableMetrics {
+    pub fn max_legal_cut(&self, start: f32, limit: f32) -> Option<f32> {
+        let upper = self.legal_cuts.partition_point(|cut| *cut <= limit);
+        if upper == 0 {
+            return None;
+        }
+        let candidate = self.legal_cuts[upper - 1];
+        (candidate > start + 0.001).then_some(candidate)
+    }
+
     pub fn cell_text_start(&self, cell: usize, y: f32) -> usize {
         self.text_lines
             .iter()
@@ -62,7 +75,7 @@ pub(crate) fn measure(
         .map_err(|_| failure("table row count exceeds platform bounds"))?;
     let columns = usize::try_from(source.columns)
         .map_err(|_| failure("table column count exceeds platform bounds"))?;
-    if rows == 0 || columns == 0 || rows > 65536 || columns > 1024 {
+    if rows == 0 || columns == 0 || rows > MAX_TABLE_ROWS || columns > MAX_TABLE_COLUMNS {
         return Err(failure("table grid dimensions exceed supported bounds"));
     }
     let widths = match &source.column_widths_pt {
@@ -184,9 +197,7 @@ pub(crate) fn measure(
                     }
                     nested.emitted
                 }
-                Measured::Atomic { .. } => {
-                    emit_atomic(&mut child.clone(), &cell_geometry, 0.0, resources)?
-                }
+                Measured::Atomic { .. } => emit_atomic(child, &cell_geometry, 0.0, resources)?,
             };
             child.bbox = Some(Rect::new(
                 cell_geometry.margin_left,
@@ -331,15 +342,50 @@ pub(crate) fn measure(
             emitted.fills.push(fill);
         }
     }
+    let legal_cuts = compute_legal_cuts(&emitted.runs);
     Ok(TableMetrics {
         height,
         rows: boundaries,
         table,
         emitted,
+        legal_cuts,
         text_lines,
         cell_offsets,
         block_lines,
     })
+}
+
+fn compute_legal_cuts(runs: &[TextRunLayout]) -> Vec<f32> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<f32> = runs.iter().map(|run| run.bbox.y1).collect();
+    candidates.sort_by(f32::total_cmp);
+    candidates.dedup_by(|a, b| a.total_cmp(b).is_eq());
+
+    let mut forbidden: Vec<(f32, f32)> = runs
+        .iter()
+        .filter_map(|run| {
+            let lo = run.bbox.y0 + 0.001;
+            let hi = run.bbox.y1 - 0.001;
+            (lo < hi).then_some((lo, hi))
+        })
+        .collect();
+    forbidden.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut legal = Vec::new();
+    let mut idx = 0_usize;
+    let mut active_max_end = f32::NEG_INFINITY;
+    for cut in candidates {
+        while idx < forbidden.len() && forbidden[idx].0 < cut {
+            active_max_end = active_max_end.max(forbidden[idx].1);
+            idx += 1;
+        }
+        if cut >= active_max_end {
+            legal.push(cut);
+        }
+    }
+    legal
 }
 
 pub(crate) fn translate_run(run: &mut TextRunLayout, x: f32, y: f32) {
@@ -627,6 +673,7 @@ mod fragment_tests {
                 images: Vec::new(),
                 fills: Vec::new(),
             },
+            legal_cuts: Vec::new(),
             text_lines: Vec::new(),
             cell_offsets: vec![0],
             block_lines: std::collections::BTreeMap::from([(id, vec![(0, paragraph_box)])]),
@@ -650,6 +697,75 @@ mod fragment_tests {
         assert_eq!(placed.cells[0].continuations.len(), 1);
         assert_eq!(placed.cells[0].blocks[0].page, Some(1));
         assert!(placed.cells[0].blocks[0].continuations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legal_cut_index_matches_naive_run_scan() -> Result<(), DocsightError> {
+        let make_run = |y0: f32, y1: f32| -> Result<TextRunLayout, DocsightError> {
+            Ok(TextRunLayout {
+                text: "x".to_owned(),
+                font_size: 10.0,
+                bold: false,
+                italic: false,
+                font_family: "Liberation Sans".to_owned(),
+                bbox: Rect::new(0.0, y0, 10.0, y1)?,
+                color_argb: 0xff000000,
+                baseline: y1 - 2.0,
+                underline: None,
+            })
+        };
+        let runs = vec![
+            make_run(0.0, 12.0)?,
+            make_run(4.0, 26.0)?,
+            make_run(14.0, 26.0)?,
+            make_run(28.0, 40.0)?,
+            make_run(40.0, 52.0)?,
+        ];
+        let legal = compute_legal_cuts(&runs);
+        let metrics = TableMetrics {
+            height: 60.0,
+            rows: vec![0.0, 60.0],
+            table: TableBlock {
+                rows: 1,
+                columns: 1,
+                header_rows: 0,
+                column_widths_pt: None,
+                detector: None,
+                cells: Vec::new(),
+            },
+            emitted: EmittedBlock {
+                height: 60.0,
+                runs: runs.clone(),
+                borders: Vec::new(),
+                images: Vec::new(),
+                fills: Vec::new(),
+            },
+            legal_cuts: legal,
+            text_lines: Vec::new(),
+            cell_offsets: Vec::new(),
+            block_lines: std::collections::BTreeMap::new(),
+        };
+        for (start, limit) in [
+            (0.0, 15.0),
+            (0.0, 26.0),
+            (0.0, 35.0),
+            (20.0, 45.0),
+            (0.0, 60.0),
+        ] {
+            let expected = runs
+                .iter()
+                .map(|run| run.bbox.y1)
+                .filter(|cut| {
+                    *cut > start + 0.001
+                        && *cut <= limit
+                        && !runs
+                            .iter()
+                            .any(|run| run.bbox.y0 < *cut - 0.001 && run.bbox.y1 > *cut + 0.001)
+                })
+                .max_by(f32::total_cmp);
+            assert_eq!(metrics.max_legal_cut(start, limit), expected);
+        }
         Ok(())
     }
 }

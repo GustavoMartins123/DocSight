@@ -1,160 +1,112 @@
-use crate::package::{contains_encoded_path_syntax, has_forbidden_path_chars, read_parts};
+use crate::package::{
+    DocxArchive, MediaPolicy, contains_encoded_path_syntax, has_forbidden_path_chars,
+};
 use crate::sections::{
-    SectionInputs, SectionLocation, defaulted_section, even_and_odd_headers, header_footer_parts,
-    parse_section,
+    OpenField, ParsedHeaderFooter, SectionLocation, SectionSpec, build_section, defaulted_section,
+    even_and_odd_headers, handle_field_character, stream_section_spec, suppresses_text,
 };
+use crate::xml_stream::{StartElement, XmlEvent, XmlReader};
 use docsight_core::{
-    Block, BlockContent, BlockKind, Comment, Diagnostic, DiagnosticSeverity, DocsightError,
-    Document, DocumentFormat, DocumentMetadata, DocumentSource, FigureBlock, HeadingBlock,
-    Hyperlink, InlineRun, IrVersion, LayoutFlags, ListItemBlock, NoteBlock, NoteKind, ObjectId,
-    ParagraphBlock, ParagraphFormat, Resource, ResourceKind, RunFormat, Section, ShapeBlock,
-    SourceSpan, Style, TableBlock, TableCell, TextAlignment, TrackedChanges, UnknownBlock,
-    validate_canonical,
+    Block, BlockContent, BlockKind, CellBorder, CellFormat, Comment, Diagnostic,
+    DiagnosticSeverity, DocsightError, Document, DocumentFormat, DocumentMetadata, DocumentSource,
+    FigureBlock, HeadingBlock, Hyperlink, InlineRun, IrVersion, LayoutFlags, ListItemBlock,
+    NoteBlock, NoteKind, ObjectId, ParagraphBlock, ParagraphFormat, Resource, ResourceKind,
+    RunFormat, Section, ShapeBlock, SourceSpan, Style, TableBlock, TableCell, TextAlignment,
+    TrackedChanges, UnknownBlock, validate_canonical,
 };
-use roxmltree::{Document as XmlDocument, Node, ParsingOptions};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const EXTENDED_PROPERTIES_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const MAX_STYLE_DEPTH: usize = 64;
-const MAX_TABLE_DEPTH: usize = 32;
-pub const MAX_XML_DEPTH: usize = 64;
-pub const MAX_XML_NODES: u32 = 65_536;
-pub const MAX_XML_TOKEN_BYTES: usize = 1024 * 1024;
+pub const MAX_STYLE_DEPTH: usize = 64;
+pub const MAX_TABLE_DEPTH: usize = 32;
 
-#[derive(Clone, Debug, Default)]
-struct StyleDefinition {
-    name: Option<String>,
-    based_on: Option<String>,
-    paragraph_format: ParagraphFormat,
-    outline_level: Option<u8>,
-    numbering: Option<NumberingProperties>,
-    font_family: Option<String>,
-    font_size_pt: Option<f32>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    color_argb: Option<u32>,
-    underline: Option<bool>,
-    layout_flags: StyleLayoutFlags,
-    cell_format: CellFormatPatch,
-}
+const TWIPS_ROUNDING_TOLERANCE: f64 = 0.001;
+const TWIPS_MEASURES: [(&str, &[&str]); 4] = [
+    ("spacing", &["before", "after"]),
+    (
+        "ind",
+        &["left", "start", "right", "end", "firstLine", "hanging"],
+    ),
+    ("pgSz", &["w", "h"]),
+    (
+        "pgMar",
+        &[
+            "top", "right", "bottom", "left", "header", "footer", "gutter",
+        ],
+    ),
+];
+
+const KNOWN_PARAGRAPH_CHILDREN: &[&str] = &[
+    "pPr",
+    "r",
+    "hyperlink",
+    "bookmarkStart",
+    "bookmarkEnd",
+    "proofErr",
+    "ins",
+    "del",
+    "moveFrom",
+    "moveTo",
+    "commentRangeStart",
+    "commentRangeEnd",
+    "commentReference",
+    "fldSimple",
+    "sdt",
+    "smartTag",
+    "oMath",
+    "oMathPara",
+    "customXml",
+];
+
+const KNOWN_RUN_CHILDREN: &[&str] = &[
+    "r",
+    "rPr",
+    "t",
+    "tab",
+    "br",
+    "cr",
+    "drawing",
+    "pict",
+    "footnoteReference",
+    "endnoteReference",
+    "commentReference",
+    "fldChar",
+    "instrText",
+    "delText",
+    "noBreakHyphen",
+    "softHyphen",
+    "lastRenderedPageBreak",
+];
+
+const RUN_CONTAINERS: &[&str] = &[
+    "r",
+    "hyperlink",
+    "ins",
+    "del",
+    "moveFrom",
+    "moveTo",
+    "fldSimple",
+    "smartTag",
+];
 
 #[derive(Clone, Debug, Default)]
 struct CellFormatPatch {
     padding: [Option<f32>; 4],
     fill: Option<u32>,
-    borders: [Option<Option<docsight_core::CellBorder>>; 6],
+    borders: [Option<Option<CellBorder>>; 6],
 }
 
-fn cell_format_patch(properties: Node<'_, '_>) -> Result<CellFormatPatch, DocsightError> {
-    let mut patch = CellFormatPatch::default();
-    if let Some(margins) =
-        child_element(properties, "tcMar").or_else(|| child_element(properties, "tblCellMar"))
-    {
-        for (index, names) in [
-            (0, ["top", "top"]),
-            (1, ["end", "right"]),
-            (2, ["bottom", "bottom"]),
-            (3, ["start", "left"]),
-        ] {
-            if let Some(margin) =
-                child_element(margins, names[0]).or_else(|| child_element(margins, names[1]))
-            {
-                patch.padding[index] = attribute_points(margin, &["w"], "table cell margin")?;
-            }
-        }
+impl CellFormatPatch {
+    fn is_empty(&self) -> bool {
+        self.padding.iter().all(Option::is_none)
+            && self.fill.is_none()
+            && self.borders.iter().all(Option::is_none)
     }
-    if let Some(shading) =
-        child_element(properties, "shd").and_then(|node| node.attribute((W_NS, "fill")))
-        && shading != "auto"
-    {
-        patch.fill = Some(parse_argb(shading)?);
-    }
-    if let Some(borders) =
-        child_element(properties, "tcBorders").or_else(|| child_element(properties, "tblBorders"))
-    {
-        for (index, name) in ["top", "right", "bottom", "left", "insideH", "insideV"]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(border) = child_element(borders, name) {
-                let style = word_value(border).unwrap_or_else(|| "single".to_owned());
-                patch.borders[index] = Some(match style.as_str() {
-                    "nil" | "none" => None,
-                    "single" => {
-                        let raw = border
-                            .attribute((W_NS, "sz"))
-                            .unwrap_or("4")
-                            .parse::<u32>()
-                            .map_err(|_| DocsightError::MalformedDocument {
-                                message: "table border size must be an unsigned integer".to_owned(),
-                            })?;
-                        let color = border
-                            .attribute((W_NS, "color"))
-                            .filter(|color| *color != "auto")
-                            .map(parse_argb)
-                            .transpose()?
-                            .unwrap_or(0xff000000);
-                        Some(docsight_core::CellBorder {
-                            width_pt: raw as f32 / 8.0,
-                            color_argb: color,
-                        })
-                    }
-                    _ => {
-                        return Err(DocsightError::UnsupportedFeature {
-                            feature: format!("DOCX table border style {style}"),
-                        });
-                    }
-                });
-            }
-        }
-    }
-    Ok(patch)
-}
-
-fn parse_argb(value: &str) -> Result<u32, DocsightError> {
-    if value.len() != 6 {
-        return Err(DocsightError::MalformedDocument {
-            message: format!("invalid RGB color {value}"),
-        });
-    }
-    u32::from_str_radix(value, 16)
-        .map(|color| color | 0xff000000)
-        .map_err(|_| DocsightError::MalformedDocument {
-            message: format!("invalid RGB color {value}"),
-        })
-}
-
-fn apply_cell_patch(
-    format: &mut docsight_core::CellFormat,
-    patch: &CellFormatPatch,
-    row: u32,
-    column: u32,
-    rows: u32,
-    columns: u32,
-) {
-    for index in 0..4 {
-        if let Some(padding) = patch.padding[index] {
-            format.padding_pt[index] = padding;
-        }
-        let inner = match index {
-            0 if row > 0 => Some(4),
-            1 if column + 1 < columns => Some(5),
-            2 if row + 1 < rows => Some(4),
-            3 if column > 0 => Some(5),
-            _ => None,
-        };
-        if let Some(border) = inner
-            .and_then(|inner| patch.borders[inner])
-            .or(patch.borders[index])
-        {
-            format.borders[index] = border;
-        }
-    }
-    format.fill_argb = patch.fill.or(format.fill_argb);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -166,15 +118,17 @@ struct StyleLayoutFlags {
 }
 
 impl StyleLayoutFlags {
-    fn from_properties(properties: Node<'_, '_>) -> Self {
-        let flag = |name: &str| {
-            child_element(properties, name).map(|flag| on_off_value(word_value(flag).as_deref()))
-        };
-        Self {
-            page_break_before: flag("pageBreakBefore"),
-            keep_with_next: flag("keepNext"),
-            keep_lines: flag("keepLines"),
-            widow_control: flag("widowControl"),
+    fn apply_child(&mut self, el: &StartElement<'_>) {
+        if el.name.namespace.as_deref() != Some(W_NS) {
+            return;
+        }
+        let val = on_off_value(el.attr(W_NS, "val"));
+        match el.name.local {
+            "pageBreakBefore" => self.page_break_before = Some(val),
+            "keepNext" => self.keep_with_next = Some(val),
+            "keepLines" => self.keep_lines = Some(val),
+            "widowControl" => self.widow_control = Some(val),
+            _ => {}
         }
     }
 
@@ -197,27 +151,80 @@ impl StyleLayoutFlags {
 }
 
 #[derive(Clone, Debug, Default)]
+struct NumberingProperties {
+    num_id: Option<String>,
+    level: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StyleDefinition {
+    name: Option<String>,
+    based_on: Option<String>,
+    paragraph_format: ParagraphFormat,
+    outline_level: Option<u8>,
+    numbering: Option<NumberingProperties>,
+    run_format: RunFormat,
+    layout_flags: StyleLayoutFlags,
+    tc_patch: Option<CellFormatPatch>,
+    tbl_patch: Option<CellFormatPatch>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedStyle {
+    name: Option<String>,
+    based_on: Option<String>,
+    paragraph_format: ParagraphFormat,
+    layout_flags: StyleLayoutFlags,
+    run_format: RunFormat,
+    heading_level: Option<u8>,
+    numbering: Option<NumberingProperties>,
+    cell_format_chain: Vec<CellFormatPatch>,
+}
+
+#[derive(Default)]
+struct ResolvedStyles {
+    map: HashMap<String, ResolvedStyle>,
+    order: Vec<String>,
+}
+
+impl ResolvedStyles {
+    fn get(&self, style_id: &str) -> Option<&ResolvedStyle> {
+        self.map.get(style_id)
+    }
+
+    fn heading_level(&self, style_id: Option<&str>) -> Option<u8> {
+        let id = style_id?;
+        match self.map.get(id) {
+            Some(style) => style.heading_level,
+            None => heading_level_from_label(id),
+        }
+    }
+
+    fn exported(&self) -> Vec<Style> {
+        self.order
+            .iter()
+            .filter_map(|style_id| {
+                let style = self.map.get(style_id)?;
+                Some(Style {
+                    id: style_id.clone(),
+                    name: style.name.clone(),
+                    based_on: style.based_on.clone(),
+                    font_family: style.run_format.font_family.clone(),
+                    font_size_pt: style.run_format.font_size_pt,
+                    bold: style.run_format.bold,
+                    italic: style.run_format.italic,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct ParagraphDefaults {
     style_id: Option<String>,
     layout_flags: StyleLayoutFlags,
     run_format: RunFormat,
     paragraph_format: ParagraphFormat,
-}
-
-#[derive(Clone, Debug, Default)]
-struct ResolvedStyleFormatting {
-    font_family: Option<String>,
-    font_size_pt: Option<f32>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    color_argb: Option<u32>,
-    underline: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct NumberingProperties {
-    num_id: Option<String>,
-    level: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -245,33 +252,130 @@ struct ListMarker {
     ordered: Option<bool>,
 }
 
+#[derive(Default)]
+struct ParagraphProps {
+    style_id: Option<String>,
+    outline_level: Option<u8>,
+    numbering: Option<NumberingProperties>,
+    paragraph_format: ParagraphFormat,
+    layout_flags: StyleLayoutFlags,
+}
+
+struct BodyContext<'a> {
+    source: &'a DocumentSource,
+    rels: &'a BTreeMap<String, (String, String)>,
+    media_policy: MediaPolicy,
+    media_paths: &'a BTreeSet<String>,
+    binary_part_digests: &'a BTreeMap<String, String>,
+    binary_part_formats: &'a BTreeMap<String, String>,
+    resources: &'a mut Vec<Resource>,
+    links: &'a mut Vec<Hyperlink>,
+    link_counter: usize,
+    figure_index: u32,
+    footnote_anchors: BTreeMap<String, String>,
+    endnote_anchors: BTreeMap<String, String>,
+    comment_anchors: BTreeMap<String, String>,
+    warnings: &'a mut Vec<Diagnostic>,
+}
+
+struct TableContext<'a> {
+    styles: &'a ResolvedStyles,
+    defaults: &'a ParagraphDefaults,
+    numbering: &'a NumberingDefinitions,
+}
+
+struct HeaderFieldState {
+    fields: Vec<OpenField>,
+    cached_fields: BTreeSet<String>,
+    paragraph_texts: Vec<String>,
+}
+
+struct HeaderFooterStore<'a> {
+    raw_parts: BTreeMap<&'a str, &'a str>,
+    cache: BTreeMap<String, Arc<ParsedHeaderFooter>>,
+    deferred_warnings: Vec<Diagnostic>,
+    source: &'a DocumentSource,
+    styles: &'a ResolvedStyles,
+    defaults: &'a ParagraphDefaults,
+}
+
+impl<'a> HeaderFooterStore<'a> {
+    fn resolve(
+        &mut self,
+        part_name: &str,
+    ) -> Result<Option<Arc<ParsedHeaderFooter>>, DocsightError> {
+        if let Some(existing) = self.cache.get(part_name) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let Some(&xml) = self.raw_parts.get(part_name) else {
+            return Ok(None);
+        };
+        let part_path = format!("/{part_name}");
+        let mut warnings = Vec::new();
+        let parsed = Arc::new(parse_header_footer_once(
+            xml,
+            &part_path,
+            self.source,
+            self.styles,
+            self.defaults,
+            &mut warnings,
+        )?);
+        self.deferred_warnings.extend(warnings);
+        self.cache.insert(part_name.to_owned(), Arc::clone(&parsed));
+        Ok(Some(parsed))
+    }
+}
+
 pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
+    parse_docx_with_media_policy(source, MediaPolicy::HashAndLoad)
+}
+
+pub fn parse_docx_with_media_policy(
+    source: &DocumentSource,
+    media_policy: MediaPolicy,
+) -> Result<Document, DocsightError> {
     if source.format() != DocumentFormat::Docx {
         return Err(DocsightError::UnsupportedOperation {
             operation: "DOCX structural parsing".to_owned(),
             format: source.format(),
         });
     }
-    let parts = read_parts(source.bytes())?;
+    let mut archive = DocxArchive::open(source.bytes())?;
+    parse_docx_from_archive(source, &mut archive, media_policy)
+}
+
+pub fn parse_docx_from_archive(
+    source: &DocumentSource,
+    archive: &mut DocxArchive<'_>,
+    media_policy: MediaPolicy,
+) -> Result<Document, DocsightError> {
+    if source.format() != DocumentFormat::Docx {
+        return Err(DocsightError::UnsupportedOperation {
+            operation: "DOCX structural parsing".to_owned(),
+            format: source.format(),
+        });
+    }
+    let parts = archive.read_parts(media_policy)?;
     let rels = parse_relationships(parts.rels.as_deref())?;
-    let header_footer_contents = header_footer_parts(&parts.headers, &parts.footers)?;
-    let section_inputs = SectionInputs {
-        source,
-        rels: &rels,
-        parts: &header_footer_contents,
-        even_and_odd_headers: even_and_odd_headers(parts.settings.as_deref())?,
-    };
-    let styles_document = parts.styles.as_deref().map(parse_xml).transpose()?;
-    let styles = parse_styles(styles_document.as_ref())?;
-    let paragraph_defaults = parse_paragraph_defaults(styles_document.as_ref())?;
+    let even_and_odd = even_and_odd_headers(parts.settings.as_deref())?;
+    let mut rounded_measures = 0_usize;
+    let (styles, paragraph_defaults) =
+        parse_styles_and_defaults(parts.styles.as_deref(), &mut rounded_measures)?;
     let numbering = parse_numbering(parts.numbering.as_deref())?;
-    let xml = parse_xml(&parts.document)?;
-    let body = xml
-        .descendants()
-        .find(|node| node.has_tag_name((W_NS, "body")))
-        .ok_or_else(|| DocsightError::MalformedDocument {
-            message: "word/document.xml has no w:body".to_owned(),
-        })?;
+
+    let mut raw_hf_parts: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, xml) in parts.headers.iter().chain(&parts.footers) {
+        raw_hf_parts.insert(name.as_str(), xml.as_str());
+    }
+    let mut hf_store = HeaderFooterStore {
+        raw_parts: raw_hf_parts,
+        cache: BTreeMap::new(),
+        deferred_warnings: Vec::new(),
+        source,
+        styles: &styles,
+        defaults: &paragraph_defaults,
+    };
+
     let mut blocks = Vec::new();
     let mut sections = Vec::new();
     let mut warnings = Vec::new();
@@ -283,126 +387,202 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
         &mut resources,
         &mut warnings,
     );
+
+    let mut body_ctx = BodyContext {
+        source,
+        rels: &rels,
+        media_policy,
+        media_paths: &parts.media_paths,
+        binary_part_digests: &parts.binary_part_digests,
+        binary_part_formats: &parts.binary_part_formats,
+        resources: &mut resources,
+        links: &mut links,
+        link_counter: 0,
+        figure_index: 0,
+        footnote_anchors: BTreeMap::new(),
+        endnote_anchors: BTreeMap::new(),
+        comment_anchors: BTreeMap::new(),
+        warnings: &mut warnings,
+    };
+
+    let mut reader = XmlReader::new(&parts.document);
+    let mut found_body = false;
+    let mut body_open = false;
     let mut paragraph_index = 0_u32;
     let mut table_index = 0_u32;
     let mut body_section_index = 0_u32;
     let mut section_start_block = 0_usize;
-    let mut figure_index = 0_u32;
     let mut unknown_index = 0_u32;
-    let mut link_counter = 0_usize;
     let mut reading_order = 0_u32;
-    let mut note_anchors: BTreeMap<String, String> = BTreeMap::new();
-    let mut comment_anchors: BTreeMap<String, String> = BTreeMap::new();
+    let mut insertions = 0_usize;
+    let mut deletions = 0_usize;
+    let table_ctx = TableContext {
+        styles: &styles,
+        defaults: &paragraph_defaults,
+        numbering: &numbering,
+    };
 
-    for child in body.children().filter(Node::is_element) {
-        if child.has_tag_name((W_NS, "p")) {
+    loop {
+        let event = reader.next_event()?;
+        if !body_open {
+            match event {
+                XmlEvent::Start(el) => {
+                    rounded_measures += count_element_rounded_measures(&el);
+                    if !found_body && el.has_name(W_NS, "body") {
+                        found_body = true;
+                        body_open = true;
+                    }
+                }
+                XmlEvent::Empty(el) => {
+                    rounded_measures += count_element_rounded_measures(&el);
+                    if !found_body && el.has_name(W_NS, "body") {
+                        found_body = true;
+                    }
+                }
+                XmlEvent::End { .. } | XmlEvent::Text(_) => {}
+                XmlEvent::Eof => break,
+            }
+            continue;
+        }
+
+        let (el, is_empty) = match event {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                body_open = false;
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => break,
+        };
+        rounded_measures += count_element_rounded_measures(&el);
+        count_tracked_change(&el, &mut insertions, &mut deletions);
+
+        if el.has_name(W_NS, "p") {
             paragraph_index = paragraph_index
                 .checked_add(1)
                 .ok_or_else(block_count_error)?;
             let paragraph_path = format!("/word/document.xml::body/p[{paragraph_index}]");
-            extract_hyperlinks(
-                child,
-                source,
-                &rels,
-                &mut link_counter,
-                &mut links,
+            let streamed = stream_paragraph(
+                &mut reader,
+                is_empty,
                 &paragraph_path,
-            );
-            let paragraph_blocks = parse_paragraph(
-                child,
-                paragraph_index,
                 source,
                 &styles,
                 &paragraph_defaults,
                 &numbering,
                 &mut reading_order,
-                &mut warnings,
+                Some(&mut body_ctx),
+                &mut rounded_measures,
+                &mut insertions,
+                &mut deletions,
             )?;
-            blocks.extend(paragraph_blocks);
-            let child_figures = extract_figures(
-                child,
-                source,
-                &rels,
-                &mut reading_order,
-                &mut figure_index,
-                &mut resources,
-                &parts.binary_part_digests,
-                &mut warnings,
-            )?;
-            figure_warnings(
-                child_figures.iter(),
-                &resources,
-                &parts.binary_part_formats,
-                &mut warnings,
-            );
-            blocks.extend(child_figures);
-            collect_anchor_ids(
-                child,
-                &paragraph_path,
-                &mut note_anchors,
-                &mut comment_anchors,
-            );
-            if let Some(section_node) = child_element(child, "pPr")
-                .and_then(|properties| child_element(properties, "sectPr"))
-            {
+            body_ctx.warnings.extend(streamed.warnings);
+            blocks.extend(streamed.blocks);
+            if let Some(spec) = streamed.section_spec {
                 let source_path = format!("{paragraph_path}/pPr/sectPr");
                 push_section(
-                    section_node,
+                    spec,
                     &source_path,
                     &blocks,
                     &mut section_start_block,
                     &mut sections,
-                    &section_inputs,
-                    &mut warnings,
+                    source,
+                    &rels,
+                    even_and_odd,
+                    &mut hf_store,
+                    body_ctx.warnings,
                 )?;
             }
-        } else if child.has_tag_name((W_NS, "tbl")) {
+        } else if el.has_name(W_NS, "tbl") {
             table_index = table_index.checked_add(1).ok_or_else(block_count_error)?;
             reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-            blocks.push(parse_table(
-                child,
-                table_index,
+            let source_path = format!("/word/document.xml::body/tbl[{table_index}]");
+            let (id, table_block, span) = stream_table_at(
+                &mut reader,
+                is_empty,
+                source_path,
                 source,
+                0,
+                &table_ctx,
+                None,
+                body_ctx.warnings,
+                &mut rounded_measures,
+                &mut insertions,
+                &mut deletions,
+            )?;
+            blocks.push(Block {
+                id,
+                kind: BlockKind::Table,
+                page: None,
+                bbox: None,
+                z_index: 0,
                 reading_order,
-                &TableContext {
-                    styles: &styles,
-                    defaults: &paragraph_defaults,
-                    numbering: &numbering,
-                    header_tokens: None,
-                },
-                &mut warnings,
-            )?);
-        } else if child.has_tag_name((W_NS, "sectPr")) {
+                source: span,
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Table(table_block),
+            });
+        } else if el.has_name(W_NS, "sectPr") {
             body_section_index = body_section_index
                 .checked_add(1)
                 .ok_or_else(block_count_error)?;
+            let spec = if is_empty {
+                SectionSpec::default()
+            } else {
+                stream_section_spec(&mut reader, &mut rounded_measures)?
+            };
             let source_path = format!("/word/document.xml::body/sectPr[{body_section_index}]");
             push_section(
-                child,
+                spec,
                 &source_path,
                 &blocks,
                 &mut section_start_block,
                 &mut sections,
-                &section_inputs,
-                &mut warnings,
+                source,
+                &rels,
+                even_and_odd,
+                &mut hf_store,
+                body_ctx.warnings,
             )?;
         } else {
             unknown_index = unknown_index.checked_add(1).ok_or_else(block_count_error)?;
             reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-            blocks.push(parse_unknown_body_element(
-                child,
+            let raw_tag = el.name.local.to_owned();
+            let child_names = if is_empty {
+                BTreeSet::new()
+            } else {
+                stream_unknown_children(
+                    &mut reader,
+                    &mut rounded_measures,
+                    &mut insertions,
+                    &mut deletions,
+                )?
+            };
+            blocks.push(build_unknown_body_element(
+                raw_tag,
+                child_names,
                 unknown_index,
                 source,
                 reading_order,
-                &mut warnings,
+                body_ctx.warnings,
             ));
         }
     }
 
-    let rounded_measures = rounded_twips_measures(xml.root())
-        + styles_document
-            .as_ref()
-            .map_or(0, |styles| rounded_twips_measures(styles.root()));
+    if !found_body {
+        return Err(DocsightError::MalformedDocument {
+            message: "word/document.xml has no w:body".to_owned(),
+        });
+    }
+
+    let footnote_anchors = std::mem::take(&mut body_ctx.footnote_anchors);
+    let endnote_anchors = std::mem::take(&mut body_ctx.endnote_anchors);
+    let comment_anchors = std::mem::take(&mut body_ctx.comment_anchors);
+
     if rounded_measures > 0 {
         warnings.push(Diagnostic::warning(
             "DOCX_MEASURE_ROUNDED",
@@ -432,7 +612,7 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
             index,
             &source_path,
             section_last_block(&blocks, section_start_block),
-            section_inputs.even_and_odd_headers,
+            even_and_odd,
         ));
     }
 
@@ -442,7 +622,7 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
         "footnote",
         NoteKind::Footnote,
         &mut reading_order,
-        &note_anchors,
+        &footnote_anchors,
     )?);
     blocks.extend(parse_notes(
         parts.endnotes.as_deref(),
@@ -450,59 +630,18 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
         "endnote",
         NoteKind::Endnote,
         &mut reading_order,
-        &note_anchors,
+        &endnote_anchors,
     )?);
 
     let comments = parse_comments(parts.comments.as_deref(), source, &comment_anchors)?;
-    let insertions = body
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, "ins")))
-        .count();
-    let deletions = body
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, "del")))
-        .count();
     let tracked_changes = TrackedChanges {
         insertions,
         deletions,
     };
 
-    for section in &mut sections {
-        for entry in &mut section.headers_footers {
-            let raw = parts
-                .headers
-                .iter()
-                .chain(&parts.footers)
-                .find(|(name, _)| format!("/{name}") == entry.part)
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: format!("header or footer {} has no source part", entry.part),
-                })?;
-            entry.blocks = formatted_header_footer(
-                &raw.1,
-                &entry.part,
-                source,
-                &styles,
-                &paragraph_defaults,
-                &mut warnings,
-            )?;
-        }
-    }
+    warnings.append(&mut hf_store.deferred_warnings);
     realize_numbering(&mut blocks, &numbering, &mut BTreeMap::new())?;
-    let converted_styles: Vec<Style> = styles
-        .iter()
-        .map(|(style_id, style_def)| {
-            let formatting = resolve_style_formatting(style_id, &styles)?;
-            Ok(Style {
-                id: style_id.clone(),
-                name: style_def.name.clone(),
-                based_on: style_def.based_on.clone(),
-                font_family: formatting.font_family,
-                font_size_pt: formatting.font_size_pt,
-                bold: formatting.bold,
-                italic: formatting.italic,
-            })
-        })
-        .collect::<Result<Vec<_>, DocsightError>>()?;
+    let converted_styles = styles.exported();
 
     let document = Document {
         version: IrVersion::current(),
@@ -528,36 +667,138 @@ pub fn parse_docx(source: &DocumentSource) -> Result<Document, DocsightError> {
     Ok(document)
 }
 
+fn count_tracked_change(el: &StartElement<'_>, insertions: &mut usize, deletions: &mut usize) {
+    if el.name.namespace.as_deref() == Some(W_NS) {
+        if el.name.local == "ins" {
+            *insertions += 1;
+        } else if el.name.local == "del" {
+            *deletions += 1;
+        }
+    }
+}
+
+fn stream_unknown_children(
+    reader: &mut XmlReader<'_>,
+    rounded_measures: &mut usize,
+    insertions: &mut usize,
+    deletions: &mut usize,
+) -> Result<BTreeSet<String>, DocsightError> {
+    let mut child_names = BTreeSet::new();
+    let mut depth = 1_usize;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(child_names);
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed body element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        count_tracked_change(&el, insertions, deletions);
+        if depth == 1 {
+            child_names.insert(el.name.local.to_owned());
+        }
+        if !is_empty {
+            depth += 1;
+        }
+    }
+}
+
 fn document_metadata(
     core_xml: Option<&str>,
     extended_xml: Option<&str>,
 ) -> Result<DocumentMetadata, DocsightError> {
     let mut metadata = DocumentMetadata::default();
     if let Some(xml) = core_xml {
-        let document = parse_xml(xml)?;
-        let root = document.root_element();
-        metadata.title = namespaced_text(root, DC_NS, "title");
-        metadata.author = namespaced_text(root, DC_NS, "creator");
-        metadata.subject = namespaced_text(root, DC_NS, "subject");
+        let mut reader = XmlReader::new(xml);
+        let mut depth = 0_usize;
+        let mut active: Option<&'static str> = None;
+        let mut text = String::new();
+        loop {
+            match reader.next_event()? {
+                XmlEvent::Start(el) => {
+                    depth += 1;
+                    if depth == 2 && el.name.namespace.as_deref() == Some(DC_NS) {
+                        active = match el.name.local {
+                            "title" => Some("title"),
+                            "creator" => Some("creator"),
+                            "subject" => Some("subject"),
+                            _ => None,
+                        };
+                        text.clear();
+                    }
+                }
+                XmlEvent::Empty(_) => {}
+                XmlEvent::Text(chunk) => {
+                    if active.is_some() && depth == 2 {
+                        text.push_str(&chunk);
+                    }
+                }
+                XmlEvent::End { .. } => {
+                    if depth == 2
+                        && let Some(field) = active.take()
+                    {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            match field {
+                                "title" => metadata.title = Some(trimmed.to_owned()),
+                                "creator" => metadata.author = Some(trimmed.to_owned()),
+                                "subject" => metadata.subject = Some(trimmed.to_owned()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                XmlEvent::Eof => break,
+            }
+        }
     }
     if let Some(xml) = extended_xml {
-        let document = parse_xml(xml)?;
-        metadata.producer = namespaced_text(
-            document.root_element(),
-            EXTENDED_PROPERTIES_NS,
-            "Application",
-        );
+        let mut reader = XmlReader::new(xml);
+        let mut depth = 0_usize;
+        let mut in_app = false;
+        let mut text = String::new();
+        loop {
+            match reader.next_event()? {
+                XmlEvent::Start(el) => {
+                    depth += 1;
+                    if depth == 2 && el.has_name(EXTENDED_PROPERTIES_NS, "Application") {
+                        in_app = true;
+                        text.clear();
+                    }
+                }
+                XmlEvent::Empty(_) => {}
+                XmlEvent::Text(chunk) => {
+                    if in_app && depth == 2 {
+                        text.push_str(&chunk);
+                    }
+                }
+                XmlEvent::End { .. } => {
+                    if depth == 2 && in_app {
+                        in_app = false;
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            metadata.producer = Some(trimmed.to_owned());
+                        }
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                XmlEvent::Eof => break,
+            }
+        }
     }
     Ok(metadata)
-}
-
-fn namespaced_text(root: Node<'_, '_>, namespace: &str, name: &str) -> Option<String> {
-    let text = root
-        .children()
-        .find(|child| child.has_tag_name((namespace, name)))?
-        .text()?
-        .trim();
-    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn preserve_inert_parts(
@@ -597,12 +838,15 @@ fn preserve_inert_parts(
 
 #[allow(clippy::too_many_arguments)]
 fn push_section(
-    node: Node<'_, '_>,
+    spec: SectionSpec,
     source_path: &str,
     blocks: &[Block],
     section_start_block: &mut usize,
     sections: &mut Vec<Section>,
-    inputs: &SectionInputs<'_>,
+    source: &DocumentSource,
+    rels: &BTreeMap<String, (String, String)>,
+    even_and_odd: bool,
+    hf_store: &mut HeaderFooterStore<'_>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<(), DocsightError> {
     let location = SectionLocation {
@@ -610,7 +854,16 @@ fn push_section(
         source_path,
         last_block_id: section_last_block(blocks, *section_start_block),
     };
-    let section = parse_section(node, location, sections.last(), inputs, warnings)?;
+    let section = build_section(
+        spec,
+        location,
+        sections.last(),
+        source,
+        rels,
+        even_and_odd,
+        &mut |part_name| hf_store.resolve(part_name),
+        warnings,
+    )?;
     sections.push(section);
     *section_start_block = blocks.len();
     Ok(())
@@ -674,23 +927,28 @@ fn parse_relationships(
     let Some(xml) = xml_opt else {
         return Ok(map);
     };
-    let doc = parse_xml(xml)?;
-    for rel in doc
-        .descendants()
-        .filter(|n| n.tag_name().name() == "Relationship")
-    {
-        let id = rel
-            .attribute("Id")
+    let mut reader = XmlReader::new(xml);
+    loop {
+        let el = match reader.next_event()? {
+            XmlEvent::Start(el) | XmlEvent::Empty(el) => el,
+            XmlEvent::End { .. } | XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => return Ok(map),
+        };
+        if el.name.local != "Relationship" {
+            continue;
+        }
+        let id = el
+            .attr_local("Id")
             .ok_or_else(|| DocsightError::MalformedDocument {
                 message: "relationship has no Id".to_owned(),
             })?;
-        let target = rel
-            .attribute("Target")
+        let target = el
+            .attr_local("Target")
             .ok_or_else(|| DocsightError::MalformedDocument {
                 message: format!("relationship {id} has no Target"),
             })?;
-        let rel_type = rel
-            .attribute("Type")
+        let rel_type = el
+            .attr_local("Type")
             .ok_or_else(|| DocsightError::MalformedDocument {
                 message: format!("relationship {id} has no Type"),
             })?;
@@ -700,7 +958,7 @@ fn parse_relationships(
             });
         }
         let looks_external = target.contains("://") || target.starts_with("mailto:");
-        match rel.attribute("TargetMode") {
+        match el.attr_local("TargetMode") {
             Some("External") => {
                 if target.chars().any(char::is_control) {
                     return Err(DocsightError::MalformedDocument {
@@ -734,95 +992,65 @@ fn parse_relationships(
             });
         }
     }
-    Ok(map)
 }
 
+#[derive(Default)]
 struct DrawingFacts {
     alt_text: Option<String>,
-    embedded_image: bool,
     embed: Option<String>,
     shape_type: Option<String>,
     width: Option<String>,
     height: Option<String>,
 }
 
-fn drawing_facts(drawing: Node<'_, '_>) -> DrawingFacts {
-    let alt_text = drawing
-        .descendants()
-        .find(|node| node.tag_name().name() == "docPr")
-        .and_then(|doc_pr| {
-            doc_pr
-                .attribute("descr")
-                .or_else(|| doc_pr.attribute("title"))
-                .or_else(|| doc_pr.attribute("name"))
-                .map(str::to_owned)
-        });
-    let blip = drawing.descendants().find(|node| {
-        node.tag_name().name() == "blip"
-            && node
-                .attribute((R_NS, "embed"))
-                .or_else(|| node.attribute("r:embed"))
-                .is_some()
-    });
-    let embed = blip.and_then(|node| {
-        node.attribute((R_NS, "embed"))
-            .or_else(|| node.attribute("r:embed"))
-            .map(str::to_owned)
-    });
-    let shape_type = drawing.descendants().find_map(|node| {
-        if node.tag_name().name() == "prstGeom" {
-            node.attribute("prst").map(str::to_owned)
-        } else {
-            None
+impl DrawingFacts {
+    fn observe(&mut self, el: &StartElement<'_>) {
+        match el.name.local {
+            "docPr" if self.alt_text.is_none() => {
+                self.alt_text = el
+                    .attr_local("descr")
+                    .or_else(|| el.attr_local("title"))
+                    .or_else(|| el.attr_local("name"))
+                    .map(str::to_owned);
+            }
+            "blip" if self.embed.is_none() => {
+                self.embed = el.attr(R_NS, "embed").map(str::to_owned);
+            }
+            "prstGeom" if self.shape_type.is_none() => {
+                self.shape_type = el.attr_local("prst").map(str::to_owned);
+            }
+            "extent" if self.width.is_none() && self.height.is_none() => {
+                self.width = el.attr_local("cx").map(str::to_owned);
+                self.height = el.attr_local("cy").map(str::to_owned);
+            }
+            _ => {}
         }
-    });
-    let extent = drawing
-        .descendants()
-        .find(|node| node.tag_name().name() == "extent");
-    DrawingFacts {
-        alt_text,
-        embedded_image: embed.is_some(),
-        embed,
-        shape_type,
-        width: extent
-            .as_ref()
-            .and_then(|node| node.attribute("cx"))
-            .map(str::to_owned),
-        height: extent
-            .as_ref()
-            .and_then(|node| node.attribute("cy"))
-            .map(str::to_owned),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_figures(
-    node: Node<'_, '_>,
-    source: &DocumentSource,
-    rels: &BTreeMap<String, (String, String)>,
+fn finalize_figures(
+    drawings: Vec<DrawingFacts>,
+    body_ctx: &mut BodyContext<'_>,
     reading_order: &mut u32,
-    figure_index: &mut u32,
-    resources: &mut Vec<Resource>,
-    binary_part_digests: &BTreeMap<String, String>,
-    warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Block>, DocsightError> {
-    let mut figures = Vec::new();
-    for drawing in node
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, "drawing")) || n.has_tag_name((W_NS, "pict")))
-    {
-        *figure_index = figure_index.checked_add(1).ok_or_else(block_count_error)?;
+    let mut figures = Vec::with_capacity(drawings.len());
+    for facts in drawings {
+        body_ctx.figure_index = body_ctx
+            .figure_index
+            .checked_add(1)
+            .ok_or_else(block_count_error)?;
         *reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-        let facts = drawing_facts(drawing);
+        let figure_index = body_ctx.figure_index;
         let mut width_pt = None;
         let mut height_pt = None;
         let alt_text = facts.alt_text;
         let mut resource_id = None;
+        let embedded_image = facts.embed.is_some();
 
-        if !facts.embedded_image && facts.shape_type.as_deref() == Some("line") {
+        if !embedded_image && facts.shape_type.as_deref() == Some("line") {
             let source_path = format!("/word/document.xml::shape[{figure_index}]");
-            let shape_id = source.object_id("shape", &source_path);
-            warnings.push(Diagnostic {
+            let shape_id = body_ctx.source.object_id("shape", &source_path);
+            body_ctx.warnings.push(Diagnostic {
                 code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
                 severity: DiagnosticSeverity::Warning,
                 message: format!("DrawingML line {shape_id} is preserved without visual projection"),
@@ -858,34 +1086,34 @@ fn extract_figures(
             height_pt = Some(emu_to_points(cy, "figure height")?);
         }
         if let Some(embed) = facts.embed.as_deref() {
-            let unresolved = |reason: String| {
+            let unresolved = |reason: String, object: ObjectId| {
                 Diagnostic {
                 code: "DOCX_IMAGE_UNRESOLVED".to_owned(),
                 severity: DiagnosticSeverity::Warning,
                 message: format!("image relationship {embed} is unresolved: {reason}"),
                 effect: "text and structure remain exact; the figure is a placeholder without image pixels"
                     .to_owned(),
-                object: None,
+                object: Some(object),
                 page: None,
                 occurrences: None,
             }
             };
-            let Some((relationship_type, target)) = rels.get(embed) else {
-                warnings.push(unresolved(format!(
-                    "drawing references missing relationship {embed}"
-                )));
+            let push_unresolved = |body_ctx: &mut BodyContext<'_>,
+                                   figures: &mut Vec<Block>,
+                                   reason: String,
+                                   order: u32| {
                 let source_path = format!("/word/document.xml::figure[{figure_index}]");
-                let figure_id = source.object_id("fig", &source_path);
-                if let Some(last) = warnings.last_mut() {
-                    last.object = Some(figure_id.clone());
-                }
+                let figure_id = body_ctx.source.object_id("fig", &source_path);
+                body_ctx
+                    .warnings
+                    .push(unresolved(reason, figure_id.clone()));
                 figures.push(Block {
                     id: figure_id,
                     kind: BlockKind::Figure,
                     page: None,
                     bbox: None,
                     z_index: 0,
-                    reading_order: *reading_order,
+                    reading_order: order,
                     source: SourceSpan::new(&source_path),
                     confidence: 1.0,
                     flags: LayoutFlags::default(),
@@ -900,114 +1128,75 @@ fn extract_figures(
                         height_pt,
                     }),
                 });
+            };
+            let Some((relationship_type, target)) = body_ctx.rels.get(embed) else {
+                push_unresolved(
+                    body_ctx,
+                    &mut figures,
+                    format!("drawing references missing relationship {embed}"),
+                    *reading_order,
+                );
                 continue;
             };
             if !relationship_type.ends_with("/image") {
-                warnings.push(unresolved(format!(
-                    "drawing relationship {embed} is not an image"
-                )));
-                let source_path = format!("/word/document.xml::figure[{figure_index}]");
-                let figure_id = source.object_id("fig", &source_path);
-                if let Some(last) = warnings.last_mut() {
-                    last.object = Some(figure_id.clone());
-                }
-                figures.push(Block {
-                    id: figure_id,
-                    kind: BlockKind::Figure,
-                    page: None,
-                    bbox: None,
-                    z_index: 0,
-                    reading_order: *reading_order,
-                    source: SourceSpan::new(&source_path),
-                    confidence: 1.0,
-                    flags: LayoutFlags::default(),
-                    format: Default::default(),
-                    continuations: Vec::new(),
-                    inline_runs: Vec::new(),
-                    content: BlockContent::Figure(FigureBlock {
-                        alt_text: alt_text.clone(),
-                        caption: None,
-                        resource_id: Some(embed.to_owned()),
-                        width_pt,
-                        height_pt,
-                    }),
-                });
+                push_unresolved(
+                    body_ctx,
+                    &mut figures,
+                    format!("drawing relationship {embed} is not an image"),
+                    *reading_order,
+                );
                 continue;
             }
             let Some(normalized_target) = normalize_internal_target("word", target) else {
-                warnings.push(unresolved(format!(
-                    "invalid internal image relationship target: {target}"
-                )));
-                let source_path = format!("/word/document.xml::figure[{figure_index}]");
-                let figure_id = source.object_id("fig", &source_path);
-                if let Some(last) = warnings.last_mut() {
-                    last.object = Some(figure_id.clone());
-                }
-                figures.push(Block {
-                    id: figure_id,
-                    kind: BlockKind::Figure,
-                    page: None,
-                    bbox: None,
-                    z_index: 0,
-                    reading_order: *reading_order,
-                    source: SourceSpan::new(&source_path),
-                    confidence: 1.0,
-                    flags: LayoutFlags::default(),
-                    format: Default::default(),
-                    continuations: Vec::new(),
-                    inline_runs: Vec::new(),
-                    content: BlockContent::Figure(FigureBlock {
-                        alt_text: alt_text.clone(),
-                        caption: None,
-                        resource_id: Some(embed.to_owned()),
-                        width_pt,
-                        height_pt,
-                    }),
-                });
+                push_unresolved(
+                    body_ctx,
+                    &mut figures,
+                    format!("invalid internal image relationship target: {target}"),
+                    *reading_order,
+                );
                 continue;
             };
             let resource_target = normalized_target.as_str();
-            let Some(content_sha256) = binary_part_digests.get(resource_target).cloned() else {
-                warnings.push(unresolved(format!(
-                    "image relationship {embed} targets missing part {resource_target}"
-                )));
-                let source_path = format!("/word/document.xml::figure[{figure_index}]");
-                let figure_id = source.object_id("fig", &source_path);
-                if let Some(last) = warnings.last_mut() {
-                    last.object = Some(figure_id.clone());
+            let content_sha256 = match body_ctx.media_policy {
+                MediaPolicy::HashAndLoad => {
+                    let Some(digest) = body_ctx.binary_part_digests.get(resource_target).cloned()
+                    else {
+                        push_unresolved(
+                            body_ctx,
+                            &mut figures,
+                            format!(
+                                "image relationship {embed} targets missing part {resource_target}"
+                            ),
+                            *reading_order,
+                        );
+                        continue;
+                    };
+                    Some(digest)
                 }
-                figures.push(Block {
-                    id: figure_id,
-                    kind: BlockKind::Figure,
-                    page: None,
-                    bbox: None,
-                    z_index: 0,
-                    reading_order: *reading_order,
-                    source: SourceSpan::new(&source_path),
-                    confidence: 1.0,
-                    flags: LayoutFlags::default(),
-                    format: Default::default(),
-                    continuations: Vec::new(),
-                    inline_runs: Vec::new(),
-                    content: BlockContent::Figure(FigureBlock {
-                        alt_text: alt_text.clone(),
-                        caption: None,
-                        resource_id: Some(embed.to_owned()),
-                        width_pt,
-                        height_pt,
-                    }),
-                });
-                continue;
+                MediaPolicy::Skip | MediaPolicy::MetadataOnly => {
+                    if !body_ctx.media_paths.contains(resource_target) {
+                        push_unresolved(
+                            body_ctx,
+                            &mut figures,
+                            format!(
+                                "image relationship {embed} targets missing part {resource_target}"
+                            ),
+                            *reading_order,
+                        );
+                        continue;
+                    }
+                    None
+                }
             };
-            let res_id = source.object_id("res", resource_target);
-            if !resources.iter().any(|r| r.id == res_id) {
-                resources.push(Resource {
+            let res_id = body_ctx.source.object_id("res", resource_target);
+            if !body_ctx.resources.iter().any(|r| r.id == res_id) {
+                body_ctx.resources.push(Resource {
                     id: res_id,
                     kind: ResourceKind::Image,
                     name: embed.to_owned(),
                     target: resource_target.to_owned(),
                     mime_type: guess_mime_type(target),
-                    content_sha256: Some(content_sha256),
+                    content_sha256,
                 });
             }
             resource_id = Some(embed.to_owned());
@@ -1015,7 +1204,7 @@ fn extract_figures(
 
         let source_path = format!("/word/document.xml::figure[{figure_index}]");
         figures.push(Block {
-            id: source.object_id("fig", &source_path),
+            id: body_ctx.source.object_id("fig", &source_path),
             kind: BlockKind::Figure,
             page: None,
             bbox: None,
@@ -1035,6 +1224,14 @@ fn extract_figures(
                 height_pt,
             }),
         });
+    }
+    if body_ctx.media_policy == MediaPolicy::HashAndLoad {
+        figure_warnings(
+            figures.iter(),
+            body_ctx.resources,
+            body_ctx.binary_part_formats,
+            body_ctx.warnings,
+        );
     }
     Ok(figures)
 }
@@ -1092,38 +1289,6 @@ fn figure_warnings<'a>(
     }
 }
 
-fn collect_anchor_ids(
-    paragraph: Node<'_, '_>,
-    paragraph_path: &str,
-    note_anchors: &mut BTreeMap<String, String>,
-    comment_anchors: &mut BTreeMap<String, String>,
-) {
-    for descendant in paragraph.descendants().filter(Node::is_element) {
-        let name = descendant.tag_name().name();
-        if name != "footnoteReference" && name != "endnoteReference" && name != "commentRangeStart"
-        {
-            continue;
-        }
-        let Some(id) = descendant
-            .attribute((W_NS, "id"))
-            .or_else(|| descendant.attribute("w:id"))
-        else {
-            continue;
-        };
-        if id == "-1" || id == "0" {
-            continue;
-        }
-        let target = if name == "commentRangeStart" {
-            &mut *comment_anchors
-        } else {
-            &mut *note_anchors
-        };
-        target
-            .entry(id.to_owned())
-            .or_insert_with(|| paragraph_path.to_owned());
-    }
-}
-
 fn guess_mime_type(path: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".png") {
@@ -1141,50 +1306,6 @@ fn guess_mime_type(path: &str) -> Option<String> {
     }
 }
 
-fn extract_hyperlinks(
-    node: Node<'_, '_>,
-    source: &DocumentSource,
-    rels: &BTreeMap<String, (String, String)>,
-    link_counter: &mut usize,
-    links: &mut Vec<Hyperlink>,
-    paragraph_path: &str,
-) {
-    for link in node
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, "hyperlink")))
-    {
-        let r_id = link
-            .attribute((R_NS, "id"))
-            .or_else(|| link.attribute("r:id"));
-        let anchor = link
-            .attribute((W_NS, "anchor"))
-            .or_else(|| link.attribute("w:anchor"));
-        let target = if let Some(r_id) = r_id {
-            rels.get(r_id).map(|(_, t)| t.clone())
-        } else {
-            anchor.map(|a| format!("#{a}"))
-        };
-
-        if let Some(target) = target {
-            let text = paragraph_text(link);
-            if !text.trim().is_empty() {
-                *link_counter += 1;
-                let source_path = format!("/word/document.xml::link[{link_counter}]");
-                links.push(Hyperlink {
-                    id: source.object_id("lnk", &source_path),
-                    text,
-                    is_external: !target.starts_with('#'),
-                    target,
-                    page: None,
-                    bbox: None,
-                    anchor_path: Some(paragraph_path.to_owned()),
-                    source: SourceSpan::new(source_path),
-                });
-            }
-        }
-    }
-}
-
 fn parse_notes(
     xml_opt: Option<&str>,
     source: &DocumentSource,
@@ -1197,58 +1318,198 @@ fn parse_notes(
     let Some(xml) = xml_opt else {
         return Ok(blocks);
     };
-    let doc = parse_xml(xml)?;
-    for note in doc
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, tag_name)))
-    {
-        let Some(id) = note
-            .attribute((W_NS, "id"))
-            .or_else(|| note.attribute("w:id"))
-        else {
-            continue;
+    let mut reader = XmlReader::new(xml);
+    let mut note_depth = 0_usize;
+    let mut note_id: Option<String> = None;
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_p: Option<String> = None;
+    let mut del_depth = 0_usize;
+    let mut fld_skip_depth = 0_usize;
+    let mut in_t = false;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::Text(chunk) => {
+                if in_t
+                    && del_depth == 0
+                    && fld_skip_depth == 0
+                    && let Some(p) = current_p.as_mut()
+                {
+                    p.push_str(&chunk);
+                }
+                continue;
+            }
+            XmlEvent::End { name, .. } => {
+                if note_depth > 0 {
+                    if name.has_name(W_NS, "t") {
+                        in_t = false;
+                    }
+                    if name.has_name(W_NS, "del") {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    if fld_skip_depth > 0 && name.local == "fldSimple" {
+                        fld_skip_depth -= 1;
+                    }
+                    if note_depth == 2
+                        && name.has_name(W_NS, "p")
+                        && let Some(text) = current_p.take()
+                    {
+                        paragraphs.push(text);
+                    }
+                    if note_depth == 1
+                        && name.has_name(W_NS, tag_name)
+                        && let Some(id) = note_id.take()
+                    {
+                        push_note(
+                            &mut blocks,
+                            source,
+                            tag_name,
+                            note_kind,
+                            reading_order,
+                            note_anchors,
+                            &id,
+                            &paragraphs,
+                        );
+                        paragraphs.clear();
+                    }
+                    note_depth -= 1;
+                }
+                continue;
+            }
+            XmlEvent::Eof => return Ok(blocks),
         };
-        if id == "-1" || id == "0" {
+
+        if note_depth == 0 {
+            if el.has_name(W_NS, tag_name) {
+                let id = el
+                    .attr_ns_or_local(W_NS, "id")
+                    .filter(|id| *id != "-1" && *id != "0")
+                    .map(str::to_owned);
+                if is_empty {
+                    if let Some(id) = id {
+                        push_note(
+                            &mut blocks,
+                            source,
+                            tag_name,
+                            note_kind,
+                            reading_order,
+                            note_anchors,
+                            &id,
+                            &[],
+                        );
+                    }
+                } else {
+                    note_depth = 1;
+                    note_id = id;
+                    paragraphs.clear();
+                    current_p = None;
+                    del_depth = 0;
+                    fld_skip_depth = 0;
+                    in_t = false;
+                }
+            }
             continue;
         }
-        let text = note
-            .children()
-            .filter(|n| n.has_tag_name((W_NS, "p")))
-            .map(paragraph_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
+
+        if note_depth == 1 && el.has_name(W_NS, "p") {
+            if is_empty {
+                paragraphs.push(String::new());
+            } else {
+                note_depth = 2;
+                current_p = Some(String::new());
+            }
             continue;
         }
-        *reading_order += 1;
-        let prefix = match note_kind {
-            NoteKind::Footnote => "fn",
-            NoteKind::Endnote => "en",
-        };
-        let source_path = format!("/word/{tag_name}s.xml::{tag_name}[{id}]");
-        let anchor_path = note_anchors.get(id).cloned();
-        blocks.push(Block {
-            id: source.object_id(prefix, &source_path),
-            kind: BlockKind::Note,
-            page: None,
-            bbox: None,
-            z_index: 0,
-            reading_order: *reading_order,
-            source: SourceSpan::new(source_path),
-            confidence: 1.0,
-            flags: LayoutFlags::default(),
-            format: Default::default(),
-            continuations: Vec::new(),
-            inline_runs: Vec::new(),
-            content: BlockContent::Note(NoteBlock {
-                kind: note_kind,
-                note_id: id.to_owned(),
-                text,
-                anchor_path,
-            }),
-        });
+
+        if current_p.is_some() {
+            let enters_del = el.has_name(W_NS, "del");
+            let enters_fld =
+                el.name.local == "fldSimple" && simple_field_placeholder(&el).is_some();
+            if del_depth == 0 && fld_skip_depth == 0 {
+                if el.name.local == "fldSimple" {
+                    if let Some(placeholder) = simple_field_placeholder(&el)
+                        && let Some(p) = current_p.as_mut()
+                    {
+                        p.push_str(placeholder);
+                    }
+                } else if el.has_name(W_NS, "t") && !is_empty {
+                    in_t = true;
+                } else if el.has_name(W_NS, "tab") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\t');
+                    }
+                } else if el.has_name(W_NS, "noBreakHyphen") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\u{2011}');
+                    }
+                } else if el.has_name(W_NS, "softHyphen") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\u{00AD}');
+                    }
+                } else if (el.has_name(W_NS, "br") || el.has_name(W_NS, "cr"))
+                    && let Some(p) = current_p.as_mut()
+                {
+                    p.push('\n');
+                }
+            }
+            if !is_empty {
+                if enters_del {
+                    del_depth += 1;
+                }
+                if enters_fld || (fld_skip_depth > 0 && el.name.local == "fldSimple") {
+                    fld_skip_depth += 1;
+                }
+            }
+        }
+        if !is_empty {
+            note_depth += 1;
+        }
     }
-    Ok(blocks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_note(
+    blocks: &mut Vec<Block>,
+    source: &DocumentSource,
+    tag_name: &str,
+    note_kind: NoteKind,
+    reading_order: &mut u32,
+    note_anchors: &BTreeMap<String, String>,
+    id: &str,
+    paragraphs: &[String],
+) {
+    let text = paragraphs.join("\n");
+    if text.trim().is_empty() {
+        return;
+    }
+    *reading_order += 1;
+    let prefix = match note_kind {
+        NoteKind::Footnote => "fn",
+        NoteKind::Endnote => "en",
+    };
+    let source_path = format!("/word/{tag_name}s.xml::{tag_name}[{id}]");
+    let anchor_path = note_anchors.get(id).cloned();
+    blocks.push(Block {
+        id: source.object_id(prefix, &source_path),
+        kind: BlockKind::Note,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: *reading_order,
+        source: SourceSpan::new(source_path),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: Default::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Note(NoteBlock {
+            kind: note_kind,
+            note_id: id.to_owned(),
+            text,
+            anchor_path,
+        }),
+    });
 }
 
 fn parse_comments(
@@ -1260,57 +1521,167 @@ fn parse_comments(
     let Some(xml) = xml_opt else {
         return Ok(comments);
     };
-    let doc = parse_xml(xml)?;
-    for comment in doc
-        .descendants()
-        .filter(|n| n.has_tag_name((W_NS, "comment")))
-    {
-        let Some(id) = comment
-            .attribute((W_NS, "id"))
-            .or_else(|| comment.attribute("w:id"))
-        else {
-            continue;
+    let mut reader = XmlReader::new(xml);
+    let mut depth = 0_usize;
+    let mut current_meta: Option<(String, Option<String>, Option<String>)> = None;
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_p: Option<String> = None;
+    let mut del_depth = 0_usize;
+    let mut fld_skip_depth = 0_usize;
+    let mut in_t = false;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::Text(chunk) => {
+                if in_t
+                    && del_depth == 0
+                    && fld_skip_depth == 0
+                    && let Some(p) = current_p.as_mut()
+                {
+                    p.push_str(&chunk);
+                }
+                continue;
+            }
+            XmlEvent::End { name, .. } => {
+                if depth > 0 {
+                    if name.has_name(W_NS, "t") {
+                        in_t = false;
+                    }
+                    if name.has_name(W_NS, "del") {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    if fld_skip_depth > 0 && name.local == "fldSimple" {
+                        fld_skip_depth -= 1;
+                    }
+                    if depth == 2
+                        && name.has_name(W_NS, "p")
+                        && let Some(text) = current_p.take()
+                    {
+                        paragraphs.push(text);
+                    }
+                    if depth == 1
+                        && name.has_name(W_NS, "comment")
+                        && let Some((id, author, date)) = current_meta.take()
+                    {
+                        let source_path = format!("/word/comments.xml::comment[{id}]");
+                        comments.push(Comment {
+                            id: source.object_id("cmt", &source_path),
+                            author,
+                            date,
+                            text: paragraphs.join("\n"),
+                            page: None,
+                            anchor_path: comment_anchors.get(&id).cloned(),
+                            source: SourceSpan::new(source_path),
+                        });
+                        paragraphs.clear();
+                    }
+                    depth -= 1;
+                }
+                continue;
+            }
+            XmlEvent::Eof => return Ok(comments),
         };
-        let author = comment
-            .attribute((W_NS, "author"))
-            .or_else(|| comment.attribute("w:author"))
-            .map(str::to_owned);
-        let date = comment
-            .attribute((W_NS, "date"))
-            .or_else(|| comment.attribute("w:date"))
-            .map(str::to_owned);
-        let text = comment
-            .children()
-            .filter(|n| n.has_tag_name((W_NS, "p")))
-            .map(paragraph_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let source_path = format!("/word/comments.xml::comment[{id}]");
-        comments.push(Comment {
-            id: source.object_id("cmt", &source_path),
-            author,
-            date,
-            text,
-            page: None,
-            anchor_path: comment_anchors.get(id).cloned(),
-            source: SourceSpan::new(source_path),
-        });
+
+        if depth == 0 {
+            if el.has_name(W_NS, "comment") {
+                let meta = el.attr_ns_or_local(W_NS, "id").map(|id| {
+                    (
+                        id.to_owned(),
+                        el.attr_ns_or_local(W_NS, "author").map(str::to_owned),
+                        el.attr_ns_or_local(W_NS, "date").map(str::to_owned),
+                    )
+                });
+                if is_empty {
+                    if let Some((id, author, date)) = meta {
+                        let source_path = format!("/word/comments.xml::comment[{id}]");
+                        comments.push(Comment {
+                            id: source.object_id("cmt", &source_path),
+                            author,
+                            date,
+                            text: String::new(),
+                            page: None,
+                            anchor_path: comment_anchors.get(&id).cloned(),
+                            source: SourceSpan::new(source_path),
+                        });
+                    }
+                } else {
+                    depth = 1;
+                    current_meta = meta;
+                    paragraphs.clear();
+                    current_p = None;
+                    del_depth = 0;
+                    fld_skip_depth = 0;
+                    in_t = false;
+                }
+            }
+            continue;
+        }
+
+        if depth == 1 && el.has_name(W_NS, "p") {
+            if is_empty {
+                paragraphs.push(String::new());
+            } else {
+                depth = 2;
+                current_p = Some(String::new());
+            }
+            continue;
+        }
+
+        if current_p.is_some() {
+            let enters_del = el.has_name(W_NS, "del");
+            let enters_fld =
+                el.name.local == "fldSimple" && simple_field_placeholder(&el).is_some();
+            if del_depth == 0 && fld_skip_depth == 0 {
+                if el.name.local == "fldSimple" {
+                    if let Some(placeholder) = simple_field_placeholder(&el)
+                        && let Some(p) = current_p.as_mut()
+                    {
+                        p.push_str(placeholder);
+                    }
+                } else if el.has_name(W_NS, "t") && !is_empty {
+                    in_t = true;
+                } else if el.has_name(W_NS, "tab") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\t');
+                    }
+                } else if el.has_name(W_NS, "noBreakHyphen") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\u{2011}');
+                    }
+                } else if el.has_name(W_NS, "softHyphen") {
+                    if let Some(p) = current_p.as_mut() {
+                        p.push('\u{00AD}');
+                    }
+                } else if (el.has_name(W_NS, "br") || el.has_name(W_NS, "cr"))
+                    && let Some(p) = current_p.as_mut()
+                {
+                    p.push('\n');
+                }
+            }
+            if !is_empty {
+                if enters_del {
+                    del_depth += 1;
+                }
+                if enters_fld || (fld_skip_depth > 0 && el.name.local == "fldSimple") {
+                    fld_skip_depth += 1;
+                }
+            }
+        }
+        if !is_empty {
+            depth += 1;
+        }
     }
-    Ok(comments)
 }
 
-fn parse_unknown_body_element(
-    node: Node<'_, '_>,
+fn build_unknown_body_element(
+    raw_tag: String,
+    child_names: BTreeSet<String>,
     index: u32,
     source: &DocumentSource,
     reading_order: u32,
     warnings: &mut Vec<Diagnostic>,
 ) -> Block {
-    let raw_tag = node.tag_name().name().to_owned();
-    let mut child_names: BTreeSet<String> = BTreeSet::new();
-    for child in node.children().filter(Node::is_element) {
-        child_names.insert(child.tag_name().name().to_owned());
-    }
     let details = if child_names.is_empty() {
         None
     } else {
@@ -1346,163 +1717,16 @@ fn parse_unknown_body_element(
     }
 }
 
-const KNOWN_PARAGRAPH_CHILDREN: &[&str] = &[
-    "pPr",
-    "r",
-    "hyperlink",
-    "bookmarkStart",
-    "bookmarkEnd",
-    "proofErr",
-    "ins",
-    "del",
-    "moveFrom",
-    "moveTo",
-    "commentRangeStart",
-    "commentRangeEnd",
-    "commentReference",
-    "fldSimple",
-    "sdt",
-    "smartTag",
-    "oMath",
-    "oMathPara",
-    "customXml",
-];
-
-const KNOWN_RUN_CHILDREN: &[&str] = &[
-    "r",
-    "rPr",
-    "t",
-    "tab",
-    "br",
-    "cr",
-    "drawing",
-    "pict",
-    "footnoteReference",
-    "endnoteReference",
-    "commentReference",
-    "fldChar",
-    "instrText",
-    "delText",
-    "noBreakHyphen",
-    "softHyphen",
-    "lastRenderedPageBreak",
-];
-
-const RUN_CONTAINERS: &[&str] = &[
-    "r",
-    "hyperlink",
-    "ins",
-    "del",
-    "moveFrom",
-    "moveTo",
-    "fldSimple",
-    "smartTag",
-];
-
-struct ParagraphSegments {
-    texts: Vec<String>,
-    leading_page_break: bool,
-    trailing_page_break: bool,
+fn simple_field_placeholder(el: &StartElement<'_>) -> Option<&'static str> {
+    el.attr_any_local("instr")
+        .and_then(crate::sections::field_placeholder)
 }
 
-struct ParagraphFacts {
-    segments: ParagraphSegments,
-    unsupported: Vec<String>,
-}
-
-fn paragraph_facts(node: Node<'_, '_>) -> ParagraphFacts {
-    let mut texts = vec![String::new()];
-    let mut leading_page_break = false;
-    let mut unknown: BTreeSet<String> = BTreeSet::new();
-    for descendant in node.descendants().filter(Node::is_element) {
-        if descendant.ancestors().any(|ancestor| {
-            ancestor.has_tag_name((W_NS, "pPr")) || ancestor.has_tag_name((W_NS, "rPr"))
-        }) {
-            continue;
-        }
-        let name = descendant.tag_name().name();
-        if let Some(parent) = descendant.parent() {
-            if parent == node {
-                if !KNOWN_PARAGRAPH_CHILDREN.contains(&name) {
-                    unknown.insert(format!("p/{name}"));
-                }
-            } else if parent.parent() == Some(node)
-                && RUN_CONTAINERS.contains(&parent.tag_name().name())
-                && !KNOWN_RUN_CHILDREN.contains(&name)
-            {
-                unknown.insert(format!("{}/{name}", parent.tag_name().name()));
-            }
-        }
-        if name == "oMath" {
-            unknown.insert("oMath".to_owned());
-        }
-        if descendant
-            .ancestors()
-            .any(|ancestor| ancestor.has_tag_name((W_NS, "del")))
-        {
-            continue;
-        }
-        if descendant.ancestors().any(|ancestor| {
-            ancestor != descendant
-                && ancestor.tag_name().name() == "fldSimple"
-                && ancestor.attributes().any(|attribute| {
-                    (attribute.name() == "instr" || attribute.name().ends_with(":instr"))
-                        && attribute.value().to_uppercase().contains("PAGE")
-                })
-        }) {
-            continue;
-        }
-        if name == "fldSimple" {
-            let is_page = descendant.attributes().any(|attribute| {
-                (attribute.name() == "instr" || attribute.name().ends_with(":instr"))
-                    && attribute.value().to_uppercase().contains("PAGE")
-            });
-            if is_page && let Some(last) = texts.last_mut() {
-                last.push_str("[PAGE]");
-            }
-            continue;
-        }
-        if descendant.has_tag_name((W_NS, "t")) {
-            if let Some(value) = descendant.text()
-                && let Some(last) = texts.last_mut()
-            {
-                last.push_str(value);
-            }
-        } else if descendant.has_tag_name((W_NS, "tab")) {
-            if let Some(last) = texts.last_mut() {
-                last.push('\t');
-            }
-        } else if descendant.has_tag_name((W_NS, "br")) || descendant.has_tag_name((W_NS, "cr")) {
-            let is_page_break = descendant.has_tag_name((W_NS, "br"))
-                && descendant
-                    .attribute((W_NS, "type"))
-                    .or_else(|| descendant.attribute("w:type"))
-                    .is_some_and(|value| value == "page");
-            if is_page_break {
-                let first_segment_empty = texts.len() == 1 && texts[0].trim().is_empty();
-                if first_segment_empty {
-                    leading_page_break = true;
-                } else {
-                    texts.push(String::new());
-                }
-            } else if let Some(last) = texts.last_mut() {
-                last.push('\n');
-            }
-        }
-    }
-    let mut trailing_page_break = false;
-    if texts.len() > 1 && texts.last().is_some_and(|text| text.trim().is_empty()) {
-        texts.pop();
-        trailing_page_break = true;
-    }
-    ParagraphFacts {
-        segments: ParagraphSegments {
-            texts,
-            leading_page_break,
-            trailing_page_break,
-        },
-        unsupported: unknown.into_iter().collect(),
-    }
+fn is_page_break_element(el: &StartElement<'_>) -> bool {
+    el.has_name(W_NS, "br")
+        && el
+            .attr_ns_or_local(W_NS, "type")
+            .is_some_and(|value| value == "page")
 }
 
 pub(crate) fn on_off_value(value: Option<&str>) -> bool {
@@ -1512,26 +1736,6 @@ pub(crate) fn on_off_value(value: Option<&str>) -> bool {
     }
 }
 
-/// Largest distance from a whole number of twentieths of a point that is still read as that
-/// whole number. Some generators write values such as `240.00000000000003`.
-const TWIPS_ROUNDING_TOLERANCE: f64 = 0.001;
-/// Elements and attributes whose values are lengths in twentieths of a point.
-const TWIPS_MEASURES: [(&str, &[&str]); 4] = [
-    ("spacing", &["before", "after"]),
-    (
-        "ind",
-        &["left", "start", "right", "end", "firstLine", "hanging"],
-    ),
-    ("pgSz", &["w", "h"]),
-    (
-        "pgMar",
-        &[
-            "top", "right", "bottom", "left", "header", "footer", "gutter",
-        ],
-    ),
-];
-
-/// Parses a length in twentieths of a point, reporting whether it had to be rounded.
 fn twips_value(value: &str) -> Option<(i64, bool)> {
     let value = value.trim();
     if let Ok(twips) = value.parse::<i64>() {
@@ -1557,27 +1761,24 @@ fn twips_value(value: &str) -> Option<(i64, bool)> {
     Some((rounded as i64, true))
 }
 
-/// Counts twips measures written as decimals that are read as a rounded whole value.
-fn rounded_twips_measures(root: Node<'_, '_>) -> usize {
-    root.descendants()
-        .filter(Node::is_element)
-        .filter_map(|node| {
-            TWIPS_MEASURES
-                .iter()
-                .find(|(element, _)| node.has_tag_name((W_NS, *element)))
-                .map(|(_, attributes)| (node, *attributes))
+pub(crate) fn count_element_rounded_measures(el: &StartElement<'_>) -> usize {
+    if el.name.namespace.as_deref() != Some(W_NS) {
+        return 0;
+    }
+    let Some((_, attributes)) = TWIPS_MEASURES
+        .iter()
+        .find(|(element, _)| *element == el.name.local)
+    else {
+        return 0;
+    };
+    attributes
+        .iter()
+        .filter(|name| {
+            el.attr(W_NS, name)
+                .and_then(twips_value)
+                .is_some_and(|(_, rounded)| rounded)
         })
-        .map(|(node, attributes)| {
-            attributes
-                .iter()
-                .filter(|name| {
-                    node.attribute((W_NS, **name))
-                        .and_then(twips_value)
-                        .is_some_and(|(_, rounded)| rounded)
-                })
-                .count()
-        })
-        .sum()
+        .count()
 }
 
 pub(crate) fn twips_to_points(value: &str, field: &str) -> Result<f32, DocsightError> {
@@ -1593,1156 +1794,34 @@ pub(crate) fn twips_to_points(value: &str, field: &str) -> Result<f32, DocsightE
     Ok(points)
 }
 
-fn attribute_points(
-    node: Node<'_, '_>,
+fn attr_points(
+    el: &StartElement<'_>,
     names: &[&str],
     field: &str,
 ) -> Result<Option<f32>, DocsightError> {
     for name in names {
-        if let Some(value) = node.attribute((W_NS, *name)) {
+        if let Some(value) = el.attr(W_NS, name) {
             return Ok(Some(twips_to_points(value, field)?));
         }
     }
     Ok(None)
 }
 
-fn paragraph_format(properties: Node<'_, '_>) -> Result<ParagraphFormat, DocsightError> {
-    let mut format = ParagraphFormat {
-        contextual_spacing: child_element(properties, "contextualSpacing")
-            .map(|flag| on_off_value(word_value(flag).as_deref())),
-        ..Default::default()
-    };
-
-    if let Some(justification) = child_element(properties, "jc")
-        && let Some(value) = word_value(justification)
-    {
-        format.alignment = match value.as_str() {
-            "left" | "start" => Some(TextAlignment::Left),
-            "center" => Some(TextAlignment::Center),
-            "right" | "end" => Some(TextAlignment::Right),
-            "both" | "distribute" => Some(TextAlignment::Justify),
-            _ => None,
-        };
-    }
-
-    if let Some(spacing) = child_element(properties, "spacing") {
-        format.space_before_pt =
-            attribute_points(spacing, &["before"], "paragraph spacing before")?;
-        format.space_after_pt = attribute_points(spacing, &["after"], "paragraph spacing after")?;
-        if let Some(line) = spacing.attribute((W_NS, "line")) {
-            let rule = spacing
-                .attribute((W_NS, "lineRule"))
-                .unwrap_or("auto")
-                .to_owned();
-            let raw: i64 = line
-                .trim()
-                .parse()
-                .map_err(|_| DocsightError::MalformedDocument {
-                    message: "paragraph line spacing must be an integer".to_owned(),
-                })?;
-            if raw <= 0 {
-                return Err(DocsightError::MalformedDocument {
-                    message: "paragraph line spacing must be positive".to_owned(),
-                });
-            }
-            match rule.as_str() {
-                "auto" => format.line_spacing = Some(raw as f32 / 240.0),
-                "exact" | "atLeast" => {
-                    format.line_height_pt = Some(raw as f32 / 20.0);
-                    format.exact_line_height = rule == "exact";
-                }
-                _ => {
-                    return Err(DocsightError::MalformedDocument {
-                        message: format!("unknown paragraph line spacing rule {rule}"),
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(indent) = child_element(properties, "ind") {
-        format.indent_left_pt = attribute_points(indent, &["left", "start"], "left indent")?;
-        format.indent_right_pt = attribute_points(indent, &["right", "end"], "right indent")?;
-        let first_line = attribute_points(indent, &["firstLine"], "first line indent")?;
-        let hanging = attribute_points(indent, &["hanging"], "hanging indent")?;
-        format.indent_first_line_pt = match (first_line, hanging) {
-            (_, Some(hanging)) => Some(-hanging),
-            (Some(first_line), None) => Some(first_line),
-            (None, None) => None,
-        };
-    }
-
-    Ok(format)
-}
-
-fn resolve_paragraph_format(
-    node: Node<'_, '_>,
-    style_id: Option<&str>,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &ParagraphDefaults,
-) -> Result<ParagraphFormat, DocsightError> {
-    let mut resolved = defaults.paragraph_format;
-    if let Some(id) = style_id.or(defaults.style_id.as_deref()) {
-        let mut current = Some(id.to_owned());
-        let mut chain = Vec::new();
-        let mut depth = 0usize;
-        while let Some(key) = current {
-            if depth >= MAX_STYLE_DEPTH || chain.contains(&key) {
-                break;
-            }
-            let Some(definition) = styles.get(&key) else {
-                break;
-            };
-            chain.push(key);
-            current = definition.based_on.clone();
-            depth += 1;
-        }
-        for key in chain.iter().rev() {
-            if let Some(definition) = styles.get(key) {
-                merge_paragraph_format(&mut resolved, &definition.paragraph_format);
-            }
-        }
-    }
-    if let Some(properties) = child_element(node, "pPr") {
-        merge_paragraph_format(&mut resolved, &paragraph_format(properties)?);
-    }
-    Ok(resolved)
-}
-
-fn merge_paragraph_format(target: &mut ParagraphFormat, source: &ParagraphFormat) {
-    target.contextual_spacing = source.contextual_spacing.or(target.contextual_spacing);
-    if source.line_height_pt.is_some() || source.line_spacing.is_some() {
-        target.line_height_pt = source.line_height_pt;
-        target.exact_line_height = source.exact_line_height;
-        target.line_spacing = source.line_spacing;
-    }
-    target.alignment = source.alignment.or(target.alignment);
-    target.space_before_pt = source.space_before_pt.or(target.space_before_pt);
-    target.space_after_pt = source.space_after_pt.or(target.space_after_pt);
-    target.line_spacing = source.line_spacing.or(target.line_spacing);
-    target.indent_left_pt = source.indent_left_pt.or(target.indent_left_pt);
-    target.indent_right_pt = source.indent_right_pt.or(target.indent_right_pt);
-    target.indent_first_line_pt = source.indent_first_line_pt.or(target.indent_first_line_pt);
-}
-
-fn paragraph_layout_flags(
-    node: Node<'_, '_>,
-    style_id: Option<&str>,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &ParagraphDefaults,
-) -> LayoutFlags {
-    let mut resolved = defaults.layout_flags;
-    let effective_style = style_id.or(defaults.style_id.as_deref());
-    for key in style_chain(effective_style, styles).iter().rev() {
-        if let Some(definition) = styles.get(key) {
-            resolved.merge(definition.layout_flags);
-        }
-    }
-    if let Some(properties) = child_element(node, "pPr") {
-        resolved.merge(StyleLayoutFlags::from_properties(properties));
-    }
-    resolved.resolve()
-}
-
-fn style_chain(style_id: Option<&str>, styles: &BTreeMap<String, StyleDefinition>) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut current = style_id.map(str::to_owned);
-    while let Some(key) = current {
-        if chain.len() >= MAX_STYLE_DEPTH || chain.contains(&key) {
-            break;
-        }
-        let Some(definition) = styles.get(&key) else {
-            break;
-        };
-        current = definition.based_on.clone();
-        chain.push(key);
-    }
-    chain
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_paragraph(
-    node: Node<'_, '_>,
-    index: u32,
-    source: &DocumentSource,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &ParagraphDefaults,
-    numbering: &NumberingDefinitions,
-    reading_order: &mut u32,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<Vec<Block>, DocsightError> {
-    let base_path = format!("/word/document.xml::body/p[{index}]");
-    let style_id = paragraph_property(node, "pStyle").and_then(|property| word_value(property));
-    let mut block_format = resolve_paragraph_format(node, style_id.as_deref(), styles, defaults)?;
-    let direct_outline = child_element(node, "pPr")
-        .map(outline_level)
-        .transpose()?
-        .flatten();
-    let heading_level = match direct_outline {
-        Some(level) => Some(level),
-        None => resolve_heading_level(style_id.as_deref(), styles)?,
-    };
-    let direct_numbering = paragraph_numbering_properties(node)?;
-    let inherited_numbering = resolve_style_numbering(style_id.as_deref(), styles)?;
-    let list_reference = merge_numbering(direct_numbering, inherited_numbering);
-    let list = resolve_list_marker(list_reference, numbering, warnings);
-    if let Some(list) = &list
-        && let Some(level) = numbering
-            .levels
-            .get(&(list.numbering_id.clone(), list.level))
-    {
-        let mut format = level.paragraph_format;
-        merge_paragraph_format(&mut format, &block_format);
-        block_format = format;
-    }
-    let facts = paragraph_facts(node);
-    let run_segments = paragraph_runs(
-        node,
-        style_id.as_deref().or(defaults.style_id.as_deref()),
-        styles,
-        &defaults.run_format,
-        &base_path,
-    )?;
-    let segments = facts.segments;
-    let paragraph_flags = paragraph_layout_flags(node, style_id.as_deref(), styles, defaults);
-    let segment_count = segments.texts.len();
-    let last_segment = segment_count.saturating_sub(1);
-
-    let mut blocks = Vec::with_capacity(segment_count);
-    for (segment_index, text) in segments.texts.into_iter().enumerate() {
-        *reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-        let source_path = if segment_index == 0 {
-            base_path.clone()
-        } else {
-            let part = segment_index + 1;
-            format!("{base_path}::part[{part}]")
-        };
-        let mut flags = paragraph_flags;
-        if segment_index > 0 || segments.leading_page_break {
-            flags.page_break_before = true;
-        }
-        if segment_index == last_segment && segments.trailing_page_break {
-            flags.break_after = true;
-        }
-
-        let (kind, prefix, content) = if let Some(level) = heading_level {
-            (
-                BlockKind::Heading,
-                "h",
-                BlockContent::Heading(HeadingBlock {
-                    level,
-                    text,
-                    style_id: style_id.clone(),
-                }),
-            )
-        } else if let Some(list) = &list {
-            (
-                BlockKind::ListItem,
-                "li",
-                BlockContent::ListItem(ListItemBlock {
-                    numbering_id: Some(list.numbering_id.clone()),
-                    marker_format: list.format_properties.clone(),
-                    level: list.level,
-                    marker: list.pattern.clone(),
-                    format: list.format.clone(),
-                    pattern: list.pattern.clone(),
-                    ordered: list.ordered,
-                    text,
-                    style_id: style_id.clone(),
-                }),
-            )
-        } else {
-            (
-                BlockKind::Paragraph,
-                "p",
-                BlockContent::Paragraph(ParagraphBlock {
-                    text,
-                    style_id: style_id.clone(),
-                }),
-            )
-        };
-
-        let id = source.object_id(prefix, &source_path);
-        if segment_index == 0 {
-            warn_unsupported_run_content(&facts.unsupported, &id, warnings);
-        }
-
-        blocks.push(Block {
-            id,
-            kind,
-            page: None,
-            bbox: None,
-            z_index: 0,
-            reading_order: *reading_order,
-            source: SourceSpan::new(source_path),
-            confidence: 1.0,
-            flags,
-            format: block_format,
-            continuations: Vec::new(),
-            inline_runs: run_segments.get(segment_index).cloned().unwrap_or_default(),
-            content,
-        });
-    }
-    Ok(blocks)
-}
-
-fn warn_unsupported_run_content(
-    unknown: &[String],
-    block_id: &ObjectId,
-    warnings: &mut Vec<Diagnostic>,
-) {
-    if !unknown.is_empty() {
-        warnings.push(Diagnostic {
-            code: "DOCX_RUN_ELEMENT_UNSUPPORTED".to_owned(),
-            severity: DiagnosticSeverity::Warning,
-            message: format!(
-                "paragraph contains run content that was not interpreted: {}",
-                unknown.join(", ")
-            ),
-            effect: "the paragraph text may be incomplete because run content was not extracted"
-                .to_owned(),
-            object: Some(block_id.clone()),
-            page: None,
-            occurrences: None,
-        });
-    }
-}
-
-struct TableContext<'a> {
-    styles: &'a BTreeMap<String, StyleDefinition>,
-    defaults: &'a ParagraphDefaults,
-    numbering: &'a NumberingDefinitions,
-    header_tokens: Option<&'a BTreeMap<usize, Vec<(usize, String)>>>,
-}
-
-fn parse_table(
-    node: Node<'_, '_>,
-    index: u32,
-    source: &DocumentSource,
-    reading_order: u32,
-    context: &TableContext<'_>,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<Block, DocsightError> {
-    let source_path = format!("/word/document.xml::body/tbl[{index}]");
-    let (id, table_block, span) = parse_table_at(node, source_path, source, 0, context, warnings)?;
-    Ok(Block {
-        id,
-        kind: BlockKind::Table,
-        page: None,
-        bbox: None,
-        z_index: 0,
-        reading_order,
-        source: span,
-        confidence: 1.0,
-        flags: LayoutFlags::default(),
-        format: Default::default(),
-        continuations: Vec::new(),
-        inline_runs: Vec::new(),
-        content: BlockContent::Table(table_block),
-    })
-}
-
-fn parse_table_at(
-    node: Node<'_, '_>,
-    source_path: String,
-    source: &DocumentSource,
-    depth: usize,
-    context: &TableContext<'_>,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<(ObjectId, TableBlock, SourceSpan), DocsightError> {
-    if depth > MAX_TABLE_DEPTH {
-        return Err(DocsightError::ResourceLimit {
-            resource: "nested table depth".to_owned(),
-            limit: MAX_TABLE_DEPTH as u64,
-        });
-    }
-    let mut cells: Vec<TableCell> = Vec::new();
-    let mut active_merges: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut rows = 0_u32;
-    let mut columns = 0_u32;
-    let mut header_rows = 0_u32;
-    let mut cell_patches = Vec::new();
-    for (row_offset, row_node) in node
-        .children()
-        .filter(|child| child.has_tag_name((W_NS, "tr")))
-        .enumerate()
-    {
-        let row = u32::try_from(row_offset).map_err(|_| table_size_error())?;
-        let row_number = row.checked_add(1).ok_or_else(table_size_error)?;
-        rows = row_number;
-        let mut column = 0_u32;
-        let mut next_merges = BTreeMap::new();
-        let mut extended = BTreeSet::new();
-        let mut row_is_header = child_element(row_node, "trPr")
-            .and_then(|node| child_element(node, "tblHeader"))
-            .is_some_and(|node| on_off_value(word_value(node).as_deref()));
-        for cell_node in row_node
-            .children()
-            .filter(|child| child.has_tag_name((W_NS, "tc")))
-        {
-            row_is_header |= table_cell_is_header(cell_node);
-            let column_span = table_cell_span(cell_node)?;
-            let column_end = column
-                .checked_add(column_span)
-                .ok_or_else(table_size_error)?;
-            let merge = table_cell_vertical_merge(cell_node)?;
-            let column_number = column.checked_add(1).ok_or_else(table_size_error)?;
-            let cell_source = format!("{source_path}/tr[{row_number}]/tc[{column_number}]");
-
-            let mut nested_tables = Vec::new();
-            let mut paragraph_index = 0;
-            let mut table_index = 0;
-            let mut order = 0;
-            for child in cell_node.children().filter(Node::is_element) {
-                if child.has_tag_name((W_NS, "tbl")) {
-                    table_index += 1;
-                    let (id, table, span) = parse_table_at(
-                        child,
-                        format!("{cell_source}/tbl[{table_index}]"),
-                        source,
-                        depth + 1,
-                        context,
-                        warnings,
-                    )?;
-                    order += 1;
-                    nested_tables.push(Block {
-                        id,
-                        kind: BlockKind::Table,
-                        page: None,
-                        bbox: None,
-                        z_index: 0,
-                        reading_order: order,
-                        source: span,
-                        confidence: 1.0,
-                        flags: LayoutFlags::default(),
-                        format: ParagraphFormat::default(),
-                        continuations: Vec::new(),
-                        inline_runs: Vec::new(),
-                        content: BlockContent::Table(table),
-                    });
-                } else if child.has_tag_name((W_NS, "p")) {
-                    paragraph_index += 1;
-                    let path = format!("{cell_source}/p[{paragraph_index}]");
-                    let mut paragraph_warnings = Vec::new();
-                    let mut parsed = if let Some(tokens) = context.header_tokens {
-                        order += 1;
-                        vec![formatted_header_paragraph(
-                            child,
-                            tokens.get(&child.range().start).ok_or_else(|| {
-                                DocsightError::MalformedDocument {
-                                    message: "header table paragraph has no decoded tokens"
-                                        .to_owned(),
-                                }
-                            })?,
-                            path.clone(),
-                            order,
-                            source,
-                            context.styles,
-                            context.defaults,
-                        )?]
-                    } else {
-                        parse_paragraph(
-                            child,
-                            paragraph_index,
-                            source,
-                            context.styles,
-                            context.defaults,
-                            context.numbering,
-                            &mut order,
-                            &mut paragraph_warnings,
-                        )?
-                    };
-                    let mut id_map = BTreeMap::new();
-                    for (segment, block) in parsed.iter_mut().enumerate() {
-                        let original_id = block.id.clone();
-                        let path = if segment == 0 {
-                            path.clone()
-                        } else {
-                            format!("{path}::part[{}]", segment + 1)
-                        };
-                        block.source = SourceSpan::new(path.clone());
-                        let rewritten_id = source.object_id("p", &path);
-                        block.id = rewritten_id.clone();
-                        id_map.insert(original_id, rewritten_id);
-                        for run in &mut block.inline_runs {
-                            run.source = block.source.clone();
-                        }
-                    }
-                    for mut warning in paragraph_warnings {
-                        if let Some(object) = warning.object.take() {
-                            warning.object = Some(id_map.get(&object).cloned().unwrap_or(object));
-                        }
-                        warnings.push(warning);
-                    }
-                    nested_tables.extend(parsed);
-                }
-            }
-            let text = nested_tables
-                .iter()
-                .map(Block::text)
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            match merge.as_deref() {
-                Some("continue") => {
-                    let cell_index = active_merges.get(&column).copied().ok_or_else(|| {
-                        DocsightError::MalformedDocument {
-                            message: format!("vertical merge has no restart at {cell_source}"),
-                        }
-                    })?;
-                    if extended.insert(cell_index) {
-                        cells[cell_index].row_span = cells[cell_index]
-                            .row_span
-                            .checked_add(1)
-                            .ok_or_else(table_size_error)?;
-                        if !text.is_empty() {
-                            if !cells[cell_index].text.is_empty() {
-                                cells[cell_index].text.push('\n');
-                            }
-                            cells[cell_index].text.push_str(&text);
-                        }
-                        cells[cell_index].blocks.extend(nested_tables);
-                    }
-                    for merged_column in column..column_end {
-                        next_merges.insert(merged_column, cell_index);
-                    }
-                }
-                Some("restart") | None => {
-                    let cell_index = cells.len();
-                    cell_patches.push(
-                        child_element(cell_node, "tcPr")
-                            .map(cell_format_patch)
-                            .transpose()?
-                            .unwrap_or_default(),
-                    );
-                    cells.push(TableCell {
-                        id: source.object_id("cell", &cell_source),
-                        row,
-                        column,
-                        row_span: 1,
-                        column_span,
-                        bbox: None,
-                        page: None,
-                        continuations: Vec::new(),
-                        format: Default::default(),
-                        text,
-                        blocks: nested_tables,
-                        source: SourceSpan::new(cell_source),
-                    });
-                    if merge.as_deref() == Some("restart") {
-                        for merged_column in column..column_end {
-                            next_merges.insert(merged_column, cell_index);
-                        }
-                    }
-                }
-                Some(value) => {
-                    return Err(DocsightError::MalformedDocument {
-                        message: format!("invalid vertical merge value at {cell_source}: {value}"),
-                    });
-                }
-            }
-            column = column_end;
-        }
-        if row_is_header {
-            header_rows = header_rows.checked_add(1).ok_or_else(table_size_error)?;
-        }
-        columns = columns.max(column);
-        active_merges = next_merges;
-    }
-    let column_widths_pt = table_grid_widths(node)?;
-    let properties = child_element(node, "tblPr");
-    let style_id = properties
-        .and_then(|node| child_element(node, "tblStyle"))
-        .and_then(word_value);
-    let table_patch = properties
-        .map(cell_format_patch)
-        .transpose()?
-        .unwrap_or_default();
-    for (cell, patch) in cells.iter_mut().zip(cell_patches) {
-        for style in style_chain(style_id.as_deref(), context.styles)
-            .iter()
-            .rev()
-        {
-            if let Some(style) = context.styles.get(style) {
-                apply_cell_patch(
-                    &mut cell.format,
-                    &style.cell_format,
-                    cell.row,
-                    cell.column,
-                    rows,
-                    columns,
-                );
-            }
-        }
-        apply_cell_patch(
-            &mut cell.format,
-            &table_patch,
-            cell.row,
-            cell.column,
-            rows,
-            columns,
-        );
-        apply_cell_patch(
-            &mut cell.format,
-            &patch,
-            cell.row,
-            cell.column,
-            rows,
-            columns,
-        );
-    }
-    let id = source.object_id("tbl", &source_path);
-    let span = SourceSpan::new(source_path);
-    Ok((
-        id,
-        TableBlock {
-            rows,
-            columns,
-            header_rows,
-            cells,
-            column_widths_pt,
-            detector: None,
-        },
-        span,
-    ))
-}
-
-fn table_grid_widths(node: Node<'_, '_>) -> Result<Option<Vec<f32>>, DocsightError> {
-    let Some(grid) = child_element(node, "tblGrid") else {
-        return Ok(None);
-    };
-    let widths =
-        grid.children()
-            .filter(|child| child.has_tag_name((W_NS, "gridCol")))
-            .map(|column| {
-                let value = column.attribute((W_NS, "w")).ok_or_else(|| {
-                    DocsightError::MalformedDocument {
-                        message: "table grid column has no width".to_owned(),
-                    }
-                })?;
-                let width = twips_to_points(value, "table grid column width")?;
-                if width <= 0.0 {
-                    return Err(DocsightError::MalformedDocument {
-                        message: "table grid column width must be positive".to_owned(),
-                    });
-                }
-                Ok(width)
-            })
-            .collect::<Result<Vec<_>, DocsightError>>()?;
-    if widths.is_empty() {
+fn parse_argb(value: &str) -> Result<u32, DocsightError> {
+    if value.len() != 6 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(DocsightError::MalformedDocument {
-            message: "explicit table grid has no columns".to_owned(),
+            message: format!("invalid RGB color {value}"),
         });
     }
-    Ok(Some(widths))
-}
-
-fn table_cell_is_header(node: Node<'_, '_>) -> bool {
-    child_element(node, "tcPr")
-        .map(|properties| child_element(properties, "tblHeader").is_some())
-        .unwrap_or(false)
-}
-
-fn paragraph_text(node: Node<'_, '_>) -> String {
-    let mut text = String::new();
-    for descendant in node.descendants().filter(Node::is_element) {
-        if descendant
-            .ancestors()
-            .any(|ancestor| ancestor.has_tag_name((W_NS, "del")))
-        {
-            continue;
-        }
-        if descendant.ancestors().any(|ancestor| {
-            ancestor != descendant
-                && ancestor.tag_name().name() == "fldSimple"
-                && ancestor.attributes().any(|a| {
-                    (a.name() == "instr" || a.name().ends_with(":instr"))
-                        && a.value().to_uppercase().contains("PAGE")
-                })
-        }) {
-            continue;
-        }
-        if descendant.tag_name().name() == "fldSimple" {
-            let is_page = descendant.attributes().any(|a| {
-                (a.name() == "instr" || a.name().ends_with(":instr"))
-                    && a.value().to_uppercase().contains("PAGE")
-            });
-            if is_page {
-                text.push_str("[PAGE]");
-                continue;
-            }
-        }
-        if descendant.has_tag_name((W_NS, "t")) {
-            if let Some(value) = descendant.text() {
-                text.push_str(value);
-            }
-        } else if descendant.has_tag_name((W_NS, "tab")) {
-            text.push('\t');
-        } else if descendant.has_tag_name((W_NS, "br")) || descendant.has_tag_name((W_NS, "cr")) {
-            text.push('\n');
-        }
-    }
-    text
-}
-
-fn table_cell_span(node: Node<'_, '_>) -> Result<u32, DocsightError> {
-    let span = child_element(node, "tcPr")
-        .and_then(|properties| child_element(properties, "gridSpan"))
-        .and_then(word_value)
-        .map(|value| value.parse::<u32>())
-        .transpose()
-        .map_err(|error| DocsightError::MalformedDocument {
-            message: format!("invalid table grid span: {error}"),
-        })?
-        .unwrap_or(1);
-    if span == 0 {
-        return Err(DocsightError::MalformedDocument {
-            message: "table grid span must be greater than zero".to_owned(),
-        });
-    }
-    Ok(span)
-}
-
-fn table_cell_vertical_merge(node: Node<'_, '_>) -> Result<Option<String>, DocsightError> {
-    let Some(merge) =
-        child_element(node, "tcPr").and_then(|properties| child_element(properties, "vMerge"))
-    else {
-        return Ok(None);
-    };
-    Ok(Some(
-        word_value(merge).unwrap_or_else(|| "continue".to_owned()),
-    ))
-}
-
-fn parse_styles(
-    document: Option<&XmlDocument<'_>>,
-) -> Result<BTreeMap<String, StyleDefinition>, DocsightError> {
-    let Some(document) = document else {
-        return Ok(BTreeMap::new());
-    };
-    let mut styles = BTreeMap::new();
-    for node in document
-        .descendants()
-        .filter(|node| node.has_tag_name((W_NS, "style")))
-    {
-        if !matches!(
-            node.attribute((W_NS, "type")),
-            Some("paragraph" | "character" | "table")
-        ) {
-            continue;
-        }
-        let style_id =
-            node.attribute((W_NS, "styleId"))
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "paragraph style has no styleId".to_owned(),
-                })?;
-        let name = child_element(node, "name").and_then(word_value);
-        let based_on = child_element(node, "basedOn").and_then(word_value);
-        let outline_level = child_element(node, "pPr")
-            .map(outline_level)
-            .transpose()?
-            .flatten();
-        let numbering = style_numbering_properties(node)?;
-        let run_properties = child_element(node, "rPr");
-        let font_family = run_properties
-            .and_then(|properties| child_element(properties, "rFonts"))
-            .and_then(|fonts| {
-                fonts
-                    .attribute((W_NS, "ascii"))
-                    .or_else(|| fonts.attribute((W_NS, "hAnsi")))
-                    .map(str::to_owned)
-            });
-        let font_size_pt = run_properties
-            .and_then(|properties| child_element(properties, "sz"))
-            .map(parse_half_point_size)
-            .transpose()?;
-        let bold = run_properties
-            .and_then(|properties| child_element(properties, "b"))
-            .map(|value| on_off_value(word_value(value).as_deref()));
-        let italic = run_properties
-            .and_then(|properties| child_element(properties, "i"))
-            .map(|value| on_off_value(word_value(value).as_deref()));
-        styles.insert(
-            style_id.to_owned(),
-            StyleDefinition {
-                name,
-                based_on,
-                paragraph_format: match child_element(node, "pPr") {
-                    Some(properties) => paragraph_format(properties)?,
-                    None => ParagraphFormat::default(),
-                },
-                outline_level,
-                numbering,
-                font_family,
-                font_size_pt,
-                bold,
-                italic,
-                color_argb: run_properties
-                    .map(run_format)
-                    .transpose()?
-                    .and_then(|format| format.color_argb),
-                underline: run_properties
-                    .map(run_format)
-                    .transpose()?
-                    .and_then(|format| format.underline),
-                layout_flags: child_element(node, "pPr")
-                    .map(StyleLayoutFlags::from_properties)
-                    .unwrap_or_default(),
-                cell_format: child_element(node, "tcPr")
-                    .or_else(|| child_element(node, "tblPr"))
-                    .map(cell_format_patch)
-                    .transpose()?
-                    .unwrap_or_default(),
-            },
-        );
-    }
-    Ok(styles)
-}
-
-fn parse_paragraph_defaults(
-    document: Option<&XmlDocument<'_>>,
-) -> Result<ParagraphDefaults, DocsightError> {
-    let Some(document) = document else {
-        return Ok(ParagraphDefaults::default());
-    };
-    let root = document.root_element();
-    let layout_flags = child_element(root, "docDefaults")
-        .and_then(|defaults| child_element(defaults, "pPrDefault"))
-        .and_then(|defaults| child_element(defaults, "pPr"))
-        .map(StyleLayoutFlags::from_properties)
-        .unwrap_or_default();
-    let style_id = root
-        .children()
-        .filter(|node| node.has_tag_name((W_NS, "style")))
-        .find(|node| {
-            node.attribute((W_NS, "type")) == Some("paragraph")
-                && node
-                    .attribute((W_NS, "default"))
-                    .is_some_and(|value| on_off_value(Some(value)))
+    u32::from_str_radix(value, 16)
+        .map(|color| color | 0xff000000)
+        .map_err(|_| DocsightError::MalformedDocument {
+            message: format!("invalid RGB color {value}"),
         })
-        .and_then(|node| node.attribute((W_NS, "styleId")))
-        .map(str::to_owned);
-    Ok(ParagraphDefaults {
-        style_id,
-        layout_flags,
-        run_format: child_element(root, "docDefaults")
-            .and_then(|defaults| child_element(defaults, "rPrDefault"))
-            .and_then(|defaults| child_element(defaults, "rPr"))
-            .map(run_format)
-            .transpose()?
-            .unwrap_or_default(),
-        paragraph_format: child_element(root, "docDefaults")
-            .and_then(|node| child_element(node, "pPrDefault"))
-            .and_then(|node| child_element(node, "pPr"))
-            .map(paragraph_format)
-            .transpose()?
-            .unwrap_or_default(),
-    })
 }
 
-fn merge_run_format(target: &mut RunFormat, source: &RunFormat) {
-    target.font_family = source.font_family.clone().or(target.font_family.clone());
-    target.font_size_pt = source.font_size_pt.or(target.font_size_pt);
-    target.bold = source.bold.or(target.bold);
-    target.italic = source.italic.or(target.italic);
-    target.color_argb = source.color_argb.or(target.color_argb);
-    target.underline = source.underline.or(target.underline);
-}
-
-fn formatted_header_paragraph(
-    paragraph: Node<'_, '_>,
-    tokens: &[(usize, String)],
-    path: String,
-    order: u32,
-    source: &DocumentSource,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &ParagraphDefaults,
-) -> Result<Block, DocsightError> {
-    let style_id = paragraph_property(paragraph, "pStyle")
-        .and_then(word_value)
-        .or(defaults.style_id.clone());
-    let mut runs = Vec::new();
-    for (position, text) in tokens.iter().cloned() {
-        let run = paragraph
-            .descendants()
-            .find(|node| node.range().start == position && node.is_element())
-            .ok_or_else(|| DocsightError::MalformedDocument {
-                message: format!("header text has no source run in {path}"),
-            })?;
-        let mut format = defaults.run_format.clone();
-        if let Some(style) = &style_id {
-            let style = resolve_style_formatting(style, styles)?;
-            merge_run_format(
-                &mut format,
-                &RunFormat {
-                    font_family: style.font_family,
-                    font_size_pt: style.font_size_pt,
-                    bold: style.bold,
-                    italic: style.italic,
-                    color_argb: style.color_argb,
-                    underline: style.underline,
-                },
-            );
-        }
-        if let Some(properties) = child_element(run, "rPr") {
-            merge_run_format(&mut format, &run_format(properties)?);
-        }
-        runs.push(InlineRun {
-            text,
-            format,
-            source: SourceSpan::new(format!("{path}/r@{position}")),
-        });
-    }
-    let text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
-    Ok(Block {
-        id: source.object_id("hdrp", &path),
-        kind: BlockKind::Paragraph,
-        page: None,
-        bbox: None,
-        z_index: 0,
-        reading_order: order,
-        source: SourceSpan::new(path),
-        confidence: 1.0,
-        flags: paragraph_layout_flags(paragraph, style_id.as_deref(), styles, defaults),
-        format: resolve_paragraph_format(paragraph, style_id.as_deref(), styles, defaults)?,
-        continuations: Vec::new(),
-        inline_runs: runs,
-        content: BlockContent::Paragraph(ParagraphBlock { text, style_id }),
-    })
-}
-
-fn header_footer_children<'a, 'input>(
-    node: Node<'a, 'input>,
-    part: &str,
-    children: &mut Vec<Node<'a, 'input>>,
-) -> Result<(), DocsightError> {
-    for child in node.children().filter(Node::is_element) {
-        if child.has_tag_name((W_NS, "sdt")) {
-            if child
-                .descendants()
-                .any(|node| node.has_tag_name((W_NS, "dataBinding")))
-            {
-                return Err(DocsightError::UnsupportedFeature {
-                    feature: format!("bound header/footer content control in {part}"),
-                });
-            }
-            let content = child
-                .children()
-                .find(|node| node.has_tag_name((W_NS, "sdtContent")))
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: format!("header/footer content control has no sdtContent in {part}"),
-                })?;
-            header_footer_children(content, part, children)?;
-        } else {
-            children.push(child);
-        }
-    }
-    Ok(())
-}
-
-fn formatted_header_footer(
-    xml: &str,
-    part: &str,
-    source: &DocumentSource,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &ParagraphDefaults,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<Vec<Block>, DocsightError> {
-    let parsed = parse_xml(xml)?;
-    let decoded = crate::sections::header_footer_part(xml)?;
-    let tokens = parsed
-        .descendants()
-        .filter(|node| node.has_tag_name((W_NS, "p")))
-        .zip(decoded.paragraphs)
-        .map(|(node, tokens)| (node.range().start, tokens))
-        .collect::<BTreeMap<_, _>>();
-    let numbering = NumberingDefinitions::default();
-    let context = TableContext {
-        styles,
-        defaults,
-        numbering: &numbering,
-        header_tokens: Some(&tokens),
-    };
-    let mut blocks = Vec::new();
-    let mut paragraph_index = 0;
-    let mut table_index = 0;
-    let mut children = Vec::new();
-    header_footer_children(parsed.root_element(), part, &mut children)?;
-    for node in children {
-        let order = u32::try_from(blocks.len() + 1).map_err(|_| block_count_error())?;
-        if node.has_tag_name((W_NS, "p")) {
-            paragraph_index += 1;
-            let content = tokens.get(&node.range().start).ok_or_else(|| {
-                DocsightError::MalformedDocument {
-                    message: format!("header paragraph has no decoded content in {part}"),
-                }
-            })?;
-            blocks.push(formatted_header_paragraph(
-                node,
-                content,
-                format!("{part}::p[{paragraph_index}]"),
-                order,
-                source,
-                styles,
-                defaults,
-            )?);
-        } else if node.has_tag_name((W_NS, "tbl")) {
-            table_index += 1;
-            let (id, table, span) = parse_table_at(
-                node,
-                format!("{part}::tbl[{table_index}]"),
-                source,
-                0,
-                &context,
-                warnings,
-            )?;
-            blocks.push(Block {
-                id,
-                kind: BlockKind::Table,
-                page: None,
-                bbox: None,
-                z_index: 0,
-                reading_order: order,
-                source: span,
-                confidence: 1.0,
-                flags: LayoutFlags::default(),
-                format: ParagraphFormat::default(),
-                continuations: Vec::new(),
-                inline_runs: Vec::new(),
-                content: BlockContent::Table(table),
-            });
-        } else {
-            return Err(DocsightError::UnsupportedFeature {
-                feature: format!("header/footer element {} in {part}", node.tag_name().name()),
-            });
-        }
-    }
-    Ok(blocks)
-}
-
-fn run_format(properties: Node<'_, '_>) -> Result<RunFormat, DocsightError> {
-    let font_family = child_element(properties, "rFonts")
-        .and_then(|fonts| {
-            fonts
-                .attribute((W_NS, "ascii"))
-                .or_else(|| fonts.attribute((W_NS, "hAnsi")))
-        })
-        .map(str::to_owned);
-    let color_argb = child_element(properties, "color")
-        .and_then(word_value)
-        .filter(|value| value != "auto")
-        .map(|value| {
-            u32::from_str_radix(&value, 16)
-                .map(|color| color | 0xff000000)
-                .map_err(|_| DocsightError::MalformedDocument {
-                    message: format!("invalid run color {value}"),
-                })
-        })
-        .transpose()?;
-    Ok(RunFormat {
-        font_family,
-        font_size_pt: child_element(properties, "sz")
-            .map(parse_half_point_size)
-            .transpose()?,
-        bold: child_element(properties, "b").map(|node| on_off_value(word_value(node).as_deref())),
-        italic: child_element(properties, "i")
-            .map(|node| on_off_value(word_value(node).as_deref())),
-        color_argb,
-        underline: child_element(properties, "u")
-            .map(|node| word_value(node).as_deref() != Some("none")),
-    })
-}
-
-fn paragraph_runs(
-    node: Node<'_, '_>,
-    style_id: Option<&str>,
-    styles: &BTreeMap<String, StyleDefinition>,
-    defaults: &RunFormat,
-    path: &str,
-) -> Result<Vec<Vec<InlineRun>>, DocsightError> {
-    let mut base = defaults.clone();
-    if let Some(style_id) = style_id {
-        let resolved = resolve_style_formatting(style_id, styles)?;
-        merge_run_format(
-            &mut base,
-            &RunFormat {
-                font_family: resolved.font_family,
-                font_size_pt: resolved.font_size_pt,
-                bold: resolved.bold,
-                italic: resolved.italic,
-                color_argb: resolved.color_argb,
-                underline: resolved.underline,
-            },
-        );
-    }
-    let mut segments = vec![Vec::<InlineRun>::new()];
-    for (index, run) in node
-        .descendants()
-        .filter(|run| run.has_tag_name((W_NS, "r")))
-        .enumerate()
-    {
-        if run
-            .ancestors()
-            .any(|ancestor| ancestor.has_tag_name((W_NS, "del")))
-        {
-            continue;
-        }
-        let mut format = base.clone();
-        if let Some(properties) = child_element(run, "rPr") {
-            if let Some(style) = child_element(properties, "rStyle").and_then(word_value) {
-                let resolved = resolve_style_formatting(&style, styles)?;
-                merge_run_format(
-                    &mut format,
-                    &RunFormat {
-                        font_family: resolved.font_family,
-                        font_size_pt: resolved.font_size_pt,
-                        bold: resolved.bold,
-                        italic: resolved.italic,
-                        color_argb: resolved.color_argb,
-                        underline: resolved.underline,
-                    },
-                );
-            }
-            merge_run_format(&mut format, &run_format(properties)?);
-        }
-        let mut text = String::new();
-        for child in run.children().filter(Node::is_element) {
-            match child.tag_name().name() {
-                "t" => text.push_str(child.text().unwrap_or_default()),
-                "tab" => text.push('\t'),
-                "br" if child.attribute((W_NS, "type")) == Some("page") => {
-                    if !text.is_empty()
-                        && let Some(segment) = segments.last_mut()
-                    {
-                        segment.push(InlineRun {
-                            text: std::mem::take(&mut text),
-                            format: format.clone(),
-                            source: SourceSpan::new(format!("{path}/r[{}]", index + 1)),
-                        });
-                    }
-                    if segments.last().is_some_and(|segment| !segment.is_empty()) {
-                        segments.push(Vec::new());
-                    }
-                }
-                "br" | "cr" => text.push('\n'),
-                _ => {}
-            }
-        }
-        if !text.is_empty()
-            && let Some(segment) = segments.last_mut()
-        {
-            segment.push(InlineRun {
-                text,
-                format,
-                source: SourceSpan::new(format!("{path}/r[{}]", index + 1)),
-            });
-        }
-    }
-    Ok(segments)
-}
-
-fn parse_half_point_size(node: Node<'_, '_>) -> Result<f32, DocsightError> {
-    let value = word_value(node).ok_or_else(|| DocsightError::MalformedDocument {
+fn parse_half_point_size_val(value: Option<&str>) -> Result<f32, DocsightError> {
+    let value = value.ok_or_else(|| DocsightError::MalformedDocument {
         message: "style font size has no value".to_owned(),
     })?;
     let half_points = value
@@ -2758,17 +1837,649 @@ fn parse_half_point_size(node: Node<'_, '_>) -> Result<f32, DocsightError> {
     Ok(half_points as f32 / 2.0)
 }
 
-fn resolve_style_formatting(
+fn apply_paragraph_format_child(
+    format: &mut ParagraphFormat,
+    el: &StartElement<'_>,
+) -> Result<(), DocsightError> {
+    if el.name.namespace.as_deref() != Some(W_NS) {
+        return Ok(());
+    }
+    match el.name.local {
+        "contextualSpacing" => {
+            format.contextual_spacing = Some(on_off_value(el.attr(W_NS, "val")));
+        }
+        "jc" => {
+            if let Some(value) = el.attr(W_NS, "val") {
+                format.alignment = match value {
+                    "left" | "start" => Some(TextAlignment::Left),
+                    "center" => Some(TextAlignment::Center),
+                    "right" | "end" => Some(TextAlignment::Right),
+                    "both" | "distribute" => Some(TextAlignment::Justify),
+                    _ => None,
+                };
+            }
+        }
+        "spacing" => {
+            format.space_before_pt = attr_points(el, &["before"], "paragraph spacing before")?;
+            format.space_after_pt = attr_points(el, &["after"], "paragraph spacing after")?;
+            if let Some(line) = el.attr(W_NS, "line") {
+                let rule = el.attr(W_NS, "lineRule").unwrap_or("auto");
+                let raw: i64 =
+                    line.trim()
+                        .parse()
+                        .map_err(|_| DocsightError::MalformedDocument {
+                            message: "paragraph line spacing must be an integer".to_owned(),
+                        })?;
+                if raw <= 0 {
+                    return Err(DocsightError::MalformedDocument {
+                        message: "paragraph line spacing must be positive".to_owned(),
+                    });
+                }
+                match rule {
+                    "auto" => format.line_spacing = Some(raw as f32 / 240.0),
+                    "exact" | "atLeast" => {
+                        format.line_height_pt = Some(raw as f32 / 20.0);
+                        format.exact_line_height = rule == "exact";
+                    }
+                    _ => {
+                        return Err(DocsightError::MalformedDocument {
+                            message: format!("unknown paragraph line spacing rule {rule}"),
+                        });
+                    }
+                }
+            }
+        }
+        "ind" => {
+            format.indent_left_pt = attr_points(el, &["left", "start"], "left indent")?;
+            format.indent_right_pt = attr_points(el, &["right", "end"], "right indent")?;
+            let first_line = attr_points(el, &["firstLine"], "first line indent")?;
+            let hanging = attr_points(el, &["hanging"], "hanging indent")?;
+            format.indent_first_line_pt = match (first_line, hanging) {
+                (_, Some(hanging)) => Some(-hanging),
+                (Some(first_line), None) => Some(first_line),
+                (None, None) => None,
+            };
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_run_format_child(
+    format: &mut RunFormat,
+    el: &StartElement<'_>,
+) -> Result<(), DocsightError> {
+    if el.name.namespace.as_deref() != Some(W_NS) {
+        return Ok(());
+    }
+    match el.name.local {
+        "rFonts" => {
+            format.font_family = el
+                .attr(W_NS, "ascii")
+                .or_else(|| el.attr(W_NS, "hAnsi"))
+                .map(str::to_owned);
+        }
+        "color" => {
+            if let Some(value) = el.attr(W_NS, "val")
+                && value != "auto"
+            {
+                format.color_argb = Some(parse_argb(value)?);
+            }
+        }
+        "sz" => {
+            format.font_size_pt = Some(parse_half_point_size_val(el.attr(W_NS, "val"))?);
+        }
+        "b" => {
+            format.bold = Some(on_off_value(el.attr(W_NS, "val")));
+        }
+        "i" => {
+            format.italic = Some(on_off_value(el.attr(W_NS, "val")));
+        }
+        "u" => {
+            format.underline = Some(el.attr(W_NS, "val") != Some("none"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_outline_level_val(value: Option<&str>) -> Result<Option<u8>, DocsightError> {
+    let value = value.ok_or_else(|| DocsightError::MalformedDocument {
+        message: "outline level has no value".to_owned(),
+    })?;
+    let zero_based = value
+        .parse::<u8>()
+        .map_err(|error| DocsightError::MalformedDocument {
+            message: format!("invalid outline level: {error}"),
+        })?;
+    if zero_based == 9 {
+        return Ok(None);
+    }
+    if zero_based > 9 {
+        return Err(DocsightError::MalformedDocument {
+            message: format!("outline level exceeds the OOXML range: {zero_based}"),
+        });
+    }
+    Ok(Some(
+        zero_based.checked_add(1).ok_or_else(block_count_error)?,
+    ))
+}
+
+fn stream_paragraph_properties(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    allow_sect_pr: bool,
+    rounded_measures: &mut usize,
+) -> Result<(ParagraphProps, Option<SectionSpec>), DocsightError> {
+    let mut props = ParagraphProps::default();
+    if is_empty {
+        return Ok((props, None));
+    }
+    let mut section_spec = None;
+    let mut depth = 1_usize;
+    let mut in_num_pr = false;
+    loop {
+        let (el, child_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { name, .. } => {
+                if depth == 2 && name.has_name(W_NS, "numPr") {
+                    in_num_pr = false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((props, section_spec));
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed pPr element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
+            match el.name.local {
+                "pStyle" => {
+                    if props.style_id.is_none() {
+                        props.style_id = el.attr(W_NS, "val").map(str::to_owned);
+                    }
+                }
+                "outlineLvl" => {
+                    props.outline_level = parse_outline_level_val(el.attr(W_NS, "val"))?;
+                }
+                "numPr" => {
+                    if props.numbering.is_none() {
+                        props.numbering = Some(NumberingProperties::default());
+                    }
+                    if !child_empty {
+                        in_num_pr = true;
+                    }
+                }
+                "sectPr" if allow_sect_pr => {
+                    section_spec = Some(if child_empty {
+                        SectionSpec::default()
+                    } else {
+                        stream_section_spec(reader, rounded_measures)?
+                    });
+                    continue;
+                }
+                _ => {
+                    apply_paragraph_format_child(&mut props.paragraph_format, &el)?;
+                    props.layout_flags.apply_child(&el);
+                }
+            }
+        } else if depth == 2
+            && in_num_pr
+            && el.name.namespace.as_deref() == Some(W_NS)
+            && let Some(num) = props.numbering.as_mut()
+        {
+            match el.name.local {
+                "numId" => num.num_id = el.attr(W_NS, "val").map(str::to_owned),
+                "ilvl" => {
+                    num.level = el
+                        .attr(W_NS, "val")
+                        .map(|value| value.parse::<u8>())
+                        .transpose()
+                        .map_err(|error| DocsightError::MalformedDocument {
+                            message: format!("invalid numbering level: {error}"),
+                        })?;
+                }
+                _ => {}
+            }
+        }
+        if !child_empty {
+            depth += 1;
+        }
+    }
+}
+
+fn stream_run_properties(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    rounded_measures: &mut usize,
+) -> Result<(Option<String>, RunFormat), DocsightError> {
+    let mut r_style = None;
+    let mut format = RunFormat::default();
+    if is_empty {
+        return Ok((r_style, format));
+    }
+    let mut depth = 1_usize;
+    loop {
+        let (el, child_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((r_style, format));
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed rPr element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
+            if el.name.local == "rStyle" {
+                r_style = el.attr(W_NS, "val").map(str::to_owned);
+            } else {
+                apply_run_format_child(&mut format, &el)?;
+            }
+        }
+        if !child_empty {
+            depth += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TableProps {
+    patch: CellFormatPatch,
+    is_header: bool,
+    grid_span: Option<u32>,
+    v_merge: Option<Option<String>>,
+    tbl_style: Option<String>,
+}
+
+fn stream_cell_format_patch(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    rounded_measures: &mut usize,
+) -> Result<TableProps, DocsightError> {
+    let mut out = TableProps::default();
+    if is_empty {
+        return Ok(out);
+    }
+    let mut depth = 1_usize;
+    let mut section = "";
+    loop {
+        let (el, child_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 1 {
+                    section = "";
+                }
+                if depth == 0 {
+                    return Ok(out);
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed table/cell properties element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
+            match el.name.local {
+                "tcMar" | "tblCellMar" => {
+                    if !child_empty {
+                        section = "mar";
+                    }
+                }
+                "tcBorders" | "tblBorders" => {
+                    if !child_empty {
+                        section = "borders";
+                    }
+                }
+                "shd" => {
+                    if let Some(fill) = el.attr(W_NS, "fill")
+                        && fill != "auto"
+                    {
+                        out.patch.fill = Some(parse_argb(fill)?);
+                    }
+                }
+                "tblHeader" => {
+                    out.is_header |= on_off_value(el.attr(W_NS, "val"));
+                }
+                "gridSpan" => {
+                    let value = el
+                        .attr(W_NS, "val")
+                        .map(|raw| raw.parse::<u32>())
+                        .transpose()
+                        .map_err(|error| DocsightError::MalformedDocument {
+                            message: format!("invalid table grid span: {error}"),
+                        })?
+                        .unwrap_or(1);
+                    if value == 0 {
+                        return Err(DocsightError::MalformedDocument {
+                            message: "table grid span must be greater than zero".to_owned(),
+                        });
+                    }
+                    out.grid_span = Some(value);
+                }
+                "vMerge" => {
+                    out.v_merge = Some(Some(el.attr(W_NS, "val").unwrap_or("continue").to_owned()));
+                }
+                "tblStyle" => {
+                    out.tbl_style = el.attr(W_NS, "val").map(str::to_owned);
+                }
+                _ => {}
+            }
+        } else if depth == 2 && el.name.namespace.as_deref() == Some(W_NS) {
+            match section {
+                "mar" => {
+                    let index = match el.name.local {
+                        "top" => Some(0),
+                        "end" | "right" => Some(1),
+                        "bottom" => Some(2),
+                        "start" | "left" => Some(3),
+                        _ => None,
+                    };
+                    if let Some(idx) = index {
+                        out.patch.padding[idx] = attr_points(&el, &["w"], "table cell margin")?;
+                    }
+                }
+                "borders" => {
+                    let index = match el.name.local {
+                        "top" => Some(0),
+                        "right" => Some(1),
+                        "bottom" => Some(2),
+                        "left" => Some(3),
+                        "insideH" => Some(4),
+                        "insideV" => Some(5),
+                        _ => None,
+                    };
+                    if let Some(idx) = index {
+                        let style = el.attr(W_NS, "val").unwrap_or("single");
+                        out.patch.borders[idx] = Some(match style {
+                            "nil" | "none" => None,
+                            "single" => {
+                                let raw = el
+                                    .attr(W_NS, "sz")
+                                    .unwrap_or("4")
+                                    .parse::<u32>()
+                                    .map_err(|_| DocsightError::MalformedDocument {
+                                        message: "table border size must be an unsigned integer"
+                                            .to_owned(),
+                                    })?;
+                                let color = el
+                                    .attr(W_NS, "color")
+                                    .filter(|color| *color != "auto")
+                                    .map(parse_argb)
+                                    .transpose()?
+                                    .unwrap_or(0xff000000);
+                                Some(CellBorder {
+                                    width_pt: raw as f32 / 8.0,
+                                    color_argb: color,
+                                })
+                            }
+                            _ => {
+                                return Err(DocsightError::UnsupportedFeature {
+                                    feature: format!("DOCX table border style {style}"),
+                                });
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !child_empty {
+            depth += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cell_patch(
+    format: &mut CellFormat,
+    patch: &CellFormatPatch,
+    row: u32,
+    column: u32,
+    row_span: u32,
+    column_span: u32,
+    rows: u32,
+    columns: u32,
+) {
+    for index in 0..4 {
+        if let Some(padding) = patch.padding[index] {
+            format.padding_pt[index] = padding;
+        }
+        let inner = match index {
+            0 if row > 0 => Some(4),
+            1 if column.saturating_add(column_span.max(1)) < columns => Some(5),
+            2 if row.saturating_add(row_span.max(1)) < rows => Some(4),
+            3 if column > 0 => Some(5),
+            _ => None,
+        };
+        if let Some(border) = inner
+            .and_then(|inner| patch.borders[inner])
+            .or(patch.borders[index])
+        {
+            format.borders[index] = border;
+        }
+    }
+    format.fill_argb = patch.fill.or(format.fill_argb);
+}
+
+fn merge_paragraph_format(target: &mut ParagraphFormat, source: &ParagraphFormat) {
+    target.contextual_spacing = source.contextual_spacing.or(target.contextual_spacing);
+    if source.line_height_pt.is_some() || source.line_spacing.is_some() {
+        target.line_height_pt = source.line_height_pt;
+        target.exact_line_height = source.exact_line_height;
+        target.line_spacing = source.line_spacing;
+    }
+    target.alignment = source.alignment.or(target.alignment);
+    target.space_before_pt = source.space_before_pt.or(target.space_before_pt);
+    target.space_after_pt = source.space_after_pt.or(target.space_after_pt);
+    target.indent_left_pt = source.indent_left_pt.or(target.indent_left_pt);
+    target.indent_right_pt = source.indent_right_pt.or(target.indent_right_pt);
+    target.indent_first_line_pt = source.indent_first_line_pt.or(target.indent_first_line_pt);
+}
+
+fn merge_run_format(target: &mut RunFormat, source: &RunFormat) {
+    if source.font_family.is_some() {
+        target.font_family = source.font_family.clone();
+    }
+    target.font_size_pt = source.font_size_pt.or(target.font_size_pt);
+    target.bold = source.bold.or(target.bold);
+    target.italic = source.italic.or(target.italic);
+    target.color_argb = source.color_argb.or(target.color_argb);
+    target.underline = source.underline.or(target.underline);
+}
+
+fn parse_styles_and_defaults(
+    xml_opt: Option<&str>,
+    rounded_measures: &mut usize,
+) -> Result<(ResolvedStyles, ParagraphDefaults), DocsightError> {
+    let Some(xml) = xml_opt else {
+        return Ok((ResolvedStyles::default(), ParagraphDefaults::default()));
+    };
+    let mut raw_styles: BTreeMap<String, StyleDefinition> = BTreeMap::new();
+    let mut defaults = ParagraphDefaults::default();
+    let mut reader = XmlReader::new(xml);
+    let mut depth = 0_usize;
+    let mut in_doc_defaults = false;
+    let mut default_section = "";
+    let mut active_style: Option<(String, StyleDefinition)> = None;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { name, .. } => {
+                if depth == 2 && name.has_name(W_NS, "docDefaults") {
+                    in_doc_defaults = false;
+                }
+                if depth == 3 && in_doc_defaults {
+                    default_section = "";
+                }
+                if depth == 2
+                    && name.has_name(W_NS, "style")
+                    && let Some((style_id, def)) = active_style.take()
+                {
+                    raw_styles.insert(style_id, def);
+                }
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => break,
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+
+        if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
+            if el.name.local == "docDefaults" && !is_empty {
+                in_doc_defaults = true;
+            } else if el.name.local == "style" {
+                let kind = el.attr(W_NS, "type");
+                if matches!(kind, Some("paragraph" | "character" | "table")) {
+                    let style_id = el.attr(W_NS, "styleId").ok_or_else(|| {
+                        DocsightError::MalformedDocument {
+                            message: "paragraph style has no styleId".to_owned(),
+                        }
+                    })?;
+                    if kind == Some("paragraph")
+                        && defaults.style_id.is_none()
+                        && el
+                            .attr(W_NS, "default")
+                            .is_some_and(|value| on_off_value(Some(value)))
+                    {
+                        defaults.style_id = Some(style_id.to_owned());
+                    }
+                    if is_empty {
+                        raw_styles.insert(style_id.to_owned(), StyleDefinition::default());
+                    } else {
+                        active_style = Some((style_id.to_owned(), StyleDefinition::default()));
+                    }
+                }
+            }
+        } else if in_doc_defaults && depth == 2 && el.name.namespace.as_deref() == Some(W_NS) {
+            if el.name.local == "pPrDefault" && !is_empty {
+                default_section = "p";
+            } else if el.name.local == "rPrDefault" && !is_empty {
+                default_section = "r";
+            }
+        } else if in_doc_defaults && depth == 3 && el.name.namespace.as_deref() == Some(W_NS) {
+            if default_section == "p" && el.name.local == "pPr" {
+                let (props, _) =
+                    stream_paragraph_properties(&mut reader, is_empty, false, rounded_measures)?;
+                defaults.paragraph_format = props.paragraph_format;
+                defaults.layout_flags = props.layout_flags;
+                continue;
+            } else if default_section == "r" && el.name.local == "rPr" {
+                let (_, fmt) = stream_run_properties(&mut reader, is_empty, rounded_measures)?;
+                defaults.run_format = fmt;
+                continue;
+            }
+        } else if depth == 2 && active_style.is_some() && el.name.namespace.as_deref() == Some(W_NS)
+        {
+            match el.name.local {
+                "name" => {
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.name = el.attr(W_NS, "val").map(str::to_owned);
+                    }
+                }
+                "basedOn" => {
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.based_on = el.attr(W_NS, "val").map(str::to_owned);
+                    }
+                }
+                "pPr" => {
+                    let (props, _) = stream_paragraph_properties(
+                        &mut reader,
+                        is_empty,
+                        false,
+                        rounded_measures,
+                    )?;
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.paragraph_format = props.paragraph_format;
+                        def.layout_flags = props.layout_flags;
+                        def.outline_level = props.outline_level;
+                        def.numbering = props.numbering;
+                    }
+                    continue;
+                }
+                "rPr" => {
+                    let (_, fmt) = stream_run_properties(&mut reader, is_empty, rounded_measures)?;
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.run_format = fmt;
+                    }
+                    continue;
+                }
+                "tcPr" => {
+                    let table_props =
+                        stream_cell_format_patch(&mut reader, is_empty, rounded_measures)?;
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.tc_patch = Some(table_props.patch);
+                    }
+                    continue;
+                }
+                "tblPr" => {
+                    let table_props =
+                        stream_cell_format_patch(&mut reader, is_empty, rounded_measures)?;
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.tbl_patch = Some(table_props.patch);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !is_empty {
+            depth += 1;
+        }
+    }
+    let resolved = resolve_styles(&raw_styles)?;
+    Ok((resolved, defaults))
+}
+
+fn resolve_styles(
+    raw_styles: &BTreeMap<String, StyleDefinition>,
+) -> Result<ResolvedStyles, DocsightError> {
+    let mut map = HashMap::with_capacity(raw_styles.len());
+    let mut order = Vec::with_capacity(raw_styles.len());
+    for style_id in raw_styles.keys() {
+        let resolved = resolve_single_style(style_id, raw_styles)?;
+        map.insert(style_id.clone(), resolved);
+        order.push(style_id.clone());
+    }
+    Ok(ResolvedStyles { map, order })
+}
+
+fn resolve_single_style(
     style_id: &str,
-    styles: &BTreeMap<String, StyleDefinition>,
-) -> Result<ResolvedStyleFormatting, DocsightError> {
-    let mut chain = Vec::new();
-    let mut current = Some(style_id);
-    let mut visited = BTreeSet::new();
-    while let Some(id) = current {
-        if !visited.insert(id.to_owned()) {
+    raw_styles: &BTreeMap<String, StyleDefinition>,
+) -> Result<ResolvedStyle, DocsightError> {
+    let mut chain: Vec<(&str, &StyleDefinition)> = Vec::new();
+    let mut visited: Vec<&str> = Vec::new();
+    let mut current: Option<&str> = Some(style_id);
+    let mut missing_parent: Option<&str> = None;
+    while let Some(key) = current {
+        if visited.contains(&key) {
             return Err(DocsightError::MalformedDocument {
-                message: format!("cycle detected in style inheritance: {id}"),
+                message: format!("cycle detected in style inheritance: {key}"),
             });
         }
         if chain.len() >= MAX_STYLE_DEPTH {
@@ -2777,30 +2488,58 @@ fn resolve_style_formatting(
                 limit: MAX_STYLE_DEPTH as u64,
             });
         }
-        let Some(definition) = styles.get(id) else {
+        let Some(definition) = raw_styles.get(key) else {
+            missing_parent = Some(key);
             break;
         };
-        chain.push(definition);
+        visited.push(key);
+        chain.push((key, definition));
         current = definition.based_on.as_deref();
     }
-    let mut resolved = ResolvedStyleFormatting::default();
-    for definition in chain.into_iter().rev() {
-        if let Some(value) = &definition.font_family {
-            resolved.font_family = Some(value.clone());
+
+    let mut heading_level = None;
+    let mut numbering = None;
+    for (key, def) in &chain {
+        if heading_level.is_none() {
+            heading_level = def
+                .outline_level
+                .or_else(|| def.name.as_deref().and_then(heading_level_from_label))
+                .or_else(|| heading_level_from_label(key));
         }
-        if let Some(value) = definition.font_size_pt {
-            resolved.font_size_pt = Some(value);
+        if numbering.is_none() && def.numbering.is_some() {
+            numbering = def.numbering.clone();
         }
-        if let Some(value) = definition.bold {
-            resolved.bold = Some(value);
-        }
-        if let Some(value) = definition.italic {
-            resolved.italic = Some(value);
-        }
-        resolved.color_argb = definition.color_argb.or(resolved.color_argb);
-        resolved.underline = definition.underline.or(resolved.underline);
     }
-    Ok(resolved)
+    if heading_level.is_none() {
+        heading_level = missing_parent.and_then(heading_level_from_label);
+    }
+
+    let mut paragraph_format = ParagraphFormat::default();
+    let mut layout_flags = StyleLayoutFlags::default();
+    let mut run_format = RunFormat::default();
+    let mut cell_format_chain = Vec::new();
+    for (_, def) in chain.iter().rev() {
+        merge_paragraph_format(&mut paragraph_format, &def.paragraph_format);
+        layout_flags.merge(def.layout_flags);
+        merge_run_format(&mut run_format, &def.run_format);
+        if let Some(patch) = def.tc_patch.as_ref().or(def.tbl_patch.as_ref())
+            && !patch.is_empty()
+        {
+            cell_format_chain.push(patch.clone());
+        }
+    }
+
+    let self_def = raw_styles.get(style_id);
+    Ok(ResolvedStyle {
+        name: self_def.and_then(|d| d.name.clone()),
+        based_on: self_def.and_then(|d| d.based_on.clone()),
+        paragraph_format,
+        layout_flags,
+        run_format,
+        heading_level,
+        numbering,
+        cell_format_chain,
+    })
 }
 
 fn heading_level_from_label(label: &str) -> Option<u8> {
@@ -2814,176 +2553,230 @@ fn heading_level_from_label(label: &str) -> Option<u8> {
     (1..=9).contains(&level).then_some(level)
 }
 
-fn resolve_heading_level(
-    style_id: Option<&str>,
-    styles: &BTreeMap<String, StyleDefinition>,
-) -> Result<Option<u8>, DocsightError> {
-    let Some(mut current) = style_id else {
-        return Ok(None);
-    };
-    let mut visited = BTreeSet::new();
-    for _ in 0..MAX_STYLE_DEPTH {
-        if !visited.insert(current.to_owned()) {
-            return Err(DocsightError::MalformedDocument {
-                message: format!("cycle detected in paragraph style inheritance: {current}"),
-            });
-        }
-        let Some(style) = styles.get(current) else {
-            return Ok(heading_level_from_label(current));
-        };
-        if let Some(level) = style.outline_level {
-            return Ok(Some(level));
-        }
-        if let Some(level) = style.name.as_deref().and_then(heading_level_from_label) {
-            return Ok(Some(level));
-        }
-        if let Some(level) = heading_level_from_label(current) {
-            return Ok(Some(level));
-        }
-        let Some(parent) = style.based_on.as_deref() else {
-            return Ok(None);
-        };
-        current = parent;
-    }
-    Err(DocsightError::MalformedDocument {
-        message: format!("paragraph style inheritance exceeds {MAX_STYLE_DEPTH} levels"),
-    })
-}
-
-fn resolve_style_numbering(
-    style_id: Option<&str>,
-    styles: &BTreeMap<String, StyleDefinition>,
-) -> Result<Option<NumberingProperties>, DocsightError> {
-    let mut current = style_id;
-    let mut depth = 0_usize;
-    let mut visited = BTreeSet::new();
-    while let Some(id) = current {
-        if !visited.insert(id) {
-            return Err(DocsightError::MalformedDocument {
-                message: format!("cycle detected in style inheritance: {id}"),
-            });
-        }
-        depth = depth.checked_add(1).ok_or_else(block_count_error)?;
-        if depth > MAX_STYLE_DEPTH {
-            return Err(DocsightError::ResourceLimit {
-                resource: "style inheritance depth".to_owned(),
-                limit: MAX_STYLE_DEPTH as u64,
-            });
-        }
-        let Some(definition) = styles.get(id) else {
-            return Ok(None);
-        };
-        if definition.numbering.is_some() {
-            return Ok(definition.numbering.clone());
-        }
-        current = definition.based_on.as_deref();
-    }
-    Ok(None)
+struct RawNumberDef {
+    num_id: String,
+    abstract_id: Option<String>,
+    overrides: Vec<(u8, Option<u32>)>,
 }
 
 fn parse_numbering(xml: Option<&str>) -> Result<NumberingDefinitions, DocsightError> {
     let Some(xml) = xml else {
         return Ok(NumberingDefinitions::default());
     };
-    let document = parse_xml(xml)?;
-    let mut abstract_numbers = BTreeMap::new();
-    for node in document
-        .descendants()
-        .filter(|node| node.has_tag_name((W_NS, "abstractNum")))
-    {
-        let abstract_id = node.attribute((W_NS, "abstractNumId")).ok_or_else(|| {
-            DocsightError::MalformedDocument {
-                message: "abstractNum has no abstractNumId".to_owned(),
+    let mut abstract_numbers: BTreeMap<String, BTreeMap<u8, NumberingLevel>> = BTreeMap::new();
+    let mut raw_nums: Vec<RawNumberDef> = Vec::new();
+    let mut reader = XmlReader::new(xml);
+    let mut depth = 0_usize;
+    let mut current_abstract: Option<(String, BTreeMap<u8, NumberingLevel>)> = None;
+    let mut current_lvl: Option<(u8, NumberingLevel)> = None;
+    let mut current_num: Option<RawNumberDef> = None;
+    let mut current_override: Option<(u8, Option<u32>)> = None;
+    let mut dummy_rounded = 0_usize;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { name, .. } => {
+                if depth == 3
+                    && current_abstract.is_some()
+                    && name.has_name(W_NS, "lvl")
+                    && let Some((ilvl, def)) = current_lvl.take()
+                    && let Some((_, levels)) = current_abstract.as_mut()
+                {
+                    levels.insert(ilvl, def);
+                }
+                if depth == 2
+                    && name.has_name(W_NS, "abstractNum")
+                    && let Some((id, levels)) = current_abstract.take()
+                {
+                    abstract_numbers.insert(id, levels);
+                }
+                if depth == 3
+                    && current_num.is_some()
+                    && name.has_name(W_NS, "lvlOverride")
+                    && let Some(ov) = current_override.take()
+                    && let Some(num) = current_num.as_mut()
+                {
+                    num.overrides.push(ov);
+                }
+                if depth == 2
+                    && name.has_name(W_NS, "num")
+                    && let Some(num) = current_num.take()
+                {
+                    raw_nums.push(num);
+                }
+                depth = depth.saturating_sub(1);
+                continue;
             }
-        })?;
-        let mut levels = BTreeMap::new();
-        for level_node in node
-            .children()
-            .filter(|child| child.has_tag_name((W_NS, "lvl")))
-        {
-            let level = level_node
-                .attribute((W_NS, "ilvl"))
-                .and_then(|value| value.parse::<u8>().ok())
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "numbering level has no ilvl".to_owned(),
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => break,
+        };
+        if el.name.namespace.as_deref() == Some(W_NS) {
+            if depth == 1 && el.name.local == "abstractNum" {
+                let abstract_id = el.attr(W_NS, "abstractNumId").ok_or_else(|| {
+                    DocsightError::MalformedDocument {
+                        message: "abstractNum has no abstractNumId".to_owned(),
+                    }
                 })?;
-            let format = child_element(level_node, "numFmt").and_then(word_value);
-            let pattern = child_element(level_node, "lvlText").and_then(word_value);
-            levels.insert(
-                level,
-                NumberingLevel {
-                    format,
-                    pattern,
-                    start: child_element(level_node, "start")
-                        .and_then(word_value)
-                        .map(|value| {
-                            value
-                                .parse::<u32>()
-                                .map_err(|_| DocsightError::MalformedDocument {
+                if is_empty {
+                    abstract_numbers.insert(abstract_id.to_owned(), BTreeMap::new());
+                } else {
+                    current_abstract = Some((abstract_id.to_owned(), BTreeMap::new()));
+                }
+            } else if depth == 2 && current_abstract.is_some() && el.name.local == "lvl" {
+                let level = el
+                    .attr(W_NS, "ilvl")
+                    .and_then(|value| value.parse::<u8>().ok())
+                    .ok_or_else(|| DocsightError::MalformedDocument {
+                        message: "numbering level has no ilvl".to_owned(),
+                    })?;
+                if is_empty {
+                    if let Some((_, levels)) = current_abstract.as_mut() {
+                        levels.insert(
+                            level,
+                            NumberingLevel {
+                                start: 1,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                } else {
+                    current_lvl = Some((
+                        level,
+                        NumberingLevel {
+                            start: 1,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            } else if depth == 3 && current_lvl.is_some() {
+                match el.name.local {
+                    "numFmt" => {
+                        if let Some((_, def)) = current_lvl.as_mut() {
+                            def.format = el.attr(W_NS, "val").map(str::to_owned);
+                        }
+                    }
+                    "lvlText" => {
+                        if let Some((_, def)) = current_lvl.as_mut() {
+                            def.pattern = el.attr(W_NS, "val").map(str::to_owned);
+                        }
+                    }
+                    "start" => {
+                        if let Some(value) = el.attr(W_NS, "val") {
+                            let start = value.parse::<u32>().map_err(|_| {
+                                DocsightError::MalformedDocument {
                                     message: "numbering start must be an unsigned integer"
                                         .to_owned(),
-                                })
-                        })
-                        .transpose()?
-                        .unwrap_or(1),
-                    format_properties: child_element(level_node, "rPr")
-                        .map(run_format)
-                        .transpose()?
-                        .unwrap_or_default(),
-                    paragraph_format: child_element(level_node, "pPr")
-                        .map(paragraph_format)
-                        .transpose()?
-                        .unwrap_or_default(),
-                },
-            );
-        }
-        abstract_numbers.insert(abstract_id.to_owned(), levels);
-    }
-    let mut numbers = BTreeMap::new();
-    let mut levels = BTreeMap::new();
-    for node in document
-        .descendants()
-        .filter(|node| node.has_tag_name((W_NS, "num")))
-    {
-        let num_id =
-            node.attribute((W_NS, "numId"))
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "num has no numId".to_owned(),
-                })?;
-        let Some(abstract_id) = child_element(node, "abstractNumId").and_then(word_value) else {
-            continue;
-        };
-        numbers.insert(num_id.to_owned(), abstract_id.clone());
-        if let Some(abstract_levels) = abstract_numbers.get(&abstract_id) {
-            for (level, definition) in abstract_levels {
-                levels.insert((num_id.to_owned(), *level), definition.clone());
-            }
-        }
-        for override_node in node
-            .children()
-            .filter(|node| node.has_tag_name((W_NS, "lvlOverride")))
-        {
-            let level = override_node
-                .attribute((W_NS, "ilvl"))
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "numbering override has no level".to_owned(),
-                })?
-                .parse::<u8>()
-                .map_err(|_| DocsightError::MalformedDocument {
-                    message: "numbering override level must be an integer".to_owned(),
-                })?;
-            if let Some(start) = child_element(override_node, "startOverride").and_then(word_value)
+                                }
+                            })?;
+                            if let Some((_, def)) = current_lvl.as_mut() {
+                                def.start = start;
+                            }
+                        }
+                    }
+                    "rPr" => {
+                        let (_, fmt) =
+                            stream_run_properties(&mut reader, is_empty, &mut dummy_rounded)?;
+                        if let Some((_, def)) = current_lvl.as_mut() {
+                            def.format_properties = fmt;
+                        }
+                        continue;
+                    }
+                    "pPr" => {
+                        let (props, _) = stream_paragraph_properties(
+                            &mut reader,
+                            is_empty,
+                            false,
+                            &mut dummy_rounded,
+                        )?;
+                        if let Some((_, def)) = current_lvl.as_mut() {
+                            def.paragraph_format = props.paragraph_format;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if depth == 1 && el.name.local == "num" {
+                let num_id =
+                    el.attr(W_NS, "numId")
+                        .ok_or_else(|| DocsightError::MalformedDocument {
+                            message: "num has no numId".to_owned(),
+                        })?;
+                if is_empty {
+                    raw_nums.push(RawNumberDef {
+                        num_id: num_id.to_owned(),
+                        abstract_id: None,
+                        overrides: Vec::new(),
+                    });
+                } else {
+                    current_num = Some(RawNumberDef {
+                        num_id: num_id.to_owned(),
+                        abstract_id: None,
+                        overrides: Vec::new(),
+                    });
+                }
+            } else if depth == 2 && current_num.is_some() {
+                if el.name.local == "abstractNumId" {
+                    if let Some(num) = current_num.as_mut() {
+                        num.abstract_id = el.attr(W_NS, "val").map(str::to_owned);
+                    }
+                } else if el.name.local == "lvlOverride" {
+                    let level = el
+                        .attr(W_NS, "ilvl")
+                        .ok_or_else(|| DocsightError::MalformedDocument {
+                            message: "numbering override has no level".to_owned(),
+                        })?
+                        .parse::<u8>()
+                        .map_err(|_| DocsightError::MalformedDocument {
+                            message: "numbering override level must be an integer".to_owned(),
+                        })?;
+                    if is_empty {
+                        if let Some(num) = current_num.as_mut() {
+                            num.overrides.push((level, None));
+                        }
+                    } else {
+                        current_override = Some((level, None));
+                    }
+                }
+            } else if depth == 3
+                && current_override.is_some()
+                && el.name.local == "startOverride"
+                && let Some(value) = el.attr(W_NS, "val")
             {
-                let start = start
+                let start = value
                     .parse::<u32>()
                     .map_err(|_| DocsightError::MalformedDocument {
                         message: "numbering start override must be an unsigned integer".to_owned(),
                     })?;
-                let definition = levels.get_mut(&(num_id.to_owned(), level)).ok_or_else(|| {
-                    DocsightError::MalformedDocument {
+                if let Some((_, start_ov)) = current_override.as_mut() {
+                    *start_ov = Some(start);
+                }
+            }
+        }
+        if !is_empty {
+            depth += 1;
+        }
+    }
+
+    let mut numbers = BTreeMap::new();
+    let mut levels = BTreeMap::new();
+    for raw in raw_nums {
+        let Some(abstract_id) = raw.abstract_id else {
+            continue;
+        };
+        numbers.insert(raw.num_id.clone(), abstract_id.clone());
+        if let Some(abstract_levels) = abstract_numbers.get(&abstract_id) {
+            for (level, definition) in abstract_levels {
+                levels.insert((raw.num_id.clone(), *level), definition.clone());
+            }
+        }
+        for (level, start_override) in raw.overrides {
+            if let Some(start) = start_override {
+                let definition = levels
+                    .get_mut(&(raw.num_id.clone(), level))
+                    .ok_or_else(|| DocsightError::MalformedDocument {
                         message: "numbering start override has no level definition".to_owned(),
-                    }
-                })?;
+                    })?;
                 definition.start = start;
             }
         }
@@ -3124,41 +2917,6 @@ fn realize_numbering(
     Ok(())
 }
 
-fn paragraph_numbering_properties(
-    node: Node<'_, '_>,
-) -> Result<Option<NumberingProperties>, DocsightError> {
-    let Some(properties) = child_element(node, "pPr") else {
-        return Ok(None);
-    };
-    numbering_properties(properties)
-}
-
-fn style_numbering_properties(
-    node: Node<'_, '_>,
-) -> Result<Option<NumberingProperties>, DocsightError> {
-    let Some(properties) = child_element(node, "pPr") else {
-        return Ok(None);
-    };
-    numbering_properties(properties)
-}
-
-fn numbering_properties(
-    properties: Node<'_, '_>,
-) -> Result<Option<NumberingProperties>, DocsightError> {
-    let Some(num_properties) = child_element(properties, "numPr") else {
-        return Ok(None);
-    };
-    let num_id = child_element(num_properties, "numId").and_then(word_value);
-    let level = child_element(num_properties, "ilvl")
-        .and_then(word_value)
-        .map(|value| value.parse::<u8>())
-        .transpose()
-        .map_err(|error| DocsightError::MalformedDocument {
-            message: format!("invalid numbering level: {error}"),
-        })?;
-    Ok(Some(NumberingProperties { num_id, level }))
-}
-
 fn merge_numbering(
     direct: Option<NumberingProperties>,
     inherited: Option<NumberingProperties>,
@@ -3170,243 +2928,1571 @@ fn merge_numbering(
     Some((num_id, level))
 }
 
-fn paragraph_property<'a>(node: Node<'a, 'a>, property: &str) -> Option<Node<'a, 'a>> {
-    child_element(node, "pPr").and_then(|properties| child_element(properties, property))
+struct RawRun {
+    text: String,
+    r_style: Option<String>,
+    direct_format: RunFormat,
+    source_suffix: String,
 }
 
-pub(crate) fn child_element<'a>(node: Node<'a, 'a>, name: &str) -> Option<Node<'a, 'a>> {
-    node.children()
-        .find(|child| child.has_tag_name((W_NS, name)))
+struct ActiveRun {
+    run_index: usize,
+    r_style: Option<String>,
+    direct_format: RunFormat,
+    text_buf: String,
 }
 
-pub(crate) fn word_value(node: Node<'_, '_>) -> Option<String> {
-    node.attribute((W_NS, "val")).map(str::to_owned)
+struct ActivePlaceholderField {
+    segment_index: usize,
+    slot_index: usize,
+    captured_first_run: bool,
+    in_first_run: bool,
+    depth: usize,
 }
 
-fn outline_level(properties: Node<'_, '_>) -> Result<Option<u8>, DocsightError> {
-    let Some(property) = child_element(properties, "outlineLvl") else {
-        return Ok(None);
-    };
-    let value = word_value(property).ok_or_else(|| DocsightError::MalformedDocument {
-        message: "outline level has no value".to_owned(),
-    })?;
-    let zero_based = value
-        .parse::<u8>()
-        .map_err(|error| DocsightError::MalformedDocument {
-            message: format!("invalid outline level: {error}"),
-        })?;
-    if zero_based == 9 {
-        return Ok(None);
+struct PendingHyperlink {
+    target: Option<String>,
+    text: String,
+    depth: usize,
+}
+
+struct ActiveDrawing {
+    slot: usize,
+    depth: usize,
+}
+
+struct StreamedParagraph {
+    blocks: Vec<Block>,
+    warnings: Vec<Diagnostic>,
+    section_spec: Option<SectionSpec>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_paragraph(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    base_path: &str,
+    source: &DocumentSource,
+    styles: &ResolvedStyles,
+    defaults: &ParagraphDefaults,
+    numbering: &NumberingDefinitions,
+    reading_order: &mut u32,
+    mut body_ctx: Option<&mut BodyContext<'_>>,
+    rounded_measures: &mut usize,
+    insertions: &mut usize,
+    deletions: &mut usize,
+) -> Result<StreamedParagraph, DocsightError> {
+    let mut props = ParagraphProps::default();
+    let mut section_spec = None;
+    let mut texts = vec![String::new()];
+    let mut leading_page_break = false;
+    let mut unknown = BTreeSet::new();
+    let mut run_segments: Vec<Vec<RawRun>> = vec![Vec::new()];
+    let mut drawings: Vec<DrawingFacts> = Vec::new();
+    let mut active_drawings: Vec<ActiveDrawing> = Vec::new();
+    let mut hyperlink_slots: Vec<Option<(String, String)>> = Vec::new();
+    let mut hyperlink_stack: Vec<(usize, PendingHyperlink)> = Vec::new();
+    let mut active_run: Option<ActiveRun> = None;
+    let mut active_run_depth = 0_usize;
+    let mut placeholder_fields: Vec<ActivePlaceholderField> = Vec::new();
+    let mut del_depth = 0_usize;
+    let mut in_t_depth = 0_usize;
+    let mut run_index = 0_usize;
+    let mut field_index = 0_usize;
+    let mut tag_stack: Vec<String> = Vec::new();
+
+    if !is_empty {
+        loop {
+            let (el, child_empty) = match reader.next_event()? {
+                XmlEvent::Start(el) => (el, false),
+                XmlEvent::Empty(el) => (el, true),
+                XmlEvent::Text(chunk) => {
+                    if in_t_depth > 0 && del_depth == 0 {
+                        if placeholder_fields.is_empty()
+                            && let Some(last) = texts.last_mut()
+                        {
+                            last.push_str(&chunk);
+                        }
+                        if placeholder_fields.is_empty()
+                            && active_run_depth == 2
+                            && let Some(run) = active_run.as_mut()
+                        {
+                            run.text_buf.push_str(&chunk);
+                        }
+                        if placeholder_fields.is_empty() {
+                            for (_, link) in &mut hyperlink_stack {
+                                link.text.push_str(&chunk);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                XmlEvent::End { name, .. } => {
+                    if tag_stack.is_empty() {
+                        break;
+                    }
+                    tag_stack.pop();
+                    if name.has_name(W_NS, "t") && in_t_depth > 0 {
+                        in_t_depth -= 1;
+                    }
+                    if name.has_name(W_NS, "del") && del_depth > 0 {
+                        del_depth -= 1;
+                    }
+                    for (_, link) in &mut hyperlink_stack {
+                        link.depth = link.depth.saturating_sub(1);
+                    }
+                    if hyperlink_stack
+                        .last()
+                        .is_some_and(|(_, link)| link.depth == 0)
+                        && let Some((slot, link)) = hyperlink_stack.pop()
+                        && let Some(target) = link.target
+                        && !link.text.trim().is_empty()
+                    {
+                        hyperlink_slots[slot] = Some((target, link.text));
+                    }
+                    active_drawings.retain_mut(|d| {
+                        d.depth -= 1;
+                        d.depth > 0
+                    });
+                    for field in &mut placeholder_fields {
+                        if field.in_first_run && name.has_name(W_NS, "r") {
+                            field.in_first_run = false;
+                        }
+                        field.depth = field.depth.saturating_sub(1);
+                    }
+                    if placeholder_fields.last().is_some_and(|f| f.depth == 0) {
+                        placeholder_fields.pop();
+                    }
+                    if active_run_depth > 0 {
+                        active_run_depth -= 1;
+                        if active_run_depth == 0
+                            && let Some(run) = active_run.take()
+                            && !run.text_buf.is_empty()
+                            && let Some(seg) = run_segments.last_mut()
+                        {
+                            seg.push(RawRun {
+                                text: run.text_buf,
+                                r_style: run.r_style,
+                                direct_format: run.direct_format,
+                                source_suffix: format!("r[{}]", run.run_index),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                XmlEvent::Eof => {
+                    return Err(DocsightError::MalformedDocument {
+                        message: "invalid OOXML: unclosed p element".to_owned(),
+                    });
+                }
+            };
+
+            *rounded_measures += count_element_rounded_measures(&el);
+            count_tracked_change(&el, insertions, deletions);
+
+            let depth_in_p = tag_stack.len();
+            if depth_in_p == 0 && el.has_name(W_NS, "pPr") {
+                let (p_props, sect) = stream_paragraph_properties(
+                    reader,
+                    child_empty,
+                    body_ctx.is_some(),
+                    rounded_measures,
+                )?;
+                props = p_props;
+                section_spec = sect;
+                continue;
+            }
+
+            if depth_in_p == 0 {
+                if !KNOWN_PARAGRAPH_CHILDREN.contains(&el.name.local) {
+                    unknown.insert(format!("p/{}", el.name.local));
+                }
+            } else if depth_in_p == 1
+                && let Some(parent_name) = tag_stack.last()
+                && RUN_CONTAINERS.contains(&parent_name.as_str())
+                && !KNOWN_RUN_CHILDREN.contains(&el.name.local)
+            {
+                unknown.insert(format!("{parent_name}/{}", el.name.local));
+            }
+            if el.name.local == "oMath" {
+                unknown.insert("oMath".to_owned());
+            }
+
+            let mut started_drawing = false;
+            let mut started_hyperlink = false;
+            if let Some(ctx) = body_ctx.as_deref_mut() {
+                if matches!(
+                    el.name.local,
+                    "footnoteReference" | "endnoteReference" | "commentRangeStart"
+                ) && let Some(id) = el.attr_ns_or_local(W_NS, "id")
+                    && id != "-1"
+                    && id != "0"
+                {
+                    let target = match el.name.local {
+                        "commentRangeStart" => &mut ctx.comment_anchors,
+                        "footnoteReference" => &mut ctx.footnote_anchors,
+                        _ => &mut ctx.endnote_anchors,
+                    };
+                    target
+                        .entry(id.to_owned())
+                        .or_insert_with(|| base_path.to_owned());
+                }
+                for active in &active_drawings {
+                    drawings[active.slot].observe(&el);
+                }
+                if el.has_name(W_NS, "drawing") || el.has_name(W_NS, "pict") {
+                    let mut facts = DrawingFacts::default();
+                    facts.observe(&el);
+                    drawings.push(facts);
+                    if !child_empty {
+                        started_drawing = true;
+                    }
+                }
+                if el.has_name(W_NS, "hyperlink") && !child_empty {
+                    let target = if let Some(r_id) = el.attr(R_NS, "id") {
+                        ctx.rels.get(r_id).map(|(_, t)| t.clone())
+                    } else {
+                        el.attr_ns_or_local(W_NS, "anchor").map(|a| format!("#{a}"))
+                    };
+                    let slot = hyperlink_slots.len();
+                    hyperlink_slots.push(None);
+                    hyperlink_stack.push((
+                        slot,
+                        PendingHyperlink {
+                            target,
+                            text: String::new(),
+                            depth: 1,
+                        },
+                    ));
+                    started_hyperlink = true;
+                }
+            }
+
+            if !child_empty {
+                for active in &mut active_drawings {
+                    active.depth += 1;
+                }
+            }
+            if started_drawing {
+                active_drawings.push(ActiveDrawing {
+                    slot: drawings.len() - 1,
+                    depth: 1,
+                });
+            }
+
+            let is_del = el.has_name(W_NS, "del");
+            let is_placeholder_fld =
+                el.name.local == "fldSimple" && simple_field_placeholder(&el).is_some();
+            let mut started_run = false;
+            let mut started_placeholder_fld = false;
+
+            if del_depth == 0 {
+                if !placeholder_fields.is_empty() {
+                    if let Some(field) = placeholder_fields.last_mut() {
+                        if !field.captured_first_run && el.has_name(W_NS, "r") && !child_empty {
+                            field.captured_first_run = true;
+                            field.in_first_run = true;
+                        } else if field.in_first_run && el.has_name(W_NS, "rPr") {
+                            let (r_style, fmt) =
+                                stream_run_properties(reader, child_empty, rounded_measures)?;
+                            let raw_run = &mut run_segments[field.segment_index][field.slot_index];
+                            raw_run.r_style = r_style;
+                            raw_run.direct_format = fmt;
+                            continue;
+                        }
+                    }
+                } else if is_placeholder_fld {
+                    if let Some(placeholder) = simple_field_placeholder(&el) {
+                        if let Some(last) = texts.last_mut() {
+                            last.push_str(placeholder);
+                        }
+                        for (_, link) in &mut hyperlink_stack {
+                            link.text.push_str(placeholder);
+                        }
+                        field_index += 1;
+                        let seg_idx = run_segments.len() - 1;
+                        let slot_idx = run_segments[seg_idx].len();
+                        run_segments[seg_idx].push(RawRun {
+                            text: placeholder.to_owned(),
+                            r_style: None,
+                            direct_format: RunFormat::default(),
+                            source_suffix: format!("fldSimple[{field_index}]"),
+                        });
+                        if !child_empty {
+                            started_placeholder_fld = true;
+                            placeholder_fields.push(ActivePlaceholderField {
+                                segment_index: seg_idx,
+                                slot_index: slot_idx,
+                                captured_first_run: false,
+                                in_first_run: false,
+                                depth: 1,
+                            });
+                        }
+                    }
+                } else if el.has_name(W_NS, "r") && active_run_depth == 0 {
+                    run_index += 1;
+                    if !child_empty {
+                        active_run = Some(ActiveRun {
+                            run_index,
+                            r_style: None,
+                            direct_format: RunFormat::default(),
+                            text_buf: String::new(),
+                        });
+                        active_run_depth = 1;
+                        started_run = true;
+                    }
+                } else if active_run_depth == 1 && el.has_name(W_NS, "rPr") {
+                    let (r_style, fmt) =
+                        stream_run_properties(reader, child_empty, rounded_measures)?;
+                    if let Some(run) = active_run.as_mut() {
+                        run.r_style = r_style;
+                        run.direct_format = fmt;
+                    }
+                    continue;
+                } else if el.has_name(W_NS, "t") {
+                    if !child_empty {
+                        in_t_depth += 1;
+                    }
+                } else if el.has_name(W_NS, "tab") {
+                    if let Some(last) = texts.last_mut() {
+                        last.push('\t');
+                    }
+                    if active_run_depth == 1
+                        && let Some(run) = active_run.as_mut()
+                    {
+                        run.text_buf.push('\t');
+                    }
+                    for (_, link) in &mut hyperlink_stack {
+                        link.text.push('\t');
+                    }
+                } else if el.has_name(W_NS, "noBreakHyphen") {
+                    if let Some(last) = texts.last_mut() {
+                        last.push('\u{2011}');
+                    }
+                    if active_run_depth == 1
+                        && let Some(run) = active_run.as_mut()
+                    {
+                        run.text_buf.push('\u{2011}');
+                    }
+                    for (_, link) in &mut hyperlink_stack {
+                        link.text.push('\u{2011}');
+                    }
+                } else if el.has_name(W_NS, "softHyphen") {
+                    if let Some(last) = texts.last_mut() {
+                        last.push('\u{00AD}');
+                    }
+                    if active_run_depth == 1
+                        && let Some(run) = active_run.as_mut()
+                    {
+                        run.text_buf.push('\u{00AD}');
+                    }
+                    for (_, link) in &mut hyperlink_stack {
+                        link.text.push('\u{00AD}');
+                    }
+                } else if el.has_name(W_NS, "br") || el.has_name(W_NS, "cr") {
+                    if is_page_break_element(&el) {
+                        let first_segment_empty = texts.len() == 1 && texts[0].trim().is_empty();
+                        if first_segment_empty {
+                            leading_page_break = true;
+                        } else {
+                            texts.push(String::new());
+                        }
+                        if active_run_depth == 1
+                            && let Some(run) = active_run.as_mut()
+                        {
+                            if !run.text_buf.is_empty()
+                                && let Some(seg) = run_segments.last_mut()
+                            {
+                                seg.push(RawRun {
+                                    text: std::mem::take(&mut run.text_buf),
+                                    r_style: run.r_style.clone(),
+                                    direct_format: run.direct_format.clone(),
+                                    source_suffix: format!("r[{}]", run.run_index),
+                                });
+                            }
+                            let first_run_seg_empty = run_segments.len() == 1
+                                && run_segments[0].iter().all(|r| r.text.trim().is_empty());
+                            if !first_run_seg_empty {
+                                run_segments.push(Vec::new());
+                            }
+                        }
+                    } else {
+                        if let Some(last) = texts.last_mut() {
+                            last.push('\n');
+                        }
+                        if active_run_depth == 1
+                            && let Some(run) = active_run.as_mut()
+                        {
+                            run.text_buf.push('\n');
+                        }
+                        for (_, link) in &mut hyperlink_stack {
+                            link.text.push('\n');
+                        }
+                    }
+                }
+            }
+
+            if el.has_name(W_NS, "rPr") && del_depth > 0 {
+                let _ = stream_run_properties(reader, child_empty, rounded_measures)?;
+                continue;
+            }
+            if !child_empty {
+                if active_run_depth > 0 && !started_run {
+                    active_run_depth += 1;
+                }
+                if !placeholder_fields.is_empty() {
+                    let skip = usize::from(started_placeholder_fld);
+                    let len = placeholder_fields.len();
+                    for field in &mut placeholder_fields[..len - skip] {
+                        field.depth += 1;
+                    }
+                }
+                if is_del {
+                    del_depth += 1;
+                }
+                if !hyperlink_stack.is_empty() {
+                    let skip = usize::from(started_hyperlink);
+                    let len = hyperlink_stack.len();
+                    for (_, link) in &mut hyperlink_stack[..len - skip] {
+                        link.depth += 1;
+                    }
+                }
+                tag_stack.push(el.name.local.to_owned());
+            }
+        }
     }
-    if zero_based > 9 {
-        return Err(DocsightError::MalformedDocument {
-            message: format!("outline level exceeds the OOXML range: {zero_based}"),
-        });
-    }
-    let level = zero_based.checked_add(1).ok_or_else(block_count_error)?;
-    Ok(Some(level))
-}
 
-pub(crate) fn parse_xml(xml: &str) -> Result<XmlDocument<'_>, DocsightError> {
-    preflight_xml(xml)?;
-    let options = ParsingOptions {
-        allow_dtd: false,
-        nodes_limit: MAX_XML_NODES,
-        entity_resolver: None,
-    };
-    let document = XmlDocument::parse_with_options(xml, options).map_err(xml_error)?;
-    for node in document.descendants() {
-        let depth = node
-            .ancestors()
-            .filter(Node::is_element)
-            .take(MAX_XML_DEPTH + 1)
-            .count();
-        if depth > MAX_XML_DEPTH {
-            return Err(DocsightError::ResourceLimit {
-                resource: "XML element depth".to_owned(),
-                limit: MAX_XML_DEPTH as u64,
+    if let Some(ctx) = body_ctx.as_deref_mut() {
+        for (target, text) in hyperlink_slots.into_iter().flatten() {
+            ctx.link_counter += 1;
+            let source_path = format!("/word/document.xml::link[{}]", ctx.link_counter);
+            ctx.links.push(Hyperlink {
+                id: ctx.source.object_id("lnk", &source_path),
+                text,
+                is_external: !target.starts_with('#'),
+                target,
+                page: None,
+                bbox: None,
+                anchor_path: Some(base_path.to_owned()),
+                source: SourceSpan::new(source_path),
             });
         }
-        if node
-            .text()
-            .is_some_and(|text| text.len() > MAX_XML_TOKEN_BYTES)
-        {
-            return Err(xml_token_limit());
-        }
-        if node.is_element() {
-            if node.tag_name().name().len() > MAX_XML_TOKEN_BYTES {
-                return Err(xml_token_limit());
-            }
-            for attribute in node.attributes() {
-                if attribute.name().len() > MAX_XML_TOKEN_BYTES
-                    || attribute.value().len() > MAX_XML_TOKEN_BYTES
-                {
-                    return Err(xml_token_limit());
-                }
-            }
-        }
     }
-    Ok(document)
-}
 
-pub(crate) fn preflight_xml(xml: &str) -> Result<(), DocsightError> {
-    let bytes = xml.as_bytes();
-    let mut cursor = 0_usize;
-    let mut depth = 0_usize;
-    let mut nodes = 1_u32;
-    while cursor < bytes.len() {
-        let Some(relative_start) = bytes[cursor..].iter().position(|byte| *byte == b'<') else {
-            validate_xml_token_length(bytes.len().saturating_sub(cursor))?;
-            break;
-        };
-        let start = cursor
-            .checked_add(relative_start)
-            .ok_or_else(xml_token_limit)?;
-        validate_xml_token_length(start.saturating_sub(cursor))?;
-        let marker_index = start.checked_add(1).ok_or_else(xml_token_limit)?;
-        let marker =
-            bytes
-                .get(marker_index)
-                .copied()
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "invalid OOXML: unterminated XML markup".to_owned(),
-                })?;
-        if marker == b'!' {
-            let end = if bytes[start..].starts_with(b"<!--") {
-                let body_start = start.checked_add(4).ok_or_else(xml_token_limit)?;
-                find_xml_sequence(bytes, body_start, b"-->")?
-            } else if bytes[start..].starts_with(b"<![CDATA[") {
-                let body_start = start.checked_add(9).ok_or_else(xml_token_limit)?;
-                find_xml_sequence(bytes, body_start, b"]]>")?
-            } else {
-                return Err(DocsightError::MalformedDocument {
-                    message: "invalid OOXML: DTD or entity declarations are forbidden".to_owned(),
-                });
-            };
-            validate_xml_token_length(end.saturating_sub(start))?;
-            increment_xml_nodes(&mut nodes)?;
-            cursor = end;
-            continue;
-        }
-        if marker == b'?' {
-            let body_start = start.checked_add(2).ok_or_else(xml_token_limit)?;
-            let end = find_xml_sequence(bytes, body_start, b"?>")?;
-            validate_xml_token_length(end.saturating_sub(start))?;
-            increment_xml_nodes(&mut nodes)?;
-            cursor = end;
-            continue;
-        }
-        let end = find_xml_tag_end(bytes, marker_index)?;
-        validate_xml_token_length(end.saturating_sub(start))?;
-        if marker == b'/' {
-            depth = depth
-                .checked_sub(1)
-                .ok_or_else(|| DocsightError::MalformedDocument {
-                    message: "invalid OOXML: closing tag has no open element".to_owned(),
-                })?;
-        } else {
-            increment_xml_nodes(&mut nodes)?;
-            if !xml_tag_is_self_closing(&bytes[marker_index..end]) {
-                depth = depth.checked_add(1).ok_or_else(xml_depth_limit)?;
-                if depth > MAX_XML_DEPTH {
-                    return Err(xml_depth_limit());
-                }
-            }
-        }
-        cursor = end.checked_add(1).ok_or_else(xml_token_limit)?;
+    let mut trailing_page_break = false;
+    if texts.len() > 1 && texts.last().is_some_and(|text| text.trim().is_empty()) {
+        texts.pop();
+        trailing_page_break = true;
     }
-    if depth != 0 {
-        return Err(DocsightError::MalformedDocument {
-            message: "invalid OOXML: unclosed XML element".to_owned(),
+    if run_segments.len() > 1
+        && run_segments
+            .last()
+            .is_some_and(|segment| segment.iter().all(|run| run.text.trim().is_empty()))
+    {
+        run_segments.pop();
+    }
+
+    let style_id = props.style_id;
+    let effective_style_id = style_id.as_deref().or(defaults.style_id.as_deref());
+    let mut block_format = defaults.paragraph_format;
+    let mut paragraph_flags_state = defaults.layout_flags;
+    let mut base_run_format = defaults.run_format.clone();
+    if let Some(resolved) = effective_style_id.and_then(|id| styles.get(id)) {
+        merge_paragraph_format(&mut block_format, &resolved.paragraph_format);
+        paragraph_flags_state.merge(resolved.layout_flags);
+        merge_run_format(&mut base_run_format, &resolved.run_format);
+    }
+    merge_paragraph_format(&mut block_format, &props.paragraph_format);
+    paragraph_flags_state.merge(props.layout_flags);
+    let paragraph_flags = paragraph_flags_state.resolve();
+
+    let heading_level = match props.outline_level {
+        Some(level) => Some(level),
+        None => styles.heading_level(style_id.as_deref()),
+    };
+    let inherited_numbering = style_id
+        .as_deref()
+        .and_then(|id| styles.get(id))
+        .and_then(|s| s.numbering.clone());
+    let list_reference = merge_numbering(props.numbering, inherited_numbering);
+    let mut local_warnings = Vec::new();
+    let list = resolve_list_marker(list_reference, numbering, &mut local_warnings);
+    if let Some(list) = &list
+        && let Some(level) = numbering
+            .levels
+            .get(&(list.numbering_id.clone(), list.level))
+    {
+        let mut format = level.paragraph_format;
+        merge_paragraph_format(&mut format, &block_format);
+        block_format = format;
+    }
+
+    let unsupported: Vec<String> = unknown.into_iter().collect();
+    let segment_count = texts.len();
+    let last_segment = segment_count.saturating_sub(1);
+    let mut blocks = Vec::with_capacity(segment_count);
+
+    for (segment_index, text) in texts.into_iter().enumerate() {
+        *reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
+        let source_path = if segment_index == 0 {
+            base_path.to_owned()
+        } else {
+            let part = segment_index + 1;
+            format!("{base_path}::part[{part}]")
+        };
+        let mut flags = paragraph_flags;
+        if segment_index > 0 || leading_page_break {
+            flags.page_break_before = true;
+        }
+        if segment_index == last_segment && trailing_page_break {
+            flags.break_after = true;
+        }
+
+        let inline_runs = run_segments
+            .get(segment_index)
+            .map(|raw_runs| {
+                raw_runs
+                    .iter()
+                    .map(|raw| {
+                        let mut format = base_run_format.clone();
+                        if let Some(r_style) = raw.r_style.as_deref()
+                            && let Some(resolved) = styles.get(r_style)
+                        {
+                            merge_run_format(&mut format, &resolved.run_format);
+                        }
+                        merge_run_format(&mut format, &raw.direct_format);
+                        InlineRun {
+                            text: raw.text.clone(),
+                            format,
+                            source: SourceSpan::new(format!("{base_path}/{}", raw.source_suffix)),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let (kind, prefix, content) = if let Some(level) = heading_level {
+            (
+                BlockKind::Heading,
+                "h",
+                BlockContent::Heading(HeadingBlock {
+                    level,
+                    text,
+                    style_id: style_id.clone(),
+                }),
+            )
+        } else if let Some(list) = &list {
+            (
+                BlockKind::ListItem,
+                "li",
+                BlockContent::ListItem(ListItemBlock {
+                    numbering_id: Some(list.numbering_id.clone()),
+                    marker_format: list.format_properties.clone(),
+                    level: list.level,
+                    marker: list.pattern.clone(),
+                    format: list.format.clone(),
+                    pattern: list.pattern.clone(),
+                    ordered: list.ordered,
+                    text,
+                    style_id: style_id.clone(),
+                }),
+            )
+        } else {
+            (
+                BlockKind::Paragraph,
+                "p",
+                BlockContent::Paragraph(ParagraphBlock {
+                    text,
+                    style_id: style_id.clone(),
+                }),
+            )
+        };
+
+        let id = source.object_id(prefix, &source_path);
+        if segment_index == 0 {
+            warn_unsupported_run_content(&unsupported, &id, &mut local_warnings);
+        }
+
+        blocks.push(Block {
+            id,
+            kind,
+            page: None,
+            bbox: None,
+            z_index: 0,
+            reading_order: *reading_order,
+            source: SourceSpan::new(source_path),
+            confidence: 1.0,
+            flags,
+            format: block_format,
+            continuations: Vec::new(),
+            inline_runs,
+            content,
         });
     }
-    Ok(())
-}
 
-fn find_xml_tag_end(bytes: &[u8], mut cursor: usize) -> Result<usize, DocsightError> {
-    let mut quote = None;
-    while let Some(byte) = bytes.get(cursor).copied() {
-        match (quote, byte) {
-            (Some(active), current) if active == current => quote = None,
-            (None, b'\'' | b'"') => quote = Some(byte),
-            (None, b'>') => return Ok(cursor),
-            _ => {}
-        }
-        cursor = cursor.checked_add(1).ok_or_else(xml_token_limit)?;
+    if let Some(ctx) = body_ctx
+        && !drawings.is_empty()
+    {
+        let figures = finalize_figures(drawings, ctx, reading_order)?;
+        blocks.extend(figures);
     }
-    Err(DocsightError::MalformedDocument {
-        message: "invalid OOXML: unterminated XML tag".to_owned(),
+
+    Ok(StreamedParagraph {
+        blocks,
+        warnings: local_warnings,
+        section_spec,
     })
 }
 
-fn find_xml_sequence(
-    bytes: &[u8],
-    mut cursor: usize,
-    sequence: &[u8],
-) -> Result<usize, DocsightError> {
-    while cursor <= bytes.len().saturating_sub(sequence.len()) {
-        if bytes[cursor..].starts_with(sequence) {
-            return cursor
-                .checked_add(sequence.len())
-                .ok_or_else(xml_token_limit);
+fn warn_unsupported_run_content(
+    unknown: &[String],
+    block_id: &ObjectId,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    if !unknown.is_empty() {
+        warnings.push(Diagnostic {
+            code: "DOCX_RUN_ELEMENT_UNSUPPORTED".to_owned(),
+            severity: DiagnosticSeverity::Warning,
+            message: format!(
+                "paragraph contains run content that was not interpreted: {}",
+                unknown.join(", ")
+            ),
+            effect: "the paragraph text may be incomplete because run content was not extracted"
+                .to_owned(),
+            object: Some(block_id.clone()),
+            page: None,
+            occurrences: None,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_table_at(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    source_path: String,
+    source: &DocumentSource,
+    depth: usize,
+    context: &TableContext<'_>,
+    mut header_state: Option<&mut HeaderFieldState>,
+    warnings: &mut Vec<Diagnostic>,
+    rounded_measures: &mut usize,
+    insertions: &mut usize,
+    deletions: &mut usize,
+) -> Result<(ObjectId, TableBlock, SourceSpan), DocsightError> {
+    if depth > MAX_TABLE_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "nested table depth".to_owned(),
+            limit: MAX_TABLE_DEPTH as u64,
+        });
+    }
+    let mut cells: Vec<TableCell> = Vec::new();
+    let mut cell_patches: Vec<CellFormatPatch> = Vec::new();
+    let mut active_merges: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut rows = 0_u32;
+    let mut columns = 0_u32;
+    let mut header_rows = 0_u32;
+    let mut column_widths_pt: Option<Vec<f32>> = None;
+    let mut table_patch = CellFormatPatch::default();
+    let mut table_style_id: Option<String> = None;
+
+    if !is_empty {
+        let mut row_offset = 0_usize;
+        loop {
+            let (el, child_empty) = match reader.next_event()? {
+                XmlEvent::Start(el) => (el, false),
+                XmlEvent::Empty(el) => (el, true),
+                XmlEvent::End { .. } => break,
+                XmlEvent::Text(_) => continue,
+                XmlEvent::Eof => {
+                    return Err(DocsightError::MalformedDocument {
+                        message: "invalid OOXML: unclosed tbl element".to_owned(),
+                    });
+                }
+            };
+            *rounded_measures += count_element_rounded_measures(&el);
+            count_tracked_change(&el, insertions, deletions);
+
+            if el.has_name(W_NS, "tblPr") {
+                let table_props = stream_cell_format_patch(reader, child_empty, rounded_measures)?;
+                table_patch = table_props.patch;
+                table_style_id = table_props.tbl_style;
+            } else if el.has_name(W_NS, "tblGrid") {
+                column_widths_pt = Some(stream_table_grid_widths(
+                    reader,
+                    child_empty,
+                    rounded_measures,
+                )?);
+            } else if el.has_name(W_NS, "tr") {
+                let row = u32::try_from(row_offset).map_err(|_| table_size_error())?;
+                row_offset += 1;
+                let row_number = row.checked_add(1).ok_or_else(table_size_error)?;
+                rows = row_number;
+                let mut column = 0_u32;
+                let mut next_merges = BTreeMap::new();
+                let mut extended = BTreeSet::new();
+                let mut row_is_header = false;
+                if !child_empty {
+                    loop {
+                        let (row_el, row_el_empty) = match reader.next_event()? {
+                            XmlEvent::Start(el) => (el, false),
+                            XmlEvent::Empty(el) => (el, true),
+                            XmlEvent::End { .. } => break,
+                            XmlEvent::Text(_) => continue,
+                            XmlEvent::Eof => {
+                                return Err(DocsightError::MalformedDocument {
+                                    message: "invalid OOXML: unclosed tr element".to_owned(),
+                                });
+                            }
+                        };
+                        *rounded_measures += count_element_rounded_measures(&row_el);
+                        count_tracked_change(&row_el, insertions, deletions);
+                        if row_el.has_name(W_NS, "trPr") {
+                            let tr_props =
+                                stream_cell_format_patch(reader, row_el_empty, rounded_measures)?;
+                            row_is_header |= tr_props.is_header;
+                        } else if row_el.has_name(W_NS, "tc") {
+                            let mut cell_patch = CellFormatPatch::default();
+                            let mut column_span = 1_u32;
+                            let mut merge: Option<String> = None;
+                            let mut cell_blocks = Vec::new();
+                            let mut paragraph_index = 0_u32;
+                            let mut nested_table_index = 0_u32;
+                            let mut order = 0_u32;
+                            let provisional_column_number =
+                                column.checked_add(1).ok_or_else(table_size_error)?;
+                            let cell_source = format!(
+                                "{source_path}/tr[{row_number}]/tc[{provisional_column_number}]"
+                            );
+                            if !row_el_empty {
+                                loop {
+                                    let (tc_el, tc_el_empty) = match reader.next_event()? {
+                                        XmlEvent::Start(el) => (el, false),
+                                        XmlEvent::Empty(el) => (el, true),
+                                        XmlEvent::End { .. } => break,
+                                        XmlEvent::Text(_) => continue,
+                                        XmlEvent::Eof => {
+                                            return Err(DocsightError::MalformedDocument {
+                                                message: "invalid OOXML: unclosed tc element"
+                                                    .to_owned(),
+                                            });
+                                        }
+                                    };
+                                    *rounded_measures += count_element_rounded_measures(&tc_el);
+                                    count_tracked_change(&tc_el, insertions, deletions);
+                                    if tc_el.has_name(W_NS, "tcPr") {
+                                        let tc_props = stream_cell_format_patch(
+                                            reader,
+                                            tc_el_empty,
+                                            rounded_measures,
+                                        )?;
+                                        cell_patch = tc_props.patch;
+                                        row_is_header |= tc_props.is_header;
+                                        if let Some(span) = tc_props.grid_span {
+                                            column_span = span;
+                                        }
+                                        if let Some(vm) = tc_props.v_merge {
+                                            merge = vm;
+                                        }
+                                    } else if tc_el.has_name(W_NS, "tbl") {
+                                        nested_table_index += 1;
+                                        let (id, nested_table, span) = stream_table_at(
+                                            reader,
+                                            tc_el_empty,
+                                            format!("{cell_source}/tbl[{nested_table_index}]"),
+                                            source,
+                                            depth + 1,
+                                            context,
+                                            header_state.as_deref_mut(),
+                                            warnings,
+                                            rounded_measures,
+                                            insertions,
+                                            deletions,
+                                        )?;
+                                        order += 1;
+                                        cell_blocks.push(Block {
+                                            id,
+                                            kind: BlockKind::Table,
+                                            page: None,
+                                            bbox: None,
+                                            z_index: 0,
+                                            reading_order: order,
+                                            source: span,
+                                            confidence: 1.0,
+                                            flags: LayoutFlags::default(),
+                                            format: ParagraphFormat::default(),
+                                            continuations: Vec::new(),
+                                            inline_runs: Vec::new(),
+                                            content: BlockContent::Table(nested_table),
+                                        });
+                                    } else if tc_el.has_name(W_NS, "p") {
+                                        paragraph_index += 1;
+                                        let path = format!("{cell_source}/p[{paragraph_index}]");
+                                        let (mut parsed, p_warnings) =
+                                            if let Some(hstate) = header_state.as_deref_mut() {
+                                                order += 1;
+                                                (
+                                                    vec![stream_header_paragraph(
+                                                        reader,
+                                                        tc_el_empty,
+                                                        path.clone(),
+                                                        order,
+                                                        source,
+                                                        context.styles,
+                                                        context.defaults,
+                                                        hstate,
+                                                        rounded_measures,
+                                                    )?],
+                                                    Vec::new(),
+                                                )
+                                            } else {
+                                                let streamed = stream_paragraph(
+                                                    reader,
+                                                    tc_el_empty,
+                                                    &path,
+                                                    source,
+                                                    context.styles,
+                                                    context.defaults,
+                                                    context.numbering,
+                                                    &mut order,
+                                                    None,
+                                                    rounded_measures,
+                                                    insertions,
+                                                    deletions,
+                                                )?;
+                                                (streamed.blocks, streamed.warnings)
+                                            };
+                                        let mut id_map = BTreeMap::new();
+                                        for (segment, block) in parsed.iter_mut().enumerate() {
+                                            let original_id = block.id.clone();
+                                            let path = if segment == 0 {
+                                                path.clone()
+                                            } else {
+                                                format!("{path}::part[{}]", segment + 1)
+                                            };
+                                            block.source = SourceSpan::new(path.clone());
+                                            let rewritten_id = source.object_id("p", &path);
+                                            block.id = rewritten_id.clone();
+                                            id_map.insert(original_id, rewritten_id);
+                                            for run in &mut block.inline_runs {
+                                                run.source = block.source.clone();
+                                            }
+                                        }
+                                        for mut warning in p_warnings {
+                                            if let Some(object) = warning.object.take() {
+                                                warning.object = Some(
+                                                    id_map.get(&object).cloned().unwrap_or(object),
+                                                );
+                                            }
+                                            warnings.push(warning);
+                                        }
+                                        cell_blocks.extend(parsed);
+                                    } else if !tc_el_empty {
+                                        let _ = stream_unknown_children(
+                                            reader,
+                                            rounded_measures,
+                                            insertions,
+                                            deletions,
+                                        )?;
+                                    }
+                                }
+                            }
+                            let column_end = column
+                                .checked_add(column_span)
+                                .ok_or_else(table_size_error)?;
+                            let text = cell_blocks
+                                .iter()
+                                .map(Block::text)
+                                .filter(|text| !text.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            match merge.as_deref() {
+                                Some("continue") => {
+                                    let cell_index = active_merges
+                                        .get(&column)
+                                        .copied()
+                                        .ok_or_else(|| DocsightError::MalformedDocument {
+                                            message: format!(
+                                                "vertical merge has no restart at {cell_source}"
+                                            ),
+                                        })?;
+                                    if extended.insert(cell_index) {
+                                        cells[cell_index].row_span = cells[cell_index]
+                                            .row_span
+                                            .checked_add(1)
+                                            .ok_or_else(table_size_error)?;
+                                        if !text.is_empty() {
+                                            if !cells[cell_index].text.is_empty() {
+                                                cells[cell_index].text.push('\n');
+                                            }
+                                            cells[cell_index].text.push_str(&text);
+                                        }
+                                        cells[cell_index].blocks.extend(cell_blocks);
+                                    }
+                                    for merged_column in column..column_end {
+                                        next_merges.insert(merged_column, cell_index);
+                                    }
+                                }
+                                Some("restart") | None => {
+                                    let cell_index = cells.len();
+                                    cell_patches.push(cell_patch);
+                                    cells.push(TableCell {
+                                        id: source.object_id("cell", &cell_source),
+                                        row,
+                                        column,
+                                        row_span: 1,
+                                        column_span,
+                                        bbox: None,
+                                        page: None,
+                                        continuations: Vec::new(),
+                                        format: Default::default(),
+                                        text,
+                                        blocks: cell_blocks,
+                                        source: SourceSpan::new(cell_source),
+                                    });
+                                    if merge.as_deref() == Some("restart") {
+                                        for merged_column in column..column_end {
+                                            next_merges.insert(merged_column, cell_index);
+                                        }
+                                    }
+                                }
+                                Some(value) => {
+                                    return Err(DocsightError::MalformedDocument {
+                                        message: format!(
+                                            "invalid vertical merge value at {cell_source}: {value}"
+                                        ),
+                                    });
+                                }
+                            }
+                            column = column_end;
+                        } else if !row_el_empty {
+                            let _ = stream_unknown_children(
+                                reader,
+                                rounded_measures,
+                                insertions,
+                                deletions,
+                            )?;
+                        }
+                    }
+                }
+                if row_is_header {
+                    header_rows = header_rows.checked_add(1).ok_or_else(table_size_error)?;
+                }
+                columns = columns.max(column);
+                active_merges = next_merges;
+            } else if !child_empty {
+                let _ = stream_unknown_children(reader, rounded_measures, insertions, deletions)?;
+            }
         }
-        cursor = cursor.checked_add(1).ok_or_else(xml_token_limit)?;
     }
-    Err(DocsightError::MalformedDocument {
-        message: "invalid OOXML: unterminated XML declaration".to_owned(),
-    })
-}
 
-fn xml_tag_is_self_closing(tag: &[u8]) -> bool {
-    tag.iter()
-        .rev()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| *byte == b'/')
-}
-
-fn validate_xml_token_length(length: usize) -> Result<(), DocsightError> {
-    if length > MAX_XML_TOKEN_BYTES {
-        return Err(xml_token_limit());
+    let style_patches = table_style_id
+        .as_deref()
+        .and_then(|id| context.styles.get(id))
+        .map(|s| s.cell_format_chain.as_slice())
+        .unwrap_or(&[]);
+    for (cell, patch) in cells.iter_mut().zip(cell_patches) {
+        for style_patch in style_patches {
+            apply_cell_patch(
+                &mut cell.format,
+                style_patch,
+                cell.row,
+                cell.column,
+                cell.row_span,
+                cell.column_span,
+                rows,
+                columns,
+            );
+        }
+        apply_cell_patch(
+            &mut cell.format,
+            &table_patch,
+            cell.row,
+            cell.column,
+            cell.row_span,
+            cell.column_span,
+            rows,
+            columns,
+        );
+        apply_cell_patch(
+            &mut cell.format,
+            &patch,
+            cell.row,
+            cell.column,
+            cell.row_span,
+            cell.column_span,
+            rows,
+            columns,
+        );
     }
-    Ok(())
-}
 
-fn increment_xml_nodes(nodes: &mut u32) -> Result<(), DocsightError> {
-    *nodes = nodes.checked_add(1).ok_or_else(xml_node_limit)?;
-    if *nodes > MAX_XML_NODES {
-        return Err(xml_node_limit());
-    }
-    Ok(())
-}
-
-fn xml_depth_limit() -> DocsightError {
-    DocsightError::ResourceLimit {
-        resource: "XML element depth".to_owned(),
-        limit: MAX_XML_DEPTH as u64,
-    }
-}
-
-fn xml_node_limit() -> DocsightError {
-    DocsightError::ResourceLimit {
-        resource: "XML node count".to_owned(),
-        limit: u64::from(MAX_XML_NODES),
-    }
-}
-
-fn xml_error(error: roxmltree::Error) -> DocsightError {
-    match error {
-        roxmltree::Error::NodesLimitReached => xml_node_limit(),
-        other => DocsightError::MalformedDocument {
-            message: format!("invalid OOXML: {other}"),
+    let id = source.object_id("tbl", &source_path);
+    let span = SourceSpan::new(source_path);
+    Ok((
+        id,
+        TableBlock {
+            rows,
+            columns,
+            header_rows,
+            cells,
+            column_widths_pt,
+            detector: None,
         },
+        span,
+    ))
+}
+
+fn stream_table_grid_widths(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    rounded_measures: &mut usize,
+) -> Result<Vec<f32>, DocsightError> {
+    let mut widths = Vec::new();
+    if !is_empty {
+        let mut depth = 1_usize;
+        loop {
+            let (el, child_empty) = match reader.next_event()? {
+                XmlEvent::Start(el) => (el, false),
+                XmlEvent::Empty(el) => (el, true),
+                XmlEvent::End { .. } => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                XmlEvent::Text(_) => continue,
+                XmlEvent::Eof => {
+                    return Err(DocsightError::MalformedDocument {
+                        message: "invalid OOXML: unclosed tblGrid element".to_owned(),
+                    });
+                }
+            };
+            *rounded_measures += count_element_rounded_measures(&el);
+            if depth == 1 && el.has_name(W_NS, "gridCol") {
+                let value = el
+                    .attr(W_NS, "w")
+                    .ok_or_else(|| DocsightError::MalformedDocument {
+                        message: "table grid column has no width".to_owned(),
+                    })?;
+                let width = twips_to_points(value, "table grid column width")?;
+                if width <= 0.0 {
+                    return Err(DocsightError::MalformedDocument {
+                        message: "table grid column width must be positive".to_owned(),
+                    });
+                }
+                widths.push(width);
+            }
+            if !child_empty {
+                depth += 1;
+            }
+        }
+    }
+    if widths.is_empty() {
+        return Err(DocsightError::MalformedDocument {
+            message: "explicit table grid has no columns".to_owned(),
+        });
+    }
+    Ok(widths)
+}
+
+fn parse_header_footer_once(
+    xml: &str,
+    part: &str,
+    source: &DocumentSource,
+    styles: &ResolvedStyles,
+    defaults: &ParagraphDefaults,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<ParsedHeaderFooter, DocsightError> {
+    let mut reader = XmlReader::new(xml);
+    let mut hstate = HeaderFieldState {
+        fields: Vec::new(),
+        cached_fields: BTreeSet::new(),
+        paragraph_texts: Vec::new(),
+    };
+    let numbering = NumberingDefinitions::default();
+    let table_ctx = TableContext {
+        styles,
+        defaults,
+        numbering: &numbering,
+    };
+    let mut blocks = Vec::new();
+    let mut paragraph_index = 0_u32;
+    let mut table_index = 0_u32;
+    let mut dummy_rounded = 0_usize;
+    let mut dummy_ins = 0_usize;
+    let mut dummy_del = 0_usize;
+
+    let root_empty = match reader.next_event()? {
+        XmlEvent::Start(_) => false,
+        XmlEvent::Empty(_) => true,
+        XmlEvent::Eof => {
+            return Err(DocsightError::MalformedDocument {
+                message: format!("header or footer {part} is empty"),
+            });
+        }
+        _ => {
+            return Err(DocsightError::MalformedDocument {
+                message: format!("header or footer {part} has invalid root"),
+            });
+        }
+    };
+
+    if !root_empty {
+        stream_header_container(
+            &mut reader,
+            part,
+            source,
+            &table_ctx,
+            &mut hstate,
+            &mut blocks,
+            &mut paragraph_index,
+            &mut table_index,
+            warnings,
+            &mut dummy_rounded,
+            &mut dummy_ins,
+            &mut dummy_del,
+        )?;
+    }
+
+    if !hstate.fields.is_empty() {
+        return Err(DocsightError::MalformedDocument {
+            message: "header or footer contains an unterminated field".to_owned(),
+        });
+    }
+
+    Ok(ParsedHeaderFooter {
+        text: hstate.paragraph_texts.join("\n"),
+        cached_fields: hstate.cached_fields,
+        blocks,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_header_container(
+    reader: &mut XmlReader<'_>,
+    part: &str,
+    source: &DocumentSource,
+    table_ctx: &TableContext<'_>,
+    hstate: &mut HeaderFieldState,
+    blocks: &mut Vec<Block>,
+    paragraph_index: &mut u32,
+    table_index: &mut u32,
+    warnings: &mut Vec<Diagnostic>,
+    dummy_rounded: &mut usize,
+    dummy_ins: &mut usize,
+    dummy_del: &mut usize,
+) -> Result<(), DocsightError> {
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => return Ok(()),
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: format!("header or footer {part} is unclosed"),
+                });
+            }
+        };
+        if el.has_name(W_NS, "sdt") {
+            if !is_empty {
+                stream_header_sdt(
+                    reader,
+                    part,
+                    source,
+                    table_ctx,
+                    hstate,
+                    blocks,
+                    paragraph_index,
+                    table_index,
+                    warnings,
+                    dummy_rounded,
+                    dummy_ins,
+                    dummy_del,
+                )?;
+            } else {
+                return Err(DocsightError::MalformedDocument {
+                    message: format!("header/footer content control has no sdtContent in {part}"),
+                });
+            }
+        } else if el.has_name(W_NS, "p") {
+            let order = u32::try_from(blocks.len() + 1).map_err(|_| block_count_error())?;
+            *paragraph_index += 1;
+            blocks.push(stream_header_paragraph(
+                reader,
+                is_empty,
+                format!("{part}::p[{paragraph_index}]"),
+                order,
+                source,
+                table_ctx.styles,
+                table_ctx.defaults,
+                hstate,
+                dummy_rounded,
+            )?);
+        } else if el.has_name(W_NS, "tbl") {
+            let order = u32::try_from(blocks.len() + 1).map_err(|_| block_count_error())?;
+            *table_index += 1;
+            let (id, table, span) = stream_table_at(
+                reader,
+                is_empty,
+                format!("{part}::tbl[{table_index}]"),
+                source,
+                0,
+                table_ctx,
+                Some(hstate),
+                warnings,
+                dummy_rounded,
+                dummy_ins,
+                dummy_del,
+            )?;
+            blocks.push(Block {
+                id,
+                kind: BlockKind::Table,
+                page: None,
+                bbox: None,
+                z_index: 0,
+                reading_order: order,
+                source: span,
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: ParagraphFormat::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Table(table),
+            });
+        } else {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: format!("header/footer element {} in {part}", el.name.local),
+            });
+        }
     }
 }
 
-fn xml_token_limit() -> DocsightError {
-    DocsightError::ResourceLimit {
-        resource: "XML token bytes".to_owned(),
-        limit: MAX_XML_TOKEN_BYTES as u64,
+#[allow(clippy::too_many_arguments)]
+fn stream_header_sdt(
+    reader: &mut XmlReader<'_>,
+    part: &str,
+    source: &DocumentSource,
+    table_ctx: &TableContext<'_>,
+    hstate: &mut HeaderFieldState,
+    blocks: &mut Vec<Block>,
+    paragraph_index: &mut u32,
+    table_index: &mut u32,
+    warnings: &mut Vec<Diagnostic>,
+    dummy_rounded: &mut usize,
+    dummy_ins: &mut usize,
+    dummy_del: &mut usize,
+) -> Result<(), DocsightError> {
+    let mut saw_content = false;
+    loop {
+        let (el, is_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                if !saw_content {
+                    return Err(DocsightError::MalformedDocument {
+                        message: format!(
+                            "header/footer content control has no sdtContent in {part}"
+                        ),
+                    });
+                }
+                return Ok(());
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: format!("unclosed header/footer content control in {part}"),
+                });
+            }
+        };
+        if el.has_name(W_NS, "dataBinding") {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: format!("bound header/footer content control in {part}"),
+            });
+        }
+        if el.has_name(W_NS, "sdtContent") {
+            saw_content = true;
+            if !is_empty {
+                stream_header_container(
+                    reader,
+                    part,
+                    source,
+                    table_ctx,
+                    hstate,
+                    blocks,
+                    paragraph_index,
+                    table_index,
+                    warnings,
+                    dummy_rounded,
+                    dummy_ins,
+                    dummy_del,
+                )?;
+            }
+        } else if !is_empty {
+            scan_for_data_binding(reader, part)?;
+        }
     }
+}
+
+fn scan_for_data_binding(reader: &mut XmlReader<'_>, part: &str) -> Result<(), DocsightError> {
+    let mut depth = 1_usize;
+    loop {
+        match reader.next_event()? {
+            XmlEvent::Start(el) => {
+                if el.has_name(W_NS, "dataBinding") {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: format!("bound header/footer content control in {part}"),
+                    });
+                }
+                depth += 1;
+            }
+            XmlEvent::Empty(el) => {
+                if el.has_name(W_NS, "dataBinding") {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: format!("bound header/footer content control in {part}"),
+                    });
+                }
+            }
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            XmlEvent::Text(_) => {}
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: format!("unclosed header/footer sdt child in {part}"),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_header_paragraph(
+    reader: &mut XmlReader<'_>,
+    is_empty: bool,
+    path: String,
+    order: u32,
+    source: &DocumentSource,
+    styles: &ResolvedStyles,
+    defaults: &ParagraphDefaults,
+    hstate: &mut HeaderFieldState,
+    rounded_measures: &mut usize,
+) -> Result<Block, DocsightError> {
+    let mut props = ParagraphProps::default();
+    let mut tokens: Vec<(usize, RunFormat, String)> = Vec::new();
+    let mut paragraph_text = String::new();
+    let mut active_run: Option<(usize, RunFormat, String)> = None;
+    let mut active_run_depth = 0_usize;
+    let mut del_depth = 0_usize;
+    let mut fld_skip_depth = 0_usize;
+    let mut in_t = false;
+    let mut in_instr = false;
+    let mut p_depth = 0_usize;
+
+    if !is_empty {
+        loop {
+            let (el, child_empty) = match reader.next_event()? {
+                XmlEvent::Start(el) => (el, false),
+                XmlEvent::Empty(el) => (el, true),
+                XmlEvent::Text(chunk) => {
+                    if del_depth == 0 && fld_skip_depth == 0 {
+                        if in_instr
+                            && let Some(field) = hstate.fields.last_mut()
+                            && field.phase == crate::sections::FieldPhase::Instruction
+                        {
+                            field.instruction.push_str(&chunk);
+                        } else if in_t && !suppresses_text(&hstate.fields) {
+                            paragraph_text.push_str(&chunk);
+                            if let Some((_, _, buf)) = active_run.as_mut() {
+                                buf.push_str(&chunk);
+                            } else {
+                                tokens.push((0, RunFormat::default(), chunk.into_owned()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                XmlEvent::End { name, .. } => {
+                    if p_depth == 0 {
+                        break;
+                    }
+                    p_depth -= 1;
+                    if name.has_name(W_NS, "t") {
+                        in_t = false;
+                    }
+                    if name.has_name(W_NS, "instrText") {
+                        in_instr = false;
+                    }
+                    if name.has_name(W_NS, "del") && del_depth > 0 {
+                        del_depth -= 1;
+                    }
+                    if fld_skip_depth > 0 && name.has_name(W_NS, "fldSimple") {
+                        fld_skip_depth -= 1;
+                    }
+                    if active_run_depth > 0 {
+                        active_run_depth -= 1;
+                        if active_run_depth == 0
+                            && let Some((pos, fmt, buf)) = active_run.take()
+                            && !buf.is_empty()
+                        {
+                            tokens.push((pos, fmt, buf));
+                        }
+                    }
+                    continue;
+                }
+                XmlEvent::Eof => {
+                    return Err(DocsightError::MalformedDocument {
+                        message: format!("unclosed header/footer paragraph in {path}"),
+                    });
+                }
+            };
+
+            if p_depth == 0 && el.has_name(W_NS, "pPr") {
+                let (p_props, _) =
+                    stream_paragraph_properties(reader, child_empty, false, rounded_measures)?;
+                props = p_props;
+                continue;
+            }
+            if active_run_depth == 1 && el.has_name(W_NS, "rPr") {
+                let (_, fmt) = stream_run_properties(reader, child_empty, rounded_measures)?;
+                if let Some((_, run_fmt, _)) = active_run.as_mut() {
+                    *run_fmt = fmt;
+                }
+                continue;
+            }
+
+            let enters_del = el.has_name(W_NS, "del");
+            let enters_placeholder_fld = el.has_name(W_NS, "fldSimple")
+                && crate::sections::field_placeholder(el.attr(W_NS, "instr").unwrap_or_default())
+                    .is_some();
+
+            let mut started_run = false;
+            if del_depth == 0 && fld_skip_depth == 0 {
+                let previous_len = paragraph_text.len();
+                match el.name.local {
+                    "r" if el.name.namespace.as_deref() == Some(W_NS) && active_run_depth == 0 => {
+                        if !child_empty {
+                            active_run = Some((el.start, RunFormat::default(), String::new()));
+                            active_run_depth = 1;
+                            started_run = true;
+                        }
+                    }
+                    "fldSimple" if el.name.namespace.as_deref() == Some(W_NS) => {
+                        let instruction = el.attr(W_NS, "instr").unwrap_or_default();
+                        match crate::sections::field_placeholder(instruction) {
+                            Some(placeholder) => paragraph_text.push_str(placeholder),
+                            None => {
+                                if let Some(keyword) = instruction.split_whitespace().next() {
+                                    hstate.cached_fields.insert(keyword.to_ascii_uppercase());
+                                }
+                            }
+                        }
+                    }
+                    "fldChar" if el.name.namespace.as_deref() == Some(W_NS) => {
+                        handle_field_character(
+                            &el,
+                            &mut hstate.fields,
+                            &mut hstate.cached_fields,
+                            &mut paragraph_text,
+                        )?;
+                    }
+                    "instrText" if el.name.namespace.as_deref() == Some(W_NS) => {
+                        if !child_empty {
+                            in_instr = true;
+                        }
+                    }
+                    "t" if el.name.namespace.as_deref() == Some(W_NS) => {
+                        if !child_empty {
+                            in_t = true;
+                        }
+                    }
+                    "tab"
+                        if el.name.namespace.as_deref() == Some(W_NS)
+                            && !suppresses_text(&hstate.fields) =>
+                    {
+                        paragraph_text.push('\t');
+                    }
+                    "br" | "cr"
+                        if el.name.namespace.as_deref() == Some(W_NS)
+                            && !suppresses_text(&hstate.fields) =>
+                    {
+                        paragraph_text.push('\n');
+                    }
+                    _ => {}
+                }
+                if paragraph_text.len() > previous_len {
+                    let added = paragraph_text[previous_len..].to_owned();
+                    if let Some((_, _, buf)) = active_run.as_mut() {
+                        buf.push_str(&added);
+                    } else {
+                        tokens.push((el.start, RunFormat::default(), added));
+                    }
+                }
+            }
+
+            if !child_empty {
+                p_depth += 1;
+                if active_run_depth > 0 && !started_run {
+                    active_run_depth += 1;
+                }
+                if enters_del {
+                    del_depth += 1;
+                }
+                if enters_placeholder_fld || (fld_skip_depth > 0 && el.has_name(W_NS, "fldSimple"))
+                {
+                    fld_skip_depth += 1;
+                }
+            }
+        }
+    }
+
+    hstate.paragraph_texts.push(paragraph_text);
+
+    let style_id = props.style_id.or_else(|| defaults.style_id.clone());
+    let mut base_run_format = defaults.run_format.clone();
+    let mut paragraph_flags_state = defaults.layout_flags;
+    let mut block_format = defaults.paragraph_format;
+    if let Some(style) = style_id.as_deref().and_then(|id| styles.get(id)) {
+        merge_run_format(&mut base_run_format, &style.run_format);
+        paragraph_flags_state.merge(style.layout_flags);
+        merge_paragraph_format(&mut block_format, &style.paragraph_format);
+    }
+    paragraph_flags_state.merge(props.layout_flags);
+    merge_paragraph_format(&mut block_format, &props.paragraph_format);
+
+    let runs: Vec<InlineRun> = tokens
+        .into_iter()
+        .map(|(position, direct, text)| {
+            let mut format = base_run_format.clone();
+            merge_run_format(&mut format, &direct);
+            InlineRun {
+                text,
+                format,
+                source: SourceSpan::new(format!("{path}/r@{position}")),
+            }
+        })
+        .collect();
+    let text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
+
+    Ok(Block {
+        id: source.object_id("hdrp", &path),
+        kind: BlockKind::Paragraph,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: order,
+        source: SourceSpan::new(path),
+        confidence: 1.0,
+        flags: paragraph_flags_state.resolve(),
+        format: block_format,
+        continuations: Vec::new(),
+        inline_runs: runs,
+        content: BlockContent::Paragraph(ParagraphBlock { text, style_id }),
+    })
 }
 
 fn table_size_error() -> DocsightError {
@@ -3424,9 +4510,8 @@ fn block_count_error() -> DocsightError {
 }
 
 #[cfg(test)]
-mod path_and_xml_tests {
-    use super::{normalize_internal_target, parse_xml, preflight_xml};
-    use docsight_core::DocsightError;
+mod path_tests {
+    use super::normalize_internal_target;
 
     #[test]
     fn normalizes_internal_targets_relative_to_source_dir() {
@@ -3472,41 +4557,5 @@ mod path_and_xml_tests {
             normalize_internal_target("word", "media/cafe\u{0301}.png"),
             None
         );
-    }
-
-    #[test]
-    fn preflight_xml_allows_comments_and_cdata_and_rejects_declarations() {
-        assert!(
-            preflight_xml(
-                "<root><!-- generic note mentioning <!ENTITY sample> and <!DOCTYPE xml> --></root>"
-            )
-            .is_ok()
-        );
-        assert!(preflight_xml("<root><![CDATA[<!DOCTYPE x><!ENTITY y \"z\">]]></root>").is_ok());
-        for bad in [
-            "<!doctype root><root/>",
-            "<!DOCTYPE root [<!ENTITY a \"b\">]><root/>",
-            "<!entity a \"b\"><root/>",
-            "<!ELEMENT root EMPTY><root/>",
-            "<!ATTLIST root id ID #IMPLIED><root/>",
-            "<![INCLUDE[<root/>]]>",
-            "<!-- <![CDATA[ --> <!DOCTYPE root><root/>",
-            "<![CDATA[ <!-- ]]> <!ENTITY a \"b\"> --><root/>",
-            "<!-- unclosed <!DOCTYPE root>",
-            "<root><![CDATA[ unclosed <!ENTITY a \"b\">",
-            "<root>",
-        ] {
-            assert!(
-                matches!(
-                    preflight_xml(bad),
-                    Err(DocsightError::MalformedDocument { .. })
-                ),
-                "expected rejection for {bad}"
-            );
-        }
-        assert!(matches!(
-            parse_xml("<root><child/></unmatched>"),
-            Err(DocsightError::MalformedDocument { .. })
-        ));
     }
 }

@@ -718,3 +718,52 @@ fn repeated_layout_is_identical() -> TestResult {
     assert_eq!(build()?, build()?);
     Ok(())
 }
+
+#[test]
+fn continuous_section_resets_column_when_narrowing_columns() -> TestResult {
+    let blocks = vec![
+        paragraph(1, "col one", LayoutFlags::default()),
+        paragraph(2, "col two", LayoutFlags::default()),
+        paragraph(3, "single col", LayoutFlags::default()),
+    ];
+    let mut first = section(1, 612.0, 792.0);
+    first.columns = 2;
+    first.column_spacing_pt = Some(24.0);
+    first.last_block_id = Some(blocks[0].id.clone());
+
+    let mut second = section(2, 612.0, 792.0);
+    second.columns = 2;
+    second.column_spacing_pt = Some(24.0);
+    second.start = SectionStart::NextColumn;
+    second.last_block_id = Some(blocks[1].id.clone());
+
+    let mut third = section(3, 612.0, 792.0);
+    third.columns = 1;
+    third.start = SectionStart::Continuous;
+
+    let laid_out = laid(blocks, vec![first, second, third])?;
+    let col_two_bbox = laid_out.document.blocks[1].bbox.ok_or("col two bbox")?;
+    let single_bbox = laid_out.document.blocks[2].bbox.ok_or("single bbox")?;
+    assert!(col_two_bbox.x0 > 72.0);
+    assert!((single_bbox.x0 - 72.0).abs() < 0.01);
+    Ok(())
+}
+
+#[test]
+fn negative_section_margins_emit_warning_in_layout() -> TestResult {
+    let mut negative = section(1, 612.0, 792.0);
+    negative.margin_top_pt = Some(-54.0);
+    negative.footer_distance_pt = Some(-24.0);
+    let laid_out = laid(
+        vec![paragraph(1, "body", LayoutFlags::default())],
+        vec![negative],
+    )?;
+    let warnings = laid_out
+        .document
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == "DOCX_SECTION_NEGATIVE_MARGIN_NORMALIZED")
+        .count();
+    assert_eq!(warnings, 2);
+    Ok(())
+}

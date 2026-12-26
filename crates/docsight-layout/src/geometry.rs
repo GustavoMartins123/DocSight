@@ -1,4 +1,4 @@
-use docsight_core::{DocsightError, Document, Section};
+use docsight_core::{Diagnostic, DiagnosticSeverity, DocsightError, Document, Section};
 use std::ops::Range;
 
 const DEFAULT_PAGE_WIDTH_PT: f32 = 612.0;
@@ -21,22 +21,62 @@ pub(crate) struct SectionGeometry {
 }
 
 impl SectionGeometry {
-    pub fn from_section(section: &Section) -> Result<Self, DocsightError> {
+    pub fn from_section(section: &Section) -> Result<(Self, Vec<Diagnostic>), DocsightError> {
+        let mut warnings = Vec::new();
+        let normalize = |value: Option<f32>,
+                         default: f32,
+                         attribute: &str,
+                         warnings: &mut Vec<Diagnostic>|
+         -> f32 {
+            let raw = value.unwrap_or(default);
+            if raw < 0.0 {
+                let normalized = raw.abs();
+                warnings.push(Diagnostic {
+                    code: "DOCX_SECTION_NEGATIVE_MARGIN_NORMALIZED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "section {} has negative {attribute} ({raw} pt); using {normalized} pt",
+                        section.section_index
+                    ),
+                    effect: "the negative vertical margin or header/footer distance was normalized to its absolute value".to_owned(),
+                    object: Some(section.id.clone()),
+                    page: None,
+                    occurrences: None,
+                });
+                normalized
+            } else {
+                raw
+            }
+        };
         let geometry = Self {
             page_width: section.page_width_pt.unwrap_or(DEFAULT_PAGE_WIDTH_PT),
             page_height: section.page_height_pt.unwrap_or(DEFAULT_PAGE_HEIGHT_PT),
-            margin_top: section.margin_top_pt.unwrap_or(DEFAULT_MARGIN_PT).abs(),
-            margin_bottom: section.margin_bottom_pt.unwrap_or(DEFAULT_MARGIN_PT).abs(),
+            margin_top: normalize(
+                section.margin_top_pt,
+                DEFAULT_MARGIN_PT,
+                "margin_top_pt",
+                &mut warnings,
+            ),
+            margin_bottom: normalize(
+                section.margin_bottom_pt,
+                DEFAULT_MARGIN_PT,
+                "margin_bottom_pt",
+                &mut warnings,
+            ),
             margin_left: section.margin_left_pt.unwrap_or(DEFAULT_MARGIN_PT) + section.gutter_pt,
             margin_right: section.margin_right_pt.unwrap_or(DEFAULT_MARGIN_PT),
-            header_distance: section
-                .header_distance_pt
-                .unwrap_or(DEFAULT_HEADER_FOOTER_DISTANCE_PT)
-                .abs(),
-            footer_distance: section
-                .footer_distance_pt
-                .unwrap_or(DEFAULT_HEADER_FOOTER_DISTANCE_PT)
-                .abs(),
+            header_distance: normalize(
+                section.header_distance_pt,
+                DEFAULT_HEADER_FOOTER_DISTANCE_PT,
+                "header_distance_pt",
+                &mut warnings,
+            ),
+            footer_distance: normalize(
+                section.footer_distance_pt,
+                DEFAULT_HEADER_FOOTER_DISTANCE_PT,
+                "footer_distance_pt",
+                &mut warnings,
+            ),
             columns: section.columns,
             column_gap: section.column_spacing_pt.unwrap_or(36.0),
         };
@@ -61,7 +101,7 @@ impl SectionGeometry {
                 ),
             });
         }
-        Ok(geometry)
+        Ok((geometry, warnings))
     }
 
     pub fn content_width(&self) -> f32 {

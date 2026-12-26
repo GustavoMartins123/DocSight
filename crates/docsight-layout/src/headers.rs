@@ -6,10 +6,72 @@ use docsight_core::{
     DocsightError, HeaderFooterKind, HeaderFooterVariant, ObjectId, Overlay, OverlayKind, Page,
     Rect, Section, SectionHeaderFooter, SourceSpan,
 };
+use std::collections::HashMap;
+use std::sync::Arc;
 
 const PAGE_PLACEHOLDER: &str = "[PAGE]";
 const NUMPAGES_PLACEHOLDER: &str = "[NUMPAGES]";
 const SECTIONPAGES_PLACEHOLDER: &str = "[SECTIONPAGES]";
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct HeaderCacheKey {
+    section_idx: usize,
+    kind: u8,
+    variant: u8,
+    page_width_bits: u32,
+    margin_left_bits: u32,
+    margin_right_bits: u32,
+    dynamic_fields: Option<(String, String, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct HeaderFooterCache {
+    entries: HashMap<HeaderCacheKey, Arc<EmittedBlock>>,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn kind_key(kind: HeaderFooterKind) -> u8 {
+    match kind {
+        HeaderFooterKind::Header => 0,
+        HeaderFooterKind::Footer => 1,
+    }
+}
+
+fn variant_key(variant: HeaderFooterVariant) -> u8 {
+    match variant {
+        HeaderFooterVariant::Default => 0,
+        HeaderFooterVariant::First => 1,
+        HeaderFooterVariant::Even => 2,
+    }
+}
+
+fn contains_placeholder(text: &str) -> bool {
+    text.contains(PAGE_PLACEHOLDER)
+        || text.contains(NUMPAGES_PLACEHOLDER)
+        || text.contains(SECTIONPAGES_PLACEHOLDER)
+}
+
+fn block_has_dynamic_fields(block: &docsight_core::Block) -> bool {
+    if block
+        .inline_runs
+        .iter()
+        .any(|run| contains_placeholder(&run.text))
+    {
+        return true;
+    }
+    match &block.content {
+        docsight_core::BlockContent::Paragraph(paragraph) => contains_placeholder(&paragraph.text),
+        docsight_core::BlockContent::Table(table) => table.cells.iter().any(|cell| {
+            contains_placeholder(&cell.text) || cell.blocks.iter().any(block_has_dynamic_fields)
+        }),
+        _ => false,
+    }
+}
 
 pub(crate) struct HeaderFooterContext<'a> {
     pub document_digest: &'a str,
@@ -24,6 +86,7 @@ pub(crate) fn project_headers_footers(
     context: &HeaderFooterContext<'_>,
     doc_pages: &mut [Page],
     laid_pages: &mut [LaidOutPage],
+    cache: &mut HeaderFooterCache,
 ) -> Result<(), DocsightError> {
     let total_pages =
         u32::try_from(context.records.len()).map_err(|_| DocsightError::ResourceLimit {
@@ -84,6 +147,7 @@ pub(crate) fn project_headers_footers(
                 context,
                 total_pages,
                 section_pages,
+                cache,
             )?;
         }
     }
@@ -121,11 +185,8 @@ fn entry_layout(
     styles: &[docsight_core::Style],
     resources: &[docsight_core::Resource],
     fonts: &docsight_fonts::FontBook,
-) -> Result<EmittedBlock, DocsightError> {
-    let display = docsight_core::format_ooxml_number(
-        record.display_number,
-        section.page_number_format.as_deref(),
-    )?;
+    cache: &mut HeaderFooterCache,
+) -> Result<Arc<EmittedBlock>, DocsightError> {
     if entry.blocks.is_empty() && !entry.text.is_empty() {
         return Err(DocsightError::MalformedDocument {
             message: format!(
@@ -134,10 +195,46 @@ fn entry_layout(
             ),
         });
     }
+    let display = docsight_core::format_ooxml_number(
+        record.display_number,
+        section.page_number_format.as_deref(),
+    )?;
+    let has_dynamic = entry.blocks.iter().any(block_has_dynamic_fields);
+    let total_str = if has_dynamic {
+        total.to_string()
+    } else {
+        String::new()
+    };
+    let section_pages_str = if has_dynamic {
+        section_pages.to_string()
+    } else {
+        String::new()
+    };
+    let key = HeaderCacheKey {
+        section_idx: record.section,
+        kind: kind_key(entry.kind),
+        variant: variant_key(entry.variant),
+        page_width_bits: canonical_f32_bits(record.geometry.page_width),
+        margin_left_bits: canonical_f32_bits(record.geometry.margin_left),
+        margin_right_bits: canonical_f32_bits(record.geometry.margin_right),
+        dynamic_fields: has_dynamic.then(|| {
+            (
+                display.clone(),
+                total_str.clone(),
+                section_pages_str.clone(),
+            )
+        }),
+    };
+    if let Some(cached) = cache.entries.get(&key) {
+        cache.hits += 1;
+        return Ok(Arc::clone(cached));
+    }
+    cache.misses += 1;
+
     let replace = |text: &str| {
         text.replace(PAGE_PLACEHOLDER, &display)
-            .replace(NUMPAGES_PLACEHOLDER, &total.to_string())
-            .replace(SECTIONPAGES_PLACEHOLDER, &section_pages.to_string())
+            .replace(NUMPAGES_PLACEHOLDER, &total_str)
+            .replace(SECTIONPAGES_PLACEHOLDER, &section_pages_str)
     };
     let mut output = EmittedBlock {
         height: 0.0,
@@ -152,9 +249,15 @@ fn entry_layout(
         ..record.geometry
     };
     for block in &entry.blocks {
-        let mut block = block.clone();
-        replace_fields(&mut block, &replace);
-        let measured = measure_block(&block, &geometry, styles, resources, fonts)?;
+        let mut owned;
+        let target_block = if has_dynamic {
+            owned = block.clone();
+            replace_fields(&mut owned, &replace);
+            &owned
+        } else {
+            block
+        };
+        let measured = measure_block(target_block, &geometry, styles, resources, fonts)?;
         let emitted = match measured {
             Measured::Text(text) => EmittedBlock {
                 height: text.full_height(),
@@ -180,7 +283,7 @@ fn entry_layout(
                 emitted
             }
             Measured::Atomic { .. } => {
-                emit_atomic(&mut block, &geometry, output.height, resources)?
+                emit_atomic(target_block, &geometry, output.height, resources)?
             }
         };
         output.height += emitted.height;
@@ -189,6 +292,8 @@ fn entry_layout(
         output.images.extend(emitted.images);
         output.fills.extend(emitted.fills);
     }
+    let output = Arc::new(output);
+    cache.entries.insert(key, Arc::clone(&output));
     Ok(output)
 }
 
@@ -218,6 +323,7 @@ pub(crate) fn content_geometry(
     document: &docsight_core::Document,
     fonts: &docsight_fonts::FontBook,
     hints: &LayoutHints,
+    cache: &mut HeaderFooterCache,
 ) -> Result<SectionGeometry, DocsightError> {
     let mut geometry = record.geometry;
     for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
@@ -231,6 +337,7 @@ pub(crate) fn content_geometry(
                 &document.styles,
                 &document.resources,
                 fonts,
+                cache,
             )?;
             if kind == HeaderFooterKind::Header {
                 geometry.margin_top = geometry
@@ -266,6 +373,7 @@ fn project_entry(
     context: &HeaderFooterContext<'_>,
     total_pages: u32,
     section_pages: u32,
+    cache: &mut HeaderFooterCache,
 ) -> Result<(), DocsightError> {
     let measured = entry_layout(
         entry,
@@ -276,6 +384,7 @@ fn project_entry(
         context.styles,
         context.resources,
         context.fonts,
+        cache,
     )?;
     let geometry = record.geometry;
     let height = measured.height;
@@ -298,19 +407,23 @@ fn project_entry(
             message: format!("{label} on page {} extends outside its page", record.number),
         });
     }
-    for mut run in measured.runs {
+    for run in &measured.runs {
+        let mut run = run.clone();
         crate::tables::translate_run(&mut run, 0.0, top);
         laid_page.runs.push(run);
     }
-    for mut border in measured.borders {
+    for border in &measured.borders {
+        let mut border = border.clone();
         border.rect = crate::tables::translate(border.rect, 0.0, top)?;
         laid_page.borders.push(border);
     }
-    for mut image in measured.images {
+    for image in &measured.images {
+        let mut image = image.clone();
         image.rect = crate::tables::translate(image.rect, 0.0, top)?;
         laid_page.images.push(image);
     }
-    for mut fill in measured.fills {
+    for fill in &measured.fills {
+        let mut fill = fill.clone();
         fill.rect = crate::tables::translate(fill.rect, 0.0, top)?;
         laid_page.fills.push(fill);
     }

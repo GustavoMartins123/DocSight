@@ -137,13 +137,30 @@ fn rejects_excessive_xml_depth() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn rejects_excessive_xml_node_count() -> Result<(), Box<dyn std::error::Error>> {
-    let mut document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>"#);
-    document.push_str(&"<w:r/>".repeat(65_535));
+fn parses_over_hundred_thousand_xml_elements_without_node_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/></w:style></w:styles>"#
+    );
+    let paragraph_count = 3_000_usize;
+    let runs_per_paragraph = 17_usize;
+    let mut document = String::with_capacity(paragraph_count * runs_per_paragraph * 20);
+    document.push_str(&format!(r#"<w:document xmlns:w="{W_NS}"><w:body>"#));
+    for index in 0..paragraph_count {
+        document.push_str(r#"<w:p><w:pPr><w:pStyle w:val="Body"/></w:pPr>"#);
+        for run in 0..runs_per_paragraph {
+            document.push_str(&format!(r#"<w:r><w:t>{index}:{run}</w:t></w:r>"#));
+        }
+        document.push_str("</w:p>");
+    }
     document.push_str("</w:body></w:document>");
-    let source = DocumentSource::from_bytes(stored_package(&document)?)?;
-    let error = parse_error(&source, "wide XML must be rejected")?;
-    assert_eq!(resource_name(&error), Some("XML node count"));
+    let total_elements = 2 + paragraph_count * (3 + runs_per_paragraph * 2);
+    assert!(total_elements > 100_000, "elements={total_elements}");
+    assert!(document.len() < docsight_ooxml::MAX_XML_PART_BYTES as usize);
+    let source = DocumentSource::from_bytes(package(&document, Some(&styles), None)?)?;
+    let parsed = parse_docx(&source)?;
+    assert_eq!(parsed.blocks.len(), paragraph_count);
+    assert_eq!(parsed.blocks[0].inline_runs.len(), runs_per_paragraph);
     Ok(())
 }
 
@@ -1309,5 +1326,446 @@ fn preserves_table_cell_paragraph_diagnostic_with_remapped_object_id()
         .ok_or("missing DOCX_RUN_ELEMENT_UNSUPPORTED")?;
     assert!(warning.message.contains("r/object"), "{}", warning.message);
     assert_eq!(warning.object.as_ref(), Some(&cell_paragraph.id));
+    Ok(())
+}
+
+struct MultiImagePackage {
+    bytes: Vec<u8>,
+    pngs: Vec<Vec<u8>>,
+}
+
+fn multi_image_package(
+    include_missing_rel: bool,
+) -> Result<MultiImagePackage, Box<dyn std::error::Error>> {
+    const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const WP_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+    const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const PIC_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+
+    let mut pngs = Vec::new();
+    let mut drawings = String::new();
+    let mut rels = String::from(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for index in 1..=5_u8 {
+        let png = docsight_core::encode_png(1, 1, &[index * 40, 20, 200])?;
+        pngs.push(png);
+        rels.push_str(&format!(
+            r#"<Relationship Id="rIdImg{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img{index}.png"/>"#
+        ));
+        drawings.push_str(&format!(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="{index}" descr="Diagram {index}"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg{index}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+        ));
+    }
+    if include_missing_rel {
+        rels.push_str(
+            r#"<Relationship Id="rIdMissing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/absent.png"/>"#,
+        );
+        drawings.push_str(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="9" descr="Absent"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdMissing"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+    }
+    rels.push_str(
+        r#"<Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/docs" TargetMode="External"/></Relationships>"#,
+    );
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:wp="{WP_NS}" xmlns:a="{A_NS}" xmlns:pic="{PIC_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Overview</w:t></w:r></w:p><w:p><w:hyperlink r:id="rIdLink"><w:r><w:t>Reference</w:t></w:r></w:hyperlink></w:p><w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr></w:tbl>{drawings}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>"#
+    );
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>"#
+    );
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer.start_file("[Content_Types].xml", options)?;
+    writer.write_all(
+        b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+    )?;
+    writer.start_file("word/document.xml", options)?;
+    writer.write_all(document.as_bytes())?;
+    writer.start_file("word/styles.xml", options)?;
+    writer.write_all(styles.as_bytes())?;
+    writer.start_file("word/_rels/document.xml.rels", options)?;
+    writer.write_all(rels.as_bytes())?;
+    for (index, png) in pngs.iter().enumerate() {
+        writer.start_file(format!("word/media/img{}.png", index + 1), options)?;
+        writer.write_all(png)?;
+    }
+    writer.start_file("word/embeddings/object.bin", options)?;
+    writer.write_all(b"inert-object")?;
+    writer.start_file("word/vbaProject.bin", options)?;
+    writer.write_all(b"inert-macro")?;
+    Ok(MultiImagePackage {
+        bytes: writer.finish()?.into_inner(),
+        pngs,
+    })
+}
+
+#[test]
+fn single_archive_open_serves_xml_and_media_under_all_policies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let MultiImagePackage { bytes, pngs } = multi_image_package(false)?;
+    assert!(bytes.len() < 4096, "fixture size {} bytes", bytes.len());
+    let source = DocumentSource::from_bytes(bytes.clone())?;
+    let full_doc = parse_docx(&source)?;
+
+    let mut archive = docsight_ooxml::DocxArchive::open(&bytes)?;
+    let loaded = docsight_ooxml::parse_docx_from_archive(
+        &source,
+        &mut archive,
+        docsight_ooxml::MediaPolicy::HashAndLoad,
+    )?;
+    assert_eq!(loaded.resources, full_doc.resources);
+    assert_eq!(archive.stats().preflight_count, 1);
+    assert_eq!(archive.stats().archive_open_count, 1);
+    assert_eq!(archive.stats().media_hashed_count, 5);
+    assert_eq!(archive.stats().media_decompressed_count, 5);
+    for (index, expected) in pngs.iter().enumerate() {
+        let name = format!("word/media/img{}.png", index + 1);
+        let actual = archive.read_media_part(&name)?.ok_or("missing media")?;
+        assert_eq!(&actual, expected);
+    }
+    assert_eq!(archive.stats().preflight_count, 1);
+    assert_eq!(archive.stats().archive_open_count, 1);
+    assert_eq!(archive.stats().media_decompressed_count, 10);
+
+    let mut skip_archive = docsight_ooxml::DocxArchive::open(&bytes)?;
+    let skipped = docsight_ooxml::parse_docx_from_archive(
+        &source,
+        &mut skip_archive,
+        docsight_ooxml::MediaPolicy::Skip,
+    )?;
+    assert_eq!(skip_archive.stats().preflight_count, 1);
+    assert_eq!(skip_archive.stats().archive_open_count, 1);
+    assert_eq!(skip_archive.stats().media_decompressed_count, 0);
+    assert_eq!(skip_archive.stats().media_hashed_count, 0);
+    assert_eq!(skip_archive.stats().media_inflated_bytes, 0);
+    assert_eq!(skipped.headings().count(), 1);
+    assert_eq!(skipped.tables().count(), 1);
+    assert_eq!(skipped.links.len(), 1);
+    assert_eq!(skipped.figures().count(), 5);
+    assert!(
+        skipped
+            .resources
+            .iter()
+            .filter(|res| res.kind == docsight_core::ResourceKind::Image)
+            .all(|res| res.content_sha256.is_none())
+    );
+    assert!(
+        skipped
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_EMBEDDED_OBJECT_INERT")
+    );
+    assert!(
+        skipped
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_ACTIVE_CONTENT_INERT")
+    );
+    assert!(
+        !skipped
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_IMAGE_UNRESOLVED")
+    );
+
+    let mut meta_archive = docsight_ooxml::DocxArchive::open(&bytes)?;
+    let meta_parts = meta_archive.read_parts(docsight_ooxml::MediaPolicy::MetadataOnly)?;
+    assert_eq!(meta_archive.stats().preflight_count, 1);
+    assert_eq!(meta_archive.stats().archive_open_count, 1);
+    assert_eq!(meta_archive.stats().media_decompressed_count, 0);
+    assert_eq!(meta_archive.stats().media_hashed_count, 0);
+    assert_eq!(meta_archive.stats().media_inflated_bytes, 0);
+    assert_eq!(meta_parts.media_metadata.len(), 5);
+    for (index, png) in pngs.iter().enumerate() {
+        let path = format!("word/media/img{}.png", index + 1);
+        let entry = meta_parts
+            .media_metadata
+            .get(&path)
+            .ok_or("missing metadata")?;
+        assert_eq!(entry.format, "png");
+        assert_eq!(entry.declared_size_bytes, png.len() as u64);
+    }
+
+    let MultiImagePackage {
+        bytes: missing_bytes,
+        ..
+    } = multi_image_package(true)?;
+    let missing_source = DocumentSource::from_bytes(missing_bytes)?;
+    for policy in [
+        docsight_ooxml::MediaPolicy::Skip,
+        docsight_ooxml::MediaPolicy::MetadataOnly,
+        docsight_ooxml::MediaPolicy::HashAndLoad,
+    ] {
+        let parsed = docsight_ooxml::parse_docx_with_media_policy(&missing_source, policy)?;
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "DOCX_IMAGE_UNRESOLVED"),
+            "missing warning for {policy:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn child_line_spacing_rule_overrides_inherited_based_on() -> Result<(), Box<dyn std::error::Error>>
+{
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}">
+          <w:style w:type="paragraph" w:styleId="Base">
+            <w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="ExactChild">
+            <w:basedOn w:val="Base"/>
+            <w:pPr><w:spacing w:line="280" w:lineRule="exact"/></w:pPr>
+          </w:style>
+        </w:styles>"#
+    );
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:pPr><w:pStyle w:val="ExactChild"/></w:pPr><w:r><w:t>Exact</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ExactChild"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>Auto</w:t></w:r></w:p>
+        </w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, Some(&styles), None)?)?;
+    let parsed = parse_docx(&source)?;
+    let exact = &parsed.blocks[0].format;
+    assert_eq!(exact.line_height_pt, Some(14.0));
+    assert!(exact.exact_line_height);
+    assert_eq!(exact.line_spacing, None);
+    let auto = &parsed.blocks[1].format;
+    assert_eq!(auto.line_height_pt, None);
+    assert!(!auto.exact_line_height);
+    assert_eq!(auto.line_spacing, Some(1.0));
+    Ok(())
+}
+
+#[test]
+fn merged_edge_cells_receive_outer_borders() -> Result<(), Box<dyn std::error::Error>> {
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:tbl>
+          <w:tblPr><w:tblBorders>
+            <w:top w:val="single" w:sz="16" w:color="000000"/>
+            <w:right w:val="single" w:sz="16" w:color="000000"/>
+            <w:bottom w:val="single" w:sz="16" w:color="000000"/>
+            <w:left w:val="single" w:sz="16" w:color="000000"/>
+            <w:insideH w:val="single" w:sz="4" w:color="000000"/>
+            <w:insideV w:val="single" w:sz="4" w:color="000000"/>
+          </w:tblBorders></w:tblPr>
+          <w:tr>
+            <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Wide</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Tall</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>Top</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc><w:tcPr><w:vMerge w:val="continue"/></w:tcPr><w:p/></w:tc>
+            <w:tc><w:p><w:r><w:t>Bottom</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    let (_, table) = parsed.tables().next().ok_or("table missing")?;
+    let wide = table
+        .cells
+        .iter()
+        .find(|cell| cell.row == 0 && cell.column == 0)
+        .ok_or("wide cell missing")?;
+    assert_eq!(wide.format.borders[1].map(|b| b.width_pt), Some(2.0));
+    let tall = table
+        .cells
+        .iter()
+        .find(|cell| cell.row == 1 && cell.column == 0)
+        .ok_or("tall cell missing")?;
+    assert_eq!(tall.format.borders[2].map(|b| b.width_pt), Some(2.0));
+    assert_eq!(tall.format.borders[1].map(|b| b.width_pt), Some(0.5));
+    Ok(())
+}
+
+#[test]
+fn footnote_and_endnote_with_same_id_anchor_separately() -> Result<(), Box<dyn std::error::Error>> {
+    let r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:r><w:t>First</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+          <w:p><w:r><w:t>Second</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>
+        </w:body></w:document>"#
+    );
+    let rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rF" Type="{r_ns}/footnotes" Target="footnotes.xml"/>
+          <Relationship Id="rE" Type="{r_ns}/endnotes" Target="endnotes.xml"/>
+        </Relationships>"#
+    );
+    let footnotes = format!(
+        r#"<w:footnotes xmlns:w="{W_NS}"><w:footnote w:id="1"><w:p><w:r><w:t>FN one</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    );
+    let endnotes = format!(
+        r#"<w:endnotes xmlns:w="{W_NS}"><w:endnote w:id="1"><w:p><w:r><w:t>EN one</w:t></w:r></w:p></w:endnote></w:endnotes>"#
+    );
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    for (name, content) in [
+        (
+            "[Content_Types].xml",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+        ),
+        ("word/document.xml", &document),
+        ("word/_rels/document.xml.rels", &rels),
+        ("word/footnotes.xml", &footnotes),
+        ("word/endnotes.xml", &endnotes),
+    ] {
+        writer.start_file(name, options)?;
+        writer.write_all(content.as_bytes())?;
+    }
+    let source = DocumentSource::from_bytes(writer.finish()?.into_inner())?;
+    let parsed = parse_docx(&source)?;
+    let mut fn_anchor = None;
+    let mut en_anchor = None;
+    for block in &parsed.blocks {
+        if let BlockContent::Note(note) = &block.content {
+            match note.kind {
+                docsight_core::NoteKind::Footnote => fn_anchor = note.anchor_path.clone(),
+                docsight_core::NoteKind::Endnote => en_anchor = note.anchor_path.clone(),
+            }
+        }
+    }
+    assert_eq!(fn_anchor.as_deref(), Some("/word/document.xml::body/p[1]"));
+    assert_eq!(en_anchor.as_deref(), Some("/word/document.xml::body/p[2]"));
+    Ok(())
+}
+
+#[test]
+fn simple_field_matches_exact_keyword_and_syncs_runs_with_hyphens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p>
+          <w:r><w:t>A</w:t><w:noBreakHyphen/><w:t>B</w:t><w:softHyphen/><w:t>C </w:t></w:r>
+          <w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>5</w:t></w:r></w:fldSimple>
+          <w:r><w:t> </w:t></w:r>
+          <w:fldSimple w:instr="SECTIONPAGES"><w:r><w:t>2</w:t></w:r></w:fldSimple>
+          <w:r><w:t> </w:t></w:r>
+          <w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple>
+          <w:r><w:t> </w:t></w:r>
+          <w:fldSimple w:instr="PAGEREF ref1"><w:r><w:t>9</w:t></w:r></w:fldSimple>
+        </w:p></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    let block = &parsed.blocks[0];
+    let text = block.text();
+    assert_eq!(
+        text,
+        "A\u{2011}B\u{00AD}C [NUMPAGES] [SECTIONPAGES] [PAGE] 9"
+    );
+    let runs_text: String = block
+        .inline_runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert_eq!(runs_text, text);
+    Ok(())
+}
+
+#[test]
+fn style_inheritance_cycle_and_depth_limit_fail_explicitly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cycle_styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}">
+          <w:style w:type="paragraph" w:styleId="A"><w:basedOn w:val="B"/></w:style>
+          <w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/></w:style>
+        </w:styles>"#
+    );
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:pPr><w:pStyle w:val="A"/></w:pPr><w:r><w:t>Loop</w:t></w:r></w:p>
+        </w:body></w:document>"#
+    );
+    let cycle_source = DocumentSource::from_bytes(package(&document, Some(&cycle_styles), None)?)?;
+    assert!(matches!(
+        parse_docx(&cycle_source),
+        Err(DocsightError::MalformedDocument { .. })
+    ));
+
+    let mut deep_entries = String::new();
+    for index in 0..65 {
+        if index == 0 {
+            deep_entries.push_str(r#"<w:style w:type="paragraph" w:styleId="S0"/>"#);
+        } else {
+            deep_entries.push_str(&format!(
+                r#"<w:style w:type="paragraph" w:styleId="S{index}"><w:basedOn w:val="S{}"/></w:style>"#,
+                index - 1
+            ));
+        }
+    }
+    let deep_styles = format!(r#"<w:styles xmlns:w="{W_NS}">{deep_entries}</w:styles>"#);
+    let deep_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:pPr><w:pStyle w:val="S64"/></w:pPr><w:r><w:t>Deep</w:t></w:r></w:p>
+        </w:body></w:document>"#
+    );
+    let deep_source = DocumentSource::from_bytes(package(&deep_doc, Some(&deep_styles), None)?)?;
+    assert!(matches!(
+        parse_docx(&deep_source),
+        Err(DocsightError::ResourceLimit { resource, limit })
+            if resource == "style inheritance depth" && limit == 64
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_run_color_lengths_and_prefixes() -> Result<(), Box<dyn std::error::Error>> {
+    for invalid in ["FFF", "FF00FF00", "+12345"] {
+        let document = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:rPr><w:color w:val="{invalid}"/></w:rPr><w:t>Bad</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+        assert!(
+            matches!(
+                parse_docx(&source),
+                Err(DocsightError::MalformedDocument { .. })
+            ),
+            "expected invalid color {invalid} to fail"
+        );
+    }
+    let valid_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:rPr><w:color w:val="1a2B3c"/></w:rPr><w:t>Good</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&valid_doc, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    assert_eq!(
+        parsed.blocks[0].inline_runs[0].format.color_argb,
+        Some(0xFF1A2B3C)
+    );
+    Ok(())
+}
+
+#[test]
+fn cell_tbl_header_honors_false_values() -> Result<(), Box<dyn std::error::Error>> {
+    for value in ["0", "false", "off"] {
+        let document = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:tbl>
+              <w:tr><w:tc><w:tcPr><w:tblHeader w:val="{value}"/></w:tcPr><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl></w:body></w:document>"#
+        );
+        let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+        let parsed = parse_docx(&source)?;
+        let (_, table) = parsed.tables().next().ok_or("table missing")?;
+        assert_eq!(table.header_rows, 0, "tblHeader={value}");
+    }
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body><w:tbl>
+          <w:tr><w:tc><w:tcPr><w:tblHeader w:val="1"/></w:tcPr><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    let (_, table) = parsed.tables().next().ok_or("table missing")?;
+    assert_eq!(table.header_rows, 1);
     Ok(())
 }
