@@ -10,14 +10,30 @@ pub const MAX_TABLE_ROWS: usize = 65_536;
 pub const MAX_TABLE_COLUMNS: usize = 1_024;
 
 #[derive(Clone, Debug)]
+pub(crate) struct TableSummary {
+    pub height: f32,
+    pub header_height: f32,
+    pub rows: Vec<f32>,
+    pub legal_cuts: Vec<f32>,
+}
+
+impl TableSummary {
+    pub fn max_legal_cut(&self, start: f32, limit: f32) -> Option<f32> {
+        let upper = self.legal_cuts.partition_point(|cut| *cut <= limit);
+        if upper == 0 {
+            return None;
+        }
+        let candidate = self.legal_cuts[upper - 1];
+        (candidate > start + 0.001).then_some(candidate)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct TableMetrics {
     pub height: f32,
     pub header_height: f32,
-    pub cant_split_rows: Vec<u32>,
-    pub rows: Vec<f32>,
     pub table: TableBlock,
     pub emitted: EmittedBlock,
-    pub legal_cuts: Vec<f32>,
     pub text_lines: Vec<(usize, usize, Rect)>,
     pub cell_offsets: Vec<usize>,
     pub block_lines: std::collections::BTreeMap<docsight_core::ObjectId, Vec<(usize, Rect)>>,
@@ -26,12 +42,14 @@ pub(crate) struct TableMetrics {
 }
 
 impl TableMetrics {
+    #[cfg(test)]
     pub fn max_legal_cut(&self, start: f32, limit: f32) -> Option<f32> {
-        let upper = self.legal_cuts.partition_point(|cut| *cut <= limit);
+        let cuts = compute_legal_cuts(&self.emitted.runs);
+        let upper = cuts.partition_point(|cut| *cut <= limit);
         if upper == 0 {
             return None;
         }
-        let candidate = self.legal_cuts[upper - 1];
+        let candidate = cuts[upper - 1];
         (candidate > start + 0.001).then_some(candidate)
     }
 
@@ -68,6 +86,255 @@ fn failure(message: &str) -> DocsightError {
     }
 }
 
+pub(crate) fn measure_summary(
+    block: &Block,
+    geometry: &SectionGeometry,
+    styles: &[Style],
+    resources: &[Resource],
+    fonts: &docsight_fonts::FontBook,
+    font_table: &[FontDeclaration],
+) -> Result<TableSummary, DocsightError> {
+    let mut run_spans = Vec::new();
+    let (height, header_height, rows) = measure_summary_with_spans(
+        block,
+        geometry,
+        styles,
+        resources,
+        fonts,
+        font_table,
+        &mut run_spans,
+    )?;
+    let legal_cuts = compute_legal_cuts_from_spans(&run_spans);
+    Ok(TableSummary {
+        height,
+        header_height,
+        rows,
+        legal_cuts,
+    })
+}
+
+fn measure_summary_with_spans(
+    block: &Block,
+    geometry: &SectionGeometry,
+    styles: &[Style],
+    resources: &[Resource],
+    fonts: &docsight_fonts::FontBook,
+    font_table: &[FontDeclaration],
+    out_spans: &mut Vec<(f32, f32)>,
+) -> Result<(f32, f32, Vec<f32>), DocsightError> {
+    let BlockContent::Table(source) = &block.content else {
+        return Err(failure("table measurement requires a table"));
+    };
+    let rows = usize::try_from(source.rows)
+        .map_err(|_| failure("table row count exceeds platform bounds"))?;
+    let columns = usize::try_from(source.columns)
+        .map_err(|_| failure("table column count exceeds platform bounds"))?;
+    if rows == 0 || columns == 0 {
+        return Err(failure("table grid dimensions must be non-empty"));
+    }
+    let _ = rows
+        .checked_mul(columns)
+        .ok_or_else(|| failure("table grid dimensions overflow platform bounds"))?;
+    let widths = match &source.column_widths_pt {
+        Some(widths)
+            if widths.len() == columns
+                && widths.iter().all(|width| width.is_finite() && *width > 0.0) =>
+        {
+            let total: f32 = widths.iter().sum();
+            let scale = (geometry.content_width() / total).min(1.0);
+            widths
+                .iter()
+                .map(|width| *width * scale)
+                .collect::<Vec<_>>()
+        }
+        Some(_) => return Err(failure("table grid widths disagree with its columns")),
+        None => vec![geometry.content_width() / columns as f32; columns],
+    };
+    let mut row_heights = vec![8.0_f32; rows];
+    let mut cell_natural_heights = Vec::with_capacity(source.cells.len());
+    let mut cell_span_ranges = Vec::with_capacity(source.cells.len());
+    let mut all_cell_spans: Vec<(f32, f32)> = Vec::new();
+    for cell in &source.cells {
+        let start = usize::try_from(cell.column)
+            .map_err(|_| failure("cell column exceeds platform bounds"))?;
+        let end = usize::try_from(
+            cell.column
+                .checked_add(cell.column_span)
+                .ok_or_else(|| failure("cell column span overflows"))?,
+        )
+        .map_err(|_| failure("cell column span exceeds platform bounds"))?;
+        let width = widths
+            .get(start..end)
+            .ok_or_else(|| failure("cell extends beyond table grid"))?
+            .iter()
+            .sum::<f32>();
+        let [top, right, bottom, left] = cell.format.padding_pt;
+        if cell
+            .format
+            .padding_pt
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+            || width <= left + right
+        {
+            return Err(failure("table cell leaves no text area after margins"));
+        }
+        let cell_geometry = SectionGeometry {
+            page_width: width,
+            margin_left: left,
+            margin_right: right,
+            columns: 1,
+            column_gap: 0.0,
+            column_widths: None,
+            column_spacings: None,
+            ..geometry.clone()
+        };
+        if cell.blocks.is_empty() && !cell.text.is_empty() {
+            return Err(failure("DOCX table text has no structural paragraphs"));
+        }
+        let span_start = all_cell_spans.len();
+        let mut content_height = 0.0_f32;
+        for child in &cell.blocks {
+            let child_height = match &child.content {
+                BlockContent::Table(_) => {
+                    let nested_start = all_cell_spans.len();
+                    let (nested_height, _, _) = measure_summary_with_spans(
+                        child,
+                        &cell_geometry,
+                        styles,
+                        resources,
+                        fonts,
+                        font_table,
+                        &mut all_cell_spans,
+                    )?;
+                    for span in &mut all_cell_spans[nested_start..] {
+                        span.0 += content_height;
+                        span.1 += content_height;
+                    }
+                    nested_height
+                }
+                _ => {
+                    let child_metrics =
+                        measure_block(child, &cell_geometry, styles, resources, fonts, font_table)?;
+                    match child_metrics {
+                        Measured::Text(text) => {
+                            text.collect_run_vertical_spans(content_height, &mut all_cell_spans);
+                            text.full_height()
+                        }
+                        Measured::Table(_) => {
+                            return Err(DocsightError::BackendFailure {
+                                backend: "docsight-layout".to_owned(),
+                                message: "unexpected nested table summary branch".to_owned(),
+                            });
+                        }
+                        Measured::Atomic { .. } => {
+                            let is_margin_float = matches!(
+                                &child.content,
+                                BlockContent::Figure(figure)
+                                    if figure
+                                        .floating
+                                        .as_ref()
+                                        .and_then(|anchor| anchor.horizontal_from.as_deref())
+                                        == Some("margin")
+                            );
+                            let atomic_geometry = if is_margin_float {
+                                SectionGeometry {
+                                    margin_left: geometry.margin_left,
+                                    ..cell_geometry.clone()
+                                }
+                            } else {
+                                cell_geometry.clone()
+                            };
+                            emit_atomic(child, &atomic_geometry, 0.0, resources)?.height
+                        }
+                    }
+                }
+            };
+            content_height += child_height;
+        }
+        let a =
+            usize::try_from(cell.row).map_err(|_| failure("cell row exceeds platform bounds"))?;
+        let b = usize::try_from(
+            cell.row
+                .checked_add(cell.row_span)
+                .ok_or_else(|| failure("cell row span overflows"))?,
+        )
+        .map_err(|_| failure("cell row span exceeds platform bounds"))?;
+        let span = row_heights
+            .get_mut(a..b)
+            .ok_or_else(|| failure("cell extends beyond table rows"))?;
+        let current: f32 = span.iter().sum();
+        let deficit = (content_height + top + bottom - current).max(0.0);
+        if let Some(last) = span.last_mut() {
+            *last += deficit;
+        }
+        cell_natural_heights.push(content_height);
+        cell_span_ranges.push(span_start..all_cell_spans.len());
+    }
+    for (row_idx, row_h) in row_heights.iter_mut().enumerate() {
+        if let Some(Some(spec)) = source.row_heights_pt.get(row_idx)
+            && spec.height_pt.is_finite()
+            && spec.height_pt > 0.0
+        {
+            if spec.exact {
+                *row_h = spec.height_pt;
+            } else {
+                *row_h = row_h.max(spec.height_pt);
+            }
+        }
+    }
+    let mut boundaries = Vec::with_capacity(rows + 1);
+    boundaries.push(0.0);
+    let mut height = 0.0_f32;
+    for row in &row_heights {
+        height += *row;
+        boundaries.push(height);
+    }
+    let header_height = if source.header_rows > 0 && source.header_rows < source.rows {
+        boundaries
+            .get(source.header_rows as usize)
+            .copied()
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    for (index, cell) in source.cells.iter().enumerate() {
+        let row = cell.row as usize;
+        let end = (cell.row + cell.row_span) as usize;
+        let available_span = boundaries[end] - boundaries[row];
+        let content_plus_pad =
+            cell_natural_heights[index] + cell.format.padding_pt[0] + cell.format.padding_pt[2];
+        let row_is_exact = (row..end).any(|r| {
+            source
+                .row_heights_pt
+                .get(r)
+                .and_then(|s| *s)
+                .is_some_and(|s| s.exact)
+        });
+        let slack = (available_span - content_plus_pad).max(0.0);
+        let v_offset = match cell.format.vertical_alignment {
+            Some(docsight_core::VerticalAlignment::Center) => slack / 2.0,
+            Some(docsight_core::VerticalAlignment::Bottom) => slack,
+            Some(docsight_core::VerticalAlignment::Top) | None => 0.0,
+        };
+        let dy = boundaries[row] + cell.format.padding_pt[0] + v_offset;
+        let clip_bottom = boundaries[end];
+        for &(raw_y0, raw_y1) in &all_cell_spans[cell_span_ranges[index].clone()] {
+            let y0 = raw_y0 + dy;
+            let mut y1 = raw_y1 + dy;
+            if row_is_exact {
+                if y0 >= clip_bottom - 0.001 {
+                    continue;
+                }
+                if y1 > clip_bottom {
+                    y1 = clip_bottom.max(y0 + 0.01);
+                }
+            }
+            out_spans.push((y0, y1));
+        }
+    }
+    Ok((height, header_height, boundaries))
+}
+
 pub(crate) fn measure(
     block: &Block,
     geometry: &SectionGeometry,
@@ -83,9 +350,12 @@ pub(crate) fn measure(
         .map_err(|_| failure("table row count exceeds platform bounds"))?;
     let columns = usize::try_from(source.columns)
         .map_err(|_| failure("table column count exceeds platform bounds"))?;
-    if rows == 0 || columns == 0 || rows > MAX_TABLE_ROWS || columns > MAX_TABLE_COLUMNS {
-        return Err(failure("table grid dimensions exceed supported bounds"));
+    if rows == 0 || columns == 0 {
+        return Err(failure("table grid dimensions must be non-empty"));
     }
+    let _ = rows
+        .checked_mul(columns)
+        .ok_or_else(|| failure("table grid dimensions overflow platform bounds"))?;
     let widths = match &source.column_widths_pt {
         Some(widths)
             if widths.len() == columns
@@ -490,15 +760,11 @@ pub(crate) fn measure(
             emitted.fills.push(fill);
         }
     }
-    let legal_cuts = compute_legal_cuts(&emitted.runs);
     Ok(TableMetrics {
         height,
         header_height,
-        cant_split_rows: source.cant_split_rows.clone(),
-        rows: boundaries,
         table,
         emitted,
-        legal_cuts,
         text_lines,
         cell_offsets,
         block_lines,
@@ -507,19 +773,25 @@ pub(crate) fn measure(
     })
 }
 
+#[cfg(test)]
 fn compute_legal_cuts(runs: &[TextRunLayout]) -> Vec<f32> {
-    if runs.is_empty() {
+    let spans: Vec<(f32, f32)> = runs.iter().map(|run| (run.bbox.y0, run.bbox.y1)).collect();
+    compute_legal_cuts_from_spans(&spans)
+}
+
+fn compute_legal_cuts_from_spans(spans: &[(f32, f32)]) -> Vec<f32> {
+    if spans.is_empty() {
         return Vec::new();
     }
-    let mut candidates: Vec<f32> = runs.iter().map(|run| run.bbox.y1).collect();
+    let mut candidates: Vec<f32> = spans.iter().map(|&(_, y1)| y1).collect();
     candidates.sort_by(f32::total_cmp);
     candidates.dedup_by(|a, b| a.total_cmp(b).is_eq());
 
-    let mut forbidden: Vec<(f32, f32)> = runs
+    let mut forbidden: Vec<(f32, f32)> = spans
         .iter()
-        .filter_map(|run| {
-            let lo = run.bbox.y0 + 0.001;
-            let hi = run.bbox.y1 - 0.001;
+        .filter_map(|&(y0, y1)| {
+            let lo = y0 + 0.001;
+            let hi = y1 - 0.001;
             (lo < hi).then_some((lo, hi))
         })
         .collect();
@@ -834,8 +1106,6 @@ mod fragment_tests {
         let metrics = TableMetrics {
             height: 100.0,
             header_height: 0.0,
-            cant_split_rows: Vec::new(),
-            rows: vec![100.0],
             table: table.clone(),
             emitted: EmittedBlock {
                 height: 100.0,
@@ -844,7 +1114,6 @@ mod fragment_tests {
                 images: Vec::new(),
                 fills: Vec::new(),
             },
-            legal_cuts: Vec::new(),
             text_lines: Vec::new(),
             cell_offsets: vec![0],
             block_lines: std::collections::BTreeMap::from([(id, vec![(0, paragraph_box)])]),
@@ -898,12 +1167,10 @@ mod fragment_tests {
             make_run(28.0, 40.0)?,
             make_run(40.0, 52.0)?,
         ];
-        let legal = compute_legal_cuts(&runs);
+        let _legal = compute_legal_cuts(&runs);
         let metrics = TableMetrics {
             height: 60.0,
             header_height: 0.0,
-            cant_split_rows: Vec::new(),
-            rows: vec![0.0, 60.0],
             table: TableBlock {
                 rows: 1,
                 columns: 1,
@@ -921,7 +1188,6 @@ mod fragment_tests {
                 images: Vec::new(),
                 fills: Vec::new(),
             },
-            legal_cuts: legal,
             text_lines: Vec::new(),
             cell_offsets: Vec::new(),
             block_lines: std::collections::BTreeMap::new(),

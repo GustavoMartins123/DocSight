@@ -1,6 +1,6 @@
 use crate::geometry::SectionGeometry;
 use crate::layout::LaidOutPage;
-use crate::measure::{EmittedBlock, Measured, emit_atomic, measure_block};
+use crate::measure::{EmittedBlock, Measured, emit_atomic, measure_block, measure_block_summary};
 use crate::paginate::PageRecord;
 use docsight_core::{
     DocsightError, HeaderFooterKind, HeaderFooterVariant, ObjectId, Overlay, OverlayKind, Page,
@@ -21,7 +21,6 @@ struct HeaderCacheKey {
     page_width_bits: u32,
     margin_left_bits: u32,
     margin_right_bits: u32,
-    dynamic_fields: Option<(String, String, String)>,
 }
 
 #[derive(Default)]
@@ -29,6 +28,13 @@ pub(crate) struct HeaderFooterCache {
     entries: HashMap<HeaderCacheKey, Arc<EmittedBlock>>,
     pub hits: usize,
     pub misses: usize,
+}
+
+impl HeaderFooterCache {
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 fn canonical_f32_bits(value: f32) -> u32 {
@@ -74,83 +80,65 @@ fn block_has_dynamic_fields(block: &docsight_core::Block) -> bool {
 }
 
 pub(crate) struct HeaderFooterContext<'a> {
-    pub document_digest: &'a str,
     pub sections: &'a [Section],
-    pub records: &'a [PageRecord],
     pub styles: &'a [docsight_core::Style],
     pub resources: &'a [docsight_core::Resource],
     pub fonts: &'a docsight_fonts::FontBook,
     pub font_table: &'a [docsight_core::FontDeclaration],
 }
 
-pub(crate) fn project_headers_footers(
-    context: &HeaderFooterContext<'_>,
-    doc_pages: &mut [Page],
-    laid_pages: &mut [LaidOutPage],
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_headers_footers_for_page(
+    document_digest: &str,
+    sections: &[Section],
+    record: &PageRecord,
+    total_pages: u32,
+    section_pages: u32,
+    styles: &[docsight_core::Style],
+    resources: &[docsight_core::Resource],
+    fonts: &docsight_fonts::FontBook,
+    font_table: &[docsight_core::FontDeclaration],
+    mut doc_page: Option<&mut Page>,
+    laid_page: &mut LaidOutPage,
     cache: &mut HeaderFooterCache,
 ) -> Result<(), DocsightError> {
-    let total_pages =
-        u32::try_from(context.records.len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "layout page count".to_owned(),
-            limit: u64::from(u32::MAX),
-        })?;
-    let mut section_pages = vec![0_u32; context.sections.len()];
-    for record in context.records {
-        for section in &record.sections {
-            let count =
-                section_pages
-                    .get_mut(*section)
-                    .ok_or_else(|| DocsightError::BackendFailure {
-                        backend: "docsight-layout".to_owned(),
-                        message: "page record references an undeclared section".to_owned(),
-                    })?;
-            *count = count
-                .checked_add(1)
-                .ok_or_else(|| DocsightError::ResourceLimit {
-                    resource: "layout section page count".to_owned(),
-                    limit: u64::from(u32::MAX),
-                })?;
+    let section = &sections[record.section];
+    let context = HeaderFooterContext {
+        sections,
+        styles,
+        resources,
+        fonts,
+        font_table,
+    };
+    for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
+        let Some(entry) = select_entry(section, record, kind) else {
+            continue;
+        };
+        let display = docsight_core::format_ooxml_number(
+            record.display_number,
+            section.page_number_format.as_deref(),
+        )?;
+        let text = entry
+            .text
+            .replace(PAGE_PLACEHOLDER, &display)
+            .replace(NUMPAGES_PLACEHOLDER, &total_pages.to_string())
+            .replace(SECTIONPAGES_PLACEHOLDER, &section_pages.to_string());
+        if text.trim().is_empty() {
+            continue;
         }
-    }
-
-    for ((record, doc_page), laid_page) in context
-        .records
-        .iter()
-        .zip(doc_pages.iter_mut())
-        .zip(laid_pages.iter_mut())
-    {
-        let section = &context.sections[record.section];
-        let section_pages = section_pages[record.section];
-        for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
-            let Some(entry) = select_entry(section, record, kind) else {
-                continue;
-            };
-            let display = docsight_core::format_ooxml_number(
-                record.display_number,
-                section.page_number_format.as_deref(),
-            )?;
-            let text = entry
-                .text
-                .replace(PAGE_PLACEHOLDER, &display)
-                .replace(NUMPAGES_PLACEHOLDER, &total_pages.to_string())
-                .replace(SECTIONPAGES_PLACEHOLDER, &section_pages.to_string());
-            if text.trim().is_empty() {
-                continue;
-            }
-            project_entry(
-                context.document_digest,
-                record,
-                entry,
-                kind,
-                text,
-                doc_page,
-                laid_page,
-                context,
-                total_pages,
-                section_pages,
-                cache,
-            )?;
-        }
+        project_entry(
+            document_digest,
+            record,
+            entry,
+            kind,
+            text,
+            doc_page.as_deref_mut(),
+            laid_page,
+            &context,
+            total_pages,
+            section_pages,
+            cache,
+        )?;
     }
     Ok(())
 }
@@ -177,6 +165,87 @@ pub(crate) struct LayoutHints {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn entry_height(
+    entry: &SectionHeaderFooter,
+    record: &PageRecord,
+    section: &Section,
+    total: u32,
+    section_pages: u32,
+    styles: &[docsight_core::Style],
+    resources: &[docsight_core::Resource],
+    fonts: &docsight_fonts::FontBook,
+    font_table: &[docsight_core::FontDeclaration],
+    cache: &mut HeaderFooterCache,
+) -> Result<f32, DocsightError> {
+    if entry.blocks.is_empty() && !entry.text.is_empty() {
+        return Err(DocsightError::MalformedDocument {
+            message: format!(
+                "header or footer {} has text without structural blocks",
+                entry.part
+            ),
+        });
+    }
+    let has_dynamic = entry.blocks.iter().any(block_has_dynamic_fields);
+    if !has_dynamic {
+        return Ok(entry_layout(
+            entry,
+            record,
+            section,
+            total,
+            section_pages,
+            styles,
+            resources,
+            fonts,
+            font_table,
+            cache,
+        )?
+        .height);
+    }
+    cache.misses += 1;
+    let display = docsight_core::format_ooxml_number(
+        record.display_number,
+        section.page_number_format.as_deref(),
+    )?;
+    let total_str = total.to_string();
+    let section_pages_str = section_pages.to_string();
+    let replace = |text: &str| {
+        text.replace(PAGE_PLACEHOLDER, &display)
+            .replace(NUMPAGES_PLACEHOLDER, &total_str)
+            .replace(SECTIONPAGES_PLACEHOLDER, &section_pages_str)
+    };
+    let geometry = SectionGeometry {
+        columns: 1,
+        column_gap: 0.0,
+        column_widths: None,
+        column_spacings: None,
+        ..record.geometry.clone()
+    };
+    let mut wrap_scratch = crate::font::WrapScratch::default();
+    let mut total_height = 0.0_f32;
+    for block in &entry.blocks {
+        let mut owned = block.clone();
+        replace_fields(&mut owned, &replace);
+        let summary = measure_block_summary(
+            &owned,
+            &geometry,
+            styles,
+            resources,
+            fonts,
+            font_table,
+            &mut wrap_scratch,
+        )?;
+        let block_height = match summary {
+            crate::measure::BlockSummary::Atomic { .. } => {
+                emit_atomic(&owned, &geometry, total_height, resources)?.height
+            }
+            other => other.full_height(),
+        };
+        total_height += block_height;
+    }
+    Ok(total_height)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn entry_layout(
     entry: &SectionHeaderFooter,
     record: &PageRecord,
@@ -197,11 +266,29 @@ fn entry_layout(
             ),
         });
     }
-    let display = docsight_core::format_ooxml_number(
-        record.display_number,
-        section.page_number_format.as_deref(),
-    )?;
     let has_dynamic = entry.blocks.iter().any(block_has_dynamic_fields);
+    let key = HeaderCacheKey {
+        section_idx: record.section,
+        kind: kind_key(entry.kind),
+        variant: variant_key(entry.variant),
+        page_width_bits: canonical_f32_bits(record.geometry.page_width),
+        margin_left_bits: canonical_f32_bits(record.geometry.margin_left),
+        margin_right_bits: canonical_f32_bits(record.geometry.margin_right),
+    };
+    if !has_dynamic && let Some(cached) = cache.entries.get(&key) {
+        cache.hits += 1;
+        return Ok(Arc::clone(cached));
+    }
+    cache.misses += 1;
+
+    let display = if has_dynamic {
+        docsight_core::format_ooxml_number(
+            record.display_number,
+            section.page_number_format.as_deref(),
+        )?
+    } else {
+        String::new()
+    };
     let total_str = if has_dynamic {
         total.to_string()
     } else {
@@ -212,27 +299,6 @@ fn entry_layout(
     } else {
         String::new()
     };
-    let key = HeaderCacheKey {
-        section_idx: record.section,
-        kind: kind_key(entry.kind),
-        variant: variant_key(entry.variant),
-        page_width_bits: canonical_f32_bits(record.geometry.page_width),
-        margin_left_bits: canonical_f32_bits(record.geometry.margin_left),
-        margin_right_bits: canonical_f32_bits(record.geometry.margin_right),
-        dynamic_fields: has_dynamic.then(|| {
-            (
-                display.clone(),
-                total_str.clone(),
-                section_pages_str.clone(),
-            )
-        }),
-    };
-    if let Some(cached) = cache.entries.get(&key) {
-        cache.hits += 1;
-        return Ok(Arc::clone(cached));
-    }
-    cache.misses += 1;
-
     let replace = |text: &str| {
         text.replace(PAGE_PLACEHOLDER, &display)
             .replace(NUMPAGES_PLACEHOLDER, &total_str)
@@ -304,7 +370,9 @@ fn entry_layout(
         output.fills.extend(emitted.fills);
     }
     let output = Arc::new(output);
-    cache.entries.insert(key, Arc::clone(&output));
+    if !has_dynamic {
+        cache.entries.insert(key, Arc::clone(&output));
+    }
     Ok(output)
 }
 
@@ -339,7 +407,7 @@ pub(crate) fn content_geometry(
     let mut geometry = record.geometry.clone();
     for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
         if let Some(entry) = select_entry(section, record, kind) {
-            let measured = entry_layout(
+            let height = entry_height(
                 entry,
                 record,
                 section,
@@ -352,13 +420,11 @@ pub(crate) fn content_geometry(
                 cache,
             )?;
             if kind == HeaderFooterKind::Header {
-                geometry.margin_top = geometry
-                    .margin_top
-                    .max(geometry.header_distance + measured.height);
+                geometry.margin_top = geometry.margin_top.max(geometry.header_distance + height);
             } else {
                 geometry.margin_bottom = geometry
                     .margin_bottom
-                    .max(geometry.footer_distance + measured.height);
+                    .max(geometry.footer_distance + height);
             }
         }
     }
@@ -380,7 +446,7 @@ fn project_entry(
     entry: &SectionHeaderFooter,
     kind: HeaderFooterKind,
     text: String,
-    doc_page: &mut Page,
+    doc_page: Option<&mut Page>,
     laid_page: &mut LaidOutPage,
     context: &HeaderFooterContext<'_>,
     total_pages: u32,
@@ -440,27 +506,29 @@ fn project_entry(
         fill.rect = crate::tables::translate(fill.rect, 0.0, top)?;
         laid_page.fills.push(fill);
     }
-    doc_page.overlays.push(Overlay {
-        id: ObjectId::new(
-            if kind == HeaderFooterKind::Header {
-                "hdr"
-            } else {
-                "ftr"
-            },
-            document_digest,
-            &format!("page[{}]/{label}", record.number),
-        )?,
-        kind: overlay_kind,
-        page: record.number,
-        bbox: Some(bbox),
-        text,
-        source: SourceSpan::new(entry.part.clone()),
-        subtype: None,
-        author: None,
-        subject: None,
-        modified: None,
-        in_reply_to: None,
-        quad_points: Vec::new(),
-    });
+    if let Some(doc_page) = doc_page {
+        doc_page.overlays.push(Overlay {
+            id: ObjectId::new(
+                if kind == HeaderFooterKind::Header {
+                    "hdr"
+                } else {
+                    "ftr"
+                },
+                document_digest,
+                &format!("page[{}]/{label}", record.number),
+            )?,
+            kind: overlay_kind,
+            page: record.number,
+            bbox: Some(bbox),
+            text,
+            source: SourceSpan::new(entry.part.clone()),
+            subtype: None,
+            author: None,
+            subject: None,
+            modified: None,
+            in_reply_to: None,
+            quad_points: Vec::new(),
+        });
+    }
     Ok(())
 }

@@ -137,18 +137,42 @@ pub(crate) fn line_has_rtl(text: &str) -> bool {
     text.chars().any(is_rtl_char)
 }
 
+#[derive(Default)]
+pub(crate) struct BidiScratch {
+    classes: Vec<BidiClass>,
+    weak: Vec<BidiClass>,
+    resolved: Vec<BidiClass>,
+    levels: Vec<u8>,
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
-    let classes: Vec<BidiClass> = text.chars().map(char_bidi_class).collect();
-    if classes.is_empty() {
-        return Vec::new();
+    let mut scratch = BidiScratch::default();
+    let mut runs = Vec::new();
+    resolve_bidi_runs_into(text, base_rtl, &mut scratch, &mut runs);
+    runs
+}
+
+pub(crate) fn resolve_bidi_runs_into(
+    text: &str,
+    base_rtl: bool,
+    scratch: &mut BidiScratch,
+    runs: &mut Vec<BidiRun>,
+) {
+    runs.clear();
+    scratch.classes.clear();
+    scratch.classes.extend(text.chars().map(char_bidi_class));
+    if scratch.classes.is_empty() {
+        return;
     }
     let base_class = if base_rtl { BidiClass::R } else { BidiClass::L };
-    let mut weak = classes.clone();
+    scratch.weak.clear();
+    scratch.weak.extend_from_slice(&scratch.classes);
     let mut last_strong = base_class;
-    for (index, class) in weak.iter_mut().enumerate() {
-        match classes[index] {
+    for (index, class) in scratch.weak.iter_mut().enumerate() {
+        match scratch.classes[index] {
             BidiClass::L | BidiClass::R => {
-                last_strong = classes[index];
+                last_strong = scratch.classes[index];
             }
             BidiClass::En => {
                 if last_strong == BidiClass::L {
@@ -165,13 +189,14 @@ pub(crate) fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
             BidiClass::N => None,
         }
     };
-    let mut resolved = weak.clone();
+    scratch.resolved.clear();
+    scratch.resolved.extend_from_slice(&scratch.weak);
     let mut prev_n1 = base_class;
-    for (index, class) in resolved.iter_mut().enumerate() {
-        if let Some(strong) = n1_strong(weak[index]) {
+    for (index, class) in scratch.resolved.iter_mut().enumerate() {
+        if let Some(strong) = n1_strong(scratch.weak[index]) {
             prev_n1 = strong;
         } else {
-            let next_n1 = weak[index + 1..]
+            let next_n1 = scratch.weak[index + 1..]
                 .iter()
                 .copied()
                 .find_map(n1_strong)
@@ -185,9 +210,10 @@ pub(crate) fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
     }
 
     let base_level = u8::from(base_rtl);
-    let levels: Vec<u8> = resolved
-        .iter()
-        .map(|class| match class {
+    scratch.levels.clear();
+    scratch
+        .levels
+        .extend(scratch.resolved.iter().map(|class| match class {
             BidiClass::L => {
                 if base_level.is_multiple_of(2) {
                     base_level
@@ -204,14 +230,12 @@ pub(crate) fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
             }
             BidiClass::En => 2,
             BidiClass::N => base_level,
-        })
-        .collect();
+        }));
 
-    let mut runs = Vec::new();
     let mut start = 0_usize;
-    for index in 1..=levels.len() {
-        if index == levels.len() || levels[index] != levels[start] {
-            let level = levels[start];
+    for index in 1..=scratch.levels.len() {
+        if index == scratch.levels.len() || scratch.levels[index] != scratch.levels[start] {
+            let level = scratch.levels[start];
             runs.push(BidiRun {
                 char_start: start,
                 char_end: index,
@@ -250,8 +274,6 @@ pub(crate) fn resolve_bidi_runs(text: &str, base_rtl: bool) -> Vec<BidiRun> {
             level -= 1;
         }
     }
-
-    runs
 }
 
 pub(crate) fn select_script_font<'a>(

@@ -545,10 +545,18 @@ fn enforces_layout_page_limit_at_boundary() -> Result<(), Box<dyn std::error::Er
     let accepted = layout_docx(explicit_page_document(10_000))?;
     assert_eq!(accepted.pages.len(), 10_000);
 
-    let error = match layout_docx(explicit_page_document(10_001)) {
-        Err(error) => error,
-        Ok(_) => return Err(std::io::Error::other("layout page limit was not enforced").into()),
+    let default_expanded = layout_docx(explicit_page_document(10_001))?;
+    assert_eq!(default_expanded.pages.len(), 10_001);
+
+    let budget = docsight_core::ResourceBudget {
+        max_pages: Some(10_000),
+        ..docsight_core::ResourceBudget::default()
     };
+    let error =
+        match docsight_layout::layout_docx_with_budget(explicit_page_document(10_001), &budget) {
+            Err(error) => error,
+            Ok(_) => return Err(std::io::Error::other("layout page limit was not enforced").into()),
+        };
     assert!(matches!(
         error,
         docsight_core::DocsightError::ResourceLimit { .. }

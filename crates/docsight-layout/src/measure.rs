@@ -49,9 +49,379 @@ pub(crate) struct TextMetrics {
     pub marker: Option<Marker>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum LineHeights {
+    Uniform { count: usize, height: f32 },
+    PerLine(Vec<f32>),
+}
+
+impl LineHeights {
+    fn len(&self) -> usize {
+        match self {
+            Self::Uniform { count, .. } => *count,
+            Self::PerLine(heights) => heights.len(),
+        }
+    }
+
+    fn sum_range(&self, lines: &Range<usize>) -> f32 {
+        match self {
+            Self::Uniform { height, .. } => {
+                let len = lines.end.saturating_sub(lines.start);
+                height * len as f32
+            }
+            Self::PerLine(heights) => heights[lines.clone()].iter().sum(),
+        }
+    }
+
+    fn lines_fitting(&self, start: usize, available: f32) -> usize {
+        match self {
+            Self::Uniform { count, height } => {
+                let mut total = 0.0_f32;
+                let mut fit = 0_usize;
+                for _ in start..*count {
+                    total += *height;
+                    if total <= available + 0.001 {
+                        fit += 1;
+                    } else {
+                        break;
+                    }
+                }
+                fit
+            }
+            Self::PerLine(heights) => {
+                let mut total = 0.0_f32;
+                heights[start..]
+                    .iter()
+                    .take_while(|height| {
+                        total += **height;
+                        total <= available + 0.001
+                    })
+                    .count()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TextSummary {
+    pub space_before: f32,
+    pub space_after: f32,
+    pub line_heights: LineHeights,
+}
+
+impl TextSummary {
+    pub fn line_count(&self) -> usize {
+        self.line_heights.len()
+    }
+
+    pub fn fragment_height(&self, lines: &Range<usize>) -> f32 {
+        let before = if lines.start == 0 {
+            self.space_before
+        } else {
+            0.0
+        };
+        let after = if lines.end == self.line_count() {
+            self.space_after
+        } else {
+            0.0
+        };
+        (before + self.line_heights.sum_range(lines) + after).max(1.0)
+    }
+
+    pub fn full_height(&self) -> f32 {
+        self.fragment_height(&(0..self.line_count()))
+    }
+
+    pub fn leading_height(&self, minimum_lines: usize) -> f32 {
+        let end = minimum_lines.min(self.line_count());
+        self.space_before + self.line_heights.sum_range(&(0..end))
+    }
+
+    pub fn lines_fitting(&self, start: usize, available: f32) -> usize {
+        self.line_heights.lines_fitting(start, available)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum BlockSummary {
+    Text(TextSummary),
+    Table(crate::tables::TableSummary),
+    Atomic { height: f32 },
+}
+
+impl BlockSummary {
+    pub fn full_height(&self) -> f32 {
+        match self {
+            Self::Text(summary) => summary.full_height(),
+            Self::Table(summary) => summary.height,
+            Self::Atomic { height } => *height,
+        }
+    }
+}
+
+pub(crate) fn measure_block_summary(
+    block: &Block,
+    geometry: &SectionGeometry,
+    styles: &[Style],
+    resources: &[Resource],
+    fonts: &FontBook,
+    font_table: &[FontDeclaration],
+    wrap_scratch: &mut crate::font::WrapScratch,
+) -> Result<BlockSummary, DocsightError> {
+    let content_width = geometry.content_width();
+    if !block.inline_runs.is_empty() {
+        let metrics = rich_text(block, geometry, styles, fonts, font_table)?;
+        return Ok(BlockSummary::Text(text_summary_from_metrics(&metrics)));
+    }
+    match &block.content {
+        BlockContent::Paragraph(paragraph) => {
+            let style = find_style(styles, paragraph.style_id.as_deref());
+            let font_size = style.and_then(|value| value.font_size_pt).unwrap_or(11.0);
+            let spacing = ParagraphSpacing {
+                line_height: (font_size * 1.27).max(font_size + 2.0),
+                space_before: 0.0,
+                space_after: 4.0,
+            };
+            let bold = style.and_then(|value| value.bold).unwrap_or(false);
+            let italic = style.and_then(|value| value.italic).unwrap_or(false);
+            let font_family = style
+                .and_then(|value| value.font_family.as_deref())
+                .unwrap_or(DEFAULT_FAMILY);
+            Ok(BlockSummary::Text(formatted_text_summary(
+                &paragraph.text,
+                &block.format,
+                font_family,
+                font_size,
+                bold,
+                italic,
+                spacing,
+                content_width,
+                fonts,
+                wrap_scratch,
+            )?))
+        }
+        BlockContent::Heading(heading) => {
+            let (default_font_size, default_line_height, space_before, space_after) =
+                match heading.level {
+                    1 => (16.0_f32, 20.0_f32, 10.0_f32, 5.0_f32),
+                    2 => (13.0_f32, 17.0_f32, 8.0_f32, 4.0_f32),
+                    _ => (12.0_f32, 15.0_f32, 6.0_f32, 3.0_f32),
+                };
+            let style = find_style(styles, heading.style_id.as_deref());
+            let font_size = style
+                .and_then(|value| value.font_size_pt)
+                .unwrap_or(default_font_size);
+            let line_height = style
+                .and_then(|value| value.font_size_pt)
+                .map(|size| (size * 1.25).max(size + 2.0))
+                .unwrap_or(default_line_height);
+            let bold = style.and_then(|value| value.bold).unwrap_or(true);
+            let italic = style.and_then(|value| value.italic).unwrap_or(false);
+            let font_family = style
+                .and_then(|value| value.font_family.as_deref())
+                .unwrap_or(DEFAULT_FAMILY);
+            Ok(BlockSummary::Text(formatted_text_summary(
+                &heading.text,
+                &block.format,
+                font_family,
+                font_size,
+                bold,
+                italic,
+                ParagraphSpacing {
+                    line_height,
+                    space_before,
+                    space_after,
+                },
+                content_width,
+                fonts,
+                wrap_scratch,
+            )?))
+        }
+        BlockContent::ListItem(item) => {
+            let style = find_style(styles, item.style_id.as_deref());
+            let font_size = style.and_then(|value| value.font_size_pt).unwrap_or(11.0);
+            let bold = style.and_then(|value| value.bold).unwrap_or(false);
+            let italic = style.and_then(|value| value.italic).unwrap_or(false);
+            let font_family = style
+                .and_then(|value| value.font_family.as_deref())
+                .unwrap_or(DEFAULT_FAMILY);
+            let face = fonts.resolve(font_family, bold, italic)?;
+            let indent = (item.level as f32 + 1.0) * 18.0;
+            let item_width = (content_width - indent).max(50.0);
+            let count = crate::font::wrap_line_count_with_face(
+                &item.text,
+                font_size,
+                item_width,
+                item_width,
+                &face,
+                wrap_scratch,
+            )?;
+            if let Some(marker_text) = item.marker.as_deref() {
+                let marker_family = item
+                    .marker_format
+                    .as_ref()
+                    .and_then(|fmt| fmt.font_family.as_deref())
+                    .unwrap_or(font_family);
+                let marker_size = item
+                    .marker_format
+                    .as_ref()
+                    .and_then(|fmt| fmt.font_size_pt)
+                    .unwrap_or(font_size);
+                let marker_bold = item
+                    .marker_format
+                    .as_ref()
+                    .and_then(|fmt| fmt.bold)
+                    .unwrap_or(bold);
+                let marker_italic = item
+                    .marker_format
+                    .as_ref()
+                    .and_then(|fmt| fmt.italic)
+                    .unwrap_or(italic);
+                let _ = fonts
+                    .resolve(marker_family, marker_bold, marker_italic)?
+                    .shape_cached(marker_text, marker_size)?;
+            }
+            let default_line_height = (font_size * 1.27).max(font_size + 2.0);
+            let line_height = resolved_line_height(&block.format, default_line_height);
+            Ok(BlockSummary::Text(TextSummary {
+                space_before: block.format.space_before_pt.unwrap_or(0.0).max(0.0),
+                space_after: block.format.space_after_pt.unwrap_or(3.0).max(0.0),
+                line_heights: LineHeights::Uniform {
+                    count,
+                    height: line_height,
+                },
+            }))
+        }
+        BlockContent::Note(note) => {
+            let prefix = match note.kind {
+                NoteKind::Footnote => format!("[Footnote {}] ", note.note_id),
+                NoteKind::Endnote => format!("[Endnote {}] ", note.note_id),
+            };
+            let font_size = 9.0_f32;
+            let displayed = format!("{prefix}{}", note.text);
+            let face = fonts.resolve(DEFAULT_FAMILY, false, false)?;
+            let count = crate::font::wrap_line_count_with_face(
+                &displayed,
+                font_size,
+                content_width,
+                content_width,
+                &face,
+                wrap_scratch,
+            )?;
+            Ok(BlockSummary::Text(TextSummary {
+                space_before: 0.0,
+                space_after: 3.0,
+                line_heights: LineHeights::Uniform {
+                    count,
+                    height: 12.0,
+                },
+            }))
+        }
+        BlockContent::Table(_) => Ok(BlockSummary::Table(crate::tables::measure_summary(
+            block, geometry, styles, resources, fonts, font_table,
+        )?)),
+        BlockContent::Figure(figure) => {
+            if figure.floating.is_some() {
+                let _ = figure_dimensions(figure)?;
+                Ok(BlockSummary::Atomic { height: 0.0 })
+            } else {
+                Ok(BlockSummary::Atomic {
+                    height: figure_dimensions(figure)?.1 + 12.0,
+                })
+            }
+        }
+        BlockContent::Shape(_) => Ok(BlockSummary::Atomic { height: 1.0 }),
+        BlockContent::Unknown(_) => Ok(BlockSummary::Atomic { height: 24.0 }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn formatted_text_summary(
+    text: &str,
+    format: &ParagraphFormat,
+    font_family: &str,
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+    defaults: ParagraphSpacing,
+    content_width: f32,
+    fonts: &FontBook,
+    wrap_scratch: &mut crate::font::WrapScratch,
+) -> Result<TextSummary, DocsightError> {
+    let line_height = resolved_line_height(format, defaults.line_height);
+    let indent_left = format.indent_left_pt.unwrap_or(0.0).max(0.0);
+    let indent_right = format.indent_right_pt.unwrap_or(0.0).max(0.0);
+    let indent_first_line = format.indent_first_line_pt.unwrap_or(0.0);
+    let text_area = (content_width - indent_left - indent_right).max(1.0);
+    let first_line_area = (text_area - indent_first_line.max(0.0)).max(1.0);
+    let face = fonts.resolve(font_family, bold, italic)?;
+    let count = crate::font::wrap_line_count_with_face(
+        text,
+        font_size,
+        first_line_area,
+        text_area,
+        &face,
+        wrap_scratch,
+    )?;
+    Ok(TextSummary {
+        space_before: format
+            .space_before_pt
+            .unwrap_or(defaults.space_before)
+            .max(0.0),
+        space_after: format
+            .space_after_pt
+            .unwrap_or(defaults.space_after)
+            .max(0.0),
+        line_heights: LineHeights::Uniform {
+            count,
+            height: line_height,
+        },
+    })
+}
+
+fn text_summary_from_metrics(metrics: &TextMetrics) -> TextSummary {
+    let line_heights = match metrics.lines.first() {
+        Some(first)
+            if metrics
+                .lines
+                .iter()
+                .all(|line| line.height.to_bits() == first.height.to_bits()) =>
+        {
+            LineHeights::Uniform {
+                count: metrics.lines.len(),
+                height: first.height,
+            }
+        }
+        Some(_) => LineHeights::PerLine(metrics.lines.iter().map(|line| line.height).collect()),
+        None => LineHeights::Uniform {
+            count: 0,
+            height: metrics.line_height,
+        },
+    };
+    TextSummary {
+        space_before: metrics.space_before,
+        space_after: metrics.space_after,
+        line_heights,
+    }
+}
+
 impl TextMetrics {
     pub fn line_count(&self) -> usize {
         self.lines.len()
+    }
+
+    pub fn collect_run_vertical_spans(&self, base_y: f32, out: &mut Vec<(f32, f32)>) {
+        if self.marker.is_some() {
+            let y = base_y + self.space_before;
+            out.push((y, y + self.line_height));
+        }
+        let mut y = base_y + self.space_before;
+        for line in &self.lines {
+            if !line.text.is_empty() {
+                out.push((y, y + line.height));
+            }
+            y += line.height;
+        }
     }
 
     pub fn fragment_height(&self, lines: &Range<usize>) -> f32 {
@@ -76,15 +446,6 @@ impl TextMetrics {
 
     pub fn full_height(&self) -> f32 {
         self.fragment_height(&(0..self.lines.len()))
-    }
-
-    pub fn leading_height(&self, minimum_lines: usize) -> f32 {
-        let lines = minimum_lines.min(self.lines.len());
-        self.space_before
-            + self.lines[..lines]
-                .iter()
-                .map(|line| line.height)
-                .sum::<f32>()
     }
 
     pub fn lines_fitting(&self, start: usize, available: f32) -> usize {
@@ -238,6 +599,8 @@ struct RichLineChunk<'a> {
 fn compute_rich_line_chunks<'a>(
     visible_runs: &[&'a InlineRun],
     base_rtl: bool,
+    bidi_scratch: &mut crate::bidi::BidiScratch,
+    bidi_runs: &mut Vec<crate::bidi::BidiRun>,
 ) -> Vec<RichLineChunk<'a>> {
     let mut flat_chars: Vec<(char, &'a InlineRun)> = Vec::new();
     let mut full_text = String::new();
@@ -248,8 +611,9 @@ fn compute_rich_line_chunks<'a>(
         }
     }
     if crate::bidi::line_has_rtl(&full_text) {
+        crate::bidi::resolve_bidi_runs_into(&full_text, base_rtl, bidi_scratch, bidi_runs);
         let mut out = Vec::new();
-        for bidi_run in crate::bidi::resolve_bidi_runs(&full_text, base_rtl) {
+        for bidi_run in bidi_runs.iter() {
             let mut idx = bidi_run.char_start;
             while idx < bidi_run.char_end {
                 let owner = flat_chars[idx].1;
@@ -452,7 +816,14 @@ fn emit_rich_line(
     if visible_runs.is_empty() {
         return Ok(Vec::new());
     }
-    let ordered_chunks = compute_rich_line_chunks(&visible_runs, line.base_rtl);
+    let mut bidi_scratch = crate::bidi::BidiScratch::default();
+    let mut bidi_runs = Vec::new();
+    let ordered_chunks = compute_rich_line_chunks(
+        &visible_runs,
+        line.base_rtl,
+        &mut bidi_scratch,
+        &mut bidi_runs,
+    );
     let ascent = ordered_chunks.iter().try_fold(0.0_f32, |ascent, chunk| {
         let (family, size, bold, italic) = effective_run_props(
             chunk.run,
@@ -699,7 +1070,14 @@ fn emit_plain_line(
     let mut runs = Vec::new();
     if has_rtl {
         let chars: Vec<char> = line.text.chars().collect();
-        let bidi_runs = crate::bidi::resolve_bidi_runs(&line.text, line.base_rtl);
+        let mut bidi_scratch = crate::bidi::BidiScratch::default();
+        let mut bidi_runs = Vec::new();
+        crate::bidi::resolve_bidi_runs_into(
+            &line.text,
+            line.base_rtl,
+            &mut bidi_scratch,
+            &mut bidi_runs,
+        );
         if apply_justify {
             let mut segments: Vec<(String, bool, bool)> = Vec::new();
             let mut natural_width = 0.0_f32;
@@ -916,16 +1294,6 @@ pub(crate) enum Measured {
     Text(TextMetrics),
     Table(crate::tables::TableMetrics),
     Atomic { height: f32 },
-}
-
-impl Measured {
-    pub fn full_height(&self) -> f32 {
-        match self {
-            Self::Text(metrics) => metrics.full_height(),
-            Self::Table(metrics) => metrics.height,
-            Self::Atomic { height } => *height,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1344,6 +1712,8 @@ fn rich_text(
     let mut line_height = 0.0_f32;
     let mut largest_size = 0.0_f32;
     let base_rtl = crate::bidi::paragraph_base_rtl(&text);
+    let mut bidi_scratch = crate::bidi::BidiScratch::default();
+    let mut bidi_runs = Vec::new();
     for run in &block.inline_runs {
         let offsets: Vec<usize> = run.text.char_indices().map(|(offset, _)| offset).collect();
         let end = start + offsets.len();
@@ -1352,7 +1722,7 @@ fn rich_text(
             start = end;
             continue;
         }
-        for chunk in compute_rich_line_chunks(&[run], base_rtl) {
+        for chunk in compute_rich_line_chunks(&[run], base_rtl, &mut bidi_scratch, &mut bidi_runs) {
             let seg_offset = start + chunk.char_start;
             let (family, size, bold, italic) = effective_run_props(
                 run,
@@ -1461,7 +1831,9 @@ fn rich_text(
             runs.push(fragment);
         }
         let visible_refs: Vec<&InlineRun> = runs.iter().collect();
-        for chunk in compute_rich_line_chunks(&visible_refs, base_rtl) {
+        for chunk in
+            compute_rich_line_chunks(&visible_refs, base_rtl, &mut bidi_scratch, &mut bidi_runs)
+        {
             let (family, base_size, bold, italic) = effective_run_props(
                 chunk.run,
                 &chunk.text,

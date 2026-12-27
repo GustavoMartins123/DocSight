@@ -4,9 +4,10 @@ use super::{
 };
 use docsight_core::{DocsightError, Rect};
 
-struct Row {
+struct Row<'a> {
     y0: f32,
     y1: f32,
+    raw_spans: Vec<&'a TextSpanItem>,
     spans: Vec<TextSpanItem>,
 }
 
@@ -21,7 +22,7 @@ pub(super) fn detect(
     let mut run = Vec::new();
     for row in &rows {
         let continues = row.spans.len() >= 2
-            && run.last().is_none_or(|previous: &&Row| {
+            && run.last().is_none_or(|previous: &&Row<'_>| {
                 row.y0 - previous.y1 <= (previous.y1 - previous.y0) * 2.5
             });
         if !continues {
@@ -40,8 +41,8 @@ pub(super) fn detect(
     Ok(tables)
 }
 
-fn cluster_rows(spans: &[TextSpanItem]) -> Result<Vec<Row>, DocsightError> {
-    let mut sorted = spans.to_vec();
+fn cluster_rows<'a>(spans: &'a [TextSpanItem]) -> Result<Vec<Row<'a>>, DocsightError> {
+    let mut sorted: Vec<&'a TextSpanItem> = spans.iter().collect();
     sorted.sort_by(|a, b| {
         a.bbox
             .y0
@@ -49,7 +50,7 @@ fn cluster_rows(spans: &[TextSpanItem]) -> Result<Vec<Row>, DocsightError> {
             .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
             .then_with(|| a.text.cmp(&b.text))
     });
-    let mut rows: Vec<Row> = Vec::new();
+    let mut rows: Vec<Row<'a>> = Vec::new();
     for span in sorted {
         let center = (span.bbox.y0 + span.bbox.y1) * 0.5;
         if let Some(row) = rows.iter_mut().rev().find(|row| {
@@ -58,26 +59,30 @@ fn cluster_rows(spans: &[TextSpanItem]) -> Result<Vec<Row>, DocsightError> {
         }) {
             row.y0 = row.y0.min(span.bbox.y0);
             row.y1 = row.y1.max(span.bbox.y1);
-            row.spans.push(span);
+            row.raw_spans.push(span);
         } else {
             rows.push(Row {
                 y0: span.bbox.y0,
                 y1: span.bbox.y1,
-                spans: vec![span],
+                raw_spans: vec![span],
+                spans: Vec::new(),
             });
         }
     }
     for row in &mut rows {
-        row.spans.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-        row.spans = merge_words(&merge_contiguous_line_spans(&row.spans)?)?;
+        row.raw_spans
+            .sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+        row.spans = merge_row_spans(&row.raw_spans)?;
+        row.raw_spans.clear();
     }
     rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
     Ok(rows)
 }
 
-fn merge_words(spans: &[TextSpanItem]) -> Result<Vec<TextSpanItem>, DocsightError> {
-    let mut cells: Vec<TextSpanItem> = Vec::new();
-    for span in spans {
+fn merge_row_spans(spans: &[&TextSpanItem]) -> Result<Vec<TextSpanItem>, DocsightError> {
+    let mut contiguous = merge_contiguous_line_spans(spans)?;
+    let mut cells: Vec<TextSpanItem> = Vec::with_capacity(contiguous.len());
+    for span in contiguous.drain(..) {
         if let Some(previous) = cells.last_mut() {
             let gap = span.bbox.x0 - previous.bbox.x1;
             let size = previous.font_size.min(span.font_size);
@@ -98,7 +103,7 @@ fn merge_words(spans: &[TextSpanItem]) -> Result<Vec<TextSpanItem>, DocsightErro
                 continue;
             }
         }
-        cells.push(span.clone());
+        cells.push(span);
     }
     Ok(cells)
 }
@@ -109,7 +114,7 @@ fn edge_distance(a: &TextSpanItem, b: &TextSpanItem) -> f32 {
         .min((a.bbox.x1 - b.bbox.x1).abs())
 }
 
-fn assign<'a>(run: &[&'a Row], seed: &Row) -> Option<Vec<GridRow<'a>>> {
+fn assign<'a>(run: &[&'a Row<'a>], seed: &Row<'a>) -> Option<Vec<GridRow<'a>>> {
     let mut grid = Vec::with_capacity(run.len());
     for row in run {
         if row.spans.len() == seed.spans.len() {
@@ -240,7 +245,7 @@ fn stable_columns(grid: &[GridRow<'_>], columns: usize, header: bool) -> bool {
         .all(|(adjacent, separated)| adjacent > 0 && separated * 4 >= adjacent * 3)
 }
 
-fn prose_columns(run: &[&Row], grid: &[GridRow<'_>], header: bool) -> bool {
+fn prose_columns(run: &[&Row<'_>], grid: &[GridRow<'_>], header: bool) -> bool {
     if header || grid.iter().flatten().any(|(_, span)| numeric(&span.text)) {
         return false;
     }
@@ -256,7 +261,7 @@ fn prose_columns(run: &[&Row], grid: &[GridRow<'_>], header: bool) -> bool {
     long_cells * 4 >= count * 3 && tight_rows
 }
 
-fn infer(page: u32, run: &[&Row]) -> Result<Option<InferredTable>, DocsightError> {
+fn infer(page: u32, run: &[&Row<'_>]) -> Result<Option<InferredTable>, DocsightError> {
     if run.len() < 2 {
         return Ok(None);
     }
@@ -273,7 +278,7 @@ fn infer(page: u32, run: &[&Row]) -> Result<Option<InferredTable>, DocsightError
         .checked_mul(columns)
         .ok_or_else(|| DocsightError::ResourceLimit {
             resource: "inferred PDF table cells".to_owned(),
-            limit: super::MAX_INFERRED_TABLE_CELLS as u64,
+            limit: usize::MAX as u64,
         })?;
     let density = non_empty as f32 / grid_size as f32;
     if density < 0.75 {
@@ -297,28 +302,26 @@ fn infer(page: u32, run: &[&Row]) -> Result<Option<InferredTable>, DocsightError
         .ok_or_else(|| DocsightError::MalformedDocument {
             message: "inferred table has no text geometry".to_owned(),
         })?;
-    let mut cells = Vec::with_capacity(grid_size);
+    let mut cells = Vec::with_capacity(non_empty);
     for (row_index, row) in grid.iter().enumerate() {
-        let mut present = row.iter().peekable();
-        for column in 0..columns {
-            let span = if present.peek().is_some_and(|(index, _)| *index == column) {
-                present.next().map(|(_, span)| *span)
-            } else {
-                None
-            };
+        let row_u32 = u32::try_from(row_index).map_err(|_| DocsightError::ResourceLimit {
+            resource: "inferred PDF table cells".to_owned(),
+            limit: u32::MAX as u64,
+        })?;
+        for &(column, span) in row {
+            if span.text.is_empty() {
+                continue;
+            }
             cells.push(InferredTableCell {
-                row: u32::try_from(row_index).map_err(|_| DocsightError::ResourceLimit {
-                    resource: "inferred PDF table cells".to_owned(),
-                    limit: super::MAX_INFERRED_TABLE_CELLS as u64,
-                })?,
+                row: row_u32,
                 column: u32::try_from(column).map_err(|_| DocsightError::ResourceLimit {
                     resource: "inferred PDF table cells".to_owned(),
-                    limit: super::MAX_INFERRED_TABLE_CELLS as u64,
+                    limit: u32::MAX as u64,
                 })?,
                 row_span: 1,
                 column_span: 1,
-                bbox: span.map(|span| span.bbox),
-                text: span.map(|span| span.text.clone()).unwrap_or_default(),
+                bbox: Some(span.bbox),
+                text: span.text.clone(),
             });
         }
     }

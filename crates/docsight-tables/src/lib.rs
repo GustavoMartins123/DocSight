@@ -6,7 +6,8 @@ use docsight_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -204,70 +205,70 @@ fn span_in_table_cells(cx: f32, cy: f32, table: &InferredTable) -> bool {
 
 pub const MAX_INFERRED_TABLE_CELLS: usize = 262_144;
 
-fn checked_grid_size(rows: usize, columns: usize) -> Result<(u32, u32), DocsightError> {
-    let limit = || DocsightError::ResourceLimit {
+pub fn checked_grid_size(rows: usize, columns: usize) -> Result<(u32, u32), DocsightError> {
+    checked_grid_size_with_limit(rows, columns, None)
+}
+
+pub fn checked_grid_size_with_limit(
+    rows: usize,
+    columns: usize,
+    max_cells: Option<usize>,
+) -> Result<(u32, u32), DocsightError> {
+    let limit = max_cells.unwrap_or(usize::MAX);
+    let err = || DocsightError::ResourceLimit {
         resource: "inferred PDF table cells".to_owned(),
-        limit: MAX_INFERRED_TABLE_CELLS as u64,
+        limit: limit as u64,
     };
-    rows.checked_mul(columns)
-        .filter(|cells| *cells <= MAX_INFERRED_TABLE_CELLS)
-        .ok_or_else(limit)?;
+    let cells = rows.checked_mul(columns).ok_or_else(err)?;
+    if let Some(cap) = max_cells
+        && cells > cap
+    {
+        return Err(err());
+    }
     Ok((
-        u32::try_from(rows).map_err(|_| limit())?,
-        u32::try_from(columns).map_err(|_| limit())?,
+        u32::try_from(rows).map_err(|_| err())?,
+        u32::try_from(columns).map_err(|_| err())?,
     ))
 }
 
 const RULING_CONNECT_GAP_PT: f32 = 6.0;
 
-const TABLE_ROW_INDEX_CELL_SIZE: f32 = 32.0;
-const MAX_TABLE_ROW_INDEX_CELLS: usize = 4096;
-
 struct SpanRowIndex {
-    buckets: BTreeMap<i64, Vec<usize>>,
+    sorted: Vec<(f32, usize)>,
     wide: Vec<usize>,
     span_count: usize,
 }
 
 impl SpanRowIndex {
     fn new(spans: &[TextSpanItem]) -> Self {
-        let mut buckets: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        let mut sorted = Vec::with_capacity(spans.len());
         let mut wide = Vec::new();
         for (index, span) in spans.iter().enumerate() {
             let center_y = (span.bbox.y0 + span.bbox.y1) * 0.5;
             if center_y.is_finite() {
-                let bucket = (center_y / TABLE_ROW_INDEX_CELL_SIZE).floor() as i64;
-                buckets.entry(bucket).or_default().push(index);
+                sorted.push((center_y, index));
             } else {
                 wide.push(index);
             }
         }
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Self {
-            buckets,
+            sorted,
             wide,
             span_count: spans.len(),
         }
     }
 
-    fn candidates(&self, top: f32, bottom: f32) -> Vec<usize> {
+    fn fill_candidates(&self, top: f32, bottom: f32, out: &mut Vec<usize>) {
+        out.clear();
         if !top.is_finite() || !bottom.is_finite() {
-            return (0..self.span_count).collect();
+            out.extend(0..self.span_count);
+            return;
         }
-        let minimum = (top / TABLE_ROW_INDEX_CELL_SIZE).floor() as i64;
-        let maximum = (bottom / TABLE_ROW_INDEX_CELL_SIZE).floor() as i64;
-        let width = maximum.saturating_sub(minimum).saturating_add(1);
-        if width > MAX_TABLE_ROW_INDEX_CELLS as i64 {
-            return (0..self.span_count).collect();
-        }
-        let mut candidates = self.wide.clone();
-        for bucket in minimum..=maximum {
-            if let Some(indices) = self.buckets.get(&bucket) {
-                candidates.extend(indices.iter().copied());
-            }
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-        candidates
+        let lo = self.sorted.partition_point(|&(cy, _)| cy < top);
+        let hi = self.sorted.partition_point(|&(cy, _)| cy <= bottom);
+        out.extend(self.wide.iter().copied());
+        out.extend(self.sorted[lo..hi].iter().map(|&(_, index)| index));
     }
 }
 
@@ -285,9 +286,6 @@ fn detect_ruled_tables(
     }
     Ok(tables)
 }
-
-const RULING_INDEX_CELL_SIZE: f32 = 32.0;
-const MAX_RULING_INDEX_CELLS: usize = 4096;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct RulingKey {
@@ -322,14 +320,6 @@ fn ruling_is_finite(ruling: &RulingSegment) -> bool {
         .all(|value| value.is_finite())
 }
 
-fn ruling_cell_coordinate(value: f32) -> i64 {
-    if value.is_finite() {
-        (value / RULING_INDEX_CELL_SIZE).floor() as i64
-    } else {
-        0
-    }
-}
-
 fn segment_rulings(rulings: &[RulingSegment]) -> Vec<Vec<RulingSegment>> {
     let count = rulings.len();
     let mut parent: Vec<usize> = (0..count).collect();
@@ -349,86 +339,84 @@ fn segment_rulings(rulings: &[RulingSegment]) -> Vec<Vec<RulingSegment>> {
         }
     }
 
-    let mut groups: BTreeMap<RulingKey, Vec<usize>> = BTreeMap::new();
-    let mut representatives = Vec::with_capacity(count);
+    let mut groups: BTreeMap<RulingKey, usize> = BTreeMap::new();
+    let mut finite_reps = Vec::new();
+    let mut wide = Vec::new();
+    let mut horiz_count = 0_usize;
+    let mut vert_count = 0_usize;
     for (index, ruling) in rulings.iter().enumerate() {
         if ruling_is_finite(ruling) {
-            groups.entry(ruling.into()).or_default().push(index);
-        } else {
-            representatives.push(index);
-        }
-    }
-    for indices in groups.values_mut() {
-        indices.sort_unstable();
-        let representative = indices[0];
-        for &index in indices.iter().skip(1) {
-            union(&mut parent, representative, index);
-        }
-        representatives.push(representative);
-    }
-    representatives.sort_unstable();
-
-    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
-    let mut wide = Vec::new();
-    for &representative in &representatives {
-        let ruling = &rulings[representative];
-        if !ruling_is_finite(ruling) {
-            wide.push(representative);
-            continue;
-        }
-        let min_x = ruling.x0.min(ruling.x1) - RULING_CONNECT_GAP_PT;
-        let max_x = ruling.x0.max(ruling.x1) + RULING_CONNECT_GAP_PT;
-        let min_y = ruling.y0.min(ruling.y1) - RULING_CONNECT_GAP_PT;
-        let max_y = ruling.y0.max(ruling.y1) + RULING_CONNECT_GAP_PT;
-        let min_cell_x = ruling_cell_coordinate(min_x);
-        let max_cell_x = ruling_cell_coordinate(max_x);
-        let min_cell_y = ruling_cell_coordinate(min_y);
-        let max_cell_y = ruling_cell_coordinate(max_y);
-        let cell_width = max_cell_x.saturating_sub(min_cell_x).saturating_add(1);
-        let cell_height = max_cell_y.saturating_sub(min_cell_y).saturating_add(1);
-        let cell_count = cell_width.saturating_mul(cell_height);
-        if cell_count <= MAX_RULING_INDEX_CELLS as i64 {
-            for cell_x in min_cell_x..=max_cell_x {
-                for cell_y in min_cell_y..=max_cell_y {
-                    grid.entry((cell_x, cell_y))
-                        .or_default()
-                        .push(representative);
-                }
-            }
-        } else {
-            wide.push(representative);
-        }
-    }
-
-    let mut pairs = BTreeSet::new();
-    for indices in grid.values() {
-        for (offset, &left) in indices.iter().enumerate() {
-            for &right in indices.iter().skip(offset + 1) {
-                let (left, right) = if left < right {
-                    (left, right)
+            if let Some(&rep) = groups.get(&ruling.into()) {
+                union(&mut parent, rep, index);
+            } else {
+                groups.insert(ruling.into(), index);
+                finite_reps.push(index);
+                let dx = (ruling.x1 - ruling.x0).abs();
+                let dy = (ruling.y1 - ruling.y0).abs();
+                if dy <= dx {
+                    horiz_count += 1;
                 } else {
-                    (right, left)
-                };
-                if left != right && rulings_near(&rulings[left], &rulings[right]) {
-                    pairs.insert((left, right));
+                    vert_count += 1;
                 }
             }
+        } else {
+            wide.push(index);
         }
+    }
+    let sweep_y = horiz_count >= vert_count;
+    let mut events: Vec<(f32, f32, usize)> = finite_reps
+        .iter()
+        .map(|&rep| {
+            let r = &rulings[rep];
+            let (lo, hi) = if sweep_y {
+                (r.y0.min(r.y1), r.y0.max(r.y1))
+            } else {
+                (r.x0.min(r.x1), r.x0.max(r.x1))
+            };
+            (lo, hi, rep)
+        })
+        .collect();
+    events.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    struct OrdF32(u32);
+
+    impl OrdF32 {
+        fn new(value: f32) -> Self {
+            let bits = value.to_bits();
+            let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+            Self(bits ^ mask)
+        }
+    }
+
+    let mut active_end: BinaryHeap<Reverse<(OrdF32, usize)>> = BinaryHeap::new();
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    for (lo, hi, rep) in events {
+        while let Some(&Reverse((end_key, expired_rep))) = active_end.peek() {
+            if end_key < OrdF32::new(lo) {
+                active_end.pop();
+                active.remove(&expired_rep);
+            } else {
+                break;
+            }
+        }
+        let current = &rulings[rep];
+        for &other_rep in &active {
+            if find(&mut parent, rep) != find(&mut parent, other_rep)
+                && rulings_near(current, &rulings[other_rep])
+            {
+                union(&mut parent, rep, other_rep);
+            }
+        }
+        active.insert(rep);
+        active_end.push(Reverse((OrdF32::new(hi + RULING_CONNECT_GAP_PT), rep)));
     }
     for &left in &wide {
-        for &right in &representatives {
+        for &right in finite_reps.iter().chain(wide.iter()) {
             if left != right && rulings_near(&rulings[left], &rulings[right]) {
-                let pair = if left < right {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                pairs.insert(pair);
+                union(&mut parent, left, right);
             }
         }
-    }
-    for (left, right) in pairs {
-        union(&mut parent, left, right);
     }
 
     let mut components: BTreeMap<usize, Vec<RulingSegment>> = BTreeMap::new();
@@ -550,9 +538,11 @@ fn build_ruled_table(
     let bbox = Rect::new(x0, y0, x1, y1)?;
 
     let mut cells = Vec::new();
+    let mut candidate_scratch = Vec::new();
     for r in 0..rows {
         let row_top = clustered_y[r as usize];
         let row_bot = clustered_y[(r + 1) as usize];
+        span_index.fill_candidates(row_top, row_bot, &mut candidate_scratch);
         let mut c = 0;
         while c < cols {
             let col_left = clustered_x[c as usize];
@@ -571,10 +561,9 @@ fn build_ruled_table(
 
             let cell_bbox = Some(Rect::new(col_left, row_top, col_right, row_bot)?);
 
-            let mut cell_spans: Vec<&TextSpanItem> = span_index
-                .candidates(row_top, row_bot)
-                .into_iter()
-                .filter_map(|index| spans.get(index))
+            let mut cell_spans: Vec<&TextSpanItem> = candidate_scratch
+                .iter()
+                .filter_map(|&index| spans.get(index))
                 .filter(|s| {
                     let cx = (s.bbox.x0 + s.bbox.x1) * 0.5;
                     let cy = (s.bbox.y0 + s.bbox.y1) * 0.5;
@@ -650,12 +639,14 @@ fn build_ruled_table(
     }))
 }
 
-fn merge_contiguous_line_spans(spans: &[TextSpanItem]) -> Result<Vec<TextSpanItem>, DocsightError> {
+fn merge_contiguous_line_spans(
+    spans: &[&TextSpanItem],
+) -> Result<Vec<TextSpanItem>, DocsightError> {
     if spans.is_empty() {
         return Ok(Vec::new());
     }
-    let mut merged: Vec<TextSpanItem> = Vec::new();
-    for span in spans {
+    let mut merged: Vec<TextSpanItem> = Vec::with_capacity(spans.len());
+    for &span in spans {
         if let Some(last) = merged.last_mut() {
             let gap = span.bbox.x0 - last.bbox.x1;
             let font_size = last.font_size.max(span.font_size);
@@ -851,44 +842,81 @@ pub fn canonical_table_digest(table: &TableBlock) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn cell_sort_key(cell: &TableCell) -> (u32, u32, u32, u32, &[u8]) {
+    (
+        cell.row,
+        cell.column,
+        cell.row_span,
+        cell.column_span,
+        cell.text.as_bytes(),
+    )
+}
+
+fn snapshot_from_cell(cell: &TableCell) -> TableCellSnapshot {
+    TableCellSnapshot {
+        row_span: cell.row_span,
+        column_span: cell.column_span,
+        text: cell.text.clone(),
+    }
+}
+
+fn cells_equal(left: &TableCell, right: &TableCell) -> bool {
+    left.row_span == right.row_span
+        && left.column_span == right.column_span
+        && left.text == right.text
+}
+
 pub fn diff_table_cells(before: &TableBlock, after: &TableBlock) -> TableDiffSummary {
-    let before_map = grouped_cell_snapshots(before);
-    let after_map = grouped_cell_snapshots(after);
-    let mut coordinates: BTreeSet<(u32, u32)> = before_map.keys().copied().collect();
-    coordinates.extend(after_map.keys().copied());
+    let mut before_cells: Vec<&TableCell> = before.cells.iter().collect();
+    let mut after_cells: Vec<&TableCell> = after.cells.iter().collect();
+    before_cells.sort_unstable_by_key(|cell| cell_sort_key(cell));
+    after_cells.sort_unstable_by_key(|cell| cell_sort_key(cell));
+
     let mut deltas = Vec::new();
-    for (row, column) in coordinates {
-        let before_cells = before_map
-            .get(&(row, column))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let after_cells = after_map
-            .get(&(row, column))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let count = before_cells.len().max(after_cells.len());
-        for index in 0..count {
-            match (before_cells.get(index), after_cells.get(index)) {
-                (Some(prev), Some(next)) if prev != next => deltas.push(TableCellDelta {
-                    row,
-                    column,
-                    kind: TableCellChangeKind::Modified,
-                    before: Some(prev.clone()),
-                    after: Some(next.clone()),
-                }),
+    let mut bi = 0_usize;
+    let mut ai = 0_usize;
+    while bi < before_cells.len() || ai < after_cells.len() {
+        let coord = match (before_cells.get(bi), after_cells.get(ai)) {
+            (Some(b), Some(a)) => (b.row, b.column).min((a.row, a.column)),
+            (Some(b), None) => (b.row, b.column),
+            (None, Some(a)) => (a.row, a.column),
+            (None, None) => break,
+        };
+        let b_start = bi;
+        while bi < before_cells.len() && (before_cells[bi].row, before_cells[bi].column) == coord {
+            bi += 1;
+        }
+        let a_start = ai;
+        while ai < after_cells.len() && (after_cells[ai].row, after_cells[ai].column) == coord {
+            ai += 1;
+        }
+        let b_group = &before_cells[b_start..bi];
+        let a_group = &after_cells[a_start..ai];
+        let count = b_group.len().max(a_group.len());
+        for idx in 0..count {
+            match (b_group.get(idx), a_group.get(idx)) {
+                (Some(prev), Some(next)) if !cells_equal(prev, next) => {
+                    deltas.push(TableCellDelta {
+                        row: coord.0,
+                        column: coord.1,
+                        kind: TableCellChangeKind::Modified,
+                        before: Some(snapshot_from_cell(prev)),
+                        after: Some(snapshot_from_cell(next)),
+                    })
+                }
                 (Some(prev), None) => deltas.push(TableCellDelta {
-                    row,
-                    column,
+                    row: coord.0,
+                    column: coord.1,
                     kind: TableCellChangeKind::Removed,
-                    before: Some(prev.clone()),
+                    before: Some(snapshot_from_cell(prev)),
                     after: None,
                 }),
                 (None, Some(next)) => deltas.push(TableCellDelta {
-                    row,
-                    column,
+                    row: coord.0,
+                    column: coord.1,
                     kind: TableCellChangeKind::Added,
                     before: None,
-                    after: Some(next.clone()),
+                    after: Some(snapshot_from_cell(next)),
                 }),
                 _ => {}
             }
@@ -905,42 +933,100 @@ pub fn diff_table_cells(before: &TableBlock, after: &TableBlock) -> TableDiffSum
     }
 }
 
-fn grouped_cell_snapshots(table: &TableBlock) -> BTreeMap<(u32, u32), Vec<TableCellSnapshot>> {
-    let mut grouped: BTreeMap<(u32, u32), Vec<TableCellSnapshot>> = BTreeMap::new();
-    for cell in &table.cells {
-        grouped
-            .entry((cell.row, cell.column))
-            .or_default()
-            .push(TableCellSnapshot {
-                row_span: cell.row_span,
-                column_span: cell.column_span,
-                text: cell.text.clone(),
-            });
+const MAX_TABLE_EXPORT_AMPLIFICATION: u64 = 256;
+
+fn unique_position_count_sorted(sorted: &[&TableCell]) -> u64 {
+    let mut count = 0_u64;
+    let mut last: Option<(u32, u32)> = None;
+    for cell in sorted {
+        let pos = (cell.row, cell.column);
+        if last != Some(pos) {
+            last = Some(pos);
+            count = count.saturating_add(1);
+        }
     }
-    for snapshots in grouped.values_mut() {
-        snapshots.sort_by(|left, right| {
-            (left.row_span, left.column_span, left.text.as_bytes()).cmp(&(
-                right.row_span,
-                right.column_span,
-                right.text.as_bytes(),
-            ))
+    count
+}
+
+fn has_excessive_unbacked_dimensions(table: &TableBlock, unique_cells: u64) -> bool {
+    let declared = u64::from(table.rows).saturating_mul(u64::from(table.columns));
+    declared
+        > unique_cells
+            .max(1)
+            .saturating_mul(MAX_TABLE_EXPORT_AMPLIFICATION)
+}
+
+fn checked_table_export_dimensions(
+    table: &TableBlock,
+    sorted: &[&TableCell],
+) -> Result<(usize, usize), DocsightError> {
+    let dims = checked_table_dimensions(table)?;
+    if has_excessive_unbacked_dimensions(table, unique_position_count_sorted(sorted)) {
+        return Err(DocsightError::MalformedDocument {
+            message: "table declares excessive unbacked rows or columns".to_owned(),
         });
     }
-    grouped
+    Ok(dims)
 }
 
 pub fn table_to_tsv_string(table: &TableBlock) -> String {
-    let rows = table.rows as usize;
-    let mut grid = vec![Vec::new(); rows];
-    for cell in &table.cells {
-        if let Some(row) = grid.get_mut(cell.row as usize) {
-            row.push(cell.text.clone());
+    if table.rows == 0 {
+        return String::new();
+    }
+    let mut sorted: Vec<&TableCell> = table
+        .cells
+        .iter()
+        .filter(|cell| cell.row < table.rows)
+        .collect();
+    sorted.sort_by_key(|cell| cell.row);
+    let declared = u64::from(table.rows).saturating_mul(u64::from(table.columns));
+    let excessive = if declared <= MAX_TABLE_EXPORT_AMPLIFICATION {
+        false
+    } else {
+        let mut positions: Vec<(u32, u32)> =
+            sorted.iter().map(|cell| (cell.row, cell.column)).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        has_excessive_unbacked_dimensions(table, positions.len() as u64)
+    };
+    let mut output = String::new();
+    if excessive {
+        let mut first_row = true;
+        let mut idx = 0_usize;
+        while idx < sorted.len() {
+            let row = sorted[idx].row;
+            if !first_row {
+                output.push('\n');
+            }
+            first_row = false;
+            let mut first_col = true;
+            while idx < sorted.len() && sorted[idx].row == row {
+                if !first_col {
+                    output.push('\t');
+                }
+                first_col = false;
+                output.push_str(&sorted[idx].text);
+                idx += 1;
+            }
+        }
+        return output;
+    }
+    let mut idx = 0_usize;
+    for row in 0..table.rows {
+        if row > 0 {
+            output.push('\n');
+        }
+        let mut first_col = true;
+        while idx < sorted.len() && sorted[idx].row == row {
+            if !first_col {
+                output.push('\t');
+            }
+            first_col = false;
+            output.push_str(&sorted[idx].text);
+            idx += 1;
         }
     }
-    grid.into_iter()
-        .map(|row| row.join("\t"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    output
 }
 
 pub fn table_has_non_whitespace_text(table: &TableBlock) -> bool {
@@ -975,6 +1061,10 @@ fn canonical_table_payload(table: &TableBlock, semantic_only: bool) -> Canonical
         detector: &table.detector,
         geometry_status: semantic_only.then_some("semantic_only"),
     }
+}
+
+pub fn table_json<'a>(table: &'a TableBlock, semantic_only: bool) -> impl Serialize + 'a {
+    canonical_table_payload(table, semantic_only)
 }
 
 pub fn write_table_json(
@@ -1042,11 +1132,6 @@ fn decimal_digits_usize(mut value: usize) -> usize {
         digits += 1;
     }
     digits
-}
-
-enum MarkdownSlot<'a> {
-    Primary(&'a str),
-    Merged(usize, usize),
 }
 
 fn markdown_escaped_width(text: &str) -> usize {
@@ -1138,6 +1223,65 @@ fn write_markdown_escaped(out: &mut impl fmt::Write, text: &str) -> Result<(), D
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ActiveSpan {
+    row_end: u32,
+    col_start: u32,
+    col_end: u32,
+    origin_row: u32,
+    origin_col: u32,
+}
+
+fn sorted_in_bounds_cells(table: &TableBlock) -> Vec<&TableCell> {
+    let mut cells: Vec<&TableCell> = table
+        .cells
+        .iter()
+        .filter(|cell| cell.row < table.rows && cell.column < table.columns)
+        .collect();
+    cells.sort_by_key(|cell| (cell.row, cell.column));
+    cells
+}
+
+fn active_span_covering(spans: &[ActiveSpan], col: u32) -> Option<(u32, u32)> {
+    spans
+        .iter()
+        .find(|span| span.col_start <= col && col < span.col_end)
+        .map(|span| (span.origin_row, span.origin_col))
+}
+
+fn merged_label_width(origin_row: u32, origin_col: u32) -> usize {
+    11_usize
+        .saturating_add(decimal_digits_usize(origin_row as usize))
+        .saturating_add(decimal_digits_usize(origin_col as usize))
+}
+
+fn resolve_markdown_slot<'a>(
+    cell_text: Option<&'a str>,
+    active_spans: &[ActiveSpan],
+    active_row_span: Option<(u32, u32, u32)>,
+    col: u32,
+) -> Option<MarkdownSlot<'a>> {
+    if let Some(text) = cell_text
+        && !text.is_empty()
+    {
+        return Some(MarkdownSlot::Primary(text));
+    }
+    if let Some((origin_row, origin_col)) = active_span_covering(active_spans, col) {
+        return Some(MarkdownSlot::Merged(origin_row, origin_col));
+    }
+    if let Some((col_end, origin_row, origin_col)) = active_row_span
+        && col < col_end
+    {
+        return Some(MarkdownSlot::Merged(origin_row, origin_col));
+    }
+    cell_text.map(MarkdownSlot::Primary)
+}
+
+enum MarkdownSlot<'a> {
+    Primary(&'a str),
+    Merged(u32, u32),
+}
+
 fn write_markdown_separator_row(
     out: &mut impl fmt::Write,
     widths: &[usize],
@@ -1157,90 +1301,184 @@ pub fn write_table_markdown(
     out: &mut impl fmt::Write,
 ) -> Result<(), DocsightError> {
     const SPACES: &str = "                                                                ";
-    let (rows, columns) = checked_table_dimensions(table)?;
+    let sorted = sorted_in_bounds_cells(table);
+    let (rows, columns) = checked_table_export_dimensions(table, &sorted)?;
     if columns == 0 || rows == 0 {
         return Ok(());
     }
-    let mut slots: BTreeMap<(usize, usize), MarkdownSlot<'_>> = BTreeMap::new();
-    for cell in &table.cells {
-        let row = cell.row as usize;
-        let col = cell.column as usize;
-        if row >= rows || col >= columns {
-            continue;
+    let mut col_widths: Vec<usize> = vec![3_usize; columns];
+    let mut active_spans: Vec<ActiveSpan> = Vec::new();
+    let mut row_cells: Vec<(u32, &str)> = Vec::new();
+    let mut idx = 0_usize;
+    for row in 0..table.rows {
+        active_spans.retain(|span| span.row_end > row);
+        row_cells.clear();
+        let row_start = idx;
+        while idx < sorted.len() && sorted[idx].row == row {
+            let cell = sorted[idx];
+            if let Some(last) = row_cells.last_mut().filter(|(col, _)| *col == cell.column) {
+                last.1 = cell.text.as_str();
+            } else {
+                row_cells.push((cell.column, cell.text.as_str()));
+            }
+            idx += 1;
         }
-        let row_span = (cell.row_span as usize).max(1);
-        let col_span = (cell.column_span as usize).max(1);
-        let row_end = row.saturating_add(row_span).min(rows);
-        let col_end = col.saturating_add(col_span).min(columns);
-        for rr in row..row_end {
-            for cc in col..col_end {
-                if rr == row && cc == col {
-                    slots.insert((rr, cc), MarkdownSlot::Primary(cell.text.as_str()));
-                } else {
-                    let is_empty = match slots.get(&(rr, cc)) {
-                        None => true,
-                        Some(MarkdownSlot::Primary(text)) => text.is_empty(),
-                        Some(MarkdownSlot::Merged(_, _)) => false,
+        if !row_cells.is_empty() || !active_spans.is_empty() {
+            let mut cell_ptr = 0_usize;
+            let mut span_ptr = row_start;
+            let mut active_row_span: Option<(u32, u32, u32)> = None;
+            for (col_pos, width_slot) in col_widths.iter_mut().enumerate() {
+                let col = col_pos as u32;
+                while cell_ptr < row_cells.len() && row_cells[cell_ptr].0 < col {
+                    cell_ptr += 1;
+                }
+                let cell_text = row_cells
+                    .get(cell_ptr)
+                    .filter(|(c, _)| *c == col)
+                    .map(|&(_, text)| text);
+                let width =
+                    match resolve_markdown_slot(cell_text, &active_spans, active_row_span, col) {
+                        Some(MarkdownSlot::Primary(text)) => markdown_escaped_width(text),
+                        Some(MarkdownSlot::Merged(origin_row, origin_col)) => {
+                            merged_label_width(origin_row, origin_col)
+                        }
+                        None => 0,
                     };
-                    if is_empty {
-                        slots.insert((rr, cc), MarkdownSlot::Merged(row, col));
+                *width_slot = (*width_slot).max(width);
+                while span_ptr < idx && sorted[span_ptr].column <= col {
+                    let cell = sorted[span_ptr];
+                    if cell.column == col {
+                        let col_end = cell
+                            .column
+                            .saturating_add(cell.column_span.max(1))
+                            .min(table.columns);
+                        if col_end > col.saturating_add(1)
+                            && active_row_span.is_none_or(|(end, _, _)| col >= end)
+                        {
+                            active_row_span = Some((col_end, cell.row, cell.column));
+                        }
                     }
+                    span_ptr += 1;
                 }
             }
-        }
-    }
-
-    let mut widths = vec![3_usize; columns];
-    for (&(_, col), slot) in &slots {
-        let width = match slot {
-            MarkdownSlot::Primary(text) => markdown_escaped_width(text),
-            MarkdownSlot::Merged(row, origin_col) => 11_usize
-                .saturating_add(decimal_digits_usize(*row))
-                .saturating_add(decimal_digits_usize(*origin_col)),
-        };
-        if let Some(entry) = widths.get_mut(col) {
-            *entry = (*entry).max(width);
+            for cell in &sorted[row_start..idx] {
+                let row_end = cell
+                    .row
+                    .saturating_add(cell.row_span.max(1))
+                    .min(table.rows);
+                let col_end = cell
+                    .column
+                    .saturating_add(cell.column_span.max(1))
+                    .min(table.columns);
+                if row_end > cell.row.saturating_add(1) {
+                    active_spans.push(ActiveSpan {
+                        row_end,
+                        col_start: cell.column,
+                        col_end,
+                        origin_row: cell.row,
+                        origin_col: cell.column,
+                    });
+                }
+            }
         }
     }
 
     let header_rows = table.header_rows as usize;
     if header_rows == 0 {
         out.write_char('|').map_err(|_| table_fmt_error())?;
-        for &width in &widths {
+        for &width in &col_widths {
             out.write_char(' ').map_err(|_| table_fmt_error())?;
             write_repeated_ascii(out, SPACES, width)?;
             out.write_str(" |").map_err(|_| table_fmt_error())?;
         }
         out.write_char('\n').map_err(|_| table_fmt_error())?;
-        write_markdown_separator_row(out, &widths)?;
+        write_markdown_separator_row(out, &col_widths)?;
     }
 
     let separator_after = header_rows.min(rows).saturating_sub(1);
-    for row_index in 0..rows {
+    active_spans.clear();
+    idx = 0;
+    for row in 0..table.rows {
+        active_spans.retain(|span| span.row_end > row);
+        row_cells.clear();
+        let row_start = idx;
+        while idx < sorted.len() && sorted[idx].row == row {
+            let cell = sorted[idx];
+            if let Some(last) = row_cells.last_mut().filter(|(col, _)| *col == cell.column) {
+                last.1 = cell.text.as_str();
+            } else {
+                row_cells.push((cell.column, cell.text.as_str()));
+            }
+            idx += 1;
+        }
         out.write_char('|').map_err(|_| table_fmt_error())?;
-        for (col_index, &width) in widths.iter().enumerate() {
+        let mut cell_ptr = 0_usize;
+        let mut span_ptr = row_start;
+        let mut active_row_span: Option<(u32, u32, u32)> = None;
+        for (col_pos, &col_width) in col_widths.iter().enumerate() {
+            let col = col_pos as u32;
+            while cell_ptr < row_cells.len() && row_cells[cell_ptr].0 < col {
+                cell_ptr += 1;
+            }
+            let cell_text = row_cells
+                .get(cell_ptr)
+                .filter(|(c, _)| *c == col)
+                .map(|&(_, text)| text);
             out.write_char(' ').map_err(|_| table_fmt_error())?;
-            let cell_width = match slots.get(&(row_index, col_index)) {
-                Some(MarkdownSlot::Primary(text)) => {
-                    write_markdown_escaped(out, text)?;
-                    markdown_escaped_width(text)
-                }
-                Some(MarkdownSlot::Merged(origin_row, origin_col)) => {
-                    write!(out, "(merged r{origin_row}c{origin_col})")
-                        .map_err(|_| table_fmt_error())?;
-                    11_usize
-                        .saturating_add(decimal_digits_usize(*origin_row))
-                        .saturating_add(decimal_digits_usize(*origin_col))
-                }
-                None => 0,
-            };
-            let padding = width.saturating_sub(cell_width);
+            let cell_width =
+                match resolve_markdown_slot(cell_text, &active_spans, active_row_span, col) {
+                    Some(MarkdownSlot::Primary(text)) => {
+                        write_markdown_escaped(out, text)?;
+                        markdown_escaped_width(text)
+                    }
+                    Some(MarkdownSlot::Merged(origin_row, origin_col)) => {
+                        write!(out, "(merged r{origin_row}c{origin_col})")
+                            .map_err(|_| table_fmt_error())?;
+                        merged_label_width(origin_row, origin_col)
+                    }
+                    None => 0,
+                };
+            let padding = col_width.saturating_sub(cell_width);
             write_repeated_ascii(out, SPACES, padding)?;
             out.write_str(" |").map_err(|_| table_fmt_error())?;
+            while span_ptr < idx && sorted[span_ptr].column <= col {
+                let cell = sorted[span_ptr];
+                if cell.column == col {
+                    let col_end = cell
+                        .column
+                        .saturating_add(cell.column_span.max(1))
+                        .min(table.columns);
+                    if col_end > col.saturating_add(1)
+                        && active_row_span.is_none_or(|(end, _, _)| col >= end)
+                    {
+                        active_row_span = Some((col_end, cell.row, cell.column));
+                    }
+                }
+                span_ptr += 1;
+            }
         }
         out.write_char('\n').map_err(|_| table_fmt_error())?;
-        if header_rows > 0 && row_index == separator_after {
-            write_markdown_separator_row(out, &widths)?;
+        if header_rows > 0 && row as usize == separator_after {
+            write_markdown_separator_row(out, &col_widths)?;
+        }
+        for cell in &sorted[row_start..idx] {
+            let row_end = cell
+                .row
+                .saturating_add(cell.row_span.max(1))
+                .min(table.rows);
+            let col_end = cell
+                .column
+                .saturating_add(cell.column_span.max(1))
+                .min(table.columns);
+            if row_end > cell.row.saturating_add(1) {
+                active_spans.push(ActiveSpan {
+                    row_end,
+                    col_start: cell.column,
+                    col_end,
+                    origin_row: cell.row,
+                    origin_col: cell.column,
+                });
+            }
         }
     }
     Ok(())
@@ -1250,16 +1488,6 @@ pub fn table_to_markdown(table: &TableBlock) -> Result<String, DocsightError> {
     let mut output = String::new();
     write_table_markdown(table, &mut output)?;
     Ok(output)
-}
-
-fn sparse_cell_texts(table: &TableBlock) -> BTreeMap<(u32, u32), &str> {
-    let mut cells = BTreeMap::new();
-    for cell in &table.cells {
-        if cell.row < table.rows && cell.column < table.columns {
-            cells.insert((cell.row, cell.column), cell.text.as_str());
-        }
-    }
-    cells
 }
 
 fn write_csv_cell(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightError> {
@@ -1289,18 +1517,43 @@ fn write_csv_cell(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightE
 }
 
 pub fn write_table_csv(table: &TableBlock, out: &mut impl fmt::Write) -> Result<(), DocsightError> {
-    let (rows, columns) = checked_table_dimensions(table)?;
+    write_delimited_table(table, ',', write_csv_cell, out)
+}
+
+fn write_delimited_table<W: fmt::Write>(
+    table: &TableBlock,
+    delimiter: char,
+    write_cell: impl Fn(&mut W, &str) -> Result<(), DocsightError>,
+    out: &mut W,
+) -> Result<(), DocsightError> {
+    let sorted = sorted_in_bounds_cells(table);
+    let (rows, columns) = checked_table_export_dimensions(table, &sorted)?;
     if columns == 0 || rows == 0 {
         return Ok(());
     }
-    let cells = sparse_cell_texts(table);
+    let mut row_cells: Vec<(u32, &str)> = Vec::new();
+    let mut idx = 0_usize;
     for row in 0..table.rows {
+        row_cells.clear();
+        while idx < sorted.len() && sorted[idx].row == row {
+            let cell = sorted[idx];
+            if let Some(last) = row_cells.last_mut().filter(|(col, _)| *col == cell.column) {
+                last.1 = cell.text.as_str();
+            } else {
+                row_cells.push((cell.column, cell.text.as_str()));
+            }
+            idx += 1;
+        }
+        let mut cell_ptr = 0_usize;
         for col in 0..table.columns {
             if col > 0 {
-                out.write_char(',').map_err(|_| table_fmt_error())?;
+                out.write_char(delimiter).map_err(|_| table_fmt_error())?;
             }
-            if let Some(&text) = cells.get(&(row, col)) {
-                write_csv_cell(out, text)?;
+            while cell_ptr < row_cells.len() && row_cells[cell_ptr].0 < col {
+                cell_ptr += 1;
+            }
+            if let Some(&(_, text)) = row_cells.get(cell_ptr).filter(|(c, _)| *c == col) {
+                write_cell(out, text)?;
             }
         }
         out.write_char('\n').map_err(|_| table_fmt_error())?;
@@ -1334,23 +1587,7 @@ fn write_tsv_cell(out: &mut impl fmt::Write, text: &str) -> Result<(), DocsightE
 }
 
 pub fn write_table_tsv(table: &TableBlock, out: &mut impl fmt::Write) -> Result<(), DocsightError> {
-    let (rows, columns) = checked_table_dimensions(table)?;
-    if columns == 0 || rows == 0 {
-        return Ok(());
-    }
-    let cells = sparse_cell_texts(table);
-    for row in 0..table.rows {
-        for col in 0..table.columns {
-            if col > 0 {
-                out.write_char('\t').map_err(|_| table_fmt_error())?;
-            }
-            if let Some(&text) = cells.get(&(row, col)) {
-                write_tsv_cell(out, text)?;
-            }
-        }
-        out.write_char('\n').map_err(|_| table_fmt_error())?;
-    }
-    Ok(())
+    write_delimited_table(table, '\t', write_tsv_cell, out)
 }
 
 pub fn table_to_tsv(table: &TableBlock) -> Result<String, DocsightError> {
@@ -1388,62 +1625,72 @@ pub fn write_table_html(
     table: &TableBlock,
     out: &mut impl fmt::Write,
 ) -> Result<(), DocsightError> {
-    checked_table_dimensions(table)?;
+    let sorted = sorted_in_bounds_cells(table);
+    checked_table_export_dimensions(table, &sorted)?;
     out.write_str("<table>\n").map_err(|_| table_fmt_error())?;
-    let mut grid_cells: BTreeMap<(u32, u32), &TableCell> = BTreeMap::new();
-    for cell in &table.cells {
-        grid_cells.insert((cell.row, cell.column), cell);
-    }
-    let mut occupied: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut active_spans: Vec<(u32, u32, u32)> = Vec::new();
+    let mut row_cells: Vec<&TableCell> = Vec::new();
+    let mut idx = 0_usize;
     for r in 0..table.rows {
+        active_spans.retain(|&(row_end, _, _)| row_end > r);
+        row_cells.clear();
+        while idx < sorted.len() && sorted[idx].row == r {
+            let cell = sorted[idx];
+            if let Some(last) = row_cells
+                .last_mut()
+                .filter(|prev| prev.column == cell.column)
+            {
+                *last = cell;
+            } else {
+                row_cells.push(cell);
+            }
+            idx += 1;
+        }
         out.write_str("  <tr>\n").map_err(|_| table_fmt_error())?;
-        for c in 0..table.columns {
-            if occupied.contains(&(r, c)) {
+        for &cell in &row_cells {
+            let c = cell.column;
+            if active_spans
+                .iter()
+                .any(|&(_, col_start, col_end)| col_start <= c && c < col_end)
+            {
                 continue;
             }
-            if let Some(cell) = grid_cells.get(&(r, c)) {
-                let row_span = cell.row_span.max(1);
-                let column_span = cell.column_span.max(1);
-                row_span
-                    .checked_mul(column_span)
-                    .ok_or_else(|| DocsightError::ResourceLimit {
-                        resource: "table cell span".to_owned(),
-                        limit: u64::from(u32::MAX),
-                    })?;
-                let row_end = r
-                    .checked_add(row_span)
-                    .ok_or_else(|| DocsightError::ResourceLimit {
-                        resource: "table cell row span".to_owned(),
-                        limit: u64::from(table.rows),
-                    })?
-                    .min(table.rows);
-                let column_end = c
-                    .checked_add(column_span)
-                    .ok_or_else(|| DocsightError::ResourceLimit {
-                        resource: "table cell column span".to_owned(),
-                        limit: u64::from(table.columns),
-                    })?
-                    .min(table.columns);
-                for rr in r..row_end {
-                    for cc in c..column_end {
-                        if rr == r && cc == c {
-                            continue;
-                        }
-                        occupied.insert((rr, cc));
-                    }
-                }
-                let tag = if r < table.header_rows { "th" } else { "td" };
-                write!(out, "    <{tag}").map_err(|_| table_fmt_error())?;
-                if row_span > 1 {
-                    write!(out, " rowspan=\"{row_span}\"").map_err(|_| table_fmt_error())?;
-                }
-                if column_span > 1 {
-                    write!(out, " colspan=\"{column_span}\"").map_err(|_| table_fmt_error())?;
-                }
-                out.write_char('>').map_err(|_| table_fmt_error())?;
-                write_html_escaped(out, &cell.text)?;
-                writeln!(out, "</{tag}>").map_err(|_| table_fmt_error())?;
+            let row_span = cell.row_span.max(1);
+            let column_span = cell.column_span.max(1);
+            row_span
+                .checked_mul(column_span)
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "table cell span".to_owned(),
+                    limit: u64::from(u32::MAX),
+                })?;
+            let row_end = r
+                .checked_add(row_span)
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "table cell row span".to_owned(),
+                    limit: u64::from(table.rows),
+                })?
+                .min(table.rows);
+            let column_end = c
+                .checked_add(column_span)
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "table cell column span".to_owned(),
+                    limit: u64::from(table.columns),
+                })?
+                .min(table.columns);
+            if row_end > r.saturating_add(1) || column_end > c.saturating_add(1) {
+                active_spans.push((row_end, c, column_end));
             }
+            let tag = if r < table.header_rows { "th" } else { "td" };
+            write!(out, "    <{tag}").map_err(|_| table_fmt_error())?;
+            if row_span > 1 {
+                write!(out, " rowspan=\"{row_span}\"").map_err(|_| table_fmt_error())?;
+            }
+            if column_span > 1 {
+                write!(out, " colspan=\"{column_span}\"").map_err(|_| table_fmt_error())?;
+            }
+            out.write_char('>').map_err(|_| table_fmt_error())?;
+            write_html_escaped(out, &cell.text)?;
+            writeln!(out, "</{tag}>").map_err(|_| table_fmt_error())?;
         }
         out.write_str("  </tr>\n").map_err(|_| table_fmt_error())?;
     }
@@ -1848,7 +2095,7 @@ mod tests {
 
     #[test]
     fn alignment_preserves_spaces_between_words() -> Result<(), Box<dyn std::error::Error>> {
-        let spans = vec![
+        let spans = [
             TextSpanItem {
                 text: "PRIMEIRA".into(),
                 bbox: Rect::new(30.0, 50.0, 80.0, 62.0)?,
@@ -1862,7 +2109,8 @@ mod tests {
                 bold: false,
             },
         ];
-        let merged = merge_contiguous_line_spans(&spans)?;
+        let refs: Vec<&TextSpanItem> = spans.iter().collect();
+        let merged = merge_contiguous_line_spans(&refs)?;
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "PRIMEIRA");
         assert_eq!(merged[1].text, "SEGUNDA");
@@ -1989,7 +2237,7 @@ mod tests {
 
     #[test]
     fn alignment_handles_different_font_sizes() -> Result<(), Box<dyn std::error::Error>> {
-        let large_spans = vec![
+        let large_spans = [
             TextSpanItem {
                 text: "TITU".into(),
                 bbox: Rect::new(30.0, 50.0, 80.0, 68.0)?,
@@ -2003,11 +2251,12 @@ mod tests {
                 bold: true,
             },
         ];
-        let merged_large = merge_contiguous_line_spans(&large_spans)?;
+        let refs: Vec<&TextSpanItem> = large_spans.iter().collect();
+        let merged_large = merge_contiguous_line_spans(&refs)?;
         assert_eq!(merged_large.len(), 1);
         assert_eq!(merged_large[0].text, "TITULO");
 
-        let small_spans = vec![
+        let small_spans = [
             TextSpanItem {
                 text: "SUB".into(),
                 bbox: Rect::new(30.0, 50.0, 50.0, 58.0)?,
@@ -2021,7 +2270,8 @@ mod tests {
                 bold: false,
             },
         ];
-        let merged_small = merge_contiguous_line_spans(&small_spans)?;
+        let refs: Vec<&TextSpanItem> = small_spans.iter().collect();
+        let merged_small = merge_contiguous_line_spans(&refs)?;
         assert_eq!(merged_small.len(), 1);
         assert_eq!(merged_small[0].text, "SUBTITULO");
         Ok(())
@@ -2029,7 +2279,7 @@ mod tests {
 
     #[test]
     fn merge_contiguous_line_spans_rejects_invalid_rect() {
-        let spans = vec![
+        let spans = [
             TextSpanItem {
                 text: "Hel".into(),
                 bbox: Rect {
@@ -2053,8 +2303,9 @@ mod tests {
                 bold: false,
             },
         ];
+        let refs: Vec<&TextSpanItem> = spans.iter().collect();
         assert!(matches!(
-            merge_contiguous_line_spans(&spans),
+            merge_contiguous_line_spans(&refs),
             Err(DocsightError::InvalidArgument { .. })
         ));
     }
@@ -2186,15 +2437,28 @@ mod inference_limit_tests {
     #[test]
     fn inferred_grid_budget_checks_boundaries_and_overflow() -> Result<(), DocsightError> {
         assert_eq!(
-            checked_grid_size(1, MAX_INFERRED_TABLE_CELLS - 1)?.1,
+            checked_grid_size_with_limit(
+                1,
+                MAX_INFERRED_TABLE_CELLS - 1,
+                Some(MAX_INFERRED_TABLE_CELLS),
+            )?
+            .1,
             262_143
         );
         assert_eq!(checked_grid_size(512, 512)?, (512, 512));
-        for (rows, columns) in [(1, MAX_INFERRED_TABLE_CELLS + 1), (usize::MAX, 2)] {
-            assert!(
-                matches!(checked_grid_size(rows, columns), Err(DocsightError::ResourceLimit { resource, limit }) if resource == "inferred PDF table cells" && limit == 262_144)
-            );
-        }
+        assert!(checked_grid_size(1, MAX_INFERRED_TABLE_CELLS + 1).is_ok());
+        assert!(matches!(
+            checked_grid_size_with_limit(
+                1,
+                MAX_INFERRED_TABLE_CELLS + 1,
+                Some(MAX_INFERRED_TABLE_CELLS),
+            ),
+            Err(DocsightError::ResourceLimit { resource, limit }) if resource == "inferred PDF table cells" && limit == 262_144
+        ));
+        assert!(matches!(
+            checked_grid_size(usize::MAX, 2),
+            Err(DocsightError::ResourceLimit { resource, .. }) if resource == "inferred PDF table cells"
+        ));
         Ok(())
     }
 }
@@ -2709,6 +2973,254 @@ mod canonical_digest_tests {
         assert!(empty_json.get("column_widths_pt").is_none());
         assert!(empty_json.get("detector").is_none());
         assert!(empty_json.get("geometry_status").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_line_handles_many_rulings_and_spans() -> Result<(), DocsightError> {
+        let mut rulings = Vec::with_capacity(10_000);
+        let mut spans = Vec::with_capacity(5_000);
+        for idx in 0..2_500_u32 {
+            let y = idx as f32 * 40.0;
+            rulings.push(RulingSegment {
+                x0: 10.0,
+                y0: y,
+                x1: 110.0,
+                y1: y,
+            });
+            rulings.push(RulingSegment {
+                x0: 10.0,
+                y0: y + 18.0,
+                x1: 110.0,
+                y1: y + 18.0,
+            });
+            rulings.push(RulingSegment {
+                x0: 10.0,
+                y0: y,
+                x1: 10.0,
+                y1: y + 18.0,
+            });
+            rulings.push(RulingSegment {
+                x0: 110.0,
+                y0: y,
+                x1: 110.0,
+                y1: y + 18.0,
+            });
+            spans.push(TextSpanItem {
+                text: format!("L{idx}"),
+                bbox: Rect::new(15.0, y + 2.0, 50.0, y + 14.0)?,
+                font_size: 10.0,
+                bold: false,
+            });
+            spans.push(TextSpanItem {
+                text: format!("R{idx}"),
+                bbox: Rect::new(60.0, y + 2.0, 95.0, y + 14.0)?,
+                font_size: 10.0,
+                bold: false,
+            });
+        }
+        let components = segment_rulings(&rulings);
+        assert_eq!(components.len(), 2_500);
+        let index = SpanRowIndex::new(&spans);
+        let mut candidates = Vec::new();
+        index.fill_candidates(400.0, 420.0, &mut candidates);
+        assert_eq!(candidates.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_extreme_dimensions_export_without_hanging() -> Result<(), DocsightError> {
+        let sparse = TableBlock {
+            rows: u32::MAX,
+            columns: 1,
+            header_rows: 0,
+            cells: vec![TableCell {
+                id: ObjectId::from_raw("c_0_0").unwrap_or(ObjectId::EMPTY),
+                row: 0,
+                column: 0,
+                row_span: 1,
+                column_span: 1,
+                bbox: None,
+                page: None,
+                continuations: Vec::new(),
+                format: Default::default(),
+                text: "Only".to_owned(),
+                blocks: Vec::new(),
+                source: SourceSpan::new("r0c0"),
+            }],
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        assert!(matches!(
+            table_to_csv(&sparse),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_tsv(&sparse),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_markdown(&sparse),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_html(&sparse),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert_eq!(table_to_tsv_string(&sparse), "Only");
+
+        let mut hostile_span = sparse.clone();
+        hostile_span.cells[0].row_span = u32::MAX;
+        assert!(matches!(
+            table_to_csv(&hostile_span),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_tsv(&hostile_span),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_markdown(&hostile_span),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_html(&hostile_span),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert_eq!(table_to_tsv_string(&hostile_span), "Only");
+
+        let mut duplicate_bomb = sparse;
+        duplicate_bomb.rows = 1_000_000;
+        let prototype = duplicate_bomb.cells[0].clone();
+        duplicate_bomb.cells = vec![prototype; 4_000];
+        assert!(matches!(
+            table_to_csv(&duplicate_bomb),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        assert!(matches!(
+            table_to_html(&duplicate_bomb),
+            Err(DocsightError::MalformedDocument { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn large_backed_table_passes_export_dimension_check() -> Result<(), DocsightError> {
+        let side = 513_u32;
+        let total = (side * side) as usize;
+        assert!(total > MAX_INFERRED_TABLE_CELLS);
+        let mut cells = Vec::with_capacity(total - 1);
+        for row in 0..side {
+            for col in 0..side {
+                if row == side - 1 && col == side - 1 {
+                    continue;
+                }
+                cells.push(TableCell {
+                    id: ObjectId::EMPTY,
+                    row,
+                    column: col,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: None,
+                    page: None,
+                    continuations: Vec::new(),
+                    format: Default::default(),
+                    text: String::new(),
+                    blocks: Vec::new(),
+                    source: SourceSpan::new("c"),
+                });
+            }
+        }
+        let table = TableBlock {
+            rows: side,
+            columns: side,
+            header_rows: 0,
+            cells,
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        let sorted = sorted_in_bounds_cells(&table);
+        assert_eq!(
+            checked_table_export_dimensions(&table, &sorted)?,
+            (side as usize, side as usize)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_exporters_preserve_empty_rows_columns_and_covered_cells() -> Result<(), DocsightError>
+    {
+        let make_cell = |row, column, row_span, column_span, text: &str| TableCell {
+            id: ObjectId::from_raw(format!("c_{row}_{column}")).unwrap_or(ObjectId::EMPTY),
+            row,
+            column,
+            row_span,
+            column_span,
+            bbox: None,
+            page: None,
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: text.to_owned(),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("r{row}c{column}")),
+        };
+
+        let trailing_cols = TableBlock {
+            rows: 1,
+            columns: 3,
+            header_rows: 0,
+            cells: vec![make_cell(0, 0, 1, 1, "Only")],
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        assert_eq!(table_to_csv(&trailing_cols)?, "Only,,\n");
+        assert_eq!(table_to_tsv(&trailing_cols)?, "Only\t\t\n");
+
+        let span_only_row = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 1,
+            cells: vec![make_cell(0, 0, 2, 1, "Top"), make_cell(0, 1, 1, 1, "Right")],
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        let md = table_to_markdown(&span_only_row)?;
+        let md_lines: Vec<&str> = md.lines().collect();
+        assert_eq!(md_lines.len(), 3);
+        assert!(md_lines[2].contains("(merged r0c0)"));
+        assert_eq!(
+            table_to_html(&span_only_row)?,
+            "<table>\n  <tr>\n    <th rowspan=\"2\">Top</th>\n    <th>Right</th>\n  </tr>\n  <tr>\n  </tr>\n</table>\n"
+        );
+        assert_eq!(table_to_csv(&span_only_row)?, "Top,Right\n,\n");
+        assert_eq!(table_to_tsv(&span_only_row)?, "Top\tRight\n\t\n");
+        assert_eq!(table_to_tsv_string(&span_only_row), "Top\tRight\n");
+
+        let covered_empty = TableBlock {
+            rows: 2,
+            columns: 2,
+            header_rows: 1,
+            cells: vec![
+                make_cell(0, 0, 2, 2, "Span"),
+                make_cell(0, 1, 1, 1, ""),
+                make_cell(1, 0, 1, 1, ""),
+                make_cell(1, 1, 1, 1, ""),
+            ],
+            column_widths_pt: None,
+            row_heights_pt: Vec::new(),
+            cant_split_rows: Vec::new(),
+            detector: None,
+        };
+        let covered_md = table_to_markdown(&covered_empty)?;
+        assert_eq!(covered_md.matches("(merged r0c0)").count(), 3);
         Ok(())
     }
 }
