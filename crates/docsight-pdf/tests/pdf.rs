@@ -549,7 +549,7 @@ fn accepts_non_normal_blend_modes_with_visual_warning() -> Result<(), DocsightEr
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS0 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
-        "<< /Type /ExtGState /BM /Multiply >>".to_owned(),
+        "<< /Type /ExtGState /BM /ColorDodge >>".to_owned(),
         format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
     ];
     let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
@@ -557,7 +557,7 @@ fn accepts_non_normal_blend_modes_with_visual_warning() -> Result<(), DocsightEr
     assert!(raster.warnings.iter().any(|warning| {
         warning.code == "PDF_BLEND_MODE_UNSUPPORTED"
             && warning.page == Some(1)
-            && warning.message.contains("Multiply")
+            && warning.message.contains("ColorDodge")
     }));
     Ok(())
 }
@@ -645,17 +645,26 @@ fn renders_decoded_xobjects_without_placeholder() -> Result<(), DocsightError> {
 }
 
 #[test]
-fn rejects_inline_image_data_fail_closed() -> Result<(), DocsightError> {
+fn parses_inline_image_and_rejects_truncated_inline_image() -> Result<(), DocsightError> {
     let content = "q 100 0 0 50 10 20 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI Q";
     let source = DocumentSource::from_bytes(build_pdf(content, "[0 0 200 100]", ""))?;
-    let error = PdfDocument::open(&source)?.page(1).err();
+    let raster = PdfDocument::open(&source)?.rasterize(1, 72, None)?;
+    assert!(
+        raster
+            .pixels
+            .chunks_exact(3)
+            .any(|pixel| pixel == [b'a', b'b', b'c'])
+    );
+    let truncated = "q 100 0 0 50 10 20 cm BI /W 2 /H 2 /BPC 8 /CS /RGB ID abc EI Q";
+    let bad_source = DocumentSource::from_bytes(build_pdf(truncated, "[0 0 200 100]", ""))?;
+    let error = PdfDocument::open(&bad_source)?.page(1).err();
     assert!(
         matches!(
             error,
-            Some(DocsightError::UnsupportedFeature { ref feature })
-                if feature.contains("inline image")
+            Some(DocsightError::MalformedDocumentAt { ref location, .. })
+                if location.page == Some(1) && location.operator.as_deref() == Some("BI")
         ),
-        "inline image data must fail closed"
+        "truncated inline image data must fail closed with BI location, got {error:?}"
     );
     Ok(())
 }
@@ -1717,9 +1726,12 @@ fn reads_a_pdf_whose_header_follows_leading_whitespace() -> Result<(), Box<dyn s
     Ok(())
 }
 
-fn cff_program_objects(font: &str, extra_font_entries: &str) -> Vec<String> {
+fn invalid_font_program_objects(
+    font: &str,
+    extra_font_entries: &str,
+    program: &str,
+) -> Vec<String> {
     let content = "BT /F1 12 Tf 20 70 Td (Readable text) Tj ET";
-    let program = "OTTO\u{0}\u{1}\u{0}\u{0}padding bytes for a CFF flavoured OpenType program";
     vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
@@ -1734,11 +1746,12 @@ fn cff_program_objects(font: &str, extra_font_entries: &str) -> Vec<String> {
 #[test]
 fn an_invalid_embedded_font_program_is_not_silently_discarded()
 -> Result<(), Box<dyn std::error::Error>> {
-    let objects = cff_program_objects("/TrueType", "/Encoding /WinAnsiEncoding ");
+    let program = "OTTO\u{0}\u{1}\u{0}\u{0}padding bytes for a CFF flavoured OpenType program";
+    let objects = invalid_font_program_objects("/TrueType", "/Encoding /WinAnsiEncoding ", program);
     let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
     assert!(matches!(
         PdfDocument::open(&source)?.to_document(),
-        Err(DocsightError::UnsupportedFeature { .. })
+        Err(DocsightError::MalformedDocument { .. })
     ));
     Ok(())
 }
@@ -1746,7 +1759,8 @@ fn an_invalid_embedded_font_program_is_not_silently_discarded()
 #[test]
 fn text_that_depends_on_an_unsupported_font_program_still_fails_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    let objects = cff_program_objects("/TrueType", "");
+    let program = "WOFF\u{0}\u{1}\u{0}\u{0}unsupported web font container bytes";
+    let objects = invalid_font_program_objects("/TrueType", "", program);
     let source = DocumentSource::from_bytes(build_pdf_with_objects(&objects))?;
     assert!(matches!(
         PdfDocument::open(&source)?.to_document(),

@@ -444,6 +444,7 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
                 text: "Top Header".to_owned(),
                 inherited: false,
                 blocks: Vec::new(),
+                watermarks: Vec::new(),
             },
             docsight_core::SectionHeaderFooter {
                 kind: docsight_core::HeaderFooterKind::Footer,
@@ -452,6 +453,7 @@ fn lays_out_figures_notes_headers_and_footers() -> Result<(), Box<dyn std::error
                 text: "Bottom Page [PAGE]".to_owned(),
                 inherited: false,
                 blocks: Vec::new(),
+                watermarks: Vec::new(),
             },
         ],
         last_block_id: None,

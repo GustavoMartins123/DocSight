@@ -150,6 +150,7 @@ fn sample_document() -> Result<Document, Box<dyn std::error::Error>> {
                     modified: None,
                     in_reply_to: None,
                     quad_points: Vec::new(),
+                    confidence: None,
                 }],
             },
             Page {

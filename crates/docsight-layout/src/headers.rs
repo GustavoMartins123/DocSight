@@ -114,6 +114,9 @@ pub(crate) fn project_headers_footers_for_page(
         let Some(entry) = select_entry(section, record, kind) else {
             continue;
         };
+        if kind == HeaderFooterKind::Header && !entry.watermarks.is_empty() {
+            project_watermarks(document_digest, record, entry, doc_page.as_deref_mut())?;
+        }
         let display = docsight_core::format_ooxml_number(
             record.display_number,
             section.page_number_format.as_deref(),
@@ -528,7 +531,87 @@ fn project_entry(
             modified: None,
             in_reply_to: None,
             quad_points: Vec::new(),
+            confidence: None,
         });
     }
     Ok(())
+}
+
+fn project_watermarks(
+    document_digest: &str,
+    record: &PageRecord,
+    entry: &SectionHeaderFooter,
+    doc_page: Option<&mut Page>,
+) -> Result<(), DocsightError> {
+    let Some(doc_page) = doc_page else {
+        return Ok(());
+    };
+    let geometry = &record.geometry;
+    let page_w = geometry.page_width.max(1.0);
+    let page_h = geometry.page_height.max(1.0);
+    for (index, watermark) in entry.watermarks.iter().enumerate() {
+        let bbox = watermark_bbox(geometry, page_w, page_h, watermark)?;
+        doc_page.overlays.push(Overlay {
+            id: ObjectId::new(
+                "wmk",
+                document_digest,
+                &format!("page[{}]/watermark[{index}]", record.number),
+            )?,
+            kind: OverlayKind::Watermark,
+            page: record.number,
+            bbox: Some(bbox),
+            text: watermark.text.clone(),
+            source: SourceSpan::new(entry.part.clone()),
+            subtype: Some(watermark.subtype.clone()),
+            author: None,
+            subject: None,
+            modified: None,
+            in_reply_to: None,
+            quad_points: Vec::new(),
+            confidence: Some(watermark.confidence.clamp(0.0, 1.0)),
+        });
+    }
+    Ok(())
+}
+
+fn watermark_bbox(
+    geometry: &SectionGeometry,
+    page_w: f32,
+    page_h: f32,
+    watermark: &docsight_core::HeaderWatermark,
+) -> Result<Rect, DocsightError> {
+    if let (Some(w), Some(h)) = (watermark.width_pt, watermark.height_pt)
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+    {
+        let rad = watermark
+            .rotation_deg
+            .filter(|deg| deg.is_finite())
+            .unwrap_or(0.0)
+            .to_radians();
+        let cos_a = rad.cos().abs();
+        let sin_a = rad.sin().abs();
+        let rot_w = w * cos_a + h * sin_a;
+        let rot_h = w * sin_a + h * cos_a;
+        let cx = page_w * 0.5;
+        let cy = page_h * 0.5;
+        let x0 = (cx - rot_w * 0.5).clamp(0.0, page_w);
+        let y0 = (cy - rot_h * 0.5).clamp(0.0, page_h);
+        let x1 = (cx + rot_w * 0.5).clamp(0.0, page_w);
+        let y1 = (cy + rot_h * 0.5).clamp(0.0, page_h);
+        if x1 > x0 && y1 > y0 {
+            return Rect::new(x0, y0, x1, y1);
+        }
+    }
+    let x0 = geometry.margin_left.clamp(0.0, page_w);
+    let y0 = geometry.margin_top.clamp(0.0, page_h);
+    let x1 = (page_w - geometry.margin_right).clamp(0.0, page_w);
+    let y1 = (page_h - geometry.margin_bottom).clamp(0.0, page_h);
+    if x1 > x0 && y1 > y0 {
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        Rect::new(0.0, 0.0, page_w, page_h)
+    }
 }

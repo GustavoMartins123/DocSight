@@ -4,7 +4,7 @@ use crate::parser::{
 use crate::xml_stream::{StartElement, XmlEvent, XmlReader};
 use docsight_core::{
     Block, Diagnostic, DiagnosticSeverity, DocsightError, DocumentSource, HeaderFooterKind,
-    HeaderFooterVariant, ObjectId, Section, SectionHeaderFooter, SectionStart,
+    HeaderFooterVariant, HeaderWatermark, ObjectId, Section, SectionHeaderFooter, SectionStart,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
@@ -22,6 +22,7 @@ pub(crate) struct ParsedHeaderFooter {
     pub text: String,
     pub cached_fields: BTreeSet<String>,
     pub blocks: Vec<Block>,
+    pub watermarks: Vec<HeaderWatermark>,
 }
 
 pub(crate) struct SectionLocation<'a> {
@@ -631,6 +632,7 @@ fn section_headers_footers(
                 text: content.text.clone(),
                 inherited: false,
                 blocks: content.blocks.clone(),
+                watermarks: content.watermarks.clone(),
             },
         );
         if replaced.is_some() {

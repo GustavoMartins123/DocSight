@@ -568,6 +568,11 @@
           "items": {
             "$ref": "#/$defs/quadPoint"
           }
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         }
       }
     },
@@ -1300,6 +1305,38 @@
         }
       }
     },
+    "headerWatermark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "subtype",
+        "confidence"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "width_pt": {
+          "type": "number"
+        },
+        "height_pt": {
+          "type": "number"
+        },
+        "rotation_deg": {
+          "type": "number"
+        },
+        "subtype": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
     "sectionHeaderFooter": {
       "type": "object",
       "additionalProperties": false,
@@ -1338,6 +1375,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/block"
+          }
+        },
+        "watermarks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/headerWatermark"
           }
         }
       }

@@ -1608,6 +1608,311 @@ impl FontBook {
         let _ = self.inner.fingerprint.set(computed.clone());
         self.inner.fingerprint.get().cloned().unwrap_or(computed)
     }
+
+    pub fn inventory_faces(&self) -> Result<Vec<FontFaceInfo>, DocsightError> {
+        let mut faces = Vec::with_capacity(self.inner.faces.len());
+        for (key, face) in &self.inner.faces {
+            let source = if self.inner.external_keys.contains(key) {
+                FontSourceKind::FontDir
+            } else {
+                FontSourceKind::Bundled
+            };
+            let data = face.acquire_data()?;
+            let ranges = data.covered_ranges()?;
+            faces.push(FontFaceInfo {
+                family: face.family.clone(),
+                style: font_style_name(face.bold, face.italic),
+                bold: face.bold,
+                italic: face.italic,
+                source,
+                sha256: face.sha256.clone(),
+                script_tags: script_tags_from_ranges(ranges),
+                covered_range_count: ranges.len(),
+                covered_codepoint_count: count_covered_codepoints(ranges),
+            });
+        }
+        faces.sort_by(|left, right| {
+            (
+                left.family.to_lowercase(),
+                left.bold,
+                left.italic,
+                &left.sha256,
+            )
+                .cmp(&(
+                    right.family.to_lowercase(),
+                    right.bold,
+                    right.italic,
+                    &right.sha256,
+                ))
+        });
+        Ok(faces)
+    }
+
+    pub fn resolve_with_status(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        alt_name: Option<&str>,
+    ) -> FontResolutionEntry {
+        let exact_key = (family.to_lowercase(), bold, italic);
+        let alt_key = alt_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| (value.to_lowercase(), bold, italic));
+        let (selected_key, used_alt) =
+            if !self.inner.normalized || self.inner.external_keys.contains(&exact_key) {
+                (exact_key.clone(), false)
+            } else if let Some(ref alt) = alt_key
+                && self.inner.external_keys.contains(alt)
+            {
+                (alt.clone(), true)
+            } else {
+                (
+                    (normalized_family(family).to_lowercase(), bold, italic),
+                    false,
+                )
+            };
+        match self.inner.faces.get(&selected_key) {
+            Some(face) => {
+                let exact_match = !used_alt
+                    && face.family.eq_ignore_ascii_case(family)
+                    && !(self.inner.normalized && family.eq_ignore_ascii_case("Symbol"));
+                let (status, reason) = if exact_match {
+                    (FontResolutionStatus::Exact, None)
+                } else if used_alt {
+                    (
+                        FontResolutionStatus::Substitute,
+                        Some(format!(
+                            "font table altName resolved '{}' to '{}'",
+                            family, face.family
+                        )),
+                    )
+                } else if self.inner.normalized && family.eq_ignore_ascii_case("Symbol") {
+                    (
+                        FontResolutionStatus::Substitute,
+                        Some(format!(
+                            "Symbol encoding mapped to '{}' under {}",
+                            face.family, NORMALIZED_PROFILE
+                        )),
+                    )
+                } else {
+                    (
+                        FontResolutionStatus::Substitute,
+                        Some(format!(
+                            "{} maps '{}' to '{}'",
+                            NORMALIZED_PROFILE, family, face.family
+                        )),
+                    )
+                };
+                FontResolutionEntry {
+                    requested: family.to_owned(),
+                    bold,
+                    italic,
+                    resolved: Some(face.family.clone()),
+                    resolved_sha256: Some(face.sha256.clone()),
+                    status,
+                    reason,
+                }
+            }
+            None => FontResolutionEntry {
+                requested: family.to_owned(),
+                bold,
+                italic,
+                resolved: None,
+                resolved_sha256: None,
+                status: FontResolutionStatus::Unavailable,
+                reason: Some("no matching face in bundled or configured font directory".to_owned()),
+            },
+        }
+    }
+
+    pub fn font_doctor_report(
+        &self,
+        requests: &[FontResolutionRequest],
+    ) -> Result<FontInventoryReport, DocsightError> {
+        let faces = self.inventory_faces()?;
+        let mut deduped: BTreeMap<(String, bool, bool), FontResolutionRequest> = BTreeMap::new();
+        for request in requests {
+            let trimmed = request.family.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = (trimmed.to_lowercase(), request.bold, request.italic);
+            deduped.entry(key).or_insert_with(|| FontResolutionRequest {
+                family: trimmed.to_owned(),
+                bold: request.bold,
+                italic: request.italic,
+                alt_name: request.alt_name.clone(),
+            });
+        }
+        let resolutions = deduped
+            .into_values()
+            .map(|request| {
+                self.resolve_with_status(
+                    &request.family,
+                    request.bold,
+                    request.italic,
+                    request.alt_name.as_deref(),
+                )
+            })
+            .collect();
+        Ok(FontInventoryReport {
+            profile: if self.inner.normalized {
+                NORMALIZED_PROFILE
+            } else {
+                "bundled-strict-v1"
+            },
+            fingerprint: self.fingerprint(),
+            external_dir_configured: configured_font_dir().is_some(),
+            external_file_count: self.inner.external_files.len(),
+            faces,
+            resolutions,
+        })
+    }
+
+    pub fn face_metrics(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Result<(f32, f32, f32), DocsightError> {
+        let face = self.resolve(family, bold, italic)?;
+        Ok((
+            face.inner.ascent / face.inner.units_per_em,
+            face.inner.descent / face.inner.units_per_em,
+            face.inner.line_gap / face.inner.units_per_em,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FontSourceKind {
+    Bundled,
+    FontDir,
+}
+
+impl FontSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bundled => "bundled",
+            Self::FontDir => "font_dir",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FontResolutionStatus {
+    Exact,
+    Substitute,
+    Unavailable,
+}
+
+impl FontResolutionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Substitute => "substitute",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FontFaceInfo {
+    pub family: String,
+    pub style: &'static str,
+    pub bold: bool,
+    pub italic: bool,
+    pub source: FontSourceKind,
+    pub sha256: String,
+    pub script_tags: Vec<&'static str>,
+    pub covered_range_count: usize,
+    pub covered_codepoint_count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FontResolutionRequest {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub alt_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FontResolutionEntry {
+    pub requested: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub resolved: Option<String>,
+    pub resolved_sha256: Option<String>,
+    pub status: FontResolutionStatus,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FontInventoryReport {
+    pub profile: &'static str,
+    pub fingerprint: String,
+    pub external_dir_configured: bool,
+    pub external_file_count: usize,
+    pub faces: Vec<FontFaceInfo>,
+    pub resolutions: Vec<FontResolutionEntry>,
+}
+
+pub const DEFAULT_INSPECTED_FONTS: &[&str] = &[
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Consolas",
+    "Courier New",
+    "DejaVu Sans",
+    "Georgia",
+    "Liberation Mono",
+    "Liberation Sans",
+    "Liberation Serif",
+    "Symbol",
+    "Times New Roman",
+];
+
+fn font_style_name(bold: bool, italic: bool) -> &'static str {
+    match (bold, italic) {
+        (false, false) => "regular",
+        (true, false) => "bold",
+        (false, true) => "italic",
+        (true, true) => "bold_italic",
+    }
+}
+
+fn script_tags_from_ranges(ranges: &[(u32, u32)]) -> Vec<&'static str> {
+    const SCRIPTS: &[(&str, u32, u32)] = &[
+        ("Latn", 0x0041, 0x024F),
+        ("Grek", 0x0370, 0x03FF),
+        ("Cyrl", 0x0400, 0x052F),
+        ("Hebr", 0x0590, 0x05FF),
+        ("Arab", 0x0600, 0x06FF),
+        ("Deva", 0x0900, 0x097F),
+        ("Hang", 0xAC00, 0xD7AF),
+        ("Hira", 0x3040, 0x309F),
+        ("Kana", 0x30A0, 0x30FF),
+        ("Hani", 0x4E00, 0x9FFF),
+    ];
+    let mut tags = Vec::new();
+    for &(tag, start, end) in SCRIPTS {
+        if ranges
+            .iter()
+            .any(|&(range_start, range_end)| range_start <= end && range_end >= start)
+        {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+fn count_covered_codepoints(ranges: &[(u32, u32)]) -> u64 {
+    ranges.iter().fold(0_u64, |acc, &(start, end)| {
+        acc.saturating_add(u64::from(end.saturating_sub(start)).saturating_add(1))
+    })
 }
 
 fn insert_face(
@@ -2266,6 +2571,79 @@ mod normalization_tests {
         let level = coordinator.refresh_and_enforce();
         assert_eq!(level, docsight_core::PressureLevel::Critical);
         assert_eq!(book.cached_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_and_resolution_report_exact_substitute_and_unavailable()
+    -> Result<(), DocsightError> {
+        let strict = FontBook::build_bundled(false)?;
+        let report = strict.font_doctor_report(&[
+            FontResolutionRequest {
+                family: "Liberation Sans".to_owned(),
+                bold: false,
+                italic: false,
+                alt_name: None,
+            },
+            FontResolutionRequest {
+                family: "NonExistentFamilyXYZ".to_owned(),
+                bold: false,
+                italic: false,
+                alt_name: None,
+            },
+        ])?;
+        assert!(!report.faces.is_empty());
+        assert!(
+            report
+                .faces
+                .iter()
+                .all(|f| f.source == FontSourceKind::Bundled)
+        );
+        assert!(report.faces.iter().any(|f| f.script_tags.contains(&"Latn")));
+        let mut sorted = report.faces.clone();
+        sorted.sort_by(|l, r| {
+            (l.family.to_lowercase(), l.bold, l.italic, &l.sha256).cmp(&(
+                r.family.to_lowercase(),
+                r.bold,
+                r.italic,
+                &r.sha256,
+            ))
+        });
+        assert_eq!(report.faces, sorted);
+        assert_eq!(report.resolutions.len(), 2);
+        assert_eq!(report.resolutions[0].status, FontResolutionStatus::Exact);
+        assert_eq!(
+            report.resolutions[1].status,
+            FontResolutionStatus::Unavailable
+        );
+
+        let normalized = FontBook::build_bundled(true)?;
+        let norm_report = normalized.font_doctor_report(&[
+            FontResolutionRequest {
+                family: "Arial".to_owned(),
+                bold: false,
+                italic: false,
+                alt_name: None,
+            },
+            FontResolutionRequest {
+                family: "DejaVu Sans".to_owned(),
+                bold: false,
+                italic: false,
+                alt_name: None,
+            },
+        ])?;
+        assert_eq!(
+            norm_report.resolutions[0].status,
+            FontResolutionStatus::Substitute
+        );
+        assert_eq!(
+            norm_report.resolutions[0].resolved.as_deref(),
+            Some("DejaVu Sans")
+        );
+        assert_eq!(
+            norm_report.resolutions[1].status,
+            FontResolutionStatus::Exact
+        );
         Ok(())
     }
 }

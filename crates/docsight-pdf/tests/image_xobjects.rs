@@ -407,12 +407,16 @@ fn test_9_unsupported_color_space_fails_closed() -> Result<(), DocsightError> {
             None,
         ),
         (
-            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace [/Separation /Spot /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>] /BitsPerComponent 8 /Length 2 >>".to_owned(),
-            Some(vec![0, 0]),
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace [/ICCBased 6 0 R] /BitsPerComponent 8 /Length 4 >>".to_owned(),
+            Some(vec![0, 0, 0, 0]),
         ),
         (
             format!("<< /Length {} >>", content.len()),
             Some(content),
+        ),
+        (
+            "<< /N 1 /Length 4 >>".to_owned(),
+            Some(b"icc!".to_vec()),
         ),
     ];
     let pdf_bytes = build_pdf_with_raw_objects(&objects);

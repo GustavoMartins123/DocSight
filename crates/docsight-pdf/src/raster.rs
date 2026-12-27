@@ -1,9 +1,16 @@
 use crate::content::{
-    ClipArena, ClipId, ClipRegion, Color, DisplayCommand, LineCap, LineJoin, Matrix, OutlineArena,
-    OutlineId, PageTransform, Paint, PathSegment, Point, StrokeStyle, TextRun,
+    ClipArena, ClipId, ClipRegion, Color, DisplayCommand, LineCap, LineJoin,
+    MAX_FORM_XOBJECT_DEPTH, Matrix, OutlineArena, OutlineId, PageTransform, Paint, PathSegment,
+    Point, StrokeStyle, TextRun,
 };
 use crate::font::GlyphOutline;
+use crate::graphics::{
+    BlendMode, PatternArena, PatternId, ShadingArena, ShadingGeometry, ShadingSpec, SoftMaskArena,
+    SoftMaskId, SoftMaskSubtype,
+};
+use crate::images::color_space_to_rgba;
 use docsight_core::{ByteLru, DocsightError, Rect};
+use std::rc::Rc;
 
 pub const MIN_DPI: u16 = 36;
 pub const MAX_DPI: u16 = 600;
@@ -53,11 +60,19 @@ pub(crate) fn rasterize(
     dpi: u16,
     emit_png: bool,
 ) -> Result<Raster, DocsightError> {
+    let shading_arena = ShadingArena::default();
+    let pattern_arena = PatternArena::default();
+    let soft_mask_arena = SoftMaskArena::default();
     rasterize_with_budget(
         commands,
         text_runs,
+        &[],
+        &[],
         clip_arena,
         outline_arena,
+        &shading_arena,
+        &pattern_arena,
+        &soft_mask_arena,
         page,
         target,
         dpi,
@@ -67,14 +82,112 @@ pub(crate) fn rasterize(
     )
 }
 
+#[derive(Clone, Copy)]
+struct RenderContext<'a> {
+    clip_arena: &'a ClipArena,
+    outline_arena: &'a OutlineArena,
+    shading_arena: &'a ShadingArena,
+    pattern_arena: &'a PatternArena,
+    soft_mask_arena: &'a SoftMaskArena,
+    max_raster_pixels: u64,
+}
+
+struct TileBuffer {
+    width: u32,
+    height: u32,
+    bbox: [f64; 4],
+    x_step: f64,
+    y_step: f64,
+    inv_matrix: [f64; 6],
+    page_transform: PageTransform,
+    rgba: Vec<u8>,
+}
+
+impl TileBuffer {
+    fn sample_rgba(&self, pdf_x: f32, pdf_y: f32) -> [u8; 4] {
+        let px = f64::from(pdf_x);
+        let py = f64::from(pdf_y);
+        let pat_x = px * self.inv_matrix[0] + py * self.inv_matrix[2] + self.inv_matrix[4];
+        let pat_y = px * self.inv_matrix[1] + py * self.inv_matrix[3] + self.inv_matrix[5];
+        if !pat_x.is_finite() || !pat_y.is_finite() {
+            return [0, 0, 0, 0];
+        }
+        let bw = self.bbox[2] - self.bbox[0];
+        let bh = self.bbox[3] - self.bbox[1];
+        let cell_x = (pat_x - self.bbox[0]).rem_euclid(self.x_step.abs());
+        let cell_y = (pat_y - self.bbox[1]).rem_euclid(self.y_step.abs());
+        if cell_x < 0.0 || cell_x >= bw || cell_y < 0.0 || cell_y >= bh {
+            return [0, 0, 0, 0];
+        }
+        let u = cell_x / bw;
+        let v = cell_y / bh;
+        let tx = ((u * f64::from(self.width)).floor() as u32).min(self.width.saturating_sub(1));
+        let ty = (((1.0 - v) * f64::from(self.height)).floor() as u32)
+            .min(self.height.saturating_sub(1));
+        let idx = (ty as usize * self.width as usize + tx as usize) * 4;
+        if let Some(slot) = self.rgba.get(idx..idx + 4) {
+            [slot[0], slot[1], slot[2], slot[3]]
+        } else {
+            [0, 0, 0, 0]
+        }
+    }
+}
+
+struct BandCaches {
+    mask_max_bytes: usize,
+    mask_cache: ByteLru<SoftMaskId, Rc<Vec<u8>>>,
+    pattern_cache: ByteLru<(PatternId, u32), Rc<TileBuffer>>,
+}
+
+impl BandCaches {
+    fn new(pattern_max_bytes: usize, mask_max_bytes: usize) -> Self {
+        Self {
+            mask_max_bytes,
+            mask_cache: ByteLru::new(mask_max_bytes),
+            pattern_cache: ByteLru::new(pattern_max_bytes),
+        }
+    }
+
+    fn current_bytes(&self) -> usize {
+        self.mask_cache
+            .current_bytes()
+            .saturating_add(self.pattern_cache.current_bytes())
+    }
+
+    fn trim_to_fraction(&mut self, retain_fraction: f64) -> usize {
+        self.mask_cache
+            .trim_to_fraction(retain_fraction)
+            .saturating_add(self.pattern_cache.trim_to_fraction(retain_fraction))
+    }
+
+    fn take_for_subrender(&mut self) -> Self {
+        Self {
+            mask_max_bytes: self.mask_max_bytes,
+            mask_cache: ByteLru::new(self.mask_max_bytes),
+            pattern_cache: std::mem::replace(&mut self.pattern_cache, ByteLru::new(0)),
+        }
+    }
+
+    fn restore_after_subrender(&mut self, sub_caches: Self) {
+        self.pattern_cache = sub_caches.pattern_cache;
+    }
+}
+
 pub(crate) struct PdfBandRasterizer<'a> {
     commands: &'a [DisplayCommand],
     text_runs: &'a [TextRun],
+    ap_commands: &'a [DisplayCommand],
+    ap_text_runs: &'a [TextRun],
     clip_arena: &'a ClipArena,
     outline_arena: &'a OutlineArena,
+    shading_arena: &'a ShadingArena,
+    pattern_arena: &'a PatternArena,
+    soft_mask_arena: &'a SoftMaskArena,
+    max_raster_pixels: u64,
     width: u32,
     height: u32,
     canvas: Canvas,
+    caches: BandCaches,
     #[cfg(test)]
     seen_visible: Vec<bool>,
 }
@@ -84,8 +197,13 @@ impl<'a> PdfBandRasterizer<'a> {
     pub(crate) fn new(
         commands: &'a [DisplayCommand],
         text_runs: &'a [TextRun],
+        ap_commands: &'a [DisplayCommand],
+        ap_text_runs: &'a [TextRun],
         clip_arena: &'a ClipArena,
         outline_arena: &'a OutlineArena,
+        shading_arena: &'a ShadingArena,
+        pattern_arena: &'a PatternArena,
+        soft_mask_arena: &'a SoftMaskArena,
         page: Rect,
         target: Rect,
         dpi: u16,
@@ -132,14 +250,21 @@ impl<'a> PdfBandRasterizer<'a> {
         Ok(Self {
             commands,
             text_runs,
+            ap_commands,
+            ap_text_runs,
             clip_arena,
             outline_arena,
+            shading_arena,
+            pattern_arena,
+            soft_mask_arena,
+            max_raster_pixels,
             width,
             height,
             canvas: Canvas {
                 width,
                 band_y0: 0,
                 band_h: alloc_band_h,
+                channels: 3,
                 pixels: band_pixels,
                 scale,
                 dpi,
@@ -150,6 +275,7 @@ impl<'a> PdfBandRasterizer<'a> {
                 glyph_cache: GlyphBitmapCache::with_max_bytes(glyph_cache_bytes),
                 culled_commands: 0,
             },
+            caches: BandCaches::new(glyph_cache_bytes, glyph_cache_bytes),
             #[cfg(test)]
             seen_visible: vec![false; commands.len()],
         })
@@ -164,11 +290,17 @@ impl<'a> PdfBandRasterizer<'a> {
     }
 
     pub(crate) fn glyph_cache_bytes(&self) -> usize {
-        self.canvas.glyph_cache.current_bytes()
+        self.canvas
+            .glyph_cache
+            .current_bytes()
+            .saturating_add(self.caches.current_bytes())
     }
 
     pub(crate) fn trim_caches_to_fraction(&mut self, retain_fraction: f64) -> usize {
-        self.canvas.glyph_cache.trim_to_fraction(retain_fraction)
+        self.canvas
+            .glyph_cache
+            .trim_to_fraction(retain_fraction)
+            .saturating_add(self.caches.trim_to_fraction(retain_fraction))
     }
 
     pub(crate) fn render_band(&mut self, y0: u32, band_h: u32) -> Result<&[u8], DocsightError> {
@@ -195,99 +327,42 @@ impl<'a> PdfBandRasterizer<'a> {
         self.canvas.band_y0 =
             i32::try_from(y0).map_err(|_| raster_limit_with(u64::from(u32::MAX)))?;
         self.canvas.band_h = active_h;
-        for (command_index, command) in self.commands.iter().enumerate() {
-            let before_culled = self.canvas.culled_commands;
-            match command {
-                DisplayCommand::Text(run_index) => {
-                    let run = self.text_runs.get(*run_index).ok_or_else(|| {
-                        DocsightError::BackendFailure {
-                            backend: "docsight-pdf".to_owned(),
-                            message: "text display command referenced an unknown text run"
-                                .to_owned(),
-                        }
-                    })?;
-                    self.canvas
-                        .draw_text(run, self.clip_arena, self.outline_arena)?;
-                }
-                DisplayCommand::Image {
-                    image,
-                    bbox,
-                    matrix,
-                    page_transform,
-                    fill_alpha,
-                    clips,
-                    ..
-                } => {
-                    let image = image
-                        .as_ref()
-                        .ok_or_else(|| DocsightError::BackendFailure {
-                            backend: "docsight-pdf".to_owned(),
-                            message: "image XObject was not decoded for rasterization".to_owned(),
-                        })?;
-                    if !self.canvas.rect_visible(bbox.x0, bbox.y0, bbox.x1, bbox.y1) {
-                        self.canvas.culled_commands += 1;
-                    } else {
-                        self.canvas.draw_image(
-                            image,
-                            *bbox,
-                            *matrix,
-                            *page_transform,
-                            *fill_alpha,
-                            clips,
-                            self.clip_arena,
-                        )?;
-                    }
-                }
-                DisplayCommand::Fill {
-                    path,
-                    paint,
-                    even_odd,
-                    clips,
-                    ..
-                } => {
-                    if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path)
-                        && !self.canvas.rect_visible(min_x, min_y, max_x, max_y)
-                    {
-                        self.canvas.culled_commands += 1;
-                    } else {
-                        self.canvas
-                            .fill_path(path, *paint, *even_odd, clips, self.clip_arena)?;
-                    }
-                }
-                DisplayCommand::Stroke {
-                    path,
-                    paint,
-                    style,
-                    clips,
-                    ..
-                } => {
-                    let mut culled = false;
-                    if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path) {
-                        let expansion = self.canvas.stroke_half_width(style)
-                            * style.miter_limit.max(1.5)
-                            + 1.0 / self.canvas.scale;
-                        if !self.canvas.rect_visible(
-                            min_x - expansion,
-                            min_y - expansion,
-                            max_x + expansion,
-                            max_y + expansion,
-                        ) {
-                            self.canvas.culled_commands += 1;
-                            culled = true;
-                        }
-                    }
-                    if !culled {
-                        self.canvas
-                            .stroke_path(path, *paint, style, clips, self.clip_arena)?;
-                    }
-                }
-            }
+        self.caches.mask_cache.clear();
+        let ctx = RenderContext {
+            clip_arena: self.clip_arena,
+            outline_arena: self.outline_arena,
+            shading_arena: self.shading_arena,
+            pattern_arena: self.pattern_arena,
+            soft_mask_arena: self.soft_mask_arena,
+            max_raster_pixels: self.max_raster_pixels,
+        };
+        #[cfg(test)]
+        let mut seen_visible = std::mem::take(&mut self.seen_visible);
+        render_command_list(
+            &mut self.canvas,
+            self.commands,
+            self.text_runs,
+            ctx,
+            &mut self.caches,
+            0,
             #[cfg(test)]
-            if self.canvas.culled_commands == before_culled {
-                self.seen_visible[command_index] = true;
-            }
-            #[cfg(not(test))]
-            let _ = (command_index, before_culled);
+            Some(&mut seen_visible),
+        )?;
+        #[cfg(test)]
+        {
+            self.seen_visible = seen_visible;
+        }
+        if !self.ap_commands.is_empty() {
+            render_command_list(
+                &mut self.canvas,
+                self.ap_commands,
+                self.ap_text_runs,
+                ctx,
+                &mut self.caches,
+                0,
+                #[cfg(test)]
+                None,
+            )?;
         }
         Ok(&self.canvas.pixels[..byte_len])
     }
@@ -302,11 +377,561 @@ impl<'a> PdfBandRasterizer<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_command_list(
+    canvas: &mut Canvas,
+    commands: &[DisplayCommand],
+    text_runs: &[TextRun],
+    ctx: RenderContext<'_>,
+    caches: &mut BandCaches,
+    depth: usize,
+    #[cfg(test)] mut seen_visible: Option<&mut [bool]>,
+) -> Result<(), DocsightError> {
+    if depth > MAX_FORM_XOBJECT_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "PDF graphics compositing nesting depth".to_owned(),
+            limit: MAX_FORM_XOBJECT_DEPTH as u64,
+        });
+    }
+    for (command_index, command) in commands.iter().enumerate() {
+        let before_culled = canvas.culled_commands;
+        match command {
+            DisplayCommand::Text(run_index) => {
+                let run =
+                    text_runs
+                        .get(*run_index)
+                        .ok_or_else(|| DocsightError::BackendFailure {
+                            backend: "docsight-pdf".to_owned(),
+                            message: "text display command referenced an unknown text run"
+                                .to_owned(),
+                        })?;
+                let mask = match run.soft_mask {
+                    Some(mask_id) => Some(ensure_soft_mask(
+                        mask_id,
+                        ctx,
+                        canvas.width,
+                        canvas.band_y0,
+                        canvas.band_h,
+                        canvas.scale,
+                        canvas.dpi,
+                        canvas.offset_x,
+                        canvas.offset_y,
+                        caches,
+                        depth,
+                    )?),
+                    None => None,
+                };
+                let fill_pat = match run.fill_pattern {
+                    Some(pat_id) => Some(ensure_pattern_tile(
+                        pat_id,
+                        ctx,
+                        canvas.scale,
+                        caches,
+                        depth,
+                    )?),
+                    None => None,
+                };
+                let stroke_pat = match run.stroke_pattern {
+                    Some(pat_id) => Some(ensure_pattern_tile(
+                        pat_id,
+                        ctx,
+                        canvas.scale,
+                        caches,
+                        depth,
+                    )?),
+                    None => None,
+                };
+                canvas.draw_text(
+                    run,
+                    ctx.clip_arena,
+                    ctx.outline_arena,
+                    mask.as_deref().map(Vec::as_slice),
+                    fill_pat.as_deref(),
+                    stroke_pat.as_deref(),
+                )?;
+            }
+            DisplayCommand::Image {
+                image,
+                bbox,
+                matrix,
+                page_transform,
+                fill_alpha,
+                blend_mode,
+                soft_mask,
+                clips,
+                ..
+            } => {
+                let image = image
+                    .as_ref()
+                    .ok_or_else(|| DocsightError::BackendFailure {
+                        backend: "docsight-pdf".to_owned(),
+                        message: "image XObject was not decoded for rasterization".to_owned(),
+                    })?;
+                if !canvas.rect_visible(bbox.x0, bbox.y0, bbox.x1, bbox.y1) {
+                    canvas.culled_commands += 1;
+                } else {
+                    let mask = match *soft_mask {
+                        Some(mask_id) => Some(ensure_soft_mask(
+                            mask_id,
+                            ctx,
+                            canvas.width,
+                            canvas.band_y0,
+                            canvas.band_h,
+                            canvas.scale,
+                            canvas.dpi,
+                            canvas.offset_x,
+                            canvas.offset_y,
+                            caches,
+                            depth,
+                        )?),
+                        None => None,
+                    };
+                    canvas.draw_image(
+                        image,
+                        *bbox,
+                        *matrix,
+                        *page_transform,
+                        *fill_alpha,
+                        *blend_mode,
+                        mask.as_deref().map(Vec::as_slice),
+                        clips,
+                        ctx.clip_arena,
+                    )?;
+                }
+            }
+            DisplayCommand::Fill {
+                path,
+                paint,
+                even_odd,
+                blend_mode,
+                soft_mask,
+                pattern,
+                clips,
+                ..
+            } => {
+                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path)
+                    && !canvas.rect_visible(min_x, min_y, max_x, max_y)
+                {
+                    canvas.culled_commands += 1;
+                } else {
+                    let mask = match *soft_mask {
+                        Some(mask_id) => Some(ensure_soft_mask(
+                            mask_id,
+                            ctx,
+                            canvas.width,
+                            canvas.band_y0,
+                            canvas.band_h,
+                            canvas.scale,
+                            canvas.dpi,
+                            canvas.offset_x,
+                            canvas.offset_y,
+                            caches,
+                            depth,
+                        )?),
+                        None => None,
+                    };
+                    let tile = match *pattern {
+                        Some(pat_id) => Some(ensure_pattern_tile(
+                            pat_id,
+                            ctx,
+                            canvas.scale,
+                            caches,
+                            depth,
+                        )?),
+                        None => None,
+                    };
+                    canvas.fill_path(
+                        path,
+                        *paint,
+                        *even_odd,
+                        *blend_mode,
+                        mask.as_deref().map(Vec::as_slice),
+                        tile.as_deref(),
+                        clips,
+                        ctx.clip_arena,
+                    )?;
+                }
+            }
+            DisplayCommand::Stroke {
+                path,
+                paint,
+                style,
+                blend_mode,
+                soft_mask,
+                pattern,
+                clips,
+                ..
+            } => {
+                let mut culled = false;
+                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path) {
+                    let expansion = canvas.stroke_half_width(style) * style.miter_limit.max(1.5)
+                        + 1.0 / canvas.scale;
+                    if !canvas.rect_visible(
+                        min_x - expansion,
+                        min_y - expansion,
+                        max_x + expansion,
+                        max_y + expansion,
+                    ) {
+                        canvas.culled_commands += 1;
+                        culled = true;
+                    }
+                }
+                if !culled {
+                    let mask = match *soft_mask {
+                        Some(mask_id) => Some(ensure_soft_mask(
+                            mask_id,
+                            ctx,
+                            canvas.width,
+                            canvas.band_y0,
+                            canvas.band_h,
+                            canvas.scale,
+                            canvas.dpi,
+                            canvas.offset_x,
+                            canvas.offset_y,
+                            caches,
+                            depth,
+                        )?),
+                        None => None,
+                    };
+                    let tile = match *pattern {
+                        Some(pat_id) => Some(ensure_pattern_tile(
+                            pat_id,
+                            ctx,
+                            canvas.scale,
+                            caches,
+                            depth,
+                        )?),
+                        None => None,
+                    };
+                    canvas.stroke_path(
+                        path,
+                        *paint,
+                        style,
+                        *blend_mode,
+                        mask.as_deref().map(Vec::as_slice),
+                        tile.as_deref(),
+                        clips,
+                        ctx.clip_arena,
+                    )?;
+                }
+            }
+            DisplayCommand::Shading {
+                shading,
+                ctm,
+                page_transform,
+                fill_alpha,
+                blend_mode,
+                soft_mask,
+                clips,
+                ..
+            } => {
+                let spec = ctx.shading_arena.get(*shading).ok_or_else(|| {
+                    DocsightError::BackendFailure {
+                        backend: "docsight-pdf".to_owned(),
+                        message: "shading display command referenced an unknown shading".to_owned(),
+                    }
+                })?;
+                let mask = match *soft_mask {
+                    Some(mask_id) => Some(ensure_soft_mask(
+                        mask_id,
+                        ctx,
+                        canvas.width,
+                        canvas.band_y0,
+                        canvas.band_h,
+                        canvas.scale,
+                        canvas.dpi,
+                        canvas.offset_x,
+                        canvas.offset_y,
+                        caches,
+                        depth,
+                    )?),
+                    None => None,
+                };
+                canvas.draw_shading(
+                    spec,
+                    *ctm,
+                    *page_transform,
+                    *fill_alpha,
+                    *blend_mode,
+                    mask.as_deref().map(Vec::as_slice),
+                    clips,
+                    ctx.clip_arena,
+                )?;
+            }
+        }
+        #[cfg(test)]
+        if let Some(seen) = seen_visible.as_deref_mut()
+            && canvas.culled_commands == before_culled
+        {
+            seen[command_index] = true;
+        }
+        #[cfg(not(test))]
+        let _ = (command_index, before_culled);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_soft_mask(
+    id: SoftMaskId,
+    ctx: RenderContext<'_>,
+    width: u32,
+    band_y0: i32,
+    band_h: u32,
+    scale: f32,
+    dpi: u16,
+    offset_x: f32,
+    offset_y: f32,
+    caches: &mut BandCaches,
+    depth: usize,
+) -> Result<Rc<Vec<u8>>, DocsightError> {
+    if let Some(existing) = caches.mask_cache.get(&id) {
+        return Ok(Rc::clone(existing));
+    }
+    if depth >= MAX_FORM_XOBJECT_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "PDF soft mask nesting depth".to_owned(),
+            limit: MAX_FORM_XOBJECT_DEPTH as u64,
+        });
+    }
+    let spec = ctx
+        .soft_mask_arena
+        .get(id)
+        .ok_or_else(|| DocsightError::BackendFailure {
+            backend: "docsight-pdf".to_owned(),
+            message: "soft mask reference missing from arena".to_owned(),
+        })?;
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(band_h as usize))
+        .ok_or_else(|| raster_limit_with(ctx.max_raster_pixels))?;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| raster_limit_with(ctx.max_raster_pixels))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(rgba_len)
+        .map_err(|_| raster_limit_with(ctx.max_raster_pixels))?;
+    match spec.subtype {
+        SoftMaskSubtype::Alpha => {
+            pixels.resize(rgba_len, 0);
+        }
+        SoftMaskSubtype::Luminosity => {
+            let [br, bg, bb] = spec.backdrop_rgb;
+            pixels.resize(rgba_len, 0);
+            for slot in pixels.chunks_exact_mut(4) {
+                slot[0] = br;
+                slot[1] = bg;
+                slot[2] = bb;
+                slot[3] = 255;
+            }
+        }
+    }
+    let mut sub_canvas = Canvas {
+        width,
+        band_y0,
+        band_h,
+        channels: 4,
+        pixels,
+        scale,
+        dpi,
+        offset_x,
+        offset_y,
+        fill_scratch: FillScratch::default(),
+        stroke_scratch: StrokeScratch::default(),
+        glyph_cache: GlyphBitmapCache::with_max_bytes(0),
+        culled_commands: 0,
+    };
+    let mut sub_caches = caches.take_for_subrender();
+    let render_res = render_command_list(
+        &mut sub_canvas,
+        &spec.commands,
+        &spec.text_runs,
+        ctx,
+        &mut sub_caches,
+        depth + 1,
+        #[cfg(test)]
+        None,
+    );
+    caches.restore_after_subrender(sub_caches);
+    render_res?;
+    let mut mask = Vec::new();
+    mask.try_reserve_exact(pixel_count)
+        .map_err(|_| raster_limit_with(ctx.max_raster_pixels))?;
+    let mut tr_out = Vec::new();
+    for slot in sub_canvas.pixels.chunks_exact(4) {
+        let mut alpha = match spec.subtype {
+            SoftMaskSubtype::Alpha => slot[3],
+            SoftMaskSubtype::Luminosity => {
+                (0.30 * f32::from(slot[0]) + 0.59 * f32::from(slot[1]) + 0.11 * f32::from(slot[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            }
+        };
+        if let Some(transfer) = &spec.transfer {
+            transfer.eval(&[f32::from(alpha) / 255.0], &mut tr_out)?;
+            if let Some(&mapped) = tr_out.first() {
+                alpha = (mapped.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        mask.push(alpha);
+    }
+    let entry_bytes = mask.len().saturating_add(std::mem::size_of::<Vec<u8>>());
+    let rc = Rc::new(mask);
+    caches.mask_cache.insert(id, Rc::clone(&rc), entry_bytes);
+    Ok(rc)
+}
+
+fn invert_matrix_f64(m: Matrix) -> Option<[f64; 6]> {
+    let a = f64::from(m.a);
+    let b = f64::from(m.b);
+    let c = f64::from(m.c);
+    let d = f64::from(m.d);
+    let e = f64::from(m.e);
+    let f = f64::from(m.f);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let out = [
+        d * inv,
+        -b * inv,
+        -c * inv,
+        a * inv,
+        (c * f - d * e) * inv,
+        (b * e - a * f) * inv,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+fn ensure_pattern_tile(
+    id: PatternId,
+    ctx: RenderContext<'_>,
+    page_scale: f32,
+    caches: &mut BandCaches,
+    depth: usize,
+) -> Result<Rc<TileBuffer>, DocsightError> {
+    if depth >= MAX_FORM_XOBJECT_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "PDF tiling pattern nesting depth".to_owned(),
+            limit: MAX_FORM_XOBJECT_DEPTH as u64,
+        });
+    }
+    let pat = ctx
+        .pattern_arena
+        .get(id)
+        .ok_or_else(|| DocsightError::BackendFailure {
+            backend: "docsight-pdf".to_owned(),
+            message: "tiling pattern reference missing from arena".to_owned(),
+        })?;
+    let sx = f64::from(pat.matrix.a).hypot(f64::from(pat.matrix.b))
+        * f64::from(pat.page_transform.user_unit)
+        * f64::from(page_scale);
+    let sy = f64::from(pat.matrix.c).hypot(f64::from(pat.matrix.d))
+        * f64::from(pat.page_transform.user_unit)
+        * f64::from(page_scale);
+    let tile_scale = sx.max(sy).max(1e-3);
+    if !tile_scale.is_finite() {
+        return Err(DocsightError::MalformedDocument {
+            message: "PDF tiling pattern scale is not finite".to_owned(),
+        });
+    }
+    let scale_key = (tile_scale as f32).to_bits();
+    if let Some(existing) = caches.pattern_cache.get(&(id, scale_key)) {
+        return Ok(Rc::clone(existing));
+    }
+    let bw = pat.bbox[2] - pat.bbox[0];
+    let bh = pat.bbox[3] - pat.bbox[1];
+    let tile_w_f = (bw * tile_scale).ceil().max(1.0);
+    let tile_h_f = (bh * tile_scale).ceil().max(1.0);
+    if !tile_w_f.is_finite()
+        || !tile_h_f.is_finite()
+        || tile_w_f > f64::from(u32::MAX)
+        || tile_h_f > f64::from(u32::MAX)
+    {
+        return Err(raster_limit_with(ctx.max_raster_pixels));
+    }
+    let tile_w = tile_w_f as u32;
+    let tile_h = tile_h_f as u32;
+    let pixel_count = u64::from(tile_w)
+        .checked_mul(u64::from(tile_h))
+        .ok_or_else(|| raster_limit_with(ctx.max_raster_pixels))?;
+    if pixel_count > ctx.max_raster_pixels {
+        return Err(raster_limit_with(ctx.max_raster_pixels));
+    }
+    let byte_len = usize::try_from(pixel_count)
+        .ok()
+        .and_then(|c| c.checked_mul(4))
+        .ok_or_else(|| raster_limit_with(ctx.max_raster_pixels))?;
+    let inv_matrix =
+        invert_matrix_f64(pat.matrix).ok_or_else(|| DocsightError::MalformedDocument {
+            message: "PDF tiling pattern matrix is singular".to_owned(),
+        })?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(byte_len)
+        .map_err(|_| raster_limit_with(ctx.max_raster_pixels))?;
+    pixels.resize(byte_len, 0);
+    let dpi = ((tile_scale * 72.0).round().clamp(1.0, f64::from(u16::MAX))) as u16;
+    let mut sub_canvas = Canvas {
+        width: tile_w,
+        band_y0: 0,
+        band_h: tile_h,
+        channels: 4,
+        pixels,
+        scale: tile_scale as f32,
+        dpi,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        fill_scratch: FillScratch::default(),
+        stroke_scratch: StrokeScratch::default(),
+        glyph_cache: GlyphBitmapCache::with_max_bytes(0),
+        culled_commands: 0,
+    };
+    let mut sub_caches = caches.take_for_subrender();
+    let render_res = render_command_list(
+        &mut sub_canvas,
+        &pat.commands,
+        &pat.text_runs,
+        ctx,
+        &mut sub_caches,
+        depth + 1,
+        #[cfg(test)]
+        None,
+    );
+    caches.restore_after_subrender(sub_caches);
+    render_res?;
+    let entry_bytes = sub_canvas
+        .pixels
+        .len()
+        .saturating_add(std::mem::size_of::<TileBuffer>());
+    let buffer = Rc::new(TileBuffer {
+        width: tile_w,
+        height: tile_h,
+        bbox: pat.bbox,
+        x_step: pat.x_step,
+        y_step: pat.y_step,
+        inv_matrix,
+        page_transform: pat.page_transform,
+        rgba: sub_canvas.pixels,
+    });
+    caches
+        .pattern_cache
+        .insert((id, scale_key), Rc::clone(&buffer), entry_bytes);
+    Ok(buffer)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_to_png_writer_with_budget<W: std::io::Write>(
     commands: &[DisplayCommand],
     text_runs: &[TextRun],
+    ap_commands: &[DisplayCommand],
+    ap_text_runs: &[TextRun],
     clip_arena: &ClipArena,
     outline_arena: &OutlineArena,
+    shading_arena: &ShadingArena,
+    pattern_arena: &PatternArena,
+    soft_mask_arena: &SoftMaskArena,
     page: Rect,
     target: Rect,
     dpi: u16,
@@ -318,8 +943,13 @@ pub(crate) fn rasterize_to_png_writer_with_budget<W: std::io::Write>(
     let mut rasterizer = PdfBandRasterizer::new(
         commands,
         text_runs,
+        ap_commands,
+        ap_text_runs,
         clip_arena,
         outline_arena,
+        shading_arena,
+        pattern_arena,
+        soft_mask_arena,
         page,
         target,
         dpi,
@@ -351,8 +981,13 @@ pub(crate) fn rasterize_to_png_writer_with_budget<W: std::io::Write>(
 pub(crate) fn rasterize_with_budget(
     commands: &[DisplayCommand],
     text_runs: &[TextRun],
+    ap_commands: &[DisplayCommand],
+    ap_text_runs: &[TextRun],
     clip_arena: &ClipArena,
     outline_arena: &OutlineArena,
+    shading_arena: &ShadingArena,
+    pattern_arena: &PatternArena,
+    soft_mask_arena: &SoftMaskArena,
     page: Rect,
     target: Rect,
     dpi: u16,
@@ -363,8 +998,13 @@ pub(crate) fn rasterize_with_budget(
     let mut rasterizer = PdfBandRasterizer::new(
         commands,
         text_runs,
+        ap_commands,
+        ap_text_runs,
         clip_arena,
         outline_arena,
+        shading_arena,
+        pattern_arena,
+        soft_mask_arena,
         page,
         target,
         dpi,
@@ -632,6 +1272,7 @@ struct Canvas {
     width: u32,
     band_y0: i32,
     band_h: u32,
+    channels: usize,
     pixels: Vec<u8>,
     scale: f32,
     dpi: u16,
@@ -673,6 +1314,8 @@ impl Canvas {
         matrix: Matrix,
         page_transform: PageTransform,
         fill_alpha: f32,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
@@ -712,6 +1355,8 @@ impl Canvas {
                         matrix,
                         page_transform,
                         clamped_fill_alpha,
+                        blend_mode,
+                        mask,
                         tile_x0,
                         tile_y0,
                         tile_x1,
@@ -724,6 +1369,8 @@ impl Canvas {
                         det,
                         page_transform,
                         clamped_fill_alpha,
+                        blend_mode,
+                        mask,
                         clips,
                         clip_arena,
                         tile_x0,
@@ -746,6 +1393,8 @@ impl Canvas {
         matrix: Matrix,
         page_transform: PageTransform,
         clamped_fill_alpha: f32,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
         tile_x0: i32,
         tile_y0: i32,
         tile_x1: i32,
@@ -755,6 +1404,8 @@ impl Canvas {
         let img_h = image.height as f32;
         let inv_a = 1.0 / matrix.a;
         let inv_d = 1.0 / matrix.d;
+        let ch = self.channels;
+        let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none();
         for py in tile_y0..tile_y1 {
             let top_pdf = page_transform.public_to_pdf(Point {
                 x: self.offset_x,
@@ -795,21 +1446,29 @@ impl Canvas {
                     .max(sx0.saturating_add(1))
                     .min(image.width);
                 let sample = box_average_rgba(image, sx0, sy0, sx1, sy1);
-                let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
-                    .round()
-                    .clamp(0.0, 256.0) as u16;
-                if alpha == 0 {
-                    continue;
-                }
-                let index = (row_base + px as usize) * 3;
-                let inv = 256_u16 - alpha;
-                if let Some(slot) = self.pixels.get_mut(index..index + 3) {
-                    slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128) >> 8)
-                        as u8;
-                    slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128) >> 8)
-                        as u8;
-                    slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128) >> 8)
-                        as u8;
+                let index = (row_base + px as usize) * ch;
+                if fast {
+                    let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
+                        .round()
+                        .clamp(0.0, 256.0) as u16;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let inv = 256_u16 - alpha;
+                    if let Some(slot) = self.pixels.get_mut(index..index + 3) {
+                        slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128)
+                            >> 8) as u8;
+                        slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128)
+                            >> 8) as u8;
+                        slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128)
+                            >> 8) as u8;
+                    }
+                } else {
+                    let mask_a = mask_alpha_at(mask, row_base + px as usize);
+                    let src_a = (f32::from(sample[3]) / 255.0) * clamped_fill_alpha * mask_a;
+                    if let Some(slot) = self.pixels.get_mut(index..index + ch) {
+                        composite_pixel(slot, [sample[0], sample[1], sample[2]], src_a, blend_mode);
+                    }
                 }
             }
         }
@@ -823,6 +1482,8 @@ impl Canvas {
         det: f32,
         page_transform: PageTransform,
         clamped_fill_alpha: f32,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
         tile_x0: i32,
@@ -830,6 +1491,8 @@ impl Canvas {
         tile_x1: i32,
         tile_y1: i32,
     ) {
+        let ch = self.channels;
+        let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none();
         for py in tile_y0..tile_y1 {
             let row_base = (py - self.band_y0) as usize * self.width as usize;
             for px in tile_x0..tile_x1 {
@@ -853,24 +1516,135 @@ impl Canvas {
                 let Some(sample) = image.pixel(img_x, img_y) else {
                     continue;
                 };
-                let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
-                    .round()
-                    .clamp(0.0, 256.0) as u16;
-                if alpha == 0 {
-                    continue;
-                }
-                let index = (row_base + px as usize) * 3;
-                let inv = 256_u16 - alpha;
-                if let Some(slot) = self.pixels.get_mut(index..index + 3) {
-                    slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128) >> 8)
-                        as u8;
-                    slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128) >> 8)
-                        as u8;
-                    slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128) >> 8)
-                        as u8;
+                let index = (row_base + px as usize) * ch;
+                if fast {
+                    let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
+                        .round()
+                        .clamp(0.0, 256.0) as u16;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let inv = 256_u16 - alpha;
+                    if let Some(slot) = self.pixels.get_mut(index..index + 3) {
+                        slot[0] = ((u16::from(sample[0]) * alpha + u16::from(slot[0]) * inv + 128)
+                            >> 8) as u8;
+                        slot[1] = ((u16::from(sample[1]) * alpha + u16::from(slot[1]) * inv + 128)
+                            >> 8) as u8;
+                        slot[2] = ((u16::from(sample[2]) * alpha + u16::from(slot[2]) * inv + 128)
+                            >> 8) as u8;
+                    }
+                } else {
+                    let mask_a = mask_alpha_at(mask, row_base + px as usize);
+                    let src_a = (f32::from(sample[3]) / 255.0) * clamped_fill_alpha * mask_a;
+                    if let Some(slot) = self.pixels.get_mut(index..index + ch) {
+                        composite_pixel(slot, [sample[0], sample[1], sample[2]], src_a, blend_mode);
+                    }
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shading(
+        &mut self,
+        spec: &ShadingSpec,
+        ctm: Matrix,
+        page_transform: PageTransform,
+        fill_alpha: f32,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
+    ) -> Result<(), DocsightError> {
+        if !fill_alpha.is_finite() || fill_alpha <= 0.0 {
+            return Ok(());
+        }
+        let clamped_alpha = fill_alpha.clamp(0.0, 1.0);
+        let Some(inv_ctm) = invert_matrix_f64(ctm) else {
+            return Ok(());
+        };
+        let (x0, y0, x1, y1) = if let Some([bx0, by0, bx1, by1]) = spec.bbox {
+            let corners = [
+                page_transform.pdf_to_public(ctm.transform(bx0 as f32, by0 as f32)),
+                page_transform.pdf_to_public(ctm.transform(bx1 as f32, by0 as f32)),
+                page_transform.pdf_to_public(ctm.transform(bx0 as f32, by1 as f32)),
+                page_transform.pdf_to_public(ctm.transform(bx1 as f32, by1 as f32)),
+            ];
+            let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let max_x = corners
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let max_y = corners
+                .iter()
+                .map(|p| p.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (
+                self.pixel_floor_x(min_x).max(0),
+                self.pixel_floor_y(min_y).max(self.band_y0),
+                self.pixel_ceil_x(max_x).min(self.width as i32),
+                self.pixel_ceil_y(max_y).min(self.band_y1()),
+            )
+        } else {
+            (0, self.band_y0, self.width as i32, self.band_y1())
+        };
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let ch = self.channels;
+        let has_clips = !clips.is_empty();
+        let mut fn_scratch = Vec::new();
+        let mut fn_out = Vec::new();
+        for py in y0..y1 {
+            let row_base = (py - self.band_y0) as usize * self.width as usize;
+            for px in x0..x1 {
+                let page_pt =
+                    sample_point_values(px, py, 0.5, 0.5, self.scale, self.offset_x, self.offset_y);
+                if has_clips && !all_clips_contain(clips, clip_arena, page_pt) {
+                    continue;
+                }
+                let pdf_pt = page_transform.public_to_pdf(page_pt);
+                let sx = f64::from(pdf_pt.x) * inv_ctm[0]
+                    + f64::from(pdf_pt.y) * inv_ctm[2]
+                    + inv_ctm[4];
+                let sy = f64::from(pdf_pt.x) * inv_ctm[1]
+                    + f64::from(pdf_pt.y) * inv_ctm[3]
+                    + inv_ctm[5];
+                if !sx.is_finite() || !sy.is_finite() {
+                    continue;
+                }
+                if let Some([bx0, by0, bx1, by1]) = spec.bbox
+                    && (sx < bx0 || sx > bx1 || sy < by0 || sy > by1)
+                {
+                    continue;
+                }
+                let mask_a = mask_alpha_at(mask, row_base + px as usize);
+                let src_a = clamped_alpha * mask_a;
+                if src_a <= 0.0 {
+                    continue;
+                }
+                let rgb = match eval_shading_t(spec, sx, sy) {
+                    Some(t) => {
+                        spec.function.eval(t as f32, &mut fn_scratch, &mut fn_out)?;
+                        let rgba = color_space_to_rgba(&spec.color_space, &fn_out)?;
+                        if rgba[3] == 0 {
+                            continue;
+                        }
+                        [rgba[0], rgba[1], rgba[2]]
+                    }
+                    None => match spec.background {
+                        Some(bg) => [bg.red, bg.green, bg.blue],
+                        None => continue,
+                    },
+                };
+                let index = (row_base + px as usize) * ch;
+                if let Some(slot) = self.pixels.get_mut(index..index + ch) {
+                    composite_pixel(slot, rgb, src_a, blend_mode);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn draw_text(
@@ -878,8 +1652,11 @@ impl Canvas {
         run: &TextRun,
         clip_arena: &ClipArena,
         outline_arena: &OutlineArena,
+        mask: Option<&[u8]>,
+        fill_pattern: Option<&TileBuffer>,
+        stroke_pattern: Option<&TileBuffer>,
     ) -> Result<(), DocsightError> {
-        if matches!(run.render_mode, 3 | 7) {
+        if matches!(run.render_mode, 3 | 7) || run.type3_rendered {
             return Ok(());
         }
         let fill = matches!(run.render_mode, 0 | 2 | 4 | 6);
@@ -909,6 +1686,9 @@ impl Canvas {
                 stroke,
                 fill_paint,
                 stroke_paint,
+                mask,
+                fill_pattern,
+                stroke_pattern,
                 clip_arena,
                 outline_arena,
             );
@@ -937,6 +1717,9 @@ impl Canvas {
         stroke: bool,
         fill_paint: Paint,
         stroke_paint: Paint,
+        mask: Option<&[u8]>,
+        fill_pattern: Option<&TileBuffer>,
+        stroke_pattern: Option<&TileBuffer>,
         clip_arena: &ClipArena,
         outline_arena: &OutlineArena,
     ) -> Result<(), DocsightError> {
@@ -970,7 +1753,11 @@ impl Canvas {
         };
         let horizontal_scale = span_len / advance;
         let direction = if run.mirrored_x { -1.0 } else { 1.0 };
-        let use_glyph_cache = self.dpi <= GLYPH_CACHE_MAX_DPI
+        let use_glyph_cache = self.channels == 3
+            && run.blend_mode == BlendMode::Normal
+            && mask.is_none()
+            && fill_pattern.is_none()
+            && self.dpi <= GLYPH_CACHE_MAX_DPI
             && fill
             && !stroke
             && run.render_mode == 0
@@ -1115,6 +1902,9 @@ impl Canvas {
                         &path,
                         stroke_paint,
                         &run.stroke_style,
+                        run.blend_mode,
+                        mask,
+                        stroke_pattern,
                         &run.clips,
                         clip_arena,
                     );
@@ -1123,7 +1913,16 @@ impl Canvas {
                 }
             }
             if fill {
-                self.fill_polygons(&contours, fill_paint, false, &run.clips, clip_arena);
+                self.fill_polygons(
+                    &contours,
+                    fill_paint,
+                    false,
+                    run.blend_mode,
+                    mask,
+                    fill_pattern,
+                    &run.clips,
+                    clip_arena,
+                );
             }
             self.fill_scratch.contours = contours;
             match run.rotation {
@@ -1136,11 +1935,15 @@ impl Canvas {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_path(
         &mut self,
         path: &[PathSegment],
         paint: Paint,
         even_odd: bool,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        tile: Option<&TileBuffer>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
@@ -1172,18 +1975,24 @@ impl Canvas {
         self.stroke_scratch.subpaths = subpaths;
         self.stroke_scratch.point_pool = point_pool;
         if !polygons.is_empty() {
-            self.fill_polygons(&polygons, paint, even_odd, clips, clip_arena);
+            self.fill_polygons(
+                &polygons, paint, even_odd, blend_mode, mask, tile, clips, clip_arena,
+            );
         }
         recycle_point_vecs(&mut polygons, &mut self.stroke_scratch.point_pool);
         self.fill_scratch.contours = polygons;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_path(
         &mut self,
         path: &[PathSegment],
         paint: Paint,
         style: &StrokeStyle,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        tile: Option<&TileBuffer>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
@@ -1207,7 +2016,16 @@ impl Canvas {
                     closed: points.first() == points.last(),
                 })
                 .collect();
-            self.stroke_pieces_refs(&piece_refs, paint, style, clips, clip_arena);
+            self.stroke_pieces_refs(
+                &piece_refs,
+                paint,
+                style,
+                blend_mode,
+                mask,
+                tile,
+                clips,
+                clip_arena,
+            );
         } else {
             let mut pieces = std::mem::take(&mut self.stroke_scratch.pieces);
             for mut piece in pieces.drain(..) {
@@ -1233,7 +2051,16 @@ impl Canvas {
                     closed: piece.closed,
                 })
                 .collect();
-            self.stroke_pieces_refs(&piece_refs, paint, style, clips, clip_arena);
+            self.stroke_pieces_refs(
+                &piece_refs,
+                paint,
+                style,
+                blend_mode,
+                mask,
+                tile,
+                clips,
+                clip_arena,
+            );
             for mut piece in pieces.drain(..) {
                 piece.points.clear();
                 point_pool.push(piece.points);
@@ -1246,11 +2073,15 @@ impl Canvas {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_polygons(
         &mut self,
         polygons: &[Vec<Point>],
         paint: Paint,
         even_odd: bool,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        tile: Option<&TileBuffer>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) {
@@ -1313,9 +2144,12 @@ impl Canvas {
         let scale = self.scale;
         let offset_x = self.offset_x;
         let offset_y = self.offset_y;
-        let paint_alpha_256 = (paint.alpha.clamp(0.0, 1.0) * 256.0).round() as u16;
+        let clamped_paint_alpha = paint.alpha.clamp(0.0, 1.0);
+        let paint_alpha_256 = (clamped_paint_alpha * 256.0).round() as u16;
         let width_usize = self.width as usize;
         let has_clips = !clips.is_empty();
+        let ch = self.channels;
+        let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none() && tile.is_none();
         let FillScratch {
             edges,
             active_edges,
@@ -1367,42 +2201,79 @@ impl Canvas {
                         }
                     }
                 }
-                let row_offset = ((y - self.band_y0) as usize * width_usize + x0 as usize) * 3;
-                let mut local_x0 = 0_usize;
-                while local_x0 < raster_width {
-                    let chunk_len = (raster_width - local_x0).min(TILE_SIZE as usize);
-                    let mut any_nonzero = false;
-                    for (dst, &count) in alpha_row[..chunk_len]
-                        .iter_mut()
-                        .zip(&coverage[local_x0..local_x0 + chunk_len])
-                    {
-                        if count == 0 {
-                            *dst = 0;
-                        } else {
-                            *dst = (u16::from(count) * paint_alpha_256 + 8) >> 4;
-                            any_nonzero = true;
+                let mask_row_base = (y - self.band_y0) as usize * width_usize;
+                let row_offset = (mask_row_base + x0 as usize) * ch;
+                if fast {
+                    let mut local_x0 = 0_usize;
+                    while local_x0 < raster_width {
+                        let chunk_len = (raster_width - local_x0).min(TILE_SIZE as usize);
+                        let mut any_nonzero = false;
+                        for (dst, &count) in alpha_row[..chunk_len]
+                            .iter_mut()
+                            .zip(&coverage[local_x0..local_x0 + chunk_len])
+                        {
+                            if count == 0 {
+                                *dst = 0;
+                            } else {
+                                *dst = (u16::from(count) * paint_alpha_256 + 8) >> 4;
+                                any_nonzero = true;
+                            }
                         }
+                        if any_nonzero {
+                            let start = row_offset + local_x0 * 3;
+                            blend_row_u8(
+                                &mut self.pixels[start..start + chunk_len * 3],
+                                paint.color,
+                                &alpha_row[..chunk_len],
+                            );
+                        }
+                        local_x0 += chunk_len;
                     }
-                    if any_nonzero {
-                        let start = row_offset + local_x0 * 3;
-                        blend_row_u8(
-                            &mut self.pixels[start..start + chunk_len * 3],
-                            paint.color,
-                            &alpha_row[..chunk_len],
+                } else {
+                    for (local_x, &count) in coverage[..raster_width].iter().enumerate() {
+                        if count == 0 {
+                            continue;
+                        }
+                        let px = x0 + local_x as i32;
+                        let mask_a = mask_alpha_at(mask, mask_row_base + px as usize);
+                        if mask_a <= 0.0 {
+                            continue;
+                        }
+                        let (rgb, pat_a) = match tile {
+                            Some(t) => {
+                                let page_pt =
+                                    sample_point_values(px, y, 0.5, 0.5, scale, offset_x, offset_y);
+                                let pdf_pt = t.page_transform.public_to_pdf(page_pt);
+                                let rgba = t.sample_rgba(pdf_pt.x, pdf_pt.y);
+                                ([rgba[0], rgba[1], rgba[2]], f32::from(rgba[3]) / 255.0)
+                            }
+                            None => ([paint.color.red, paint.color.green, paint.color.blue], 1.0),
+                        };
+                        let src_a =
+                            (f32::from(count) / 16.0) * clamped_paint_alpha * mask_a * pat_a;
+                        let start = row_offset + local_x * ch;
+                        composite_pixel(
+                            &mut self.pixels[start..start + ch],
+                            rgb,
+                            src_a,
+                            blend_mode,
                         );
                     }
-                    local_x0 += chunk_len;
                 }
             }
             tile_y0 = tile_y1;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_pieces_refs(
         &mut self,
         pieces: &[StrokePieceRef<'_>],
         paint: Paint,
         style: &StrokeStyle,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        tile: Option<&TileBuffer>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) {
@@ -1417,9 +2288,12 @@ impl Canvas {
         let area_width = (area.x1 - area.x0) as usize;
         let tile_row_cap = area_width.min(TILE_SIZE as usize);
         self.stroke_scratch.alpha_row.resize(tile_row_cap, 0);
-        let paint_alpha_256 = (paint.alpha.clamp(0.0, 1.0) * 256.0).round() as u16;
+        let clamped_paint_alpha = paint.alpha.clamp(0.0, 1.0);
+        let paint_alpha_256 = (clamped_paint_alpha * 256.0).round() as u16;
         let width_usize = self.width as usize;
         let has_clips = !clips.is_empty();
+        let ch = self.channels;
+        let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none() && tile.is_none();
         let scale = self.scale;
         let offset_x = self.offset_x;
         let offset_y = self.offset_y;
@@ -1435,48 +2309,106 @@ impl Canvas {
                 for y in tile_y0..tile_y1 {
                     let row_mask_base =
                         (y - area.y0) as usize * area_width + (tile_x0 - area.x0) as usize;
-                    let mut any_nonzero = false;
-                    for (offset, dst) in alpha_row[..chunk_len].iter_mut().enumerate() {
-                        let mask = masks[row_mask_base + offset];
-                        if mask == 0 {
-                            *dst = 0;
-                            continue;
+                    let band_row_base = (y - self.band_y0) as usize * width_usize;
+                    if fast {
+                        let mut any_nonzero = false;
+                        for (offset, dst) in alpha_row[..chunk_len].iter_mut().enumerate() {
+                            let sample_mask = masks[row_mask_base + offset];
+                            if sample_mask == 0 {
+                                *dst = 0;
+                                continue;
+                            }
+                            let covered = if !has_clips {
+                                sample_mask.count_ones() as u16
+                            } else {
+                                let x = tile_x0 + offset as i32;
+                                COVERAGE_SAMPLES
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(bit, (sample_x, sample_y))| {
+                                        sample_mask & (1 << bit) != 0
+                                            && all_clips_contain(
+                                                clips,
+                                                clip_arena,
+                                                sample_point_values(
+                                                    x, y, *sample_x, *sample_y, scale, offset_x,
+                                                    offset_y,
+                                                ),
+                                            )
+                                    })
+                                    .count() as u16
+                            };
+                            if covered == 0 {
+                                *dst = 0;
+                            } else {
+                                *dst = (covered * paint_alpha_256 + 8) >> 4;
+                                any_nonzero = true;
+                            }
                         }
-                        let covered = if !has_clips {
-                            mask.count_ones() as u16
-                        } else {
+                        if any_nonzero {
+                            let start = (band_row_base + tile_x0 as usize) * 3;
+                            blend_row_u8(
+                                &mut self.pixels[start..start + chunk_len * 3],
+                                paint.color,
+                                &alpha_row[..chunk_len],
+                            );
+                        }
+                    } else {
+                        for offset in 0..chunk_len {
+                            let sample_mask = masks[row_mask_base + offset];
+                            if sample_mask == 0 {
+                                continue;
+                            }
                             let x = tile_x0 + offset as i32;
-                            COVERAGE_SAMPLES
-                                .iter()
-                                .enumerate()
-                                .filter(|(bit, (sample_x, sample_y))| {
-                                    mask & (1 << bit) != 0
-                                        && all_clips_contain(
-                                            clips,
-                                            clip_arena,
-                                            sample_point_values(
-                                                x, y, *sample_x, *sample_y, scale, offset_x,
-                                                offset_y,
-                                            ),
-                                        )
-                                })
-                                .count() as u16
-                        };
-                        if covered == 0 {
-                            *dst = 0;
-                        } else {
-                            *dst = (covered * paint_alpha_256 + 8) >> 4;
-                            any_nonzero = true;
+                            let covered = if !has_clips {
+                                sample_mask.count_ones() as u16
+                            } else {
+                                COVERAGE_SAMPLES
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(bit, (sample_x, sample_y))| {
+                                        sample_mask & (1 << bit) != 0
+                                            && all_clips_contain(
+                                                clips,
+                                                clip_arena,
+                                                sample_point_values(
+                                                    x, y, *sample_x, *sample_y, scale, offset_x,
+                                                    offset_y,
+                                                ),
+                                            )
+                                    })
+                                    .count() as u16
+                            };
+                            if covered == 0 {
+                                continue;
+                            }
+                            let mask_a = mask_alpha_at(mask, band_row_base + x as usize);
+                            if mask_a <= 0.0 {
+                                continue;
+                            }
+                            let (rgb, pat_a) = match tile {
+                                Some(t) => {
+                                    let page_pt = sample_point_values(
+                                        x, y, 0.5, 0.5, scale, offset_x, offset_y,
+                                    );
+                                    let pdf_pt = t.page_transform.public_to_pdf(page_pt);
+                                    let rgba = t.sample_rgba(pdf_pt.x, pdf_pt.y);
+                                    ([rgba[0], rgba[1], rgba[2]], f32::from(rgba[3]) / 255.0)
+                                }
+                                None => {
+                                    ([paint.color.red, paint.color.green, paint.color.blue], 1.0)
+                                }
+                            };
+                            let src_a =
+                                (f32::from(covered) / 16.0) * clamped_paint_alpha * mask_a * pat_a;
+                            let start = (band_row_base + x as usize) * ch;
+                            composite_pixel(
+                                &mut self.pixels[start..start + ch],
+                                rgb,
+                                src_a,
+                                blend_mode,
+                            );
                         }
-                    }
-                    if any_nonzero {
-                        let start =
-                            ((y - self.band_y0) as usize * width_usize + tile_x0 as usize) * 3;
-                        blend_row_u8(
-                            &mut self.pixels[start..start + chunk_len * 3],
-                            paint.color,
-                            &alpha_row[..chunk_len],
-                        );
                     }
                 }
                 tile_x0 = tile_x1;
@@ -1607,6 +2539,148 @@ impl Canvas {
             return 0;
         }
         ((value - self.offset_y) * self.scale).ceil() as i32
+    }
+}
+
+fn mask_alpha_at(mask: Option<&[u8]>, index: usize) -> f32 {
+    match mask {
+        Some(buf) => buf.get(index).copied().unwrap_or(0) as f32 / 255.0,
+        None => 1.0,
+    }
+}
+
+fn blend_channel(blend_mode: BlendMode, cb: f32, cs: f32) -> f32 {
+    match blend_mode {
+        BlendMode::Normal => cs,
+        BlendMode::Multiply => cb * cs,
+        BlendMode::Screen => cb + cs - cb * cs,
+        BlendMode::Overlay => {
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+    }
+}
+
+fn composite_pixel(slot: &mut [u8], src_rgb: [u8; 3], src_alpha: f32, blend_mode: BlendMode) {
+    let as_ = src_alpha.clamp(0.0, 1.0);
+    if as_ <= 0.0 {
+        return;
+    }
+    let sr = f32::from(src_rgb[0]) / 255.0;
+    let sg = f32::from(src_rgb[1]) / 255.0;
+    let sb = f32::from(src_rgb[2]) / 255.0;
+    if slot.len() == 3 {
+        let br = f32::from(slot[0]) / 255.0;
+        let bg = f32::from(slot[1]) / 255.0;
+        let bb = f32::from(slot[2]) / 255.0;
+        let or = (1.0 - as_) * br + as_ * blend_channel(blend_mode, br, sr);
+        let og = (1.0 - as_) * bg + as_ * blend_channel(blend_mode, bg, sg);
+        let ob = (1.0 - as_) * bb + as_ * blend_channel(blend_mode, bb, sb);
+        slot[0] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
+    } else if slot.len() == 4 {
+        let ab = f32::from(slot[3]) / 255.0;
+        let ar = as_ + ab * (1.0 - as_);
+        if ar <= 1e-6 {
+            return;
+        }
+        let br = f32::from(slot[0]) / 255.0;
+        let bg = f32::from(slot[1]) / 255.0;
+        let bb = f32::from(slot[2]) / 255.0;
+        let or = ((1.0 - as_) * ab * br
+            + (1.0 - ab) * as_ * sr
+            + ab * as_ * blend_channel(blend_mode, br, sr))
+            / ar;
+        let og = ((1.0 - as_) * ab * bg
+            + (1.0 - ab) * as_ * sg
+            + ab * as_ * blend_channel(blend_mode, bg, sg))
+            / ar;
+        let ob = ((1.0 - as_) * ab * bb
+            + (1.0 - ab) * as_ * sb
+            + ab * as_ * blend_channel(blend_mode, bb, sb))
+            / ar;
+        slot[0] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[3] = (ar.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+fn eval_shading_t(spec: &ShadingSpec, sx: f64, sy: f64) -> Option<f64> {
+    let [t0, t1] = spec.domain;
+    match spec.geometry {
+        ShadingGeometry::Axial { x0, y0, x1, y1 } => {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len_sq = dx * dx + dy * dy;
+            if !len_sq.is_finite() || len_sq <= 1e-18 {
+                return None;
+            }
+            let x_prime = ((sx - x0) * dx + (sy - y0) * dy) / len_sq;
+            if !x_prime.is_finite() {
+                return None;
+            }
+            if x_prime < 0.0 {
+                spec.extend[0].then_some(t0)
+            } else if x_prime > 1.0 {
+                spec.extend[1].then_some(t1)
+            } else {
+                Some(t0 + (t1 - t0) * x_prime)
+            }
+        }
+        ShadingGeometry::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+        } => {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let dr = r1 - r0;
+            let px = sx - x0;
+            let py = sy - y0;
+            let a = dx * dx + dy * dy - dr * dr;
+            let b = -2.0 * (px * dx + py * dy + r0 * dr);
+            let c = px * px + py * py - r0 * r0;
+            let pick = |s: f64| -> Option<f64> {
+                if !s.is_finite() || r0 + s * dr < -1e-9 {
+                    return None;
+                }
+                if (0.0..=1.0).contains(&s)
+                    || (s < 0.0 && spec.extend[0])
+                    || (s > 1.0 && spec.extend[1])
+                {
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            let best_s = if a.abs() <= 1e-12 {
+                if b.abs() <= 1e-12 { None } else { pick(-c / b) }
+            } else {
+                let disc = b * b - 4.0 * a * c;
+                if disc < -1e-12 || !disc.is_finite() {
+                    None
+                } else {
+                    let sqrt_disc = disc.max(0.0).sqrt();
+                    let s1 = (-b - sqrt_disc) / (2.0 * a);
+                    let s2 = (-b + sqrt_disc) / (2.0 * a);
+                    match (pick(s1), pick(s2)) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                }
+            }?;
+            Some(t0 + (t1 - t0) * best_s.clamp(0.0, 1.0))
+        }
     }
 }
 
@@ -2602,6 +3676,7 @@ mod tests {
             width,
             band_y0: 0,
             band_h: height,
+            channels: 3,
             pixels: vec![255; (width * height * 3) as usize],
             scale,
             dpi: (scale * 72.0).round() as u16,
@@ -2747,6 +3822,9 @@ mod tests {
                 alpha: 1.0,
             },
             false,
+            BlendMode::Normal,
+            None,
+            None,
             &[],
             &clip_arena,
         );
@@ -2775,6 +3853,9 @@ mod tests {
                 alpha: 1.0,
             },
             false,
+            BlendMode::Normal,
+            None,
+            None,
             &[],
             &clip_arena,
         )?;
@@ -2799,13 +3880,33 @@ mod tests {
         let transform = PageTransform::from_box(0.0, 0.0, 4.0, 4.0, 0, 1.0);
         let mut half = make_test_canvas(4, 4, 1.0, 0.0, 0.0);
         let clip_arena = ClipArena::default();
-        half.draw_image(&image, bbox, matrix, transform, 0.5, &[], &clip_arena)?;
+        half.draw_image(
+            &image,
+            bbox,
+            matrix,
+            transform,
+            0.5,
+            BlendMode::Normal,
+            None,
+            &[],
+            &clip_arena,
+        )?;
         assert!((126..=129).contains(&half.pixels[0]));
         assert_eq!(half.pixels[0], half.pixels[1]);
         assert_eq!(half.pixels[1], half.pixels[2]);
 
         let mut transparent = make_test_canvas(4, 4, 1.0, 0.0, 0.0);
-        transparent.draw_image(&image, bbox, matrix, transform, 0.0, &[], &clip_arena)?;
+        transparent.draw_image(
+            &image,
+            bbox,
+            matrix,
+            transform,
+            0.0,
+            BlendMode::Normal,
+            None,
+            &[],
+            &clip_arena,
+        )?;
         assert!(transparent.pixels.iter().all(|channel| *channel == 255));
         Ok(())
     }
@@ -2912,10 +4013,17 @@ mod tests {
             clips: Default::default(),
             glyphs: vec![glyph_ref],
             visual_issues: Vec::new(),
+            type3_rendered: false,
+            blend_mode: BlendMode::Normal,
+            soft_mask: None,
+            fill_pattern: None,
+            stroke_pattern: None,
+            text_angle_deg: 0.0,
+            artifact_watermark_group: None,
         };
         let mut canvas = make_test_canvas(40, 40, 1.0, 0.0, 0.0);
         let clip_arena = ClipArena::default();
-        canvas.draw_text(&run, &clip_arena, &outline_arena)?;
+        canvas.draw_text(&run, &clip_arena, &outline_arena, None, None, None)?;
         assert!(canvas.glyph_cache.lru.is_empty());
         assert!(canvas.pixels.contains(&0));
 
@@ -2992,6 +4100,13 @@ mod tests {
                 clips: Default::default(),
                 glyphs: vec![glyph_ref, glyph_ref],
                 visual_issues: Vec::new(),
+                type3_rendered: false,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                fill_pattern: None,
+                stroke_pattern: None,
+                text_angle_deg: 0.0,
+                artifact_watermark_group: None,
             },
             TextRun {
                 text: "AA".to_owned(),
@@ -3012,6 +4127,13 @@ mod tests {
                 clips: Default::default(),
                 glyphs: vec![glyph_ref, glyph_ref],
                 visual_issues: Vec::new(),
+                type3_rendered: false,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                fill_pattern: None,
+                stroke_pattern: None,
+                text_angle_deg: 0.0,
+                artifact_watermark_group: None,
             },
         ];
         let image = std::sync::Arc::new(docsight_core::decode_png(&docsight_core::encode_png(
@@ -3036,6 +4158,9 @@ mod tests {
                     alpha: 1.0,
                 },
                 even_odd: false,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3060,6 +4185,9 @@ mod tests {
                     alpha: 0.75,
                 },
                 even_odd: false,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3077,6 +4205,9 @@ mod tests {
                     alpha: 1.0,
                 },
                 style: style.clone(),
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3095,6 +4226,9 @@ mod tests {
                     alpha: 1.0,
                 },
                 style,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3114,6 +4248,8 @@ mod tests {
                 },
                 page_transform: PageTransform::from_box(0.0, 0.0, 200.0, 160.0, 0, 1.0),
                 fill_alpha: 1.0,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3133,6 +4269,8 @@ mod tests {
                 },
                 page_transform: PageTransform::from_box(0.0, 0.0, 200.0, 160.0, 0, 1.0),
                 fill_alpha: 1.0,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3196,6 +4334,9 @@ mod tests {
                     alpha: 0.6,
                 },
                 even_odd: false,
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
@@ -3220,17 +4361,28 @@ mod tests {
                     dash: vec![],
                     dash_phase: 0.0,
                 },
+                blend_mode: BlendMode::Normal,
+                soft_mask: None,
+                pattern: None,
                 clips: Default::default(),
                 visual_issues: Vec::new(),
             },
         ];
         let clip_arena = ClipArena::default();
         let outline_arena = OutlineArena::default();
+        let shading_arena = ShadingArena::default();
+        let pattern_arena = PatternArena::default();
+        let soft_mask_arena = SoftMaskArena::default();
         let mut full_rast = PdfBandRasterizer::new(
             &commands,
             &[],
+            &[],
+            &[],
             &clip_arena,
             &outline_arena,
+            &shading_arena,
+            &pattern_arena,
+            &soft_mask_arena,
             page,
             page,
             72,
@@ -3244,8 +4396,13 @@ mod tests {
         let mut banded = PdfBandRasterizer::new(
             &commands,
             &[],
+            &[],
+            &[],
             &clip_arena,
             &outline_arena,
+            &shading_arena,
+            &pattern_arena,
+            &soft_mask_arena,
             page,
             page,
             72,
@@ -3272,8 +4429,13 @@ mod tests {
         let (w, h, png_out) = rasterize_to_png_writer_with_budget(
             &commands,
             &[],
+            &[],
+            &[],
             &clip_arena,
             &outline_arena,
+            &shading_arena,
+            &pattern_arena,
+            &soft_mask_arena,
             page,
             page,
             72,
@@ -3284,6 +4446,121 @@ mod tests {
         )?;
         assert_eq!((w, h), (120, 600));
         assert_eq!(png_out, docsight_core::encode_png(120, 600, &full_pixels)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_and_mask_caches_evict_lru_trim_and_allow_oversized_tile() -> Result<(), DocsightError>
+    {
+        let mut pattern_arena = PatternArena::default();
+        let make_pat = |arena: &mut PatternArena, red: u8| {
+            arena.push(crate::graphics::TiledPattern {
+                bbox: [0.0, 0.0, 10.0, 10.0],
+                x_step: 10.0,
+                y_step: 10.0,
+                matrix: Matrix::identity(),
+                page_transform: PageTransform::from_box(0.0, 0.0, 40.0, 40.0, 0, 1.0),
+                commands: vec![DisplayCommand::Fill {
+                    path: vec![
+                        PathSegment::Move(Point { x: 0.0, y: 0.0 }),
+                        PathSegment::Line(Point { x: 10.0, y: 0.0 }),
+                        PathSegment::Line(Point { x: 10.0, y: 10.0 }),
+                        PathSegment::Line(Point { x: 0.0, y: 10.0 }),
+                        PathSegment::Close,
+                    ],
+                    paint: Paint {
+                        color: Color {
+                            red,
+                            green: 0,
+                            blue: 0,
+                        },
+                        alpha: 1.0,
+                    },
+                    even_odd: false,
+                    blend_mode: BlendMode::Normal,
+                    soft_mask: None,
+                    pattern: None,
+                    clips: Default::default(),
+                    visual_issues: Vec::new(),
+                }],
+                text_runs: Vec::new(),
+            })
+        };
+        let p0 = make_pat(&mut pattern_arena, 200)?;
+        let p1 = make_pat(&mut pattern_arena, 100)?;
+        let clip_arena = ClipArena::default();
+        let outline_arena = OutlineArena::default();
+        let shading_arena = ShadingArena::default();
+        let mut soft_mask_arena = SoftMaskArena::default();
+        let m0 = soft_mask_arena.push(crate::graphics::SoftMaskSpec {
+            subtype: SoftMaskSubtype::Alpha,
+            backdrop_rgb: [0, 0, 0],
+            transfer: None,
+            commands: Vec::new(),
+            text_runs: Vec::new(),
+        })?;
+        let single_tile_bytes = 400_usize.saturating_add(std::mem::size_of::<TileBuffer>());
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0)?;
+        let mut rast = PdfBandRasterizer::new(
+            &[],
+            &[],
+            &[],
+            &[],
+            &clip_arena,
+            &outline_arena,
+            &shading_arena,
+            &pattern_arena,
+            &soft_mask_arena,
+            page,
+            page,
+            72,
+            MAX_RASTER_PIXELS,
+            single_tile_bytes,
+            20,
+        )?;
+        let ctx = RenderContext {
+            clip_arena: &clip_arena,
+            outline_arena: &outline_arena,
+            shading_arena: &shading_arena,
+            pattern_arena: &pattern_arena,
+            soft_mask_arena: &soft_mask_arena,
+            max_raster_pixels: MAX_RASTER_PIXELS,
+        };
+        let _ = ensure_pattern_tile(p0, ctx, 1.0, &mut rast.caches, 0)?;
+        assert_eq!(rast.caches.pattern_cache.len(), 1);
+        assert_eq!(rast.glyph_cache_bytes(), single_tile_bytes);
+        let _ = ensure_pattern_tile(p1, ctx, 1.0, &mut rast.caches, 0)?;
+        assert_eq!(rast.caches.pattern_cache.len(), 1);
+        assert_eq!(rast.caches.pattern_cache.evictions(), 1);
+        assert_eq!(rast.glyph_cache_bytes(), single_tile_bytes);
+        let freed = rast.trim_caches_to_fraction(0.0);
+        assert_eq!(freed, single_tile_bytes);
+        assert_eq!(rast.glyph_cache_bytes(), 0);
+
+        let mut tiny = PdfBandRasterizer::new(
+            &[],
+            &[],
+            &[],
+            &[],
+            &clip_arena,
+            &outline_arena,
+            &shading_arena,
+            &pattern_arena,
+            &soft_mask_arena,
+            page,
+            page,
+            72,
+            MAX_RASTER_PIXELS,
+            64,
+            20,
+        )?;
+        let tile = ensure_pattern_tile(p0, ctx, 1.0, &mut tiny.caches, 0)?;
+        assert_eq!((tile.width, tile.height), (10, 10));
+        assert_eq!(tiny.caches.pattern_cache.len(), 0);
+        assert_eq!(tiny.glyph_cache_bytes(), 0);
+        let mask = ensure_soft_mask(m0, ctx, 20, 0, 20, 1.0, 72, 0.0, 0.0, &mut tiny.caches, 0)?;
+        assert_eq!(mask.len(), 400);
+        assert_eq!(tiny.caches.mask_cache.len(), 0);
         Ok(())
     }
 }

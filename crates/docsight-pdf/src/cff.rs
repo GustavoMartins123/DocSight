@@ -336,11 +336,18 @@ struct SidMetadata {
     encoding: Encoding,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CidPrivateMetrics {
+    local_subrs: Option<IndexSpan>,
+    default_width: f32,
+    nominal_width: f32,
+}
+
 #[derive(Clone, Debug)]
 struct CidMetadata {
     fd_array: IndexSpan,
     fd_select: FdSelect,
-    local_subrs_cache: RefCell<BTreeMap<u8, Option<IndexSpan>>>,
+    private_cache: RefCell<BTreeMap<u8, CidPrivateMetrics>>,
 }
 
 #[derive(Clone, Debug)]
@@ -407,7 +414,7 @@ impl CffTable {
             FontKind::Cid(CidMetadata {
                 fd_array,
                 fd_select,
-                local_subrs_cache: RefCell::new(BTreeMap::new()),
+                private_cache: RefCell::new(BTreeMap::new()),
             })
         } else {
             let encoding = match top_dict.encoding_offset {
@@ -450,14 +457,18 @@ impl CffTable {
         self.matrix
     }
 
+    pub(crate) fn is_cid(&self) -> bool {
+        matches!(self.kind, FontKind::Cid(_))
+    }
+
     pub(crate) fn metadata_cache_size(&self) -> usize {
         let kind_bytes = match &self.kind {
             FontKind::Sid(sid) => sid.encoding.heap_bytes(),
             FontKind::Cid(cid) => cid.fd_select.heap_bytes().saturating_add(
-                cid.local_subrs_cache
+                cid.private_cache
                     .borrow()
                     .len()
-                    .saturating_mul(std::mem::size_of::<(u8, Option<IndexSpan>)>()),
+                    .saturating_mul(std::mem::size_of::<(u8, CidPrivateMetrics)>()),
             ),
         };
         self.charset.heap_bytes().saturating_add(kind_bytes)
@@ -553,36 +564,59 @@ impl CffTable {
         if !ctx.has_endchar {
             return Err(CffOutlineError::MissingEndChar);
         }
-        match &self.kind {
-            FontKind::Sid(sid) => {
-                let width = ctx
-                    .width
-                    .map_or(sid.default_width, |delta| sid.nominal_width + delta);
-                if !width.is_finite() || width < 0.0 || width > f32::from(u16::MAX) {
-                    return Ok(None);
-                }
-                Ok(u16::try_from(width as i32).ok())
+        let (default_width, nominal_width) = match &self.kind {
+            FontKind::Sid(sid) => (sid.default_width, sid.nominal_width),
+            FontKind::Cid(cid) => {
+                let metrics = self.cid_private_metrics(cid, glyph_id);
+                (metrics.default_width, metrics.nominal_width)
             }
-            FontKind::Cid(_) => Ok(None),
+        };
+        let width = ctx
+            .width
+            .map_or(default_width, |delta| nominal_width + delta);
+        if !width.is_finite() || width < 0.0 || width > f32::from(u16::MAX) {
+            return Ok(None);
         }
+        Ok(u16::try_from(width as i32).ok())
     }
 
-    fn cid_local_subrs(&self, cid: &CidMetadata, glyph_id: u16) -> Option<IndexSpan> {
-        let fd_index = cid.fd_select.font_dict_index(glyph_id)?;
-        if let Some(&cached) = cid.local_subrs_cache.borrow().get(&fd_index) {
+    fn cid_private_metrics(&self, cid: &CidMetadata, glyph_id: u16) -> CidPrivateMetrics {
+        let Some(fd_index) = cid.fd_select.font_dict_index(glyph_id) else {
+            return CidPrivateMetrics {
+                local_subrs: None,
+                default_width: 0.0,
+                nominal_width: 0.0,
+            };
+        };
+        if let Some(&cached) = cid.private_cache.borrow().get(&fd_index) {
             return cached;
         }
-        let parsed = (|| -> Option<IndexSpan> {
+        let parsed = (|| -> Option<CidPrivateMetrics> {
             let font_dict_data = cid.fd_array.get(&self.data, u32::from(fd_index))?;
             let private_range = parse_font_dict(font_dict_data)?;
             let private_data = self.data.get(private_range.clone())?;
             let private_dict = parse_private_dict(private_data);
-            let subrs_offset = private_dict.local_subroutines_offset?;
-            let start = private_range.start.checked_add(subrs_offset)?;
-            parse_index(&mut Reader::new_at(&self.data, start)?)
-        })();
-        cid.local_subrs_cache.borrow_mut().insert(fd_index, parsed);
+            let local_subrs = private_dict.local_subroutines_offset.and_then(|offset| {
+                let start = private_range.start.checked_add(offset)?;
+                parse_index(&mut Reader::new_at(&self.data, start)?)
+            });
+            Some(CidPrivateMetrics {
+                local_subrs,
+                default_width: private_dict.default_width.unwrap_or(0.0),
+                nominal_width: private_dict.nominal_width.unwrap_or(0.0),
+            })
+        })()
+        .unwrap_or(CidPrivateMetrics {
+            local_subrs: None,
+            default_width: 0.0,
+            nominal_width: 0.0,
+        });
+        cid.private_cache.borrow_mut().insert(fd_index, parsed);
         parsed
+    }
+
+    fn cid_local_subrs(&self, cid: &CidMetadata, glyph_id: u16) -> Option<IndexSpan> {
+        self.cid_private_metrics(cid, glyph_id).local_subrs
     }
 }
 

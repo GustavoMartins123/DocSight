@@ -27,7 +27,7 @@ pub(crate) struct PostScriptProgram {
     encoding: BTreeMap<u8, String>,
     widths: Option<[f32; 256]>,
     digest: String,
-    cache: RefCell<ByteLru<u16, GlyphOutline>>,
+    cache: RefCell<ByteLru<u32, GlyphOutline>>,
 }
 
 fn malformed(message: impl Into<String>) -> DocsightError {
@@ -165,22 +165,89 @@ impl PostScriptProgram {
         arena: &mut OutlineArena,
         out: &mut Vec<GlyphRef>,
     ) -> Result<(), DocsightError> {
-        if !bytes.len().is_multiple_of(2) || table.is_some() {
-            return Err(malformed(
-                "CFF CID text requires two-byte codes without a TrueType CIDToGIDMap",
-            ));
+        if !bytes.len().is_multiple_of(2) {
+            return Err(malformed("CFF CID text requires two-byte codes"));
         }
         out.reserve(bytes.len() / 2);
         for code in bytes.chunks_exact(2) {
             let cid = u16::from_be_bytes([code[0], code[1]]);
+            self.push_cid_glyph(cid, table, font_id, arena, out)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn glyphs_for_cids_into(
+        &self,
+        cids: &[u16],
+        table: Option<&[u16]>,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        out.reserve(cids.len());
+        for &cid in cids {
+            self.push_cid_glyph(cid, table, font_id, arena, out)?;
+        }
+        Ok(())
+    }
+
+    fn push_cid_glyph(
+        &self,
+        cid: u16,
+        table: Option<&[u16]>,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        if let Some(map) = table {
+            let gid = map
+                .get(usize::from(cid))
+                .copied()
+                .ok_or_else(|| malformed(format!("CIDToGIDMap has no entry for CID {cid}")))?;
+            let key = u32::from(gid) | (2_u32 << 16);
+            out.push(arena.intern_font_glyph(font_id, key, || self.glyph_by_gid(gid))?);
+        } else {
             let key = u32::from(cid) | (1_u32 << 16);
             out.push(arena.intern_font_glyph(font_id, key, || self.glyph(cid, true))?);
         }
         Ok(())
     }
 
+    fn glyph_by_gid(&self, gid: u16) -> Result<GlyphOutline, DocsightError> {
+        let cache_key = u32::from(gid) | (2_u32 << 16);
+        if let Some(outline) = self.cache.borrow_mut().get(&cache_key).cloned() {
+            return Ok(outline);
+        }
+        let Program::Cff(table) = &self.program else {
+            return Err(malformed("Type1 font cannot address glyphs by GID"));
+        };
+        let mut builder = Contours::new(self.matrix);
+        let width = table
+            .outline_and_width(gid, &mut builder)
+            .map_err(|error| {
+                malformed(format!(
+                    "embedded CFF glyph {gid} failed: {}",
+                    error.message()
+                ))
+            })?
+            .unwrap_or(0);
+        let outline = GlyphOutline {
+            contours: builder.finish()?,
+            advance: f32::from(width),
+            units_per_em: 1000.0,
+        };
+        let entry_bytes = std::mem::size_of::<(u32, GlyphOutline)>()
+            .saturating_add(glyph_outline_heap_bytes(&outline));
+        let _ = self
+            .cache
+            .borrow_mut()
+            .insert(cache_key, outline.clone(), entry_bytes);
+        Ok(outline)
+    }
+
     fn glyph(&self, code: u16, cid: bool) -> Result<GlyphOutline, DocsightError> {
-        if let Some(outline) = self.cache.borrow_mut().get(&code).cloned() {
+        let cache_key = u32::from(code) | if cid { 1_u32 << 16 } else { 0 };
+        if let Some(outline) = self.cache.borrow_mut().get(&cache_key).cloned() {
             return Ok(outline);
         }
         let mut builder = Contours::new(self.matrix);
@@ -207,7 +274,11 @@ impl PostScriptProgram {
             }
             Program::Cff(table) => {
                 let glyph = if cid {
-                    table.glyph_index_by_cid(code)
+                    if table.is_cid() {
+                        table.glyph_index_by_cid(code)
+                    } else {
+                        Some(code)
+                    }
                 } else {
                     let code = u8::try_from(code)
                         .map_err(|_| malformed("CFF simple code exceeds one byte"))?;
@@ -226,7 +297,7 @@ impl PostScriptProgram {
                             error.message()
                         ))
                     })?
-                    .ok_or_else(|| malformed("embedded CFF glyph has no advance"))?;
+                    .unwrap_or(0);
                 f32::from(width)
             }
         };
@@ -235,12 +306,12 @@ impl PostScriptProgram {
             advance,
             units_per_em: 1000.0,
         };
-        let entry_bytes = std::mem::size_of::<(u16, GlyphOutline)>()
+        let entry_bytes = std::mem::size_of::<(u32, GlyphOutline)>()
             .saturating_add(glyph_outline_heap_bytes(&outline));
         let _ = self
             .cache
             .borrow_mut()
-            .insert(code, outline.clone(), entry_bytes);
+            .insert(cache_key, outline.clone(), entry_bytes);
         Ok(outline)
     }
 }
@@ -318,8 +389,9 @@ enum OutlineFailure {
     PointLimit,
 }
 
-struct Contours {
+pub(crate) struct Contours {
     matrix: Matrix,
+    scale: f32,
     contours: Vec<Vec<FontPoint>>,
     current: Vec<FontPoint>,
     point: FontPoint,
@@ -328,9 +400,14 @@ struct Contours {
 }
 
 impl Contours {
-    fn new(matrix: Matrix) -> Self {
+    pub(crate) fn new(matrix: Matrix) -> Self {
+        Self::with_scale(matrix, 1000.0)
+    }
+
+    pub(crate) fn with_scale(matrix: Matrix, scale: f32) -> Self {
         Self {
             matrix,
+            scale,
             contours: Vec::new(),
             current: Vec::new(),
             point: FontPoint { x: 0.0, y: 0.0 },
@@ -342,8 +419,8 @@ impl Contours {
         self.point = FontPoint { x, y };
         let m = self.matrix;
         let point = FontPoint {
-            x: (m.sx * x + m.kx * y + m.tx) * 1000.0,
-            y: (m.ky * x + m.sy * y + m.ty) * 1000.0,
+            x: (m.sx * x + m.kx * y + m.tx) * self.scale,
+            y: (m.ky * x + m.sy * y + m.ty) * self.scale,
         };
         if self.failure.is_some() {
             return;
@@ -363,7 +440,7 @@ impl Contours {
         self.points += 1;
         self.current.push(point);
     }
-    fn finish(mut self) -> Result<Vec<Vec<FontPoint>>, DocsightError> {
+    pub(crate) fn finish(mut self) -> Result<Vec<Vec<FontPoint>>, DocsightError> {
         self.close();
         match self.failure {
             Some(OutlineFailure::InvalidCoordinate) => {

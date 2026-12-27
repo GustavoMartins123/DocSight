@@ -3,6 +3,8 @@ mod content;
 mod crypt;
 mod filters;
 mod font;
+mod function;
+mod graphics;
 mod images;
 mod postscript;
 mod raster;
@@ -12,10 +14,11 @@ mod syntax;
 mod xmp;
 
 use content::{
-    ClipArena, ClipId, ContentError, ContentResources, DisplayCommand, ExtGraphicsState, FontCache,
-    FontInfo, FormXObject, LineCap, LineJoin, MAX_FORM_XOBJECT_DEPTH, OutlineArena, PageTransform,
-    Paint, PathSegment, Point, TextRun, VisualIssue, XObjectEntry,
-    ext_graphics_states_from_resources, fonts_from_resources, parse_content,
+    ClipArena, ClipId, ContentCallbacks, ContentError, ContentResources, DisplayCommand,
+    ExtGraphicsState, FontCache, FontInfo, FormXObject, LineCap, LineJoin, MAX_FORM_XOBJECT_DEPTH,
+    Matrix, NestedContentConfig, PageTransform, Paint, PathSegment, Point, TextRun, VisualIssue,
+    XObjectEntry, ext_graphics_states_from_resources, fonts_from_resources, parse_content,
+    parse_content_into,
 };
 use crypt::Decryptor;
 use docsight_core::{
@@ -24,7 +27,12 @@ use docsight_core::{
     ObjectId, Overlay, OverlayKind, Page, PressureLevel, Rect, ResourceBudget, SliceSource,
     SourceSpan, validate_canonical,
 };
-use images::ImageColorSpace;
+use graphics::{
+    ColorSpaceResolution, ParseArenas, PatternResolution, RawSoftMask, ShadingFunction,
+    ShadingGeometry, ShadingResolution, ShadingSpec, SoftMaskResolution, SoftMaskSpec,
+    TiledPattern,
+};
+use images::{ImageColorSpace, color_space_to_rgba};
 use raster::MIN_DPI;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -217,6 +225,34 @@ pub enum PdfTraceDisplayOperation {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PdfBoxCoords {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PdfPageLayoutInfo {
+    pub page: u32,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub media_box: PdfBoxCoords,
+    pub crop_box: PdfBoxCoords,
+    pub rotation: u16,
+    pub user_unit: f32,
+    pub content_stream_count: usize,
+    pub font_resources: Vec<PdfTraceResource>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+pub struct PdfSvgPageData {
+    pub trace: PdfTracePage,
+    pub figure_images: Vec<Option<std::sync::Arc<docsight_core::DecodedImage>>>,
+    pub type3_text_op_indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PdfTracePage {
     pub number: u32,
     pub width_pt: f32,
@@ -374,8 +410,13 @@ impl PreparedPdfPage {
         let rasterizer = raster::PdfBandRasterizer::new(
             &self.parsed.commands,
             &self.parsed.text_runs,
-            &self.parsed.clip_arena,
-            &self.parsed.outline_arena,
+            &self.parsed.ap_commands,
+            &self.parsed.ap_text_runs,
+            &self.parsed.arenas.clip_arena,
+            &self.parsed.arenas.outline_arena,
+            &self.parsed.arenas.shading_arena,
+            &self.parsed.arenas.pattern_arena,
+            &self.parsed.arenas.soft_mask_arena,
             self.public_page,
             self.target,
             self.dpi,
@@ -427,7 +468,7 @@ pub struct PdfDocument {
     page_cache_hits: Cell<u64>,
     image_decodes: Cell<u64>,
     font_cache: FontCache,
-    image_cache: RefCell<ByteLru<ObjectRef, XObjectEntry>>,
+    image_cache: RefCell<ByteLru<ObjectRef, (XObjectEntry, bool)>>,
     header_offset: usize,
     budget: ResourceBudget,
     coordinator: Option<Arc<MemoryCoordinator>>,
@@ -766,11 +807,86 @@ impl PdfDocument {
             operations: parsed
                 .commands
                 .iter()
-                .map(|command| {
-                    trace_display_operation(command, &parsed.text_runs, &parsed.clip_arena)
+                .filter_map(|command| {
+                    trace_display_operation(command, &parsed.text_runs, &parsed.arenas.clip_arena)
+                        .transpose()
                 })
                 .collect::<Result<Vec<_>, DocsightError>>()?,
             warnings: projection.warnings,
+        })
+    }
+
+    pub fn page_layout_info(&self, number: u32) -> Result<PdfPageLayoutInfo, DocsightError> {
+        let page = self.page_record(number)?;
+        let parsed = self.parse_page(number, PageParseMode::GeometryAndText)?;
+        let projection = self.page_projection(number, &parsed)?;
+        let font_resources = parsed
+            .trace_resources
+            .iter()
+            .filter(|resource| resource.kind == PdfTraceResourceKind::Font)
+            .cloned()
+            .collect();
+        Ok(PdfPageLayoutInfo {
+            page: number,
+            width_pt: page.transform.width_pt(),
+            height_pt: page.transform.height_pt(),
+            media_box: PdfBoxCoords {
+                x0: page.media_box.x0,
+                y0: page.media_box.y0,
+                x1: page.media_box.x1,
+                y1: page.media_box.y1,
+            },
+            crop_box: PdfBoxCoords {
+                x0: page.crop_box.x0,
+                y0: page.crop_box.y0,
+                x1: page.crop_box.x1,
+                y1: page.crop_box.y1,
+            },
+            rotation: page.transform.rotation,
+            user_unit: page.transform.user_unit,
+            content_stream_count: page.contents.len(),
+            font_resources,
+            warnings: projection.warnings,
+        })
+    }
+
+    pub fn svg_page_data(&self, number: u32) -> Result<PdfSvgPageData, DocsightError> {
+        let parsed = self.parse_page(number, PageParseMode::FullRender)?;
+        let projection = self.page_projection(number, &parsed)?;
+        let mut operations = Vec::with_capacity(parsed.commands.len());
+        let mut figure_images = Vec::new();
+        let mut type3_text_op_indices = Vec::new();
+        for command in &parsed.commands {
+            let op_index = operations.len();
+            if let DisplayCommand::Image { image, .. } = command {
+                figure_images.push(image.clone());
+            }
+            if let DisplayCommand::Text(run_index) = command
+                && parsed
+                    .text_runs
+                    .get(*run_index)
+                    .is_some_and(|run| run.type3_rendered)
+            {
+                type3_text_op_indices.push(op_index);
+            }
+            if let Some(operation) =
+                trace_display_operation(command, &parsed.text_runs, &parsed.arenas.clip_arena)?
+            {
+                operations.push(operation);
+            }
+        }
+        Ok(PdfSvgPageData {
+            trace: PdfTracePage {
+                number: projection.number,
+                width_pt: projection.width_pt,
+                height_pt: projection.height_pt,
+                spans: projection.spans,
+                resources: parsed.trace_resources.clone(),
+                operations,
+                warnings: projection.warnings,
+            },
+            figure_images,
+            type3_text_op_indices,
         })
     }
 
@@ -788,6 +904,9 @@ impl PdfDocument {
         let mut warnings = self.syntax_warnings();
         if parsed.approximated_font {
             warnings.push(font_outline_warning(number));
+        }
+        if parsed.icc_alternate_used {
+            warnings.push(icc_alternate_warning(number));
         }
         if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
@@ -854,6 +973,7 @@ impl PdfDocument {
         page: &PageRecord,
         consumed_widgets: &BTreeSet<ObjectRef>,
         annot_ids: &BTreeMap<ObjectRef, ObjectId>,
+        ap_annot_texts: &BTreeMap<usize, String>,
     ) -> Result<(Vec<Hyperlink>, Vec<Overlay>), DocsightError> {
         let mut links = Vec::new();
         let mut overlays = Vec::new();
@@ -897,7 +1017,7 @@ impl PdfDocument {
                 });
                 continue;
             }
-            let text = self
+            let contents = self
                 .optional_annot_text(&dict, "Contents")?
                 .unwrap_or_default();
             let author = self.optional_annot_text(&dict, "T")?;
@@ -905,20 +1025,44 @@ impl PdfDocument {
             let modified = self.optional_annot_text(&dict, "M")?;
             let in_reply_to = self.annotation_in_reply_to(&dict, annot_ids)?;
             let quad_points = self.annotation_quad_points(&dict, page)?;
-            overlays.push(Overlay {
-                id: self.object_id("anno", &source_path)?,
-                kind: OverlayKind::Annotation,
-                page: number,
-                bbox,
-                text,
-                source: SourceSpan::new(source_path),
-                subtype: Some(subtype),
-                author,
-                subject,
-                modified,
-                in_reply_to,
-                quad_points,
-            });
+            if subtype == "Watermark" {
+                let text = if !contents.trim().is_empty() {
+                    contents
+                } else {
+                    ap_annot_texts.get(&index).cloned().unwrap_or_default()
+                };
+                overlays.push(Overlay {
+                    id: self.object_id("wmk", &source_path)?,
+                    kind: OverlayKind::Watermark,
+                    page: number,
+                    bbox,
+                    text,
+                    source: SourceSpan::new(source_path),
+                    subtype: Some(subtype),
+                    author,
+                    subject,
+                    modified,
+                    in_reply_to,
+                    quad_points,
+                    confidence: Some(1.0),
+                });
+            } else {
+                overlays.push(Overlay {
+                    id: self.object_id("anno", &source_path)?,
+                    kind: OverlayKind::Annotation,
+                    page: number,
+                    bbox,
+                    text: contents,
+                    source: SourceSpan::new(source_path),
+                    subtype: Some(subtype),
+                    author,
+                    subject,
+                    modified,
+                    in_reply_to,
+                    quad_points,
+                    confidence: None,
+                });
+            }
         }
         Ok((links, overlays))
     }
@@ -1053,9 +1197,9 @@ impl PdfDocument {
         reference: Option<ObjectRef>,
         stream: &StreamValue,
         mode: PageParseMode,
-    ) -> Result<XObjectEntry, DocsightError> {
+    ) -> Result<(XObjectEntry, bool), DocsightError> {
         if mode != PageParseMode::FullRender {
-            return self.inspect_image_xobject_metadata(stream);
+            return Ok((self.inspect_image_xobject_metadata(stream)?, false));
         }
         if let Some(reference) = reference
             && let Some(cached) = self.image_cache.borrow_mut().get(&reference).cloned()
@@ -1064,14 +1208,15 @@ impl PdfDocument {
         }
         self.image_decodes
             .set(self.image_decodes.get().saturating_add(1));
-        let entry = self.decode_image_xobject(stream)?;
+        let mut icc_alt = false;
+        let entry = self.decode_image_xobject(stream, &mut icc_alt)?;
         if let Some(reference) = reference {
             let entry_bytes = xobject_entry_bytes(&entry);
             self.image_cache
                 .borrow_mut()
-                .insert(reference, entry.clone(), entry_bytes);
+                .insert(reference, (entry.clone(), icc_alt), entry_bytes);
         }
-        Ok(entry)
+        Ok((entry, icc_alt))
     }
 
     fn inspect_image_xobject_metadata(
@@ -1152,7 +1297,7 @@ impl PdfDocument {
         resources: &Rc<BTreeMap<String, Value>>,
         visited: &BTreeSet<ObjectRef>,
         mode: PageParseMode,
-    ) -> Result<Option<XObjectEntry>, DocsightError> {
+    ) -> Result<Option<(XObjectEntry, bool)>, DocsightError> {
         let Some(value) = resources.get("XObject") else {
             return Ok(None);
         };
@@ -1181,7 +1326,7 @@ impl PdfDocument {
         if let Some(reference) = reference
             && visited.contains(&reference)
         {
-            return Ok(Some(XObjectEntry::Recursive));
+            return Ok(Some((XObjectEntry::Recursive, false)));
         }
         if visited.len() >= MAX_FORM_XOBJECT_DEPTH {
             return Err(DocsightError::ResourceLimit {
@@ -1232,17 +1377,20 @@ impl PdfDocument {
             },
             &self.font_cache,
         )?;
-        Ok(Some(XObjectEntry::Form(Rc::new(FormXObject {
-            content,
-            matrix,
-            bbox: [bbox.x0, bbox.y0, bbox.x1, bbox.y1],
-            reference,
-            raw_resources: nested_resources,
-            resources: ContentResources {
-                fonts,
-                ext_graphics_states: graphics_states.states,
-            },
-        }))))
+        Ok(Some((
+            XObjectEntry::Form(Rc::new(FormXObject {
+                content,
+                matrix,
+                bbox: [bbox.x0, bbox.y0, bbox.x1, bbox.y1],
+                reference,
+                raw_resources: nested_resources,
+                resources: ContentResources {
+                    fonts,
+                    ext_graphics_states: graphics_states.states,
+                },
+            })),
+            false,
+        )))
     }
 
     fn parse_final_filter(
@@ -1346,9 +1494,42 @@ impl PdfDocument {
         }
     }
 
-    fn image_color_space(&self, value: &Value) -> Result<ImageColorSpace, DocsightError> {
+    fn image_color_space(
+        &self,
+        value: &Value,
+        icc_alt: &mut bool,
+        allow_icc: bool,
+    ) -> Result<ImageColorSpace, DocsightError> {
+        let mut visited = BTreeSet::new();
+        self.image_color_space_inner(value, icc_alt, allow_icc, 0, &mut visited)
+    }
+
+    fn image_color_space_inner(
+        &self,
+        value: &Value,
+        icc_alt: &mut bool,
+        allow_icc: bool,
+        depth: usize,
+        visited: &mut BTreeSet<ObjectRef>,
+    ) -> Result<ImageColorSpace, DocsightError> {
+        const MAX_COLOR_SPACE_DEPTH: usize = 16;
+        if depth > MAX_COLOR_SPACE_DEPTH {
+            return Err(DocsightError::ResourceLimit {
+                resource: "PDF color space nesting depth".to_owned(),
+                limit: MAX_COLOR_SPACE_DEPTH as u64,
+            });
+        }
         match value {
-            Value::Ref(_) => self.image_color_space(&self.store.resolve(value)?),
+            Value::Ref(reference) => {
+                if !visited.insert(*reference) {
+                    return Err(malformed("cycle detected in PDF color space"));
+                }
+                let resolved = self.store.resolve(value)?;
+                let result =
+                    self.image_color_space_inner(&resolved, icc_alt, allow_icc, depth + 1, visited);
+                visited.remove(reference);
+                result
+            }
             Value::Name(name) => self.named_color_space(name),
             Value::Array(items) => {
                 let first = items
@@ -1366,10 +1547,13 @@ impl PdfDocument {
                         let base_value = items
                             .get(1)
                             .ok_or_else(|| malformed("Indexed color space has no base"))?;
-                        let base = match self.store.resolve(base_value)? {
-                            Value::Name(name) => self.named_color_space(&name)?,
-                            other => self.image_color_space(&other)?,
-                        };
+                        let base = self.image_color_space_inner(
+                            base_value,
+                            icc_alt,
+                            allow_icc,
+                            depth + 1,
+                            visited,
+                        )?;
                         if let ImageColorSpace::Indexed { .. } = base {
                             return Err(images::unsupported_image("nested Indexed color space"));
                         }
@@ -1413,7 +1597,75 @@ impl PdfDocument {
                             table,
                         })
                     }
-                    "ICCBased" => Err(images::unsupported_image("ICCBased color space conversion")),
+                    "ICCBased" => {
+                        if !allow_icc {
+                            return Err(malformed(
+                                "ICCBased /Alternate cannot nest another ICCBased color space",
+                            ));
+                        }
+                        let profile_value = items
+                            .get(1)
+                            .ok_or_else(|| malformed("ICCBased color space has no stream"))?;
+                        let profile_ref = match profile_value {
+                            Value::Ref(reference) => {
+                                if !visited.insert(*reference) {
+                                    return Err(malformed("cycle detected in PDF color space"));
+                                }
+                                Some(*reference)
+                            }
+                            _ => None,
+                        };
+                        let result = (|| -> Result<ImageColorSpace, DocsightError> {
+                            let Value::Stream(profile_stream) =
+                                self.store.resolve(profile_value)?
+                            else {
+                                return Err(malformed(
+                                    "ICCBased color space profile must be a stream",
+                                ));
+                            };
+                            let n = match self.resolve_int_field(&profile_stream.dict, "N")? {
+                                Some(n @ (1 | 3 | 4)) => n as usize,
+                                _ => {
+                                    return Err(malformed("ICCBased /N must be 1, 3, or 4"));
+                                }
+                            };
+                            let Some(alternate_value) =
+                                self.resolve_optional_field(&profile_stream.dict, "Alternate")?
+                            else {
+                                return Err(DocsightError::UnsupportedFeature {
+                                    feature: "PDF ICCBased color space without /Alternate"
+                                        .to_owned(),
+                                });
+                            };
+                            let alt_target = profile_stream
+                                .dict
+                                .get("Alternate")
+                                .unwrap_or(&alternate_value);
+                            let alternate = self.image_color_space_inner(
+                                alt_target,
+                                icc_alt,
+                                false,
+                                depth + 1,
+                                visited,
+                            )?;
+                            if matches!(alternate, ImageColorSpace::Indexed { .. }) {
+                                return Err(malformed(
+                                    "ICCBased /Alternate cannot be an Indexed color space",
+                                ));
+                            }
+                            if alternate.components() != n {
+                                return Err(malformed(
+                                    "ICCBased /Alternate component count does not match /N",
+                                ));
+                            }
+                            *icc_alt = true;
+                            Ok(alternate)
+                        })();
+                        if let Some(reference) = profile_ref {
+                            visited.remove(&reference);
+                        }
+                        result
+                    }
                     "CalGray" => {
                         let dict = match items.get(1) {
                             Some(value) => self.resolved_dict(value, "CalGray parameters")?,
@@ -1468,7 +1720,95 @@ impl PdfDocument {
                             range: [range[0], range[1], range[2], range[3]],
                         })
                     }
-                    "Separation" | "DeviceN" | "N" | "Pattern" => {
+                    "Separation" => {
+                        if items.len() != 4 {
+                            return Err(malformed("Separation color space must have four entries"));
+                        }
+                        let name = match self.store.resolve(&items[1])? {
+                            Value::Name(name) => name,
+                            _ => {
+                                return Err(malformed("Separation colorant name must be a name"));
+                            }
+                        };
+                        let alternate = self.image_color_space_inner(
+                            &items[2],
+                            icc_alt,
+                            allow_icc,
+                            depth + 1,
+                            visited,
+                        )?;
+                        if matches!(alternate, ImageColorSpace::Indexed { .. }) {
+                            return Err(malformed("Separation alternateSpace cannot be Indexed"));
+                        }
+                        let transform = function::PdfFunction::parse(
+                            &items[3],
+                            &|value| self.store.resolve(value),
+                            &|stream| self.store.decode_stream(stream),
+                        )?;
+                        if transform.input_count() != 1
+                            || transform.output_count() != alternate.components()
+                        {
+                            return Err(malformed(
+                                "Separation tintTransform dimensions do not match alternateSpace",
+                            ));
+                        }
+                        Ok(ImageColorSpace::Separation {
+                            name,
+                            alternate: Box::new(alternate),
+                            transform: Box::new(transform),
+                        })
+                    }
+                    "DeviceN" => {
+                        if !(4..=5).contains(&items.len()) {
+                            return Err(malformed(
+                                "DeviceN color space must have four or five entries",
+                            ));
+                        }
+                        let names_value = self.store.resolve(&items[1])?;
+                        let Value::Array(raw_names) = names_value else {
+                            return Err(malformed("DeviceN names must be an array"));
+                        };
+                        if raw_names.is_empty() {
+                            return Err(malformed("DeviceN names array cannot be empty"));
+                        }
+                        let mut names = Vec::with_capacity(raw_names.len());
+                        for item in &raw_names {
+                            match self.store.resolve(item)? {
+                                Value::Name(name) => names.push(name),
+                                _ => {
+                                    return Err(malformed("DeviceN names must contain names"));
+                                }
+                            }
+                        }
+                        let alternate = self.image_color_space_inner(
+                            &items[2],
+                            icc_alt,
+                            allow_icc,
+                            depth + 1,
+                            visited,
+                        )?;
+                        if matches!(alternate, ImageColorSpace::Indexed { .. }) {
+                            return Err(malformed("DeviceN alternateSpace cannot be Indexed"));
+                        }
+                        let transform = function::PdfFunction::parse(
+                            &items[3],
+                            &|value| self.store.resolve(value),
+                            &|stream| self.store.decode_stream(stream),
+                        )?;
+                        if transform.input_count() != names.len()
+                            || transform.output_count() != alternate.components()
+                        {
+                            return Err(malformed(
+                                "DeviceN tintTransform dimensions do not match names and alternateSpace",
+                            ));
+                        }
+                        Ok(ImageColorSpace::DeviceN {
+                            names,
+                            alternate: Box::new(alternate),
+                            transform: Box::new(transform),
+                        })
+                    }
+                    "N" | "Pattern" => {
                         Err(images::unsupported_image(format!("color space {family}")))
                     }
                     other => Err(images::unsupported_image(format!("color space {other}"))),
@@ -1478,14 +1818,879 @@ impl PdfDocument {
         }
     }
 
+    fn resolve_named_color_space(
+        &self,
+        name: &str,
+        resources: &BTreeMap<String, Value>,
+    ) -> Result<ColorSpaceResolution, DocsightError> {
+        let Some(cs_dict_value) = resources.get("ColorSpace") else {
+            return Ok(ColorSpaceResolution::Unsupported);
+        };
+        let cs_dict = self.store.resolve_dict(cs_dict_value)?;
+        let Some(entry) = cs_dict.get(name) else {
+            return Ok(ColorSpaceResolution::Unsupported);
+        };
+        self.resolve_color_space_entry(entry)
+    }
+
+    fn resolve_color_space_entry(
+        &self,
+        entry: &Value,
+    ) -> Result<ColorSpaceResolution, DocsightError> {
+        let resolved = self.store.resolve(entry)?;
+        match &resolved {
+            Value::Name(cs_name) if cs_name == "Pattern" => {
+                return Ok(ColorSpaceResolution::Pattern(None, false));
+            }
+            Value::Array(items) if matches!(items.first(), Some(Value::Name(cs_name)) if cs_name == "Pattern") =>
+            {
+                if items.len() == 1 {
+                    return Ok(ColorSpaceResolution::Pattern(None, false));
+                }
+                if items.len() != 2 {
+                    return Ok(ColorSpaceResolution::Unsupported);
+                }
+                let mut icc_alt = false;
+                let base = self.image_color_space(&items[1], &mut icc_alt, true)?;
+                return Ok(ColorSpaceResolution::Pattern(Some(base), icc_alt));
+            }
+            _ => {}
+        }
+        let mut icc_alt = false;
+        let space = self.image_color_space(entry, &mut icc_alt, true)?;
+        Ok(ColorSpaceResolution::Resolved(space, icc_alt))
+    }
+
+    fn is_watermark_property_entry(
+        &self,
+        name: &str,
+        resources: &BTreeMap<String, Value>,
+    ) -> Result<bool, DocsightError> {
+        let Some(props_val) = resources.get("Properties") else {
+            return Ok(false);
+        };
+        let props = self.store.resolve_dict(props_val)?;
+        let Some(entry_val) = props.get(name) else {
+            return Ok(false);
+        };
+        let Value::Dict(entry) = self.store.resolve(entry_val)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            entry.get("Subtype"),
+            Some(Value::Name(subtype)) if subtype == "Watermark"
+        ))
+    }
+
+    fn parse_optional_matrix(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        context: &str,
+    ) -> Result<Matrix, DocsightError> {
+        let Some(value) = dict.get("Matrix") else {
+            return Ok(Matrix::identity());
+        };
+        let arr = match self.store.resolve(value)? {
+            Value::Array(values) if values.len() == 6 => values,
+            _ => return Err(malformed(format!("{context} Matrix must hold six numbers"))),
+        };
+        let mut m = [0.0_f32; 6];
+        for (slot, item) in m.iter_mut().zip(arr.iter()) {
+            *slot = pdf_number(&self.store.resolve(item)?)?;
+        }
+        let matrix = Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]);
+        if !matrix.is_finite() {
+            return Err(malformed(format!("{context} Matrix is not finite")));
+        }
+        Ok(matrix)
+    }
+
+    fn resolve_shading_entry(
+        &self,
+        name: &str,
+        resources: &BTreeMap<String, Value>,
+        arenas: &mut ParseArenas,
+        page_icc_alt: &Cell<bool>,
+    ) -> Result<ShadingResolution, DocsightError> {
+        let Some(shadings_val) = resources.get("Shading") else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        let shadings = self.store.resolve_dict(shadings_val)?;
+        let Some(entry_val) = shadings.get(name) else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        let dict = match self.store.resolve(entry_val)? {
+            Value::Dict(dict) => dict,
+            Value::Stream(stream) => stream.dict,
+            _ => return Ok(ShadingResolution::Unsupported),
+        };
+        let Some(shading_type) = self.resolve_int_field(&dict, "ShadingType")? else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        if shading_type != 2 && shading_type != 3 {
+            return Ok(ShadingResolution::Unsupported);
+        }
+        let Some(cs_value) = dict.get("ColorSpace") else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        let mut icc_alt = false;
+        let color_space = self.image_color_space(cs_value, &mut icc_alt, true)?;
+        if matches!(color_space, ImageColorSpace::Indexed { .. }) {
+            return Ok(ShadingResolution::Unsupported);
+        }
+        let expected_components = color_space.components();
+        let Some(coords_val) = dict.get("Coords") else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        let geometry = if shading_type == 2 {
+            let coords = match self.resolved_number_array(coords_val, 4, "Shading Coords") {
+                Ok(values) => values,
+                Err(_) => return Ok(ShadingResolution::Unsupported),
+            };
+            if !coords.iter().all(|v| v.is_finite()) {
+                return Ok(ShadingResolution::Unsupported);
+            }
+            ShadingGeometry::Axial {
+                x0: f64::from(coords[0]),
+                y0: f64::from(coords[1]),
+                x1: f64::from(coords[2]),
+                y1: f64::from(coords[3]),
+            }
+        } else {
+            let coords = match self.resolved_number_array(coords_val, 6, "Shading Coords") {
+                Ok(values) => values,
+                Err(_) => return Ok(ShadingResolution::Unsupported),
+            };
+            if !coords.iter().all(|v| v.is_finite()) || coords[2] < 0.0 || coords[5] < 0.0 {
+                return Ok(ShadingResolution::Unsupported);
+            }
+            ShadingGeometry::Radial {
+                x0: f64::from(coords[0]),
+                y0: f64::from(coords[1]),
+                r0: f64::from(coords[2]),
+                x1: f64::from(coords[3]),
+                y1: f64::from(coords[4]),
+                r1: f64::from(coords[5]),
+            }
+        };
+        let domain_vec = match self.number_array_or(&dict, "Domain", 2, &[0.0, 1.0]) {
+            Ok(values) => values,
+            Err(_) => return Ok(ShadingResolution::Unsupported),
+        };
+        if !domain_vec[0].is_finite()
+            || !domain_vec[1].is_finite()
+            || domain_vec[0] >= domain_vec[1]
+        {
+            return Ok(ShadingResolution::Unsupported);
+        }
+        let domain = [f64::from(domain_vec[0]), f64::from(domain_vec[1])];
+        let extend = match dict.get("Extend") {
+            None | Some(Value::Null) => [false, false],
+            Some(value) => match self.store.resolve(value)? {
+                Value::Array(items) if items.len() == 2 => {
+                    let e0 = match self.store.resolve(&items[0])? {
+                        Value::Bool(flag) => flag,
+                        _ => return Ok(ShadingResolution::Unsupported),
+                    };
+                    let e1 = match self.store.resolve(&items[1])? {
+                        Value::Bool(flag) => flag,
+                        _ => return Ok(ShadingResolution::Unsupported),
+                    };
+                    [e0, e1]
+                }
+                _ => return Ok(ShadingResolution::Unsupported),
+            },
+        };
+        let Some(func_val) = dict.get("Function") else {
+            return Ok(ShadingResolution::Unsupported);
+        };
+        let resolved_func_val = self.store.resolve(func_val)?;
+        let function = match resolved_func_val {
+            Value::Array(items) => {
+                if items.len() != expected_components {
+                    return Ok(ShadingResolution::Unsupported);
+                }
+                let mut funcs = Vec::with_capacity(items.len());
+                for item in &items {
+                    let func = match function::PdfFunction::parse(
+                        item,
+                        &|value| self.store.resolve(value),
+                        &|stream| self.store.decode_stream(stream),
+                    ) {
+                        Ok(func) => func,
+                        Err(DocsightError::UnsupportedFeature { .. })
+                        | Err(DocsightError::MalformedDocument { .. }) => {
+                            return Ok(ShadingResolution::Unsupported);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if func.input_count() != 1 || func.output_count() != 1 {
+                        return Ok(ShadingResolution::Unsupported);
+                    }
+                    funcs.push(func);
+                }
+                ShadingFunction::Components(funcs)
+            }
+            _ => {
+                let func = match function::PdfFunction::parse(
+                    func_val,
+                    &|value| self.store.resolve(value),
+                    &|stream| self.store.decode_stream(stream),
+                ) {
+                    Ok(func) => func,
+                    Err(DocsightError::UnsupportedFeature { .. })
+                    | Err(DocsightError::MalformedDocument { .. }) => {
+                        return Ok(ShadingResolution::Unsupported);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if func.input_count() != 1 || func.output_count() != expected_components {
+                    return Ok(ShadingResolution::Unsupported);
+                }
+                ShadingFunction::Single(func)
+            }
+        };
+        let bbox = match dict.get("BBox") {
+            None | Some(Value::Null) => None,
+            Some(value) => match parse_box(&self.store, value) {
+                Ok(b) => Some([
+                    f64::from(b.x0),
+                    f64::from(b.y0),
+                    f64::from(b.x1),
+                    f64::from(b.y1),
+                ]),
+                Err(_) => return Ok(ShadingResolution::Unsupported),
+            },
+        };
+        let background = match dict.get("Background") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let comps = match self.resolved_number_array(
+                    value,
+                    expected_components,
+                    "Shading Background",
+                ) {
+                    Ok(values) => values,
+                    Err(_) => return Ok(ShadingResolution::Unsupported),
+                };
+                match color_space_to_rgba(&color_space, &comps) {
+                    Ok(rgba) => Some(content::Color {
+                        red: rgba[0],
+                        green: rgba[1],
+                        blue: rgba[2],
+                    }),
+                    Err(_) => return Ok(ShadingResolution::Unsupported),
+                }
+            }
+        };
+        if icc_alt {
+            page_icc_alt.set(true);
+        }
+        let id = arenas.shading_arena.push(ShadingSpec {
+            geometry,
+            domain,
+            extend,
+            function,
+            color_space,
+            bbox,
+            background,
+        })?;
+        Ok(ShadingResolution::Resolved(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_soft_mask_entry(
+        &self,
+        raw: &RawSoftMask,
+        parent_resources: &Rc<BTreeMap<String, Value>>,
+        parent_ctm: Matrix,
+        page_transform: PageTransform,
+        depth: usize,
+        glyph_depth: usize,
+        visited: &mut BTreeSet<ObjectRef>,
+        visited_type3: &mut BTreeSet<(String, String)>,
+        arenas: &mut ParseArenas,
+        mode: PageParseMode,
+        page_icc_alt: &Cell<bool>,
+    ) -> Result<SoftMaskResolution, DocsightError> {
+        if depth >= MAX_FORM_XOBJECT_DEPTH {
+            return Err(DocsightError::ResourceLimit {
+                resource: "PDF soft mask nesting depth".to_owned(),
+                limit: MAX_FORM_XOBJECT_DEPTH as u64,
+            });
+        }
+        let group_ref = match raw.group {
+            Value::Ref(reference) => {
+                if !visited.insert(reference) {
+                    return Err(malformed("cycle detected in PDF soft mask group"));
+                }
+                Some(reference)
+            }
+            _ => None,
+        };
+        let result = (|| -> Result<SoftMaskResolution, DocsightError> {
+            let Value::Stream(stream) = self.store.resolve(&raw.group)? else {
+                return Ok(SoftMaskResolution::Unsupported);
+            };
+            let subtype = match stream.dict.get("Subtype") {
+                Some(Value::Name(name)) => name.as_str(),
+                _ => "",
+            };
+            if subtype != "Form" {
+                return Ok(SoftMaskResolution::Unsupported);
+            }
+            let Some(bbox_val) = stream.dict.get("BBox") else {
+                return Ok(SoftMaskResolution::Unsupported);
+            };
+            let bbox = parse_box(&self.store, bbox_val)?;
+            let form_matrix = self.parse_optional_matrix(&stream.dict, "soft mask Form")?;
+            let group_dict = match stream.dict.get("Group") {
+                Some(value) => match self.store.resolve(value)? {
+                    Value::Dict(dict) => Some(dict),
+                    Value::Null => None,
+                    _ => return Ok(SoftMaskResolution::Unsupported),
+                },
+                None => None,
+            };
+            if let Some(group) = &group_dict
+                && let Some(Value::Name(s)) = group.get("S")
+                && s != "Transparency"
+            {
+                return Ok(SoftMaskResolution::Unsupported);
+            }
+            let mut icc_alt = false;
+            let group_cs =
+                if let Some(cs_val) = group_dict.as_ref().and_then(|group| group.get("CS")) {
+                    let cs = self.image_color_space(cs_val, &mut icc_alt, true)?;
+                    if icc_alt {
+                        page_icc_alt.set(true);
+                    }
+                    Some(cs)
+                } else {
+                    None
+                };
+            let backdrop_rgb = match &raw.backdrop {
+                None => [0, 0, 0],
+                Some(bc) => {
+                    let cs = match group_cs {
+                        Some(cs) => cs,
+                        None => match bc.len() {
+                            1 => ImageColorSpace::Gray,
+                            3 => ImageColorSpace::Rgb,
+                            4 => ImageColorSpace::Cmyk,
+                            _ => return Ok(SoftMaskResolution::Unsupported),
+                        },
+                    };
+                    if matches!(cs, ImageColorSpace::Indexed { .. }) || bc.len() != cs.components()
+                    {
+                        return Ok(SoftMaskResolution::Unsupported);
+                    }
+                    let rgba = match color_space_to_rgba(&cs, bc) {
+                        Ok(rgba) => rgba,
+                        Err(_) => return Ok(SoftMaskResolution::Unsupported),
+                    };
+                    [rgba[0], rgba[1], rgba[2]]
+                }
+            };
+            let transfer = match &raw.transfer {
+                None => None,
+                Some(tr_val) => match self.store.resolve(tr_val)? {
+                    Value::Name(name) if name == "Identity" => None,
+                    Value::Null => None,
+                    _ => {
+                        let func = match function::PdfFunction::parse(
+                            tr_val,
+                            &|value| self.store.resolve(value),
+                            &|stream| self.store.decode_stream(stream),
+                        ) {
+                            Ok(func) => func,
+                            Err(DocsightError::UnsupportedFeature { .. })
+                            | Err(DocsightError::MalformedDocument { .. }) => {
+                                return Ok(SoftMaskResolution::Unsupported);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if func.input_count() != 1 || func.output_count() != 1 {
+                            return Ok(SoftMaskResolution::Unsupported);
+                        }
+                        Some(func)
+                    }
+                },
+            };
+            let content_bytes = self.store.decode_stream(&stream)?;
+            let nested_resources = match stream.dict.get("Resources") {
+                Some(value) => Rc::new(self.store.resolve_dict(value)?),
+                None => Rc::clone(parent_resources),
+            };
+            let fonts = fonts_from_resources(
+                &nested_resources,
+                |value| self.store.resolve(value),
+                |value| match self.store.resolve(value)? {
+                    Value::Stream(stream) => self.store.decode_stream(&stream),
+                    _ => Err(malformed("ToUnicode must resolve to a stream")),
+                },
+                &self.font_cache,
+            )?;
+            let graphics_states = ext_graphics_states_from_resources(
+                &nested_resources,
+                |value| self.store.resolve(value),
+                |value| match self.store.resolve(value)? {
+                    Value::Stream(stream) => self.store.decode_stream(&stream),
+                    _ => Err(malformed("font program must resolve to a stream")),
+                },
+                &self.font_cache,
+            )?;
+            let content_resources = ContentResources {
+                fonts,
+                ext_graphics_states: graphics_states.states,
+            };
+            let resolver = PageResolver {
+                doc: self,
+                mode,
+                page_transform,
+                page_icc_alt,
+            };
+            let parsed_group = resolver.parse_with_callbacks(
+                &content_bytes,
+                page_transform,
+                &content_resources,
+                &nested_resources,
+                NestedContentConfig {
+                    initial_ctm: form_matrix.concat(parent_ctm),
+                    initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
+                    initial_color: None,
+                    ignore_color_ops: false,
+                    depth: depth + 1,
+                    glyph_depth,
+                },
+                visited,
+                visited_type3,
+                arenas,
+            )?;
+            if parsed_group.icc_alternate_used {
+                page_icc_alt.set(true);
+            }
+            let id = arenas.soft_mask_arena.push(SoftMaskSpec {
+                subtype: raw.subtype,
+                commands: parsed_group.commands,
+                text_runs: parsed_group.text_runs,
+                backdrop_rgb,
+                transfer,
+            })?;
+            Ok(SoftMaskResolution::Resolved(id))
+        })();
+        if let Some(reference) = group_ref {
+            visited.remove(&reference);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_pattern_entry(
+        &self,
+        name: &str,
+        parent_resources: &Rc<BTreeMap<String, Value>>,
+        parent_ctm: Matrix,
+        page_transform: PageTransform,
+        tint_color: Option<content::Color>,
+        depth: usize,
+        glyph_depth: usize,
+        visited: &mut BTreeSet<ObjectRef>,
+        visited_type3: &mut BTreeSet<(String, String)>,
+        arenas: &mut ParseArenas,
+        mode: PageParseMode,
+        page_icc_alt: &Cell<bool>,
+    ) -> Result<PatternResolution, DocsightError> {
+        let Some(patterns_val) = parent_resources.get("Pattern") else {
+            return Ok(PatternResolution::Unsupported);
+        };
+        let patterns = self.store.resolve_dict(patterns_val)?;
+        let Some(entry_val) = patterns.get(name) else {
+            return Ok(PatternResolution::Unsupported);
+        };
+        let pat_ref = match entry_val {
+            Value::Ref(reference) => {
+                if visited.contains(reference) {
+                    return Ok(PatternResolution::Recursive);
+                }
+                Some(*reference)
+            }
+            _ => None,
+        };
+        if depth >= MAX_FORM_XOBJECT_DEPTH {
+            return Err(DocsightError::ResourceLimit {
+                resource: "PDF tiling pattern nesting depth".to_owned(),
+                limit: MAX_FORM_XOBJECT_DEPTH as u64,
+            });
+        }
+        if let Some(reference) = pat_ref {
+            visited.insert(reference);
+        }
+        let result = (|| -> Result<PatternResolution, DocsightError> {
+            let Value::Stream(stream) = self.store.resolve(entry_val)? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            let Some(pattern_type) = self.resolve_int_field(&stream.dict, "PatternType")? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            if pattern_type != 1 {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let Some(paint_type) = self.resolve_int_field(&stream.dict, "PaintType")? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            if paint_type != 1 && paint_type != 2 {
+                return Ok(PatternResolution::Unsupported);
+            }
+            if paint_type == 2 && tint_color.is_none() {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let Some(tiling_type) = self.resolve_int_field(&stream.dict, "TilingType")? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            if !(1..=3).contains(&tiling_type) {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let Some(bbox_val) = stream.dict.get("BBox") else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            let bbox = parse_box(&self.store, bbox_val)?;
+            let bw = f64::from(bbox.x1) - f64::from(bbox.x0);
+            let bh = f64::from(bbox.y1) - f64::from(bbox.y0);
+            if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let Some(x_step_val) = self.resolve_optional_field(&stream.dict, "XStep")? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            let Some(y_step_val) = self.resolve_optional_field(&stream.dict, "YStep")? else {
+                return Ok(PatternResolution::Unsupported);
+            };
+            let x_step = f64::from(pdf_number(&x_step_val)?);
+            let y_step = f64::from(pdf_number(&y_step_val)?);
+            if !x_step.is_finite()
+                || !y_step.is_finite()
+                || x_step == 0.0
+                || y_step == 0.0
+                || x_step.abs() + 1e-4 < bw
+                || y_step.abs() + 1e-4 < bh
+            {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let pat_matrix = self.parse_optional_matrix(&stream.dict, "tiling pattern")?;
+            let combined_matrix = pat_matrix.concat(parent_ctm);
+            if combined_matrix.invert().is_none() {
+                return Ok(PatternResolution::Unsupported);
+            }
+            let content_bytes = self.store.decode_stream(&stream)?;
+            let nested_resources = match stream.dict.get("Resources") {
+                Some(value) => Rc::new(self.store.resolve_dict(value)?),
+                None => Rc::clone(parent_resources),
+            };
+            let fonts = fonts_from_resources(
+                &nested_resources,
+                |value| self.store.resolve(value),
+                |value| match self.store.resolve(value)? {
+                    Value::Stream(stream) => self.store.decode_stream(&stream),
+                    _ => Err(malformed("ToUnicode must resolve to a stream")),
+                },
+                &self.font_cache,
+            )?;
+            let graphics_states = ext_graphics_states_from_resources(
+                &nested_resources,
+                |value| self.store.resolve(value),
+                |value| match self.store.resolve(value)? {
+                    Value::Stream(stream) => self.store.decode_stream(&stream),
+                    _ => Err(malformed("font program must resolve to a stream")),
+                },
+                &self.font_cache,
+            )?;
+            let content_resources = ContentResources {
+                fonts,
+                ext_graphics_states: graphics_states.states,
+            };
+            let tile_transform =
+                PageTransform::from_box(bbox.x0, bbox.y0, bw as f32, bh as f32, 0, 1.0);
+            let resolver = PageResolver {
+                doc: self,
+                mode,
+                page_transform: tile_transform,
+                page_icc_alt,
+            };
+            let parsed_pattern = resolver.parse_with_callbacks(
+                &content_bytes,
+                tile_transform,
+                &content_resources,
+                &nested_resources,
+                NestedContentConfig {
+                    initial_ctm: Matrix::identity(),
+                    initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
+                    initial_color: if paint_type == 2 { tint_color } else { None },
+                    ignore_color_ops: paint_type == 2,
+                    depth: depth + 1,
+                    glyph_depth,
+                },
+                visited,
+                visited_type3,
+                arenas,
+            )?;
+            if parsed_pattern.icc_alternate_used {
+                page_icc_alt.set(true);
+            }
+            let id = arenas.pattern_arena.push(TiledPattern {
+                bbox: [
+                    f64::from(bbox.x0),
+                    f64::from(bbox.y0),
+                    f64::from(bbox.x1),
+                    f64::from(bbox.y1),
+                ],
+                x_step,
+                y_step,
+                matrix: combined_matrix,
+                page_transform,
+                commands: parsed_pattern.commands,
+                text_runs: parsed_pattern.text_runs,
+            })?;
+            Ok(PatternResolution::Resolved(id))
+        })();
+        if let Some(reference) = pat_ref {
+            visited.remove(&reference);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_annotation_appearances(
+        &self,
+        page: &PageRecord,
+        mode: PageParseMode,
+        page_icc_alt: &Cell<bool>,
+        arenas: &mut ParseArenas,
+    ) -> Result<AnnotationAppearances, DocsightError> {
+        let mut ap_commands = Vec::new();
+        let mut ap_text_runs = Vec::new();
+        let mut ap_annot_texts = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut visited_type3 = BTreeSet::new();
+        let empty_resources = Rc::new(BTreeMap::new());
+        for (index, value) in page.annotations.iter().enumerate() {
+            let dict = match self.store.resolve(value)? {
+                Value::Dict(dict) => dict,
+                Value::Null => continue,
+                _ => continue,
+            };
+            let flags = self.resolve_int_field(&dict, "F")?.unwrap_or(0);
+            if (flags & 0x02) != 0 || (flags & 0x20) != 0 {
+                continue;
+            }
+            let Some(rect_val) = dict.get("Rect") else {
+                continue;
+            };
+            let rect = parse_box(&self.store, rect_val)?;
+            let rect_w = rect.x1 - rect.x0;
+            let rect_h = rect.y1 - rect.y0;
+            if rect_w <= 0.0 || rect_h <= 0.0 || !rect_w.is_finite() || !rect_h.is_finite() {
+                continue;
+            }
+            let Some(ap_val) = dict.get("AP") else {
+                continue;
+            };
+            let Value::Dict(ap_dict) = self.store.resolve(ap_val)? else {
+                continue;
+            };
+            let Some(normal_val) = ap_dict.get("N") else {
+                continue;
+            };
+            let target_val = match self.store.resolve(normal_val)? {
+                Value::Stream(_) => normal_val.clone(),
+                Value::Dict(subdict) => {
+                    let Some(Value::Name(state_name)) = self.resolve_optional_field(&dict, "AS")?
+                    else {
+                        continue;
+                    };
+                    let Some(state_entry) = subdict.get(&state_name) else {
+                        continue;
+                    };
+                    state_entry.clone()
+                }
+                _ => continue,
+            };
+            let ap_ref = match target_val {
+                Value::Ref(reference) => {
+                    if !visited.insert(reference) {
+                        return Err(malformed(
+                            "cycle detected in PDF annotation appearance stream",
+                        ));
+                    }
+                    Some(reference)
+                }
+                _ => None,
+            };
+            let parse_res = (|| -> Result<(), DocsightError> {
+                let Value::Stream(stream) = self.store.resolve(&target_val)? else {
+                    return Ok(());
+                };
+                let Some(bbox_val) = stream.dict.get("BBox") else {
+                    return Err(malformed("annotation appearance stream has no BBox"));
+                };
+                let bbox = parse_box(&self.store, bbox_val)?;
+                if bbox.x1 <= bbox.x0 || bbox.y1 <= bbox.y0 {
+                    return Ok(());
+                }
+                let form_matrix =
+                    self.parse_optional_matrix(&stream.dict, "annotation appearance")?;
+                let corners = [
+                    form_matrix.transform(bbox.x0, bbox.y0),
+                    form_matrix.transform(bbox.x1, bbox.y0),
+                    form_matrix.transform(bbox.x1, bbox.y1),
+                    form_matrix.transform(bbox.x0, bbox.y1),
+                ];
+                let tx0 = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                let ty0 = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                let tx1 = corners
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let ty1 = corners
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let tw = tx1 - tx0;
+                let th = ty1 - ty0;
+                if tw <= 1e-6 || th <= 1e-6 || !tw.is_finite() || !th.is_finite() {
+                    return Ok(());
+                }
+                let sx = rect_w / tw;
+                let sy = rect_h / th;
+                let fit = Matrix::new(sx, 0.0, 0.0, sy, rect.x0 - tx0 * sx, rect.y0 - ty0 * sy);
+                let ap_ctm = form_matrix.concat(fit);
+                let content_bytes = self.store.decode_stream(&stream)?;
+                let nested_resources = match stream.dict.get("Resources") {
+                    Some(value) => Rc::new(self.store.resolve_dict(value)?),
+                    None => Rc::clone(&empty_resources),
+                };
+                let fonts = fonts_from_resources(
+                    &nested_resources,
+                    |value| self.store.resolve(value),
+                    |value| match self.store.resolve(value)? {
+                        Value::Stream(stream) => self.store.decode_stream(&stream),
+                        _ => Err(malformed("ToUnicode must resolve to a stream")),
+                    },
+                    &self.font_cache,
+                )?;
+                let graphics_states = ext_graphics_states_from_resources(
+                    &nested_resources,
+                    |value| self.store.resolve(value),
+                    |value| match self.store.resolve(value)? {
+                        Value::Stream(stream) => self.store.decode_stream(&stream),
+                        _ => Err(malformed("font program must resolve to a stream")),
+                    },
+                    &self.font_cache,
+                )?;
+                let content_resources = ContentResources {
+                    fonts,
+                    ext_graphics_states: graphics_states.states,
+                };
+                let resolver = PageResolver {
+                    doc: self,
+                    mode,
+                    page_transform: page.transform,
+                    page_icc_alt,
+                };
+                let parsed_ap = resolver.parse_with_callbacks(
+                    &content_bytes,
+                    page.transform,
+                    &content_resources,
+                    &nested_resources,
+                    NestedContentConfig {
+                        initial_ctm: ap_ctm,
+                        initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
+                        initial_color: None,
+                        ignore_color_ops: false,
+                        depth: 1,
+                        glyph_depth: 0,
+                    },
+                    &mut visited,
+                    &mut visited_type3,
+                    arenas,
+                )?;
+                if parsed_ap.icc_alternate_used {
+                    page_icc_alt.set(true);
+                }
+                let text = parsed_ap
+                    .text_runs
+                    .iter()
+                    .map(|run| run.text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    ap_annot_texts.insert(index, text);
+                }
+                let run_offset = ap_text_runs.len();
+                ap_text_runs.extend(parsed_ap.text_runs);
+                for command in parsed_ap.commands {
+                    let remapped = match command {
+                        DisplayCommand::Text(run_idx) => DisplayCommand::Text(run_offset + run_idx),
+                        other => other,
+                    };
+                    ap_commands.push(remapped);
+                }
+                Ok(())
+            })();
+            if let Some(reference) = ap_ref {
+                visited.remove(&reference);
+            }
+            parse_res?;
+        }
+        Ok(AnnotationAppearances {
+            commands: ap_commands,
+            text_runs: ap_text_runs,
+            annot_texts: ap_annot_texts,
+        })
+    }
+
     fn image_color_space_field(
         &self,
         dict: &BTreeMap<String, Value>,
+        resources: Option<&BTreeMap<String, Value>>,
+        icc_alt: &mut bool,
     ) -> Result<Option<ImageColorSpace>, DocsightError> {
         match self.resolve_optional_field(dict, "ColorSpace")? {
             None => Ok(None),
-            Some(value) => Ok(Some(self.image_color_space(&value)?)),
+            Some(Value::Name(name))
+                if !matches!(
+                    name.as_str(),
+                    "DeviceGray" | "G" | "DeviceRGB" | "RGB" | "DeviceCMYK" | "CMYK"
+                ) =>
+            {
+                if let Some(resources) = resources {
+                    match self.resolve_named_color_space(&name, resources)? {
+                        ColorSpaceResolution::Resolved(space, used_alt) => {
+                            *icc_alt |= used_alt;
+                            return Ok(Some(space));
+                        }
+                        ColorSpaceResolution::Pattern(..) => {
+                            return Err(images::unsupported_image("color space Pattern"));
+                        }
+                        ColorSpaceResolution::Unsupported => {}
+                    }
+                }
+                Ok(Some(self.named_color_space(&name)?))
+            }
+            Some(value) => Ok(Some(self.image_color_space(&value, icc_alt, true)?)),
         }
+    }
+
+    fn inline_image_components(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        resources: &BTreeMap<String, Value>,
+    ) -> Result<Option<usize>, DocsightError> {
+        let mut icc_alt = false;
+        Ok(self
+            .image_color_space_field(dict, Some(resources), &mut icc_alt)?
+            .map(|space| space.components()))
     }
 
     fn image_decode_range(
@@ -1517,6 +2722,7 @@ impl PdfDocument {
         mask: &StreamValue,
         width: u32,
         height: u32,
+        icc_alt: &mut bool,
     ) -> Result<Vec<u8>, DocsightError> {
         let mask_width = self
             .resolve_int_field(&mask.dict, "Width")?
@@ -1613,7 +2819,7 @@ impl PdfDocument {
                 )
             }
             _ => {
-                let space = self.image_color_space_field(&mask.dict)?;
+                let space = self.image_color_space_field(&mask.dict, None, icc_alt)?;
                 match space {
                     None | Some(ImageColorSpace::Gray) => {}
                     Some(_) => {
@@ -1712,21 +2918,158 @@ impl PdfDocument {
         }
     }
 
-    fn decode_image_xobject(&self, stream: &StreamValue) -> Result<XObjectEntry, DocsightError> {
-        let dict = &stream.dict;
-        match self.resolve_optional_field(dict, "Subtype")? {
-            Some(Value::Name(name)) if name == "Image" => {}
-            Some(_) => {
-                return Err(malformed("XObject resource is neither Form nor Image"));
-            }
-            None => return Err(malformed("image XObject has no Subtype")),
-        }
+    fn decode_explicit_mask_stream(
+        &self,
+        mask: &StreamValue,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Vec<u8>, DocsightError> {
+        let mask_width = self
+            .resolve_int_field(&mask.dict, "Width")?
+            .ok_or_else(|| malformed("explicit Mask has no Width"))?;
+        let mask_height = self
+            .resolve_int_field(&mask.dict, "Height")?
+            .ok_or_else(|| malformed("explicit Mask has no Height"))?;
+        let (mask_width, mask_height) = images::check_dimensions_with_limit(
+            mask_width,
+            mask_height,
+            self.budget.max_raster_pixels,
+        )?;
         if matches!(
+            self.resolve_optional_field(&mask.dict, "ImageMask")?,
+            Some(Value::Bool(false))
+        ) {
+            return Err(malformed("explicit Mask stream must be a stencil mask"));
+        }
+        if let Some(bits) = self.resolve_int_field(&mask.dict, "BitsPerComponent")?
+            && bits != 1
+        {
+            return Err(malformed("explicit Mask BitsPerComponent must be 1"));
+        }
+        let ranges = self.image_decode_range(&mask.dict, 1, None)?;
+        let (filter, parms) = self.parse_final_filter(&mask.dict)?;
+        let max_pixels = self.budget.max_raster_pixels.unwrap_or(u64::MAX);
+        let raw_alpha = match filter.as_str() {
+            "JBIG2Decode" => {
+                let data = self.store.decode_stream_without_final_filter(mask)?;
+                let globals = self.jbig2_globals(&parms)?;
+                images::decode_jbig2_stencil_alpha(
+                    &data,
+                    globals.as_deref(),
+                    mask_width,
+                    mask_height,
+                    ranges[0],
+                    max_pixels,
+                )?
+            }
+            "CCITTFaxDecode" | "CCF" => {
+                let data = self.store.decode_stream_without_final_filter(mask)?;
+                let settings = self.ccitt_settings(&parms, mask_width, mask_height)?;
+                images::decode_ccitt_stencil_alpha(
+                    &data,
+                    settings,
+                    mask_width,
+                    mask_height,
+                    ranges[0],
+                    max_pixels,
+                )?
+            }
+            "" | "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "RunLengthDecode" | "RL"
+            | "ASCII85Decode" | "A85" | "ASCIIHexDecode" | "AHx" => {
+                let reader = self.store.open_decoded_stream_reader_unbounded(mask)?;
+                images::decode_stencil_mask_streaming(
+                    reader,
+                    mask_width,
+                    mask_height,
+                    ranges[0],
+                    max_pixels,
+                )?
+            }
+            other => {
+                return Err(images::unsupported_image(format!(
+                    "explicit Mask filter {other}"
+                )));
+            }
+        };
+        images::scale_mask_alpha(
+            &raw_alpha,
+            mask_width,
+            mask_height,
+            target_width,
+            target_height,
+        )
+    }
+
+    fn decode_image_xobject(
+        &self,
+        stream: &StreamValue,
+        icc_alt: &mut bool,
+    ) -> Result<XObjectEntry, DocsightError> {
+        self.decode_image_from_dict(
+            &stream.dict,
+            true,
+            || self.store.decode_stream_without_final_filter(stream),
+            || self.store.open_decoded_stream_reader_unbounded(stream),
+            None,
+            icc_alt,
+        )
+    }
+
+    fn decode_inline_image_entry(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        raw_bytes: &[u8],
+        resources: &BTreeMap<String, Value>,
+    ) -> Result<(XObjectEntry, bool), DocsightError> {
+        let mut icc_alt = false;
+        let entry = self.decode_image_from_dict(
+            dict,
+            false,
+            || {
+                let mut reader = filters::open_decoded_stream_reader(
+                    dict,
+                    Box::new(std::io::Cursor::new(raw_bytes)),
+                    true,
+                    None,
+                )?;
+                filters::read_stream_to_vec(&mut reader)
+            },
+            || {
+                filters::open_decoded_stream_reader(
+                    dict,
+                    Box::new(std::io::Cursor::new(raw_bytes)),
+                    false,
+                    None,
+                )
+            },
+            Some(resources),
+            &mut icc_alt,
+        )?;
+        Ok((entry, icc_alt))
+    }
+
+    fn decode_image_from_dict<'r>(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        require_subtype: bool,
+        read_without_final: impl FnOnce() -> Result<Vec<u8>, DocsightError>,
+        open_decoded_reader: impl FnOnce() -> Result<Box<dyn Read + 'r>, DocsightError>,
+        resources: Option<&BTreeMap<String, Value>>,
+        icc_alt: &mut bool,
+    ) -> Result<XObjectEntry, DocsightError> {
+        if require_subtype {
+            match self.resolve_optional_field(dict, "Subtype")? {
+                Some(Value::Name(name)) if name == "Image" => {}
+                Some(_) => {
+                    return Err(malformed("XObject resource is neither Form nor Image"));
+                }
+                None => return Err(malformed("image XObject has no Subtype")),
+            }
+        }
+        let is_stencil_mask = matches!(
             self.resolve_optional_field(dict, "ImageMask")?,
             Some(Value::Bool(true))
-        ) {
-            return Err(images::unsupported_image("stencil masks (ImageMask)"));
-        }
+        );
         let width = self
             .resolve_int_field(dict, "Width")?
             .ok_or_else(|| malformed("image XObject has no Width"))?;
@@ -1738,13 +3081,67 @@ impl PdfDocument {
         let smask_alpha = match self.resolve_optional_field(dict, "SMask")? {
             None => None,
             Some(Value::Name(name)) if name == "None" => None,
-            Some(Value::Stream(mask)) => Some(self.decode_alpha_stream(&mask, width, height)?),
+            Some(Value::Stream(mask)) => {
+                Some(self.decode_alpha_stream(&mask, width, height, icc_alt)?)
+            }
             Some(_) => return Err(malformed("SMask must be a stream or None")),
         };
+        if is_stencil_mask {
+            if let Some(bits) = self.resolve_int_field(dict, "BitsPerComponent")?
+                && bits != 1
+            {
+                return Err(malformed("stencil ImageMask BitsPerComponent must be 1"));
+            }
+            let ranges = self.image_decode_range(dict, 1, None)?;
+            let (filter, parms) = self.parse_final_filter(dict)?;
+            let max_pixels = self.budget.max_raster_pixels.unwrap_or(u64::MAX);
+            let mask_alpha = match filter.as_str() {
+                "JBIG2Decode" => {
+                    let data = read_without_final()?;
+                    let globals = self.jbig2_globals(&parms)?;
+                    images::decode_jbig2_stencil_alpha(
+                        &data,
+                        globals.as_deref(),
+                        width,
+                        height,
+                        ranges[0],
+                        max_pixels,
+                    )?
+                }
+                "CCITTFaxDecode" | "CCF" => {
+                    let data = read_without_final()?;
+                    let settings = self.ccitt_settings(&parms, width, height)?;
+                    images::decode_ccitt_stencil_alpha(
+                        &data, settings, width, height, ranges[0], max_pixels,
+                    )?
+                }
+                "" | "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "RunLengthDecode" | "RL"
+                | "ASCII85Decode" | "A85" | "ASCIIHexDecode" | "AHx" => {
+                    let reader = open_decoded_reader()?;
+                    images::decode_stencil_mask_streaming(
+                        reader, width, height, ranges[0], max_pixels,
+                    )?
+                }
+                other => {
+                    return Err(images::unsupported_image(format!(
+                        "stencil ImageMask filter {other}"
+                    )));
+                }
+            };
+            let combined =
+                combine_alpha(Some(&mask_alpha), smask_alpha.as_deref())?.unwrap_or(mask_alpha);
+            return Ok(XObjectEntry::ImageMask {
+                width,
+                height,
+                alpha: std::sync::Arc::new(combined),
+            });
+        }
+        let mut explicit_mask_alpha = None;
         let color_key_values = match self.resolve_optional_field(dict, "Mask")? {
             None => None,
-            Some(Value::Stream(_)) => {
-                return Err(images::unsupported_image("explicit Mask streams"));
+            Some(Value::Stream(mask)) => {
+                explicit_mask_alpha = Some(self.decode_explicit_mask_stream(&mask, width, height)?);
+                None
             }
             Some(Value::Array(items)) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -1764,19 +3161,20 @@ impl PdfDocument {
             }
             Some(_) => return Err(malformed("Mask must be a stream or an array")),
         };
+        let combined_alpha = combine_alpha(explicit_mask_alpha.as_deref(), smask_alpha.as_deref())?;
         let (filter, parms) = self.parse_final_filter(dict)?;
         match filter.as_str() {
             "DCTDecode" | "DCT" => {
-                let jpeg = self.store.decode_stream_without_final_filter(stream)?;
-                let mut decoded =
-                    docsight_core::decode_jpeg_with_limit(&jpeg, self.budget.max_raster_pixels)
+                let jpeg = read_without_final()?;
+                let raw =
+                    docsight_core::decode_jpeg_raw_with_limit(&jpeg, self.budget.max_raster_pixels)
                         .map_err(|error| {
                             images::image_error(format!("DCTDecode failed: {error}"))
                         })?;
-                if decoded.width != width || decoded.height != height {
+                if raw.width != width || raw.height != height {
                     return Err(images::image_error(format!(
                         "DCTDecode decodes {}x{}, image declares {width}x{height}",
-                        decoded.width, decoded.height
+                        raw.width, raw.height
                     )));
                 }
                 if color_key_values.is_some() {
@@ -1784,29 +3182,40 @@ impl PdfDocument {
                         "color-key masks on DCTDecode images",
                     ));
                 }
-                if let Some(values) = self.resolve_optional_field(dict, "Decode")? {
-                    let items = match values {
-                        Value::Array(items) => items,
-                        _ => return Err(malformed("Decode must be an array")),
-                    };
-                    let numbers = images::parse_decode_values(&items)?;
-                    if numbers.chunks_exact(2).any(|pair| pair != [0.0, 1.0]) {
-                        return Err(images::unsupported_image(
-                            "non-identity Decode on DCTDecode images",
-                        ));
-                    }
+                let (components, color) = match raw.color {
+                    docsight_core::JpegRawColor::Gray => (1_u8, images::CodecColor::Gray),
+                    docsight_core::JpegRawColor::Rgb => (3_u8, images::CodecColor::Rgb),
+                    docsight_core::JpegRawColor::Cmyk => (4_u8, images::CodecColor::Cmyk),
+                };
+                if let Some(space) = self.image_color_space_field(dict, resources, icc_alt)?
+                    && space.components() != usize::from(components)
+                {
+                    return Err(images::image_error(
+                        "DCTDecode color space does not match the JPEG stream",
+                    ));
                 }
-                if let Some(alpha) = &smask_alpha {
-                    for (pixel, &value) in decoded.rgba.chunks_exact_mut(4).zip(alpha.iter()) {
-                        pixel[3] =
-                            u8::try_from(u32::from(pixel[3]) * u32::from(value) / 255).unwrap_or(0);
-                    }
-                }
-                Ok(XObjectEntry::Image(std::sync::Arc::new(decoded)))
+                let mut codec_image = images::CodecImage {
+                    width,
+                    height,
+                    components,
+                    data: raw.samples,
+                    alpha: None,
+                    color,
+                };
+                let ranges = self.image_decode_range(dict, usize::from(components), None)?;
+                images::apply_decode_to_codec_image(&mut codec_image, &ranges)?;
+                let rgba = images::codec_to_rgba(
+                    &codec_image,
+                    combined_alpha.as_deref(),
+                    self.budget.max_raster_pixels.unwrap_or(u64::MAX),
+                )?;
+                Ok(XObjectEntry::Image(std::sync::Arc::new(
+                    images::rgba_to_decoded(width, height, rgba)?,
+                )))
             }
             "JPXDecode" => {
-                let data = self.store.decode_stream_without_final_filter(stream)?;
-                let image =
+                let data = read_without_final()?;
+                let mut image =
                     images::decode_jpx(&data, self.budget.max_raster_pixels.unwrap_or(u64::MAX))?;
                 if image.width != width || image.height != height {
                     return Err(images::image_error(format!(
@@ -1814,7 +3223,7 @@ impl PdfDocument {
                         image.width, image.height
                     )));
                 }
-                if let Some(space) = self.image_color_space_field(dict)?
+                if let Some(space) = self.image_color_space_field(dict, resources, icc_alt)?
                     && space.components() != usize::from(image.components)
                 {
                     return Err(images::image_error(
@@ -1826,19 +3235,9 @@ impl PdfDocument {
                         "color-key masks on JPXDecode images",
                     ));
                 }
-                if let Some(values) = self.resolve_optional_field(dict, "Decode")? {
-                    let items = match values {
-                        Value::Array(items) => items,
-                        _ => return Err(malformed("Decode must be an array")),
-                    };
-                    let numbers = images::parse_decode_values(&items)?;
-                    if numbers.chunks_exact(2).any(|pair| pair != [0.0, 1.0]) {
-                        return Err(images::unsupported_image(
-                            "non-identity Decode on JPXDecode images",
-                        ));
-                    }
-                }
-                let combined = combine_alpha(image.alpha.as_deref(), smask_alpha.as_deref())?;
+                let ranges = self.image_decode_range(dict, usize::from(image.components), None)?;
+                images::apply_decode_to_codec_image(&mut image, &ranges)?;
+                let combined = combine_alpha(image.alpha.as_deref(), combined_alpha.as_deref())?;
                 let rgba = images::codec_to_rgba(
                     &image,
                     combined.as_deref(),
@@ -1849,7 +3248,7 @@ impl PdfDocument {
                 )))
             }
             "JBIG2Decode" => {
-                if let Some(space) = self.image_color_space_field(dict)? {
+                if let Some(space) = self.image_color_space_field(dict, resources, icc_alt)? {
                     match space {
                         ImageColorSpace::Gray => {}
                         _ => {
@@ -1859,7 +3258,7 @@ impl PdfDocument {
                         }
                     }
                 }
-                let data = self.store.decode_stream_without_final_filter(stream)?;
+                let data = read_without_final()?;
                 let globals = self.jbig2_globals(&parms)?;
                 let ranges = self.image_decode_range(dict, 1, None)?;
                 let color_key = color_key_values
@@ -1873,7 +3272,7 @@ impl PdfDocument {
                     height,
                     images::MonoRgbaParams {
                         ranges: &ranges,
-                        alpha: smask_alpha.as_deref(),
+                        alpha: combined_alpha.as_deref(),
                         color_key: color_key.as_deref(),
                     },
                     self.budget.max_raster_pixels.unwrap_or(u64::MAX),
@@ -1883,7 +3282,7 @@ impl PdfDocument {
                 )))
             }
             "CCITTFaxDecode" | "CCF" => {
-                if let Some(space) = self.image_color_space_field(dict)? {
+                if let Some(space) = self.image_color_space_field(dict, resources, icc_alt)? {
                     match space {
                         ImageColorSpace::Gray => {}
                         _ => {
@@ -1893,7 +3292,7 @@ impl PdfDocument {
                         }
                     }
                 }
-                let data = self.store.decode_stream_without_final_filter(stream)?;
+                let data = read_without_final()?;
                 let settings = self.ccitt_settings(&parms, width, height)?;
                 let ranges = self.image_decode_range(dict, 1, None)?;
                 let color_key = color_key_values
@@ -1907,7 +3306,7 @@ impl PdfDocument {
                     height,
                     images::MonoRgbaParams {
                         ranges: &ranges,
-                        alpha: smask_alpha.as_deref(),
+                        alpha: combined_alpha.as_deref(),
                         color_key: color_key.as_deref(),
                     },
                     self.budget.max_raster_pixels.unwrap_or(u64::MAX),
@@ -1919,7 +3318,7 @@ impl PdfDocument {
             "" | "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "RunLengthDecode" | "RL"
             | "ASCII85Decode" | "A85" | "ASCIIHexDecode" | "AHx" => {
                 let space = self
-                    .image_color_space_field(dict)?
+                    .image_color_space_field(dict, resources, icc_alt)?
                     .ok_or_else(|| malformed("image XObject has no ColorSpace"))?;
                 let components = space.components();
                 let bits = match self.resolve_int_field(dict, "BitsPerComponent")? {
@@ -1939,7 +3338,7 @@ impl PdfDocument {
                     .as_ref()
                     .map(|values| color_key_ranges(values, components, max_sample))
                     .transpose()?;
-                let reader = self.store.open_decoded_stream_reader_unbounded(stream)?;
+                let reader = open_decoded_reader()?;
                 let rgba = images::decode_samples_to_rgba_streaming(
                     reader,
                     images::SampleStreamSpec {
@@ -1948,7 +3347,7 @@ impl PdfDocument {
                         bits,
                         space: &space,
                         ranges: &ranges,
-                        alpha: smask_alpha.as_deref(),
+                        alpha: combined_alpha.as_deref(),
                         color_key: color_key.as_deref(),
                         max_raster_pixels: self.budget.max_raster_pixels.unwrap_or(u64::MAX),
                     },
@@ -2029,6 +3428,9 @@ impl PdfDocument {
             if parsed.approximated_font {
                 all_warnings.push(font_outline_warning(page_num));
             }
+            if parsed.icc_alternate_used {
+                all_warnings.push(icc_alternate_warning(page_num));
+            }
             if parsed.unmapped_text_codes > 0 {
                 all_warnings.push(unmapped_text_warning(page_num));
             }
@@ -2082,8 +3484,130 @@ impl PdfDocument {
             )?);
             blocks.extend(reconstructed.blocks);
 
-            let (page_links, overlays) =
-                self.page_annotations(page_num, page_record, &consumed_widgets, &annot_ids)?;
+            let (page_links, mut overlays) = self.page_annotations(
+                page_num,
+                page_record,
+                &consumed_widgets,
+                &annot_ids,
+                &parsed.ap_annot_texts,
+            )?;
+            let mut artifact_groups: BTreeMap<u32, Vec<&TextRun>> = BTreeMap::new();
+            for run in &parsed.text_runs {
+                if let Some(group_id) = run.artifact_watermark_group {
+                    artifact_groups.entry(group_id).or_default().push(run);
+                }
+            }
+            for (group_id, runs) in artifact_groups {
+                let text = runs
+                    .iter()
+                    .map(|run| run.text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut x0 = f32::INFINITY;
+                let mut y0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                let mut y1 = f32::NEG_INFINITY;
+                for run in &runs {
+                    x0 = x0.min(run.bbox.x0);
+                    y0 = y0.min(run.bbox.y0);
+                    x1 = x1.max(run.bbox.x1);
+                    y1 = y1.max(run.bbox.y1);
+                }
+                let bbox = (x0.is_finite() && x1 > x0 && y1 > y0)
+                    .then(|| Rect::new(x0, y0, x1, y1).ok())
+                    .flatten();
+                let source_path = format!("pdf::page[{page_num}]::artifact_watermark[{group_id}]");
+                overlays.push(Overlay {
+                    id: self.object_id("wmk", &source_path)?,
+                    kind: OverlayKind::Watermark,
+                    page: page_num,
+                    bbox,
+                    text,
+                    source: SourceSpan::new(source_path),
+                    subtype: Some("Artifact/Watermark".to_owned()),
+                    author: None,
+                    subject: None,
+                    modified: None,
+                    in_reply_to: None,
+                    quad_points: Vec::new(),
+                    confidence: Some(0.98),
+                });
+            }
+            for (run_idx, run) in parsed.text_runs.iter().enumerate() {
+                if run.artifact_watermark_group.is_some()
+                    || run.render_mode == 3
+                    || run.text.trim().is_empty()
+                    || run.font_size < 28.0
+                {
+                    continue;
+                }
+                let raw_angle = run.text_angle_deg.rem_euclid(180.0);
+                let angle_from_horiz = raw_angle.min(180.0 - raw_angle);
+                let is_diagonal = (15.0..=75.0).contains(&angle_from_horiz);
+                let alpha = ((run.argb >> 24) & 0xFF) as f32 / 255.0;
+                let is_translucent = alpha < 0.65;
+                let r = (run.argb >> 16) & 0xFF;
+                let g = (run.argb >> 8) & 0xFF;
+                let b = run.argb & 0xFF;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let is_light_gray = r >= 165 && g >= 165 && b >= 165 && (max_c - min_c) <= 18;
+                if !(is_diagonal || is_translucent || is_light_gray) {
+                    continue;
+                }
+                let overlaps_body =
+                    parsed
+                        .text_runs
+                        .iter()
+                        .enumerate()
+                        .any(|(other_idx, other)| {
+                            other_idx != run_idx
+                                && other.artifact_watermark_group.is_none()
+                                && other.render_mode != 3
+                                && !other.text.trim().is_empty()
+                                && other.bbox.intersects(run.bbox)
+                                && !((other.baseline_y - run.baseline_y).abs() <= 1.0
+                                    && (other.font_size - run.font_size).abs() <= 1.0
+                                    && other.argb == run.argb)
+                        })
+                        || parsed.commands.iter().any(|cmd| match cmd {
+                            DisplayCommand::Image { bbox, .. } => bbox.intersects(run.bbox),
+                            _ => false,
+                        });
+                if !overlaps_body {
+                    continue;
+                }
+                let source_path = format!("pdf::page[{page_num}]::inferred_watermark[{run_idx}]");
+                let id = self.object_id("wmk", &source_path)?;
+                overlays.push(Overlay {
+                    id,
+                    kind: OverlayKind::Watermark,
+                    page: page_num,
+                    bbox: Some(run.bbox),
+                    text: run.text.trim().to_owned(),
+                    source: SourceSpan::new(source_path),
+                    subtype: Some("inferred_watermark".to_owned()),
+                    author: None,
+                    subject: None,
+                    modified: None,
+                    in_reply_to: None,
+                    quad_points: Vec::new(),
+                    confidence: Some(0.75),
+                });
+                all_warnings.push(Diagnostic {
+                    code: "PDF_WATERMARK_INFERRED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "page {page_num} contains text inferred as a watermark overlay"
+                    ),
+                    effect: "emitted as an inferred watermark overlay with reduced confidence"
+                        .to_owned(),
+                    object: Some(id),
+                    page: Some(page_num),
+                    occurrences: None,
+                });
+            }
             links.extend(page_links);
             pages.push(Page {
                 number: page_num,
@@ -2260,6 +3784,9 @@ impl PdfDocument {
         if parsed.approximated_font {
             warnings.push(font_outline_warning(number));
         }
+        if parsed.icc_alternate_used {
+            warnings.push(icc_alternate_warning(number));
+        }
         if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
         }
@@ -2289,8 +3816,13 @@ impl PdfDocument {
         let (width_px, height_px, writer) = raster::rasterize_to_png_writer_with_budget(
             &prepared.parsed.commands,
             &prepared.parsed.text_runs,
-            &prepared.parsed.clip_arena,
-            &prepared.parsed.outline_arena,
+            &prepared.parsed.ap_commands,
+            &prepared.parsed.ap_text_runs,
+            &prepared.parsed.arenas.clip_arena,
+            &prepared.parsed.arenas.outline_arena,
+            &prepared.parsed.arenas.shading_arena,
+            &prepared.parsed.arenas.pattern_arena,
+            &prepared.parsed.arenas.soft_mask_arena,
             prepared.public_page,
             prepared.target,
             dpi,
@@ -2336,6 +3868,9 @@ impl PdfDocument {
         if parsed.approximated_font {
             warnings.push(font_outline_warning(number));
         }
+        if parsed.icc_alternate_used {
+            warnings.push(icc_alternate_warning(number));
+        }
         if parsed.unmapped_text_codes > 0 {
             warnings.push(unmapped_text_warning(number));
         }
@@ -2343,8 +3878,13 @@ impl PdfDocument {
         let raster = raster::rasterize_with_budget(
             &parsed.commands,
             &parsed.text_runs,
-            &parsed.clip_arena,
-            &parsed.outline_arena,
+            &parsed.ap_commands,
+            &parsed.ap_text_runs,
+            &parsed.arenas.clip_arena,
+            &parsed.arenas.outline_arena,
+            &parsed.arenas.shading_arena,
+            &parsed.arenas.pattern_arena,
+            &parsed.arenas.soft_mask_arena,
             public_page,
             target,
             dpi,
@@ -2386,9 +3926,12 @@ impl PdfDocument {
             let parsed = Rc::new(ParsedPage {
                 commands: Vec::new(),
                 text_runs: Vec::new(),
-                clip_arena: ClipArena::default(),
-                outline_arena: OutlineArena::default(),
+                ap_commands: Vec::new(),
+                ap_text_runs: Vec::new(),
+                ap_annot_texts: BTreeMap::new(),
+                arenas: ParseArenas::default(),
                 approximated_font: false,
+                icc_alternate_used: false,
                 total_text_codes: 0,
                 unmapped_text_codes: 0,
                 invisible_text_glyphs: 0,
@@ -2442,30 +3985,39 @@ impl PdfDocument {
             fonts,
             ext_graphics_states: graphics_states.states,
         };
-        let parsed = parse_content(
-            &content.bytes,
-            page.transform,
-            &content_resources,
-            &raw_resources,
-            &|name, scope, visited| self.resolve_xobject_entry(name, scope, visited, mode),
-        )
-        .map_err(|error| match error {
-            ContentError::Resolver(error) => error,
-            ContentError::Parse(error) => {
-                let mut location = ErrorLocation {
-                    page: Some(number),
-                    ..ErrorLocation::default()
-                };
-                if let Some(error_location) = error.error_location()
-                    && let Some(offset) = error_location.offset
-                {
-                    let stream_location = content.location(offset);
-                    location.object = stream_location.object;
-                    location.offset = stream_location.offset;
+        let page_icc_alt = Cell::new(false);
+        let resolver = PageResolver {
+            doc: self,
+            mode,
+            page_transform: page.transform,
+            page_icc_alt: &page_icc_alt,
+        };
+        let mut parsed = resolver
+            .parse_top_level(
+                &content.bytes,
+                page.transform,
+                &content_resources,
+                &raw_resources,
+            )
+            .map_err(|error| match error {
+                ContentError::Resolver(error) => error,
+                ContentError::Parse(error) => {
+                    let mut location = ErrorLocation {
+                        page: Some(number),
+                        ..ErrorLocation::default()
+                    };
+                    if let Some(error_location) = error.error_location()
+                        && let Some(offset) = error_location.offset
+                    {
+                        let stream_location = content.location(offset);
+                        location.object = stream_location.object;
+                        location.offset = stream_location.offset;
+                    }
+                    error.with_error_location(location)
                 }
-                error.with_error_location(location)
-            }
-        })?;
+            })?;
+        let appearances =
+            self.parse_annotation_appearances(page, mode, &page_icc_alt, &mut parsed.arenas)?;
         let trace_resources = trace_resources(
             &content_resources.fonts,
             &parsed.used_xobjects,
@@ -2474,9 +4026,12 @@ impl PdfDocument {
         let parsed = Rc::new(ParsedPage {
             commands: parsed.commands,
             text_runs: parsed.text_runs,
-            clip_arena: parsed.clip_arena,
-            outline_arena: parsed.outline_arena,
+            ap_commands: appearances.commands,
+            ap_text_runs: appearances.text_runs,
+            ap_annot_texts: appearances.annot_texts,
+            arenas: parsed.arenas,
             approximated_font: parsed.approximated_font,
+            icc_alternate_used: parsed.icc_alternate_used || page_icc_alt.get(),
             page_visual_issues: parsed.page_visual_issues,
             total_text_codes: parsed.total_text_codes,
             unmapped_text_codes: parsed.unmapped_text_codes,
@@ -2588,12 +4143,258 @@ struct PageProjection {
     warnings: Vec<Diagnostic>,
 }
 
+struct PageResolver<'a> {
+    doc: &'a PdfDocument,
+    mode: PageParseMode,
+    page_transform: PageTransform,
+    page_icc_alt: &'a Cell<bool>,
+}
+
+impl<'a> PageResolver<'a> {
+    fn parse_top_level(
+        &self,
+        bytes: &[u8],
+        page_transform: PageTransform,
+        resources: &ContentResources,
+        raw_resources: &Rc<BTreeMap<String, Value>>,
+    ) -> Result<content::ParsedContent, ContentError> {
+        let resolve_xobject = |name: &str,
+                               scope: &Rc<BTreeMap<String, Value>>,
+                               visited: &BTreeSet<ObjectRef>|
+         -> Result<Option<XObjectEntry>, DocsightError> {
+            match self
+                .doc
+                .resolve_xobject_entry(name, scope, visited, self.mode)?
+            {
+                Some((entry, used_alt)) => {
+                    if used_alt {
+                        self.page_icc_alt.set(true);
+                    }
+                    Ok(Some(entry))
+                }
+                None => Ok(None),
+            }
+        };
+        let resolve_color_space = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
+            self.doc.resolve_named_color_space(name, scope)
+        };
+        let resolve_soft_mask = |raw: &RawSoftMask,
+                                 scope: &Rc<BTreeMap<String, Value>>,
+                                 parent_ctm: Matrix,
+                                 transform: PageTransform,
+                                 depth: usize,
+                                 glyph_depth: usize,
+                                 visited: &mut BTreeSet<ObjectRef>,
+                                 visited_type3: &mut BTreeSet<(String, String)>,
+                                 arenas: &mut ParseArenas| {
+            self.doc.resolve_soft_mask_entry(
+                raw,
+                scope,
+                parent_ctm,
+                transform,
+                depth,
+                glyph_depth,
+                visited,
+                visited_type3,
+                arenas,
+                self.mode,
+                self.page_icc_alt,
+            )
+        };
+        let resolve_shading =
+            |name: &str, scope: &Rc<BTreeMap<String, Value>>, arenas: &mut ParseArenas| {
+                self.doc
+                    .resolve_shading_entry(name, scope, arenas, self.page_icc_alt)
+            };
+        let resolve_pattern = |name: &str,
+                               scope: &Rc<BTreeMap<String, Value>>,
+                               parent_ctm: Matrix,
+                               tint_color: Option<content::Color>,
+                               depth: usize,
+                               glyph_depth: usize,
+                               visited: &mut BTreeSet<ObjectRef>,
+                               visited_type3: &mut BTreeSet<(String, String)>,
+                               arenas: &mut ParseArenas| {
+            self.doc.resolve_pattern_entry(
+                name,
+                scope,
+                parent_ctm,
+                self.page_transform,
+                tint_color,
+                depth,
+                glyph_depth,
+                visited,
+                visited_type3,
+                arenas,
+                self.mode,
+                self.page_icc_alt,
+            )
+        };
+        let is_watermark_property = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
+            self.doc.is_watermark_property_entry(name, scope)
+        };
+        let decode_inline_image =
+            |dict: &BTreeMap<String, Value>,
+             raw_bytes: &[u8],
+             scope: &Rc<BTreeMap<String, Value>>| {
+                self.doc.decode_inline_image_entry(dict, raw_bytes, scope)
+            };
+        let inline_image_components =
+            |dict: &BTreeMap<String, Value>, scope: &Rc<BTreeMap<String, Value>>| {
+                self.doc.inline_image_components(dict, scope)
+            };
+        let callbacks = ContentCallbacks {
+            resolve_xobject: &resolve_xobject,
+            resolve_color_space: &resolve_color_space,
+            resolve_soft_mask: &resolve_soft_mask,
+            resolve_shading: &resolve_shading,
+            resolve_pattern: &resolve_pattern,
+            is_watermark_property: &is_watermark_property,
+            decode_inline_image: &decode_inline_image,
+            inline_image_components: &inline_image_components,
+        };
+        parse_content(bytes, page_transform, resources, raw_resources, &callbacks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_with_callbacks(
+        &self,
+        bytes: &[u8],
+        page_transform: PageTransform,
+        resources: &ContentResources,
+        raw_resources: &Rc<BTreeMap<String, Value>>,
+        config: NestedContentConfig,
+        visited: &mut BTreeSet<ObjectRef>,
+        visited_type3: &mut BTreeSet<(String, String)>,
+        arenas: &mut ParseArenas,
+    ) -> Result<content::ParsedContent, DocsightError> {
+        let resolve_xobject = |name: &str,
+                               scope: &Rc<BTreeMap<String, Value>>,
+                               visited_set: &BTreeSet<ObjectRef>|
+         -> Result<Option<XObjectEntry>, DocsightError> {
+            match self
+                .doc
+                .resolve_xobject_entry(name, scope, visited_set, self.mode)?
+            {
+                Some((entry, used_alt)) => {
+                    if used_alt {
+                        self.page_icc_alt.set(true);
+                    }
+                    Ok(Some(entry))
+                }
+                None => Ok(None),
+            }
+        };
+        let resolve_color_space = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
+            self.doc.resolve_named_color_space(name, scope)
+        };
+        let resolve_soft_mask = |raw: &RawSoftMask,
+                                 scope: &Rc<BTreeMap<String, Value>>,
+                                 parent_ctm: Matrix,
+                                 transform: PageTransform,
+                                 depth: usize,
+                                 glyph_depth: usize,
+                                 nested_visited: &mut BTreeSet<ObjectRef>,
+                                 nested_visited_type3: &mut BTreeSet<(String, String)>,
+                                 nested_arenas: &mut ParseArenas| {
+            self.doc.resolve_soft_mask_entry(
+                raw,
+                scope,
+                parent_ctm,
+                transform,
+                depth,
+                glyph_depth,
+                nested_visited,
+                nested_visited_type3,
+                nested_arenas,
+                self.mode,
+                self.page_icc_alt,
+            )
+        };
+        let resolve_shading =
+            |name: &str, scope: &Rc<BTreeMap<String, Value>>, nested_arenas: &mut ParseArenas| {
+                self.doc
+                    .resolve_shading_entry(name, scope, nested_arenas, self.page_icc_alt)
+            };
+        let resolve_pattern = |name: &str,
+                               scope: &Rc<BTreeMap<String, Value>>,
+                               parent_ctm: Matrix,
+                               tint_color: Option<content::Color>,
+                               depth: usize,
+                               glyph_depth: usize,
+                               nested_visited: &mut BTreeSet<ObjectRef>,
+                               nested_visited_type3: &mut BTreeSet<(String, String)>,
+                               nested_arenas: &mut ParseArenas| {
+            self.doc.resolve_pattern_entry(
+                name,
+                scope,
+                parent_ctm,
+                self.page_transform,
+                tint_color,
+                depth,
+                glyph_depth,
+                nested_visited,
+                nested_visited_type3,
+                nested_arenas,
+                self.mode,
+                self.page_icc_alt,
+            )
+        };
+        let is_watermark_property = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
+            self.doc.is_watermark_property_entry(name, scope)
+        };
+        let decode_inline_image =
+            |dict: &BTreeMap<String, Value>,
+             raw_bytes: &[u8],
+             scope: &Rc<BTreeMap<String, Value>>| {
+                self.doc.decode_inline_image_entry(dict, raw_bytes, scope)
+            };
+        let inline_image_components =
+            |dict: &BTreeMap<String, Value>, scope: &Rc<BTreeMap<String, Value>>| {
+                self.doc.inline_image_components(dict, scope)
+            };
+        let callbacks = ContentCallbacks {
+            resolve_xobject: &resolve_xobject,
+            resolve_color_space: &resolve_color_space,
+            resolve_soft_mask: &resolve_soft_mask,
+            resolve_shading: &resolve_shading,
+            resolve_pattern: &resolve_pattern,
+            is_watermark_property: &is_watermark_property,
+            decode_inline_image: &decode_inline_image,
+            inline_image_components: &inline_image_components,
+        };
+        parse_content_into(
+            bytes,
+            page_transform,
+            resources,
+            raw_resources,
+            config,
+            visited,
+            visited_type3,
+            arenas,
+            &callbacks,
+        )
+        .map_err(|error| match error {
+            ContentError::Resolver(error) | ContentError::Parse(error) => error,
+        })
+    }
+}
+
+struct AnnotationAppearances {
+    commands: Vec<DisplayCommand>,
+    text_runs: Vec<TextRun>,
+    annot_texts: BTreeMap<usize, String>,
+}
+
 struct ParsedPage {
     commands: Vec<DisplayCommand>,
     text_runs: Vec<TextRun>,
-    clip_arena: ClipArena,
-    outline_arena: OutlineArena,
+    ap_commands: Vec<DisplayCommand>,
+    ap_text_runs: Vec<TextRun>,
+    ap_annot_texts: BTreeMap<usize, String>,
+    arenas: ParseArenas,
     approximated_font: bool,
+    icc_alternate_used: bool,
     total_text_codes: u64,
     unmapped_text_codes: u64,
     invisible_text_glyphs: u64,
@@ -2707,8 +4508,9 @@ fn trace_display_operation(
     command: &DisplayCommand,
     text_runs: &[TextRun],
     clip_arena: &ClipArena,
-) -> Result<PdfTraceDisplayOperation, DocsightError> {
+) -> Result<Option<PdfTraceDisplayOperation>, DocsightError> {
     Ok(match command {
+        DisplayCommand::Shading { .. } => None,
         DisplayCommand::Text(run_index) => {
             let run = text_runs
                 .get(*run_index)
@@ -2716,7 +4518,7 @@ fn trace_display_operation(
                     backend: "docsight-pdf".to_owned(),
                     message: "text display command referenced an unknown text run".to_owned(),
                 })?;
-            PdfTraceDisplayOperation::Text {
+            Some(PdfTraceDisplayOperation::Text {
                 text: run.text.clone(),
                 bbox: run.bbox,
                 font_size_pt: run.font_size,
@@ -2728,7 +4530,7 @@ fn trace_display_operation(
                 render_mode: run.render_mode,
                 mirrored_x: run.mirrored_x,
                 clips: trace_clips(&run.clips, clip_arena)?,
-            }
+            })
         }
         DisplayCommand::Fill {
             path,
@@ -2736,19 +4538,19 @@ fn trace_display_operation(
             even_odd,
             clips,
             ..
-        } => PdfTraceDisplayOperation::Fill {
+        } => Some(PdfTraceDisplayOperation::Fill {
             path: path.iter().map(trace_path_segment).collect(),
             color_argb: paint_argb(*paint),
             fill_rule: trace_fill_rule(*even_odd),
             clips: trace_clips(clips, clip_arena)?,
-        },
+        }),
         DisplayCommand::Stroke {
             path,
             paint,
             style,
             clips,
             ..
-        } => PdfTraceDisplayOperation::Stroke {
+        } => Some(PdfTraceDisplayOperation::Stroke {
             path: path.iter().map(trace_path_segment).collect(),
             color_argb: paint_argb(*paint),
             width_pt: style.width,
@@ -2766,17 +4568,17 @@ fn trace_display_operation(
             dash_pattern_pt: style.dash.clone(),
             dash_phase_pt: style.dash_phase,
             clips: trace_clips(clips, clip_arena)?,
-        },
+        }),
         DisplayCommand::Image {
             bbox,
             resource_name,
             clips,
             ..
-        } => PdfTraceDisplayOperation::Figure {
+        } => Some(PdfTraceDisplayOperation::Figure {
             bbox: *bbox,
             resource_name: resource_name.clone(),
             clips: trace_clips(clips, clip_arena)?,
-        },
+        }),
     })
 }
 
@@ -3069,6 +4871,8 @@ struct InheritedPage {
 
 pub(crate) struct PageRecord {
     pub(crate) transform: PageTransform,
+    media_box: NativeBox,
+    crop_box: NativeBox,
     resources: Option<Value>,
     contents: Vec<Value>,
     pub(crate) annotations: Vec<Value>,
@@ -3223,6 +5027,8 @@ fn collect_pages(
             }
             pages.push(PageRecord {
                 transform,
+                media_box,
+                crop_box: effective_box,
                 resources: current.resources,
                 contents,
                 annotations,
@@ -3454,6 +5260,20 @@ fn header_offset_warning(offset: usize) -> Diagnostic {
     )
 }
 
+fn icc_alternate_warning(page: u32) -> Diagnostic {
+    Diagnostic {
+        code: "PDF_ICC_ALTERNATE_USED".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        message: format!(
+            "page {page} uses an ICCBased color space whose /Alternate space was substituted for the ICC profile"
+        ),
+        effect: "colors are converted using the declared /Alternate color space instead of full ICC profile transformation".to_owned(),
+        object: None,
+        page: Some(page),
+        occurrences: None,
+    }
+}
+
 fn font_outline_warning(page: u32) -> Diagnostic {
     Diagnostic {
         code: "PDF_FONT_OUTLINE_MISSING".to_owned(),
@@ -3479,26 +5299,35 @@ fn graphics_state_visual_warnings(
     for issue in &parsed.page_visual_issues {
         warning_targets.insert((issue.clone(), None));
     }
-    for command in &parsed.commands {
-        let (issues, bbox) = command_visual_evidence(command, &parsed.text_runs)?;
-        for issue in issues {
-            let affected = bbox
-                .map(|bbox| {
-                    objects
-                        .iter()
-                        .filter(|(_, object_bbox)| bbox.intersects(*object_bbox))
-                        .map(|(id, _)| *id)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if affected.is_empty() {
-                warning_targets.insert((issue.clone(), None));
-            } else {
-                warning_targets.extend(
-                    affected
-                        .into_iter()
-                        .map(|object| (issue.clone(), Some(object))),
-                );
+    let command_groups = [
+        (parsed.commands.as_slice(), parsed.text_runs.as_slice()),
+        (
+            parsed.ap_commands.as_slice(),
+            parsed.ap_text_runs.as_slice(),
+        ),
+    ];
+    for (commands, text_runs) in command_groups {
+        for command in commands {
+            let (issues, bbox) = command_visual_evidence(command, text_runs)?;
+            for issue in issues {
+                let affected = bbox
+                    .map(|bbox| {
+                        objects
+                            .iter()
+                            .filter(|(_, object_bbox)| bbox.intersects(*object_bbox))
+                            .map(|(id, _)| *id)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if affected.is_empty() {
+                    warning_targets.insert((issue.clone(), None));
+                } else {
+                    warning_targets.extend(
+                        affected
+                            .into_iter()
+                            .map(|object| (issue.clone(), Some(object))),
+                    );
+                }
             }
         }
     }
@@ -3537,6 +5366,7 @@ fn command_visual_evidence<'a>(
             visual_issues,
             ..
         } => Ok((visual_issues, path_bbox(path))),
+        DisplayCommand::Shading { visual_issues, .. } => Ok((visual_issues, None)),
     }
 }
 
@@ -3640,14 +5470,17 @@ fn page_limit_with(limit: u32) -> DocsightError {
 
 fn parsed_page_bytes(page: &ParsedPage) -> usize {
     let mut total = std::mem::size_of::<ParsedPage>()
+        .saturating_add(page.arenas.approx_bytes())
         .saturating_add(
             page.commands
                 .len()
+                .saturating_add(page.ap_commands.len())
                 .saturating_mul(std::mem::size_of::<DisplayCommand>()),
         )
         .saturating_add(
             page.text_runs
                 .len()
+                .saturating_add(page.ap_text_runs.len())
                 .saturating_mul(std::mem::size_of::<TextRun>()),
         )
         .saturating_add(
@@ -3661,7 +5494,7 @@ fn parsed_page_bytes(page: &ParsedPage) -> usize {
                 .saturating_mul(std::mem::size_of::<PdfTraceResource>()),
         )
         .saturating_add(64);
-    for run in &page.text_runs {
+    for run in page.text_runs.iter().chain(page.ap_text_runs.iter()) {
         total = total
             .saturating_add(run.text.len())
             .saturating_add(run.font_name.len())
@@ -3671,7 +5504,10 @@ fn parsed_page_bytes(page: &ParsedPage) -> usize {
                     .saturating_mul(std::mem::size_of::<font::GlyphRef>()),
             );
     }
-    for command in &page.commands {
+    for text in page.ap_annot_texts.values() {
+        total = total.saturating_add(text.len());
+    }
+    for command in page.commands.iter().chain(page.ap_commands.iter()) {
         if let DisplayCommand::Image {
             image: Some(image), ..
         } = command
@@ -3690,6 +5526,9 @@ fn xobject_entry_bytes(entry: &XObjectEntry) -> usize {
         XObjectEntry::Image(image) => base
             .saturating_add(std::mem::size_of::<docsight_core::DecodedImage>())
             .saturating_add(image.rgba.len()),
+        XObjectEntry::ImageMask { alpha, .. } => base
+            .saturating_add(std::mem::size_of::<Vec<u8>>())
+            .saturating_add(alpha.len()),
         XObjectEntry::ImageMetadata { .. } | XObjectEntry::Recursive => base,
         XObjectEntry::Form(form) => base
             .saturating_add(std::mem::size_of::<FormXObject>())

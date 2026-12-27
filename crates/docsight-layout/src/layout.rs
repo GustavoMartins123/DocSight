@@ -1190,7 +1190,7 @@ fn collect_alt_fonts_in_blocks(
     }
 }
 
-fn measure_block_summaries(
+pub(crate) fn measure_block_summaries(
     doc: &Document,
     ranges: &[SectionRange],
     geometries: &[SectionGeometry],
@@ -1252,7 +1252,7 @@ fn measure_block_summaries(
     Ok((measured, contextual))
 }
 
-fn compute_layout_hints(
+pub(crate) fn compute_layout_hints(
     pagination: &PageBreakPlan,
     section_count: usize,
 ) -> Result<LayoutHints, DocsightError> {
@@ -1479,6 +1479,7 @@ fn anchor_links_and_comments(
                     modified: None,
                     in_reply_to: None,
                     quad_points: Vec::new(),
+                    confidence: None,
                 });
             }
         }
@@ -1664,6 +1665,7 @@ mod tests {
                         text: "Static Header".to_owned(),
                         inherited: false,
                         blocks: vec![header_block],
+                        watermarks: Vec::new(),
                     },
                     SectionHeaderFooter {
                         kind: HeaderFooterKind::Footer,
@@ -1672,6 +1674,7 @@ mod tests {
                         text: "Page [PAGE] of [NUMPAGES]".to_owned(),
                         inherited: false,
                         blocks: vec![footer_block],
+                        watermarks: Vec::new(),
                     },
                 ],
                 last_block_id: None,
@@ -1790,6 +1793,7 @@ mod tests {
                     text: "Dynamic [PAGE] / [NUMPAGES]".to_owned(),
                     inherited: false,
                     blocks: vec![header_block],
+                    watermarks: Vec::new(),
                 }],
                 last_block_id: None,
             }],
@@ -1939,6 +1943,7 @@ mod tests {
                     text: "Static [PAGE]".to_owned(),
                     inherited: false,
                     blocks: vec![header_block],
+                    watermarks: Vec::new(),
                 }],
                 last_block_id: None,
             }],

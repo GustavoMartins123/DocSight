@@ -50,6 +50,7 @@ fn entry(kind: HeaderFooterKind, variant: HeaderFooterVariant, text: &str) -> Se
         text: text.to_owned(),
         inherited: false,
         blocks: Vec::new(),
+        watermarks: Vec::new(),
     }
 }
 

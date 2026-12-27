@@ -11,11 +11,12 @@ use crate::xml_stream::{StartElement, XmlEvent, XmlReader};
 use docsight_core::{
     Block, BlockContent, BlockKind, Bookmark, CellBorder, CellFormat, Comment, CustomXmlPart,
     Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat, DocumentMetadata,
-    DocumentSource, FigureBlock, FloatingAnchor, FloatingWrap, HeadingBlock, Hyperlink, InlineRun,
-    IrVersion, LayoutFlags, ListItemBlock, NoteBlock, NoteKind, ObjectId, ParagraphBlock,
-    ParagraphFormat, Resource, ResourceKind, RowHeight, RunFormat, Section, ShapeBlock, SourceSpan,
-    Style, TabAlignment, TabStop, TableBlock, TableCell, TextAlignment, TrackedChangeKind,
-    TrackedChangeRecord, TrackedChanges, UnknownBlock, VerticalAlignment, validate_canonical,
+    DocumentSource, FigureBlock, FloatingAnchor, FloatingWrap, HeaderWatermark, HeadingBlock,
+    Hyperlink, InlineRun, IrVersion, LayoutFlags, ListItemBlock, NoteBlock, NoteKind, ObjectId,
+    ParagraphBlock, ParagraphFormat, Resource, ResourceKind, RowHeight, RunFormat, Section,
+    ShapeBlock, SourceSpan, Style, TabAlignment, TabStop, TableBlock, TableCell, TextAlignment,
+    TrackedChangeKind, TrackedChangeRecord, TrackedChanges, UnknownBlock, VerticalAlignment,
+    validate_canonical,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::BufRead;
@@ -26,6 +27,10 @@ const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const EXTENDED_PROPERTIES_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const VML_NS: &str = "urn:schemas-microsoft-com:vml";
+const O_NS: &str = "urn:schemas-microsoft-com:office:office";
+const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const WP_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 pub const MAX_STYLE_DEPTH: usize = 64;
 pub const MAX_TABLE_DEPTH: usize = 32;
 
@@ -387,6 +392,7 @@ struct HeaderFieldState {
     paragraph_texts: Vec<String>,
     floating_figures: Vec<Block>,
     figure_index: u32,
+    watermarks: Vec<HeaderWatermark>,
 }
 
 struct HeaderFooterStore<'a> {
@@ -5945,6 +5951,7 @@ fn parse_header_footer_once<R: BufRead>(
         paragraph_texts: Vec::new(),
         floating_figures: Vec::new(),
         figure_index: 0,
+        watermarks: Vec::new(),
     };
     let numbering = NumberingDefinitions::default();
     let table_ctx = TableContext {
@@ -6012,7 +6019,99 @@ fn parse_header_footer_once<R: BufRead>(
         text: hstate.paragraph_texts.join("\n"),
         cached_fields: hstate.cached_fields,
         blocks,
+        watermarks: hstate.watermarks,
     })
+}
+
+#[derive(Default)]
+struct VmlWatermarkCandidate {
+    text: Option<String>,
+    width_pt: Option<f32>,
+    height_pt: Option<f32>,
+    rotation_deg: Option<f32>,
+}
+
+struct ActiveVmlWatermark {
+    slot: usize,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct DmlWatermarkCandidate {
+    behind_doc: bool,
+    width_pt: Option<f32>,
+    height_pt: Option<f32>,
+    rotation_deg: Option<f32>,
+    label_hint: Option<String>,
+    explicit: bool,
+    text: String,
+}
+
+struct ActiveDmlWatermark {
+    slot: usize,
+    depth: usize,
+    in_a_t: Option<usize>,
+}
+
+fn is_vml_watermark_identifier(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("powerpluswatermarkobject") || lower.contains("wordpicturewatermark")
+}
+
+fn parse_vml_css_dimension_pt(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (number, factor) = if let Some(v) = trimmed.strip_suffix("pt") {
+        (v.trim(), 1.0_f32)
+    } else if let Some(v) = trimmed.strip_suffix("in") {
+        (v.trim(), 72.0_f32)
+    } else if let Some(v) = trimmed.strip_suffix("cm") {
+        (v.trim(), 72.0_f32 / 2.54_f32)
+    } else if let Some(v) = trimmed.strip_suffix("mm") {
+        (v.trim(), 72.0_f32 / 25.4_f32)
+    } else if let Some(v) = trimmed.strip_suffix("px") {
+        (v.trim(), 72.0_f32 / 96.0_f32)
+    } else {
+        (trimmed, 1.0_f32)
+    };
+    let parsed = number.parse::<f32>().ok()?;
+    let pt = parsed * factor;
+    (pt.is_finite() && pt > 0.0).then_some(pt)
+}
+
+fn parse_vml_style_metrics(style: &str) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let mut width_pt = None;
+    let mut height_pt = None;
+    let mut rotation_deg = None;
+    for part in style.split(';') {
+        let Some((key, value)) = part.split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "width" => width_pt = parse_vml_css_dimension_pt(value),
+            "height" => height_pt = parse_vml_css_dimension_pt(value),
+            "rotation" => {
+                if let Ok(deg) = value.trim().parse::<f32>()
+                    && deg.is_finite()
+                {
+                    rotation_deg = Some(deg);
+                }
+            }
+            _ => {}
+        }
+    }
+    (width_pt, height_pt, rotation_deg)
+}
+
+fn is_diagonal_rotation_deg(deg: f32) -> bool {
+    if !deg.is_finite() {
+        return false;
+    }
+    let normalized = deg.rem_euclid(180.0);
+    let acute = normalized.min(180.0 - normalized);
+    (15.0..=75.0).contains(&acute)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6300,6 +6399,11 @@ fn stream_header_paragraph<R: BufRead>(
     let mut header_embeds: Vec<String> = Vec::new();
     let mut drawings: Vec<DrawingFacts> = Vec::new();
     let mut active_drawings: Vec<ActiveDrawing> = Vec::new();
+    let mut vml_watermarks: Vec<VmlWatermarkCandidate> = Vec::new();
+    let mut active_vml_watermarks: Vec<ActiveVmlWatermark> = Vec::new();
+    let mut dml_watermarks: Vec<DmlWatermarkCandidate> = Vec::new();
+    let mut active_dml_watermarks: Vec<ActiveDmlWatermark> = Vec::new();
+    let mut pict_depth = 0_usize;
 
     if !is_empty {
         loop {
@@ -6307,6 +6411,11 @@ fn stream_header_paragraph<R: BufRead>(
                 XmlEvent::Start(el) => (el, false),
                 XmlEvent::Empty(el) => (el, true),
                 XmlEvent::Text(chunk) => {
+                    for wm in &mut active_dml_watermarks {
+                        if wm.in_a_t.is_some() {
+                            dml_watermarks[wm.slot].text.push_str(&chunk);
+                        }
+                    }
                     for drawing in &mut active_drawings {
                         if let Some((axis, _)) = drawing.in_pos_offset {
                             let slot = &mut drawings[drawing.slot];
@@ -6391,6 +6500,21 @@ fn stream_header_paragraph<R: BufRead>(
                         d.depth -= 1;
                         d.depth > 0
                     });
+                    active_vml_watermarks.retain_mut(|wm| {
+                        wm.depth = wm.depth.saturating_sub(1);
+                        wm.depth > 0
+                    });
+                    active_dml_watermarks.retain_mut(|wm| {
+                        if let Some(t_depth) = wm.in_a_t.as_mut() {
+                            *t_depth = t_depth.saturating_sub(1);
+                            if *t_depth == 0 {
+                                wm.in_a_t = None;
+                            }
+                        }
+                        wm.depth = wm.depth.saturating_sub(1);
+                        wm.depth > 0
+                    });
+                    pict_depth = pict_depth.saturating_sub(1);
                     continue;
                 }
                 XmlEvent::Eof => {
@@ -6421,6 +6545,9 @@ fn stream_header_paragraph<R: BufRead>(
 
             let mut started_link = false;
             let mut started_drawing = false;
+            let mut started_pict = false;
+            let mut started_vml_wm = false;
+            let mut started_dml_wm = false;
             for active in &mut active_drawings {
                 drawings[active.slot].observe(&el);
                 if el.name.local == "positionH" && !child_empty {
@@ -6434,12 +6561,124 @@ fn stream_header_paragraph<R: BufRead>(
                     active.in_pos_offset = Some((axis, 0));
                 }
             }
+            if pict_depth > 0 {
+                if el.name.local == "shape" && el.name.namespace.as_deref() == Some(VML_NS) {
+                    let id_attr = el.attr_local("id").unwrap_or_default();
+                    let spid_attr = el
+                        .attr(O_NS, "spid")
+                        .or_else(|| el.attr_local("spid"))
+                        .unwrap_or_default();
+                    if is_vml_watermark_identifier(id_attr)
+                        || is_vml_watermark_identifier(spid_attr)
+                    {
+                        let (width_pt, height_pt, rotation_deg) = el
+                            .attr_local("style")
+                            .map(parse_vml_style_metrics)
+                            .unwrap_or((None, None, None));
+                        vml_watermarks.push(VmlWatermarkCandidate {
+                            text: None,
+                            width_pt,
+                            height_pt,
+                            rotation_deg,
+                        });
+                        if !child_empty {
+                            started_vml_wm = true;
+                        }
+                    }
+                } else if let Some(active) = active_vml_watermarks.last() {
+                    let candidate = &mut vml_watermarks[active.slot];
+                    if el.name.local == "textpath" && el.name.namespace.as_deref() == Some(VML_NS) {
+                        if let Some(value) = el.attr_local("string")
+                            && !value.trim().is_empty()
+                        {
+                            candidate.text = Some(value.trim().to_owned());
+                        }
+                    } else if el.name.local == "imagedata"
+                        && el.name.namespace.as_deref() == Some(VML_NS)
+                        && candidate.text.is_none()
+                    {
+                        let title = el
+                            .attr(O_NS, "title")
+                            .or_else(|| el.attr_local("title"))
+                            .or_else(|| el.attr_local("alt"))
+                            .filter(|value| !value.trim().is_empty())
+                            .map(|value| value.trim().to_owned())
+                            .or_else(|| {
+                                el.attr(R_NS, "id")
+                                    .and_then(|rid| rels.get(rid))
+                                    .map(|(_, target)| target.clone())
+                            });
+                        candidate.text = title;
+                    }
+                }
+            }
+            for active in &mut active_dml_watermarks {
+                let candidate = &mut dml_watermarks[active.slot];
+                if el.name.local == "anchor"
+                    && el.name.namespace.as_deref() == Some(WP_NS)
+                    && matches!(
+                        el.attr_local("behindDoc"),
+                        Some("1") | Some("true") | Some("TRUE")
+                    )
+                {
+                    candidate.behind_doc = true;
+                } else if el.name.local == "extent" && el.name.namespace.as_deref() == Some(WP_NS) {
+                    if let Some(cx) = el.attr_local("cx")
+                        && let Ok(pt) = emu_to_points(cx, "watermark width")
+                        && pt > 0.0
+                    {
+                        candidate.width_pt = Some(pt);
+                    }
+                    if let Some(cy) = el.attr_local("cy")
+                        && let Ok(pt) = emu_to_points(cy, "watermark height")
+                        && pt > 0.0
+                    {
+                        candidate.height_pt = Some(pt);
+                    }
+                } else if el.name.local == "docPr" {
+                    let descr = el.attr_local("descr");
+                    let title = el.attr_local("title");
+                    let name = el.attr_local("name");
+                    if [descr, title, name]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| value.to_ascii_lowercase().contains("watermark"))
+                    {
+                        candidate.explicit = true;
+                    }
+                    if candidate.label_hint.is_none() {
+                        candidate.label_hint = descr
+                            .or(title)
+                            .or(name)
+                            .filter(|v| !v.trim().is_empty())
+                            .map(|v| v.trim().to_owned());
+                    }
+                } else if el.name.local == "xfrm"
+                    && el.name.namespace.as_deref() == Some(A_NS)
+                    && let Some(raw_rot) = el.attr_local("rot")
+                    && let Ok(rot) = raw_rot.parse::<f32>()
+                    && rot.is_finite()
+                {
+                    candidate.rotation_deg = Some(rot / 60_000.0);
+                } else if el.name.local == "t"
+                    && el.name.namespace.as_deref() == Some(A_NS)
+                    && !child_empty
+                {
+                    active.in_a_t = Some(0);
+                }
+            }
             if el.has_name(W_NS, "drawing") || el.has_name(W_NS, "pict") {
                 let mut facts = DrawingFacts::default();
                 facts.observe(&el);
                 drawings.push(facts);
                 if !child_empty {
                     started_drawing = true;
+                    if el.has_name(W_NS, "pict") {
+                        started_pict = true;
+                    } else if el.has_name(W_NS, "drawing") {
+                        dml_watermarks.push(DmlWatermarkCandidate::default());
+                        started_dml_wm = true;
+                    }
                 }
             }
             if el.has_name(W_NS, "hyperlink") && !child_empty {
@@ -6543,6 +6782,31 @@ fn stream_header_paragraph<R: BufRead>(
                         in_pos_offset: None,
                     });
                 }
+                if pict_depth > 0 || started_pict {
+                    pict_depth += 1;
+                }
+                for active in &mut active_vml_watermarks {
+                    active.depth += 1;
+                }
+                if started_vml_wm {
+                    active_vml_watermarks.push(ActiveVmlWatermark {
+                        slot: vml_watermarks.len() - 1,
+                        depth: 1,
+                    });
+                }
+                for active in &mut active_dml_watermarks {
+                    active.depth += 1;
+                    if let Some(t_depth) = active.in_a_t.as_mut() {
+                        *t_depth += 1;
+                    }
+                }
+                if started_dml_wm {
+                    active_dml_watermarks.push(ActiveDmlWatermark {
+                        slot: dml_watermarks.len() - 1,
+                        depth: 1,
+                        in_a_t: None,
+                    });
+                }
                 p_depth += 1;
                 if active_run_depth > 0 && !started_run {
                     active_run_depth += 1;
@@ -6610,6 +6874,58 @@ fn stream_header_paragraph<R: BufRead>(
                 occurrences: None,
             });
         }
+    }
+
+    for candidate in vml_watermarks {
+        let text = candidate.text.unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        hstate.watermarks.push(HeaderWatermark {
+            text,
+            width_pt: candidate.width_pt,
+            height_pt: candidate.height_pt,
+            rotation_deg: candidate.rotation_deg,
+            subtype: "vml_watermark".to_owned(),
+            confidence: 1.0,
+        });
+    }
+    for candidate in dml_watermarks {
+        let trimmed_text = candidate.text.trim();
+        let is_diagonal = candidate.rotation_deg.is_some_and(is_diagonal_rotation_deg);
+        let match_explicit = candidate.behind_doc && candidate.explicit;
+        let match_heuristic = candidate.behind_doc && is_diagonal && !trimmed_text.is_empty();
+        if !match_explicit && !match_heuristic {
+            continue;
+        }
+        let text = if !trimmed_text.is_empty() {
+            trimmed_text.to_owned()
+        } else {
+            candidate.label_hint.unwrap_or_default()
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let confidence = if match_explicit { 1.0 } else { 0.85 };
+        if !match_explicit {
+            warnings.push(Diagnostic {
+                code: "DOCX_WATERMARK_INFERRED".to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!("header watermark inferred in {path}"),
+                effect: "watermark classification was inferred from a behind-document diagonal text shape rather than explicit watermark markers".to_owned(),
+                object: Some(block_id),
+                page: None,
+                occurrences: None,
+            });
+        }
+        hstate.watermarks.push(HeaderWatermark {
+            text,
+            width_pt: candidate.width_pt,
+            height_pt: candidate.height_pt,
+            rotation_deg: candidate.rotation_deg,
+            subtype: "header_watermark".to_owned(),
+            confidence,
+        });
     }
 
     for facts in drawings {

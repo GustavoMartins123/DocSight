@@ -1443,6 +1443,7 @@ fn bidi_logical_widths_header_alt_font_margin_float_comment_and_widow_rewind() -
             text: "HeaderAlt".to_owned(),
             inherited: false,
             blocks: vec![hdr_p],
+            watermarks: Vec::new(),
         });
     let mut hdr_doc = make_doc(
         vec![para(2, "Body", ParagraphFormat::default(), false)?],

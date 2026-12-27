@@ -56,6 +56,97 @@ pub struct SandboxLimitsReport {
     pub filesystem_isolated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCapabilitiesReport {
+    pub platform: &'static str,
+    pub backend: &'static str,
+    pub supported: bool,
+    pub enforced_controls: Vec<&'static str>,
+    pub advisory_controls: Vec<&'static str>,
+    pub limits: SandboxLimitsReport,
+}
+
+pub fn sandbox_capabilities() -> SandboxCapabilitiesReport {
+    if cfg!(target_os = "linux") {
+        SandboxCapabilitiesReport {
+            platform: "linux",
+            backend: "landlock+seccomp+rlimit",
+            supported: true,
+            enforced_controls: vec![
+                "memory",
+                "cpu",
+                "network",
+                "filesystem",
+                "isolated_temp_directory",
+                "bounded_output",
+            ],
+            advisory_controls: Vec::new(),
+            limits: SandboxLimitsReport {
+                memory_enforced: true,
+                cpu_enforced: true,
+                network_isolated: true,
+                filesystem_isolated: true,
+            },
+        }
+    } else if cfg!(target_os = "macos") {
+        SandboxCapabilitiesReport {
+            platform: "macos",
+            backend: "seatbelt+watchdog+rlimit",
+            supported: true,
+            enforced_controls: vec![
+                "memory",
+                "cpu",
+                "network",
+                "filesystem",
+                "isolated_temp_directory",
+                "bounded_output",
+            ],
+            advisory_controls: vec!["memory_watchdog_polling"],
+            limits: SandboxLimitsReport {
+                memory_enforced: true,
+                cpu_enforced: true,
+                network_isolated: true,
+                filesystem_isolated: true,
+            },
+        }
+    } else if cfg!(target_os = "windows") {
+        SandboxCapabilitiesReport {
+            platform: "windows",
+            backend: "appcontainer+job-object",
+            supported: true,
+            enforced_controls: vec![
+                "memory",
+                "cpu",
+                "network",
+                "filesystem",
+                "isolated_temp_directory",
+                "bounded_output",
+            ],
+            advisory_controls: Vec::new(),
+            limits: SandboxLimitsReport {
+                memory_enforced: true,
+                cpu_enforced: true,
+                network_isolated: true,
+                filesystem_isolated: true,
+            },
+        }
+    } else {
+        SandboxCapabilitiesReport {
+            platform: std::env::consts::OS,
+            backend: "unsupported",
+            supported: false,
+            enforced_controls: Vec::new(),
+            advisory_controls: Vec::new(),
+            limits: SandboxLimitsReport {
+                memory_enforced: false,
+                cpu_enforced: false,
+                network_isolated: false,
+                filesystem_isolated: false,
+            },
+        }
+    }
+}
+
 pub fn apply_sandbox_limits_if_child() -> Result<Option<SandboxLimitsReport>, DocsightError> {
     if std::env::var_os(SANDBOX_CHILD_ENV).is_none() {
         return Ok(None);

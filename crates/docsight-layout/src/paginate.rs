@@ -53,6 +53,28 @@ pub(crate) struct FragmentRef {
     pub fragment_index: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaginationAction {
+    PlacedInFlow,
+    MovedToNextPage,
+    SplitAcrossPages,
+    ExplicitPageBreak,
+    ColumnBreak,
+    KeepChainMoved,
+    FootnoteReserved,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaginationRecord {
+    pub block_index: usize,
+    pub section: usize,
+    pub remaining_height_before_pt: f32,
+    pub action: PaginationAction,
+    pub pages_occupied: Vec<u32>,
+    pub warnings: Vec<Diagnostic>,
+}
+
 pub(crate) struct PageBreakPlan {
     pub pages: Vec<PageRecord>,
     pub placements: Vec<Option<Placement>>,
@@ -115,6 +137,7 @@ struct Paginator<'a> {
     header_cache: &'a mut crate::headers::HeaderFooterCache,
     max_pages: Option<u32>,
     wrap_scratch: crate::font::WrapScratch,
+    causality: Option<&'a mut Vec<PaginationRecord>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,6 +151,61 @@ pub(crate) fn paginate(
     hints: &crate::headers::LayoutHints,
     header_cache: &mut crate::headers::HeaderFooterCache,
     max_pages: Option<u32>,
+) -> Result<PageBreakPlan, DocsightError> {
+    paginate_internal(
+        document,
+        ranges,
+        geometries,
+        measured,
+        keep_chains,
+        fonts,
+        hints,
+        header_cache,
+        max_pages,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paginate_with_causality(
+    document: &Document,
+    ranges: &[SectionRange],
+    geometries: &[SectionGeometry],
+    measured: &[BlockSummary],
+    keep_chains: &[KeepChainInfo],
+    fonts: &docsight_fonts::FontBook,
+    hints: &crate::headers::LayoutHints,
+    header_cache: &mut crate::headers::HeaderFooterCache,
+    max_pages: Option<u32>,
+    causality: &mut Vec<PaginationRecord>,
+) -> Result<PageBreakPlan, DocsightError> {
+    causality.clear();
+    paginate_internal(
+        document,
+        ranges,
+        geometries,
+        measured,
+        keep_chains,
+        fonts,
+        hints,
+        header_cache,
+        max_pages,
+        Some(causality),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_internal(
+    document: &Document,
+    ranges: &[SectionRange],
+    geometries: &[SectionGeometry],
+    measured: &[BlockSummary],
+    keep_chains: &[KeepChainInfo],
+    fonts: &docsight_fonts::FontBook,
+    hints: &crate::headers::LayoutHints,
+    header_cache: &mut crate::headers::HeaderFooterCache,
+    max_pages: Option<u32>,
+    causality: Option<&mut Vec<PaginationRecord>>,
 ) -> Result<PageBreakPlan, DocsightError> {
     let mut path_to_index: HashMap<&str, usize> = HashMap::with_capacity(document.blocks.len());
     for (index, block) in document.blocks.iter().enumerate() {
@@ -171,6 +249,7 @@ pub(crate) fn paginate(
         header_cache,
         max_pages,
         wrap_scratch: crate::font::WrapScratch::default(),
+        causality,
     };
     let last_range = ranges.len().saturating_sub(1);
     for (position, range) in ranges.iter().enumerate() {
@@ -415,11 +494,19 @@ impl Paginator<'_> {
         let measured = self.measured;
         let block = &document.blocks[index];
         let flags = block.flags;
-        if self.pending_break || (flags.page_break_before && self.has_content) {
+        let record_causality = self.causality.is_some();
+        let page_before = self.current_page()?;
+        let column_before = self.column;
+        let remaining_before = self.remaining();
+        let warnings_start = self.warnings.len();
+        let explicit_page_break =
+            self.pending_break || (flags.page_break_before && self.has_content);
+        if explicit_page_break {
             self.open_page(range.section, false)?;
         }
+        let mut keep_chain_moved = false;
         if flags.keep_with_next {
-            self.apply_keep_chain(index, range)?;
+            keep_chain_moved = self.apply_keep_chain(index, range)?;
         }
         let fn_indices = self.footnotes_by_anchor.get(&index).cloned();
         let col0_w = self.geometries[range.section].column_width(0);
@@ -632,6 +719,44 @@ impl Paginator<'_> {
         } else if reserve_delta > 0.0 && self.current_page()? == pre_reserve_page {
             self.bottom = saved_bottom;
         }
+        if record_causality && let Some(records) = self.causality.as_deref_mut() {
+            let mut pages_occupied = Vec::new();
+            for fragment in &fragments {
+                if pages_occupied.last().copied() != Some(fragment.page) {
+                    pages_occupied.push(fragment.page);
+                }
+            }
+            let first_page = fragments.first().map_or(page_before, |f| f.page);
+            let first_col = fragments.first().map_or(column_before, |f| f.column);
+            let action = if pages_occupied.len() > 1 {
+                PaginationAction::SplitAcrossPages
+            } else if explicit_page_break {
+                PaginationAction::ExplicitPageBreak
+            } else if keep_chain_moved {
+                PaginationAction::KeepChainMoved
+            } else if first_page == page_before && first_col > column_before {
+                PaginationAction::ColumnBreak
+            } else if first_page > page_before {
+                PaginationAction::MovedToNextPage
+            } else if reserve_delta > 0.0 {
+                PaginationAction::FootnoteReserved
+            } else {
+                PaginationAction::PlacedInFlow
+            };
+            let warnings = self
+                .warnings
+                .get(warnings_start..)
+                .map(<[Diagnostic]>::to_vec)
+                .unwrap_or_default();
+            records.push(PaginationRecord {
+                block_index: index,
+                section: range.section,
+                remaining_height_before_pt: remaining_before,
+                action,
+                pages_occupied,
+                warnings,
+            });
+        }
         self.placements[index] = Some(Placement {
             section: range.section,
             fragments,
@@ -646,10 +771,10 @@ impl Paginator<'_> {
         &mut self,
         index: usize,
         range: &SectionRange,
-    ) -> Result<(), DocsightError> {
+    ) -> Result<bool, DocsightError> {
         let info = &self.keep_chains[index];
         if info.follower_page_break {
-            return Ok(());
+            return Ok(false);
         }
         let mut height = info.fast_height;
         let remaining = self.remaining() as f64;
@@ -663,8 +788,9 @@ impl Paginator<'_> {
         }
         if self.has_content && height > remaining && height <= content_height {
             self.continue_on_new_page(range.section)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn exact_keep_height(&self, index: usize, range: &SectionRange) -> f64 {
@@ -1060,6 +1186,7 @@ mod tests {
             header_cache: &mut header_cache,
             max_pages: Some(MAX_LAYOUT_PAGES),
             wrap_scratch: crate::font::WrapScratch::default(),
+            causality: None,
         };
         assert_eq!(paginator.exact_keep_height(0, &ranges[0]), 16_777_218.0_f64);
         Ok(())

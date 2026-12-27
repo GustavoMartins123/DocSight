@@ -627,6 +627,8 @@ pub struct Overlay {
     pub in_reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quad_points: Vec<[[f32; 2]; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -676,6 +678,19 @@ pub enum HeaderFooterVariant {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeaderWatermark {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_deg: Option<f32>,
+    pub subtype: String,
+    pub confidence: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionHeaderFooter {
     pub kind: HeaderFooterKind,
     pub variant: HeaderFooterVariant,
@@ -684,6 +699,8 @@ pub struct SectionHeaderFooter {
     pub inherited: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watermarks: Vec<HeaderWatermark>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,7 @@
+use crate::function::PdfFunction;
 use crate::syntax::{Value, malformed};
 use docsight_core::{DecodedImage, DocsightError};
+use smallvec::{SmallVec, smallvec};
 use std::io::{self, Read};
 
 const MAX_CHANNELS: usize = 4;
@@ -27,14 +29,25 @@ pub(crate) enum ImageColorSpace {
         white: [f32; 3],
         range: [f32; 4],
     },
+    Separation {
+        name: String,
+        alternate: Box<ImageColorSpace>,
+        transform: Box<PdfFunction>,
+    },
+    DeviceN {
+        names: Vec<String>,
+        alternate: Box<ImageColorSpace>,
+        transform: Box<PdfFunction>,
+    },
 }
 
 impl ImageColorSpace {
     pub(crate) fn components(&self) -> usize {
         match self {
-            Self::Gray | Self::CalGray { .. } | Self::Indexed { .. } => 1,
+            Self::Gray | Self::CalGray { .. } | Self::Indexed { .. } | Self::Separation { .. } => 1,
             Self::Rgb | Self::CalRgb { .. } | Self::Lab { .. } => 3,
             Self::Cmyk => 4,
+            Self::DeviceN { names, .. } => names.len(),
         }
     }
 }
@@ -263,7 +276,7 @@ pub(crate) fn decode_samples_to_rgba_streaming<R: Read>(
     let limit = || image_limit_with(max_raster_pixels);
     let max_sample = sample_max(bits)?;
     let components = space.components();
-    if components == 0 || components > MAX_CHANNELS {
+    if components == 0 {
         return Err(image_error("component count is unsupported"));
     }
     if ranges.len() != components {
@@ -300,8 +313,8 @@ pub(crate) fn decode_samples_to_rgba_streaming<R: Read>(
     let mut raw_row = vec![0_u8; row_bytes];
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(rgba_bytes).map_err(|_| limit())?;
-    let mut sample_buf = [0_u16; MAX_CHANNELS];
-    let mut mapped = [0.0_f32; MAX_CHANNELS];
+    let mut sample_buf: SmallVec<[u16; MAX_CHANNELS]> = smallvec![0_u16; components];
+    let mut mapped: SmallVec<[f32; MAX_CHANNELS]> = smallvec![0.0_f32; components];
     let mut pixel_index = 0_usize;
     for _ in 0..height {
         read_exact_stream(&mut reader, &mut raw_row, "PDF image sample stream")?;
@@ -321,12 +334,16 @@ pub(crate) fn decode_samples_to_rgba_streaming<R: Read>(
             {
                 *value = range.apply(*sample, max_sample);
             }
-            let rgb = color_to_rgb(space, &mapped, max_raster_pixels)?;
+            let color_rgba = color_to_rgba(space, &mapped[..components], max_raster_pixels)?;
             let mut alpha_value = match alpha {
-                Some(values) => values.get(pixel_index).copied().ok_or_else(|| {
-                    image_error("alpha buffer does not match the image dimensions")
-                })?,
-                None => 255,
+                Some(values) => {
+                    let external = values.get(pixel_index).copied().ok_or_else(|| {
+                        image_error("alpha buffer does not match the image dimensions")
+                    })?;
+                    u8::try_from(u16::from(color_rgba[3]) * u16::from(external) / 255)
+                        .map_err(|_| image_error("combined alpha sample is out of range"))?
+                }
+                None => color_rgba[3],
             };
             if let Some(keys) = color_key {
                 let keyed = sample_buf[..components]
@@ -337,7 +354,7 @@ pub(crate) fn decode_samples_to_rgba_streaming<R: Read>(
                     alpha_value = 0;
                 }
             }
-            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha_value]);
+            rgba.extend_from_slice(&[color_rgba[0], color_rgba[1], color_rgba[2], alpha_value]);
             pixel_index += 1;
         }
     }
@@ -518,18 +535,21 @@ pub(crate) fn rgba_from_samples(request: SampleRender<'_>) -> Result<Vec<u8>, Do
         .and_then(|value| value.checked_mul(4))
         .ok_or_else(image_limit)?;
     let mut rgba = Vec::with_capacity(quad);
+    let mut mapped: SmallVec<[f32; MAX_CHANNELS]> = smallvec![0.0; components];
     for (pixel, chunk) in samples.chunks_exact(components).enumerate() {
-        let mut mapped = [0.0; MAX_CHANNELS];
         for ((value, sample), range) in mapped.iter_mut().zip(chunk).zip(ranges) {
             *value = range.apply(*sample, max_sample);
         }
-        let rgb = color_to_rgb(space, &mapped, crate::raster::MAX_RASTER_PIXELS)?;
+        let color_rgba = color_to_rgba(space, &mapped, crate::raster::MAX_RASTER_PIXELS)?;
         let mut alpha_value = match alpha {
-            Some(values) => values
-                .get(pixel)
-                .copied()
-                .ok_or_else(|| image_error("alpha buffer does not match the image dimensions"))?,
-            None => 255,
+            Some(values) => {
+                let external = values.get(pixel).copied().ok_or_else(|| {
+                    image_error("alpha buffer does not match the image dimensions")
+                })?;
+                u8::try_from(u16::from(color_rgba[3]) * u16::from(external) / 255)
+                    .map_err(|_| image_error("combined alpha sample is out of range"))?
+            }
+            None => color_rgba[3],
         };
         if let Some(keys) = color_key {
             let keyed = chunk
@@ -540,23 +560,43 @@ pub(crate) fn rgba_from_samples(request: SampleRender<'_>) -> Result<Vec<u8>, Do
                 alpha_value = 0;
             }
         }
-        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha_value]);
+        rgba.extend_from_slice(&[color_rgba[0], color_rgba[1], color_rgba[2], alpha_value]);
     }
     Ok(rgba)
 }
 
-fn color_to_rgb(
+pub(crate) fn color_space_to_rgba(
     space: &ImageColorSpace,
-    values: &[f32; MAX_CHANNELS],
+    values: &[f32],
+) -> Result<[u8; 4], DocsightError> {
+    color_to_rgba(space, values, u64::MAX)
+}
+
+fn color_to_rgba(
+    space: &ImageColorSpace,
+    values: &[f32],
     max_raster_pixels: u64,
-) -> Result<[u8; 3], DocsightError> {
+) -> Result<[u8; 4], DocsightError> {
+    if values.len() != space.components() {
+        return Err(image_error(
+            "color value count does not match the active color space",
+        ));
+    }
     Ok(match space {
         ImageColorSpace::Gray => {
             let value = to_byte(values[0]);
-            [value, value, value]
+            [value, value, value, 255]
         }
-        ImageColorSpace::Rgb => [to_byte(values[0]), to_byte(values[1]), to_byte(values[2])],
-        ImageColorSpace::Cmyk => cmyk_to_rgb(values[0], values[1], values[2], values[3]),
+        ImageColorSpace::Rgb => [
+            to_byte(values[0]),
+            to_byte(values[1]),
+            to_byte(values[2]),
+            255,
+        ],
+        ImageColorSpace::Cmyk => {
+            let rgb = cmyk_to_rgb(values[0], values[1], values[2], values[3]);
+            [rgb[0], rgb[1], rgb[2], 255]
+        }
         ImageColorSpace::Indexed { base, high, table } => {
             let index = values[0].round().clamp(0.0, f32::from(*high)) as usize;
             let base_components = base.components();
@@ -571,20 +611,21 @@ fn color_to_rgb(
                     "Indexed palette is shorter than its high index",
                 ));
             }
-            let mut base_values = [0.0; MAX_CHANNELS];
+            let mut base_values: SmallVec<[f32; MAX_CHANNELS]> = smallvec![0.0; base_components];
             for (value, sample) in base_values.iter_mut().zip(&table[offset..end]) {
                 *value = f32::from(*sample) / 255.0;
             }
-            color_to_rgb(base, &base_values, max_raster_pixels)?
+            color_to_rgba(base, &base_values, max_raster_pixels)?
         }
         ImageColorSpace::CalGray { white, gamma } => {
             let linear = values[0].clamp(0.0, 1.0).powf(gamma.clamp(0.01, 100.0));
-            xyz_to_rgb(
+            let rgb = xyz_to_rgb(
                 white[0] * linear,
                 white[1] * linear,
                 white[2] * linear,
                 *white,
-            )
+            );
+            [rgb[0], rgb[1], rgb[2], 255]
         }
         ImageColorSpace::CalRgb {
             white,
@@ -599,7 +640,8 @@ fn color_to_rgb(
             let x = matrix[0] * linear[0] + matrix[3] * linear[1] + matrix[6] * linear[2];
             let y = matrix[1] * linear[0] + matrix[4] * linear[1] + matrix[7] * linear[2];
             let z = matrix[2] * linear[0] + matrix[5] * linear[1] + matrix[8] * linear[2];
-            xyz_to_rgb(x, y, z, *white)
+            let rgb = xyz_to_rgb(x, y, z, *white);
+            [rgb[0], rgb[1], rgb[2], 255]
         }
         ImageColorSpace::Lab { white, range } => {
             let l = values[0].clamp(0.0, 1.0) * 100.0;
@@ -611,9 +653,177 @@ fn color_to_rgb(
             let x = white[0] * lab_curve(fx);
             let y = white[1] * lab_curve(fy);
             let z = white[2] * lab_curve(fz);
-            xyz_to_rgb(x, y, z, *white)
+            let rgb = xyz_to_rgb(x, y, z, *white);
+            [rgb[0], rgb[1], rgb[2], 255]
+        }
+        ImageColorSpace::Separation {
+            name,
+            alternate,
+            transform,
+        } => {
+            if name == "None" {
+                return Ok([0, 0, 0, 0]);
+            }
+            if name == "All" {
+                let tint = values[0].clamp(0.0, 1.0);
+                return match alternate.as_ref() {
+                    ImageColorSpace::Cmyk => {
+                        color_to_rgba(alternate, &[tint, tint, tint, tint], max_raster_pixels)
+                    }
+                    ImageColorSpace::Gray => {
+                        color_to_rgba(alternate, &[1.0 - tint], max_raster_pixels)
+                    }
+                    ImageColorSpace::Rgb => {
+                        let v = 1.0 - tint;
+                        color_to_rgba(alternate, &[v, v, v], max_raster_pixels)
+                    }
+                    _ => {
+                        let mut alt_values = Vec::with_capacity(alternate.components());
+                        transform.eval(values, &mut alt_values)?;
+                        color_to_rgba(alternate, &alt_values, max_raster_pixels)
+                    }
+                };
+            }
+            let mut alt_values = Vec::with_capacity(alternate.components());
+            transform.eval(values, &mut alt_values)?;
+            color_to_rgba(alternate, &alt_values, max_raster_pixels)?
+        }
+        ImageColorSpace::DeviceN {
+            names,
+            alternate,
+            transform,
+        } => {
+            if names.iter().all(|name| name == "None") {
+                return Ok([0, 0, 0, 0]);
+            }
+            let mut alt_values = Vec::with_capacity(alternate.components());
+            transform.eval(values, &mut alt_values)?;
+            color_to_rgba(alternate, &alt_values, max_raster_pixels)?
         }
     })
+}
+
+pub(crate) fn apply_decode_to_codec_image(
+    image: &mut CodecImage,
+    ranges: &[DecodeRange],
+) -> Result<(), DocsightError> {
+    let components = usize::from(image.components);
+    if ranges.len() != components {
+        return Err(image_error("Decode ranges do not match the color space"));
+    }
+    if ranges
+        .iter()
+        .all(|range| range.min == 0.0 && range.max == 1.0)
+    {
+        return Ok(());
+    }
+    for pixel in image.data.chunks_exact_mut(components) {
+        for (sample, range) in pixel.iter_mut().zip(ranges) {
+            *sample = to_byte(range.apply(u16::from(*sample), 255));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_stencil_mask_streaming<R: Read>(
+    reader: R,
+    width: u32,
+    height: u32,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let inverted = DecodeRange {
+        min: 1.0 - range.min,
+        max: 1.0 - range.max,
+    };
+    decode_gray_samples_to_alpha_streaming(reader, width, height, 1, inverted, max_raster_pixels)
+}
+
+pub(crate) fn decode_jbig2_stencil_alpha(
+    data: &[u8],
+    globals: Option<&[u8]>,
+    declared_width: u32,
+    declared_height: u32,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let inverted = DecodeRange {
+        min: 1.0 - range.min,
+        max: 1.0 - range.max,
+    };
+    decode_jbig2_alpha(
+        data,
+        globals,
+        declared_width,
+        declared_height,
+        inverted,
+        max_raster_pixels,
+    )
+}
+
+pub(crate) fn decode_ccitt_stencil_alpha(
+    data: &[u8],
+    settings: hayro_ccitt::DecodeSettings,
+    declared_width: u32,
+    declared_height: u32,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let inverted = DecodeRange {
+        min: 1.0 - range.min,
+        max: 1.0 - range.max,
+    };
+    decode_ccitt_alpha(
+        data,
+        settings,
+        declared_width,
+        declared_height,
+        inverted,
+        max_raster_pixels,
+    )
+}
+
+pub(crate) fn scale_mask_alpha(
+    mask: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, DocsightError> {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .ok_or_else(|| image_error("explicit Mask dimensions overflow"))?;
+    if mask.len() != expected {
+        return Err(image_error(
+            "explicit Mask buffer does not match its declared dimensions",
+        ));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(mask.to_vec());
+    }
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(image_error("explicit Mask dimensions must be positive"));
+    }
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| image_error("scaled explicit Mask dimensions overflow"))?;
+    let mut scaled = Vec::new();
+    scaled
+        .try_reserve_exact(out_len)
+        .map_err(|_| image_error("scaled explicit Mask allocation failed"))?;
+    let src_w_u64 = u64::from(src_w);
+    let src_h_u64 = u64::from(src_h);
+    let dst_w_u64 = u64::from(dst_w);
+    let dst_h_u64 = u64::from(dst_h);
+    for dy in 0..dst_h {
+        let sy = (u64::from(dy) * src_h_u64 / dst_h_u64) as usize;
+        let row_base = sy * src_w as usize;
+        for dx in 0..dst_w {
+            let sx = (u64::from(dx) * src_w_u64 / dst_w_u64) as usize;
+            scaled.push(mask[row_base + sx]);
+        }
+    }
+    Ok(scaled)
 }
 
 fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [u8; 3] {

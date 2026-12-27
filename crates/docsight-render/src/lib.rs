@@ -1,6 +1,8 @@
 mod contact_sheet;
 mod docx_raster;
 pub mod hit;
+pub mod overlay;
+pub mod svg;
 pub mod trace;
 
 pub use contact_sheet::*;
@@ -12,12 +14,17 @@ use docsight_ingest::{ingest_docx_with_archive, ingest_docx_with_archive_and_bud
 use docsight_pdf::{PdfDocument, PreparedPdfPage, RasterizedPage};
 use docx_raster::{DocxBandRasterizer, rasterize_docx_page, rasterize_docx_page_to_writer};
 pub use hit::*;
+pub use overlay::{
+    DebugBox, RenderFormat, RenderOverlayOptions, collect_page_debug_boxes,
+    draw_debug_overlays_on_band,
+};
 use serde::Serialize;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+pub use svg::render_prepared_svg_to_writer;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RenderOutputMode {
@@ -58,16 +65,16 @@ pub(crate) struct PreparedPdf {
     document: OnceCell<Document>,
 }
 
-enum PreparedInner {
+pub(crate) enum PreparedInner {
     Docx(Box<PreparedDocx>),
     Pdf(Box<PreparedPdf>),
 }
 
 pub struct PreparedDocument<'a> {
-    source: &'a DocumentSource,
-    inner: PreparedInner,
+    pub(crate) source: &'a DocumentSource,
+    pub(crate) inner: PreparedInner,
     metrics: PreparedSessionMetrics,
-    budget: ResourceBudget,
+    pub(crate) budget: ResourceBudget,
 }
 
 impl<'a> PreparedDocument<'a> {
@@ -612,6 +619,161 @@ where
     Ok((metadata, warnings))
 }
 
+pub fn render_prepared_with_options_to_writer<W: Write>(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    format: RenderFormat,
+    overlay: RenderOverlayOptions,
+    writer: W,
+) -> Result<(RenderMetadata, Vec<Diagnostic>, W), DocsightError> {
+    overlay.validate()?;
+    match format {
+        RenderFormat::Png => {
+            if !overlay.debug_boxes {
+                return render_prepared_to_writer(prepared, request, writer);
+            }
+            let page_render = prepare_page_render(prepared, request)?;
+            let metadata = page_render.metadata().clone();
+            let warnings = page_render.warnings().to_vec();
+            let document = prepared.document()?;
+            let boxes = collect_page_debug_boxes(document, metadata.page);
+            let mut session = page_render.band_session(DEFAULT_BAND_HEIGHT)?;
+            let width_px = session.width_px();
+            let height_px = session.height_px();
+            let mut png = docsight_core::PngStreamWriter::new_rgb(writer, width_px, height_px)?;
+            let row_bytes = usize::try_from(width_px)
+                .ok()
+                .and_then(|w| w.checked_mul(3))
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "raster row bytes".to_owned(),
+                    limit: usize::MAX as u64,
+                })?;
+            let mut band_buf = Vec::new();
+            let mut y0 = 0_u32;
+            while y0 < height_px {
+                let active_h = DEFAULT_BAND_HEIGHT.min(height_px - y0);
+                let band = session.render_band(y0, active_h)?;
+                band_buf.clear();
+                band_buf.extend_from_slice(band);
+                draw_debug_overlays_on_band(
+                    &mut band_buf,
+                    width_px,
+                    height_px,
+                    y0,
+                    active_h,
+                    metadata.bbox,
+                    metadata.dpi,
+                    &boxes,
+                    overlay.labels,
+                );
+                for row in band_buf.chunks_exact(row_bytes) {
+                    png.write_row(row)?;
+                }
+                y0 += active_h;
+            }
+            let writer = png.finish()?;
+            prepared.record_png_encode();
+            Ok((metadata, warnings, writer))
+        }
+        RenderFormat::Svg => render_prepared_svg_to_writer(prepared, request, overlay, writer),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PdfLayoutCausality {
+    pub object_id: String,
+    pub layout_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<docsight_pdf::PdfPageLayoutInfo>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ObjectLayoutExplanation {
+    Docx(Box<docsight_layout::DocxLayoutCausality>),
+    Pdf(Box<PdfLayoutCausality>),
+}
+
+pub fn explain_object_layout(
+    prepared: &PreparedDocument<'_>,
+    object_id: &str,
+) -> Result<ObjectLayoutExplanation, DocsightError> {
+    let document = prepared.document()?;
+    let Some(object) = document.resolve_object(object_id)? else {
+        return Err(DocsightError::ObjectNotFound {
+            object: object_id.to_owned(),
+        });
+    };
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => {
+            let causality = docsight_layout::explain_docx_layout(
+                document,
+                &docx.laid_out.fonts,
+                &prepared.budget,
+                object_id,
+            )?
+            .ok_or_else(|| DocsightError::ObjectNotFound {
+                object: object_id.to_owned(),
+            })?;
+            Ok(ObjectLayoutExplanation::Docx(Box::new(causality)))
+        }
+        PreparedInner::Pdf(pdf) => {
+            let page_info = match object.page() {
+                Some(page_num) => Some(pdf.pdf.page_layout_info(page_num)?),
+                None => None,
+            };
+            let warnings = page_info
+                .as_ref()
+                .map(|info| info.warnings.clone())
+                .unwrap_or_default();
+            Ok(ObjectLayoutExplanation::Pdf(Box::new(PdfLayoutCausality {
+                object_id: object_id.to_owned(),
+                layout_mode: "fixed_pdf_geometry",
+                page: page_info,
+                warnings,
+            })))
+        }
+    }
+}
+
+pub fn collect_prepared_font_requests(
+    prepared: &PreparedDocument<'_>,
+) -> Result<Vec<docsight_layout::FontDoctorRequest>, DocsightError> {
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => Ok(docsight_layout::collect_document_font_requests(
+            &docx.laid_out.document,
+        )),
+        PreparedInner::Pdf(pdf) => {
+            let mut requests = Vec::new();
+            for page_num in 1..=pdf.pdf.page_count() {
+                let info = pdf.pdf.page_layout_info(page_num)?;
+                for resource in info.font_resources {
+                    let family = resource
+                        .target
+                        .strip_prefix("pdf-font:")
+                        .unwrap_or(&resource.target)
+                        .to_owned();
+                    let cleaned = if let Some((_, tail)) = family.split_once('+') {
+                        tail.to_owned()
+                    } else {
+                        family
+                    };
+                    if !cleaned.trim().is_empty() {
+                        requests.push(docsight_layout::FontDoctorRequest {
+                            family: cleaned,
+                            bold: false,
+                            italic: false,
+                            alt_name: None,
+                        });
+                    }
+                }
+            }
+            Ok(requests)
+        }
+    }
+}
+
 pub fn render_prepared_to_writer<W: Write>(
     prepared: &PreparedDocument<'_>,
     request: &RenderRequest,
@@ -669,7 +831,7 @@ pub fn render_prepared_to_writer<W: Write>(
     }
 }
 
-fn resolve_docx_target<'a>(
+pub(crate) fn resolve_docx_target<'a>(
     docx: &'a PreparedDocx,
     request: &RenderRequest,
 ) -> Result<
@@ -720,7 +882,7 @@ fn resolve_docx_target<'a>(
     Ok((page, crop_box, warnings))
 }
 
-fn resolve_pdf_target(
+pub(crate) fn resolve_pdf_target(
     prepared: &PreparedDocument<'_>,
     pdf: &PreparedPdf,
     request: &RenderRequest,
@@ -861,7 +1023,7 @@ fn render_docx_prepared<'a>(
     Ok(rendered)
 }
 
-fn ensure_page_images_decoded(
+pub(crate) fn ensure_page_images_decoded(
     source: &DocumentSource,
     archive: &mut Option<docsight_ooxml::DocxArchive>,
     page: &docsight_layout::LaidOutPage,

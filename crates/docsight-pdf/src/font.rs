@@ -161,6 +161,7 @@ fn insert_cmap_range(ranges: &mut Vec<CmapRange>, incoming: CmapRange) {
 #[derive(Clone, Debug)]
 pub(crate) enum FontProgram {
     TrueType(Box<TrueTypeProgram>),
+    OpenTypeCff(Box<OpenTypeCffProgram>),
     PostScript(Box<crate::postscript::PostScriptProgram>),
 }
 
@@ -169,8 +170,20 @@ impl FontProgram {
         data: Vec<u8>,
         max_font_bytes: usize,
     ) -> Result<Self, DocsightError> {
-        TrueTypeProgram::parse_with_limit(data, max_font_bytes)
-            .map(|program| Self::TrueType(Box::new(program)))
+        if data.len() > max_font_bytes {
+            return Err(DocsightError::ResourceLimit {
+                resource: "embedded font bytes".to_owned(),
+                limit: max_font_bytes as u64,
+            });
+        }
+        let table_map = tables(&data)?;
+        if table_map.contains_key(b"CFF ") {
+            OpenTypeCffProgram::parse_with_tables(data, &table_map)
+                .map(|program| Self::OpenTypeCff(Box::new(program)))
+        } else {
+            TrueTypeProgram::parse_with_tables(data, &table_map)
+                .map(|program| Self::TrueType(Box::new(program)))
+        }
     }
 
     pub(crate) fn postscript_with_limit(
@@ -193,6 +206,7 @@ impl FontProgram {
     pub(crate) fn unicode_for_glyph(&self, glyph: u16) -> Option<char> {
         match self {
             Self::TrueType(program) => program.unicode_for_glyph(glyph),
+            Self::OpenTypeCff(program) => program.unicode_for_glyph(glyph),
             Self::PostScript(_) => None,
         }
     }
@@ -200,6 +214,7 @@ impl FontProgram {
     pub(crate) fn has_glyph_unicode(&self) -> bool {
         match self {
             Self::TrueType(program) => program.has_glyph_unicode(),
+            Self::OpenTypeCff(program) => program.has_glyph_unicode(),
             Self::PostScript(_) => false,
         }
     }
@@ -207,6 +222,7 @@ impl FontProgram {
     pub(crate) fn sha256(&self) -> &str {
         match self {
             Self::TrueType(program) => program.sha256(),
+            Self::OpenTypeCff(program) => program.sha256(),
             Self::PostScript(program) => program.sha256(),
         }
     }
@@ -214,6 +230,7 @@ impl FontProgram {
     pub(crate) fn cache_size(&self) -> usize {
         match self {
             Self::TrueType(program) => program.cache_size(),
+            Self::OpenTypeCff(program) => program.cache_size(),
             Self::PostScript(program) => program.cache_size(),
         }
     }
@@ -221,6 +238,7 @@ impl FontProgram {
     pub(crate) fn trim_glyph_cache(&self, retain_fraction: f64) -> usize {
         match self {
             Self::TrueType(program) => program.trim_glyph_cache(retain_fraction),
+            Self::OpenTypeCff(program) => program.trim_glyph_cache(retain_fraction),
             Self::PostScript(program) => program.trim_glyph_cache(retain_fraction),
         }
     }
@@ -237,7 +255,31 @@ impl FontProgram {
             Self::TrueType(program) => {
                 program.glyphs_for_identity_into(bytes, table, font_id, arena, out)
             }
+            Self::OpenTypeCff(program) => {
+                program.glyphs_for_identity_into(bytes, table, font_id, arena, out)
+            }
             Self::PostScript(program) => program.identity_into(bytes, table, font_id, arena, out),
+        }
+    }
+
+    pub(crate) fn glyphs_for_cids_into(
+        &self,
+        cids: &[u16],
+        table: Option<&[u16]>,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        let font_id = arena.font_id(self.sha256())?;
+        match self {
+            Self::TrueType(program) => {
+                program.glyphs_for_cids_into(cids, table, font_id, arena, out)
+            }
+            Self::OpenTypeCff(program) => {
+                program.glyphs_for_cids_into(cids, table, font_id, arena, out)
+            }
+            Self::PostScript(program) => {
+                program.glyphs_for_cids_into(cids, table, font_id, arena, out)
+            }
         }
     }
 
@@ -253,6 +295,9 @@ impl FontProgram {
             Self::TrueType(program) => {
                 program.glyphs_for_simple_text_into(bytes, text, font_id, arena, out)
             }
+            Self::OpenTypeCff(program) => {
+                program.glyphs_for_simple_text_into(bytes, text, font_id, arena, out)
+            }
             Self::PostScript(program) => program.simple_into(bytes, font_id, arena, out),
         }
     }
@@ -260,8 +305,331 @@ impl FontProgram {
     pub(crate) fn intrinsic_characters(&self) -> Option<[Option<char>; 256]> {
         match self {
             Self::TrueType(_) => None,
+            Self::OpenTypeCff(program) => program.intrinsic_characters(),
             Self::PostScript(program) => Some(program.characters()),
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OpenTypeCffProgram {
+    data: Vec<u8>,
+    sha256: String,
+    units_per_em: u16,
+    glyph_count: u16,
+    hmetrics: u16,
+    hmtx_offset: usize,
+    cff: Box<crate::cff::CffTable>,
+    cmap: CmapTable,
+    code_cmap: CmapTable,
+    code_first: bool,
+    glyph_to_unicode: Vec<(u16, char)>,
+    glyph_cache: RefCell<ByteLru<u16, GlyphOutline>>,
+}
+
+impl OpenTypeCffProgram {
+    fn parse_with_tables(
+        data: Vec<u8>,
+        tables: &BTreeMap<[u8; 4], Table>,
+    ) -> Result<Self, DocsightError> {
+        let (head, _) = required_table(tables, b"head")?;
+        let units_per_em = u16_at(&data, head + 18)?;
+        if units_per_em == 0 {
+            return Err(malformed("OpenType CFF units per em must be non-zero"));
+        }
+        let (maxp, _) = required_table(tables, b"maxp")?;
+        let glyph_count = u16_at(&data, maxp + 4)?;
+        if glyph_count == 0 {
+            return Err(malformed("OpenType CFF font has no glyphs"));
+        }
+        let (hhea, _) = required_table(tables, b"hhea")?;
+        let hmetrics = u16_at(&data, hhea + 34)?;
+        if hmetrics == 0 || hmetrics > glyph_count {
+            return Err(malformed("invalid OpenType CFF horizontal metrics count"));
+        }
+        let (hmtx, hmtx_len) = required_table(tables, b"hmtx")?;
+        let minimum_hmtx = usize::from(hmetrics)
+            .checked_mul(4)
+            .ok_or_else(|| malformed("OpenType CFF horizontal metrics overflow"))?;
+        if minimum_hmtx > hmtx_len {
+            return Err(malformed(
+                "OpenType CFF horizontal metrics table is truncated",
+            ));
+        }
+        let (cff_offset, cff_len) = required_table(tables, b"CFF ")?;
+        let cff_end = cff_offset
+            .checked_add(cff_len)
+            .ok_or_else(|| malformed("OpenType CFF table bounds overflow"))?;
+        let cff_slice = data
+            .get(cff_offset..cff_end)
+            .ok_or_else(|| malformed("OpenType CFF table is truncated"))?;
+        let cff_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(cff_slice);
+        let cff = crate::cff::CffTable::parse(cff_arc)
+            .ok_or_else(|| malformed("invalid CFF table inside OpenType font"))?;
+        let matrix = cff.matrix();
+        if ![
+            matrix.sx, matrix.sy, matrix.kx, matrix.ky, matrix.tx, matrix.ty,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            || matrix.sx * matrix.sy - matrix.kx * matrix.ky == 0.0
+        {
+            return Err(malformed("OpenType CFF font matrix is invalid"));
+        }
+        let CharacterMap {
+            unicode: cmap,
+            codes: code_cmap,
+            code_first,
+        } = match tables.get(b"cmap") {
+            Some(_) => parse_cmap(&data, tables)?,
+            None => CharacterMap::default(),
+        };
+        let sha256 = Sha256::digest(&data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            data,
+            sha256,
+            units_per_em,
+            glyph_count,
+            hmetrics,
+            hmtx_offset: hmtx,
+            cff: Box::new(cff),
+            glyph_to_unicode: invert_cmap(&cmap),
+            glyph_cache: RefCell::new(ByteLru::new(usize::MAX)),
+            cmap,
+            code_cmap,
+            code_first,
+        })
+    }
+
+    fn unicode_for_glyph(&self, glyph: u16) -> Option<char> {
+        self.glyph_to_unicode
+            .binary_search_by_key(&glyph, |&(id, _)| id)
+            .ok()
+            .map(|index| self.glyph_to_unicode[index].1)
+    }
+
+    fn has_glyph_unicode(&self) -> bool {
+        !self.glyph_to_unicode.is_empty()
+    }
+
+    fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn cache_size(&self) -> usize {
+        let map_bytes = self
+            .cmap
+            .byte_size()
+            .saturating_add(self.code_cmap.byte_size())
+            .saturating_add(
+                self.glyph_to_unicode
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u16, char)>()),
+            );
+        self.data
+            .len()
+            .saturating_add(self.sha256.len())
+            .saturating_add(self.cff.metadata_cache_size())
+            .saturating_add(map_bytes)
+            .saturating_add(self.glyph_cache.borrow().current_bytes())
+    }
+
+    fn trim_glyph_cache(&self, retain_fraction: f64) -> usize {
+        self.glyph_cache
+            .borrow_mut()
+            .trim_to_fraction(retain_fraction)
+    }
+
+    fn intrinsic_characters(&self) -> Option<[Option<char>; 256]> {
+        if self.cff.is_cid() {
+            return None;
+        }
+        let mut chars = [None; 256];
+        let mut any = false;
+        for code in 0..=u8::MAX {
+            if let Some(glyph) = self.cff.glyph_index(code)
+                && let Some(name) = self.cff.glyph_name(glyph)
+                && let Some(ch) = crate::content::glyph_name_character(name)
+            {
+                chars[usize::from(code)] = Some(ch);
+                any = true;
+            }
+        }
+        any.then_some(chars)
+    }
+
+    fn advance(&self, glyph_id: u16) -> Result<f32, DocsightError> {
+        let metric = usize::from(glyph_id.min(self.hmetrics - 1));
+        let offset = self
+            .hmtx_offset
+            .checked_add(
+                metric
+                    .checked_mul(4)
+                    .ok_or_else(|| malformed("OpenType CFF metric offset overflow"))?,
+            )
+            .ok_or_else(|| malformed("OpenType CFF metric offset overflow"))?;
+        Ok(f32::from(u16_at(&self.data, offset)?))
+    }
+
+    fn glyph(&self, glyph_id: u16) -> Result<GlyphOutline, DocsightError> {
+        if glyph_id >= self.glyph_count {
+            return Err(DocsightError::MalformedDocument {
+                message: format!("OpenType CFF glyph id {glyph_id} exceeds glyph count"),
+            });
+        }
+        if let Some(cached) = self.glyph_cache.borrow_mut().get(&glyph_id).cloned() {
+            return Ok(cached);
+        }
+        let advance = self.advance(glyph_id)?;
+        let mut builder = crate::postscript::Contours::with_scale(
+            self.cff.matrix(),
+            f32::from(self.units_per_em),
+        );
+        self.cff
+            .outline_and_width(glyph_id, &mut builder)
+            .map_err(|error| {
+                malformed(format!(
+                    "OpenType CFF glyph {glyph_id} failed: {}",
+                    error.message()
+                ))
+            })?;
+        let outline = GlyphOutline {
+            contours: builder.finish()?,
+            advance,
+            units_per_em: f32::from(self.units_per_em),
+        };
+        let entry_bytes = std::mem::size_of::<(u16, GlyphOutline)>()
+            .saturating_add(glyph_outline_heap_bytes(&outline));
+        let _ = self
+            .glyph_cache
+            .borrow_mut()
+            .insert(glyph_id, outline.clone(), entry_bytes);
+        Ok(outline)
+    }
+
+    fn glyph_for_char(&self, character: char) -> Result<u16, DocsightError> {
+        self.cmap.get(character as u32).ok_or_else(|| {
+            DocsightError::UnsupportedFeature {
+                feature: format!(
+                    "embedded OpenType CFF cmap has no character {character:?} and the text does not align with its byte codes"
+                ),
+            }
+        })
+    }
+
+    fn glyph_id(&self, code: u32, character: Option<char>) -> Result<u16, DocsightError> {
+        if self.code_first
+            && let Some(glyph) = self
+                .code_cmap
+                .get(0xf000 | code)
+                .or_else(|| self.code_cmap.get(code))
+        {
+            return Ok(glyph);
+        }
+        if let Some(character) = character
+            && let Some(glyph) = self.cmap.get(character as u32)
+        {
+            return Ok(glyph);
+        }
+        if let Ok(byte) = u8::try_from(code)
+            && let Some(glyph) = self.cff.glyph_index(byte)
+        {
+            return Ok(glyph);
+        }
+        Err(DocsightError::UnsupportedFeature {
+            feature: match character {
+                Some(character) => format!(
+                    "embedded OpenType CFF font maps neither code {code} nor character {character:?}"
+                ),
+                None => format!("embedded OpenType CFF font has no code {code}"),
+            },
+        })
+    }
+
+    fn glyphs_for_identity_into(
+        &self,
+        bytes: &[u8],
+        cid_to_gid: Option<&[u16]>,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(malformed(
+                "Identity-H text requires two-byte character codes",
+            ));
+        }
+        out.reserve(bytes.len() / 2);
+        for code in bytes.chunks_exact(2) {
+            let cid = u16::from_be_bytes([code[0], code[1]]);
+            let glyph = self.resolve_cid_glyph(cid, cid_to_gid)?;
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
+    }
+
+    fn glyphs_for_cids_into(
+        &self,
+        cids: &[u16],
+        cid_to_gid: Option<&[u16]>,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        out.reserve(cids.len());
+        for &cid in cids {
+            let glyph = self.resolve_cid_glyph(cid, cid_to_gid)?;
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
+    }
+
+    fn resolve_cid_glyph(
+        &self,
+        cid: u16,
+        cid_to_gid: Option<&[u16]>,
+    ) -> Result<u16, DocsightError> {
+        match cid_to_gid {
+            Some(table) => table
+                .get(usize::from(cid))
+                .copied()
+                .ok_or_else(|| malformed(format!("CIDToGIDMap has no entry for CID {cid}"))),
+            None if self.cff.is_cid() => self
+                .cff
+                .glyph_index_by_cid(cid)
+                .ok_or_else(|| malformed(format!("OpenType CFF font has no CID {cid}"))),
+            None => Ok(cid),
+        }
+    }
+
+    fn glyphs_for_simple_text_into(
+        &self,
+        bytes: &[u8],
+        text: &str,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        let characters: Vec<char> = text.chars().collect();
+        let aligned = characters.len() == bytes.len();
+        if !aligned && !self.code_first {
+            out.reserve(characters.len());
+            for character in characters {
+                let glyph = self.glyph_for_char(character)?;
+                out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+            }
+            return Ok(());
+        }
+        out.reserve(bytes.len());
+        for (index, code) in bytes.iter().enumerate() {
+            let character = aligned.then(|| characters[index]);
+            let glyph = self.glyph_id(u32::from(*code), character)?;
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
     }
 }
 
@@ -288,6 +656,7 @@ impl TrueTypeProgram {
         Self::parse_with_limit(data, MAX_FONT_BYTES)
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_with_limit(
         data: Vec<u8>,
         max_font_bytes: usize,
@@ -298,8 +667,15 @@ impl TrueTypeProgram {
                 limit: max_font_bytes as u64,
             });
         }
-        let tables = tables(&data)?;
-        let (head, _) = required_table(&tables, b"head")?;
+        let table_map = tables(&data)?;
+        Self::parse_with_tables(data, &table_map)
+    }
+
+    fn parse_with_tables(
+        data: Vec<u8>,
+        tables: &BTreeMap<[u8; 4], Table>,
+    ) -> Result<Self, DocsightError> {
+        let (head, _) = required_table(tables, b"head")?;
         let units_per_em = u16_at(&data, head + 18)?;
         if units_per_em == 0 {
             return Err(malformed("TrueType units per em must be non-zero"));
@@ -308,25 +684,25 @@ impl TrueTypeProgram {
         if !matches!(index_to_loc_format, 0 | 1) {
             return Err(malformed("unsupported TrueType loca format"));
         }
-        let (maxp, _) = required_table(&tables, b"maxp")?;
+        let (maxp, _) = required_table(tables, b"maxp")?;
         let glyph_count = u16_at(&data, maxp + 4)?;
         if glyph_count == 0 {
             return Err(malformed("TrueType font has no glyphs"));
         }
-        let (hhea, _) = required_table(&tables, b"hhea")?;
+        let (hhea, _) = required_table(tables, b"hhea")?;
         let hmetrics = u16_at(&data, hhea + 34)?;
         if hmetrics == 0 || hmetrics > glyph_count {
             return Err(malformed("invalid TrueType horizontal metrics count"));
         }
-        let (hmtx, hmtx_len) = required_table(&tables, b"hmtx")?;
+        let (hmtx, hmtx_len) = required_table(tables, b"hmtx")?;
         let minimum_hmtx = usize::from(hmetrics)
             .checked_mul(4)
             .ok_or_else(|| malformed("TrueType horizontal metrics overflow"))?;
         if minimum_hmtx > hmtx_len {
             return Err(malformed("TrueType horizontal metrics table is truncated"));
         }
-        let (glyf, glyf_len) = required_table(&tables, b"glyf")?;
-        let (loca_offset, loca_len) = required_table(&tables, b"loca")?;
+        let (glyf, glyf_len) = required_table(tables, b"glyf")?;
+        let (loca_offset, loca_len) = required_table(tables, b"loca")?;
         let loca_item_size = if index_to_loc_format == 0 { 2 } else { 4 };
         let loca_count = usize::from(glyph_count)
             .checked_add(1)
@@ -367,7 +743,7 @@ impl TrueTypeProgram {
             codes: code_cmap,
             code_first,
         } = match tables.get(b"cmap") {
-            Some(_) => parse_cmap(&data, &tables)?,
+            Some(_) => parse_cmap(&data, tables)?,
             None => CharacterMap::default(),
         };
         let sha256 = Sha256::digest(&data)
@@ -501,6 +877,28 @@ impl TrueTypeProgram {
         Ok(())
     }
 
+    pub(crate) fn glyphs_for_cids_into(
+        &self,
+        cids: &[u16],
+        cid_to_gid: Option<&[u16]>,
+        font_id: u32,
+        arena: &mut OutlineArena,
+        out: &mut Vec<GlyphRef>,
+    ) -> Result<(), DocsightError> {
+        out.reserve(cids.len());
+        for &cid in cids {
+            let glyph = match cid_to_gid {
+                Some(table) => table
+                    .get(usize::from(cid))
+                    .copied()
+                    .ok_or_else(|| malformed(format!("CIDToGIDMap has no entry for CID {cid}")))?,
+                None => cid,
+            };
+            out.push(arena.intern_font_glyph(font_id, u32::from(glyph), || self.glyph(glyph))?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn glyphs_for_simple_text_into(
         &self,
         bytes: &[u8],
@@ -600,12 +998,7 @@ fn sfnt_directory(data: &[u8]) -> Result<usize, DocsightError> {
         });
     }
     match &data[0..4] {
-        b"\x00\x01\x00\x00" | b"true" | b"ttcf" => {}
-        b"OTTO" => {
-            return Err(DocsightError::UnsupportedFeature {
-                feature: "embedded OpenType font with CFF outlines".to_owned(),
-            });
-        }
+        b"\x00\x01\x00\x00" | b"true" | b"ttcf" | b"OTTO" => {}
         _ => {
             return Err(DocsightError::UnsupportedFeature {
                 feature: "embedded font is not a TrueType sfnt".to_owned(),

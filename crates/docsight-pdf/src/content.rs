@@ -1,4 +1,9 @@
 use crate::font::{FontProgram, GlyphOutline, GlyphRef};
+use crate::graphics::{
+    BlendMode, ColorSpaceResolution, ParseArenas, PatternId, PatternResolution, RawSoftMask,
+    ShadingId, ShadingResolution, SoftMaskEntry, SoftMaskId, SoftMaskResolution, SoftMaskSubtype,
+};
+use crate::images::{ImageColorSpace, color_space_to_rgba};
 use crate::syntax::{ObjectRef, Value, malformed};
 use docsight_core::{DocsightError, ErrorLocation, FxHashMap, FxHashSet, FxHasher, Rect};
 use sha2::{Digest, Sha256};
@@ -141,6 +146,7 @@ const MAX_CID_TO_GID_ENTRIES: usize = 65_536;
 const MAX_GRAPHICS_DEPTH: usize = 64;
 const MAX_STRING_DEPTH: usize = 64;
 const MAX_DASH_ENTRIES: usize = 1_024;
+const MAX_TYPE3_GLYPH_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Point {
@@ -196,8 +202,9 @@ pub(crate) struct ExtGraphicsState {
     pub dash: Option<(Vec<f32>, f32)>,
     pub font: Option<(Rc<FontInfo>, f32)>,
     pub ignored_keys: BTreeSet<String>,
+    pub blend_mode: Option<BlendMode>,
     pub blend_modes: Option<Vec<String>>,
-    pub soft_mask: Option<bool>,
+    pub soft_mask_raw: Option<SoftMaskEntry>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -364,6 +371,13 @@ pub(crate) struct TextRun {
     pub clips: ClipStack,
     pub glyphs: Vec<GlyphRef>,
     pub visual_issues: Vec<VisualIssue>,
+    pub type3_rendered: bool,
+    pub blend_mode: BlendMode,
+    pub soft_mask: Option<SoftMaskId>,
+    pub fill_pattern: Option<PatternId>,
+    pub stroke_pattern: Option<PatternId>,
+    pub text_angle_deg: f32,
+    pub artifact_watermark_group: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -378,6 +392,8 @@ pub(crate) enum DisplayCommand {
         matrix: Matrix,
         page_transform: PageTransform,
         fill_alpha: f32,
+        blend_mode: BlendMode,
+        soft_mask: Option<SoftMaskId>,
         clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
@@ -385,6 +401,9 @@ pub(crate) enum DisplayCommand {
         path: Vec<PathSegment>,
         paint: Paint,
         even_odd: bool,
+        blend_mode: BlendMode,
+        soft_mask: Option<SoftMaskId>,
+        pattern: Option<PatternId>,
         clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
@@ -392,6 +411,19 @@ pub(crate) enum DisplayCommand {
         path: Vec<PathSegment>,
         paint: Paint,
         style: StrokeStyle,
+        blend_mode: BlendMode,
+        soft_mask: Option<SoftMaskId>,
+        pattern: Option<PatternId>,
+        clips: ClipStack,
+        visual_issues: Vec<VisualIssue>,
+    },
+    Shading {
+        shading: ShadingId,
+        ctm: Matrix,
+        page_transform: PageTransform,
+        fill_alpha: f32,
+        blend_mode: BlendMode,
+        soft_mask: Option<SoftMaskId>,
         clips: ClipStack,
         visual_issues: Vec<VisualIssue>,
     },
@@ -406,7 +438,116 @@ pub(crate) struct FontInfo {
     simple_widths: Option<[f32; 256]>,
     pub outline: Option<Rc<FontProgram>>,
     cid_identity: bool,
+    cid_cmap: Option<Rc<CidCMap>>,
     cid_to_gid: Option<Rc<Vec<u16>>>,
+    type3: Option<Rc<Type3Data>>,
+}
+
+#[derive(Clone, Debug)]
+struct CidCodeRange {
+    code_len: usize,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Clone, Debug)]
+struct CidCMapTable {
+    code_len: usize,
+    entries: Vec<(u32, u16)>,
+}
+
+#[derive(Clone, Debug)]
+struct CidCMap {
+    ranges: Vec<CidCodeRange>,
+    tables: SmallVec<[CidCMapTable; 2]>,
+    min_code_len: usize,
+}
+
+impl CidCMap {
+    fn byte_size(&self) -> usize {
+        self.ranges
+            .len()
+            .saturating_mul(std::mem::size_of::<CidCodeRange>())
+            .saturating_add(self.tables.iter().fold(0_usize, |acc, table| {
+                acc.saturating_add(std::mem::size_of::<CidCMapTable>())
+                    .saturating_add(
+                        table
+                            .entries
+                            .len()
+                            .saturating_mul(std::mem::size_of::<(u32, u16)>()),
+                    )
+            }))
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<Vec<u16>, DocsightError> {
+        let mut cursor = 0_usize;
+        let mut cids = Vec::new();
+        while cursor < bytes.len() {
+            let mut matched = false;
+            for table in &self.tables {
+                let Some(end) = cursor.checked_add(table.code_len) else {
+                    continue;
+                };
+                let Some(code_bytes) = bytes.get(cursor..end) else {
+                    continue;
+                };
+                let code = pack_code_be(code_bytes);
+                if let Ok(index) = table.entries.binary_search_by_key(&code, |&(c, _)| c) {
+                    let in_codespace = self.ranges.is_empty()
+                        || self.ranges.iter().any(|range| {
+                            range.code_len == table.code_len
+                                && code >= range.start
+                                && code <= range.end
+                        });
+                    if in_codespace {
+                        cids.push(table.entries[index].1);
+                        cursor = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                let advance = self
+                    .ranges
+                    .iter()
+                    .find_map(|range| {
+                        let end = cursor.checked_add(range.code_len)?;
+                        let code_bytes = bytes.get(cursor..end)?;
+                        let code = pack_code_be(code_bytes);
+                        (code >= range.start && code <= range.end).then_some(range.code_len)
+                    })
+                    .unwrap_or(self.min_code_len.max(1));
+                let Some(end) = cursor.checked_add(advance) else {
+                    return Err(malformed("CID CMap code length overflows"));
+                };
+                if end > bytes.len() {
+                    return Err(malformed("CID CMap input ends mid-character"));
+                }
+                return Err(malformed(format!(
+                    "CID CMap has no mapping for code 0x{:x}",
+                    pack_code_be(&bytes[cursor..end])
+                )));
+            }
+        }
+        Ok(cids)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Type3Resources {
+    fonts: BTreeMap<String, Rc<FontInfo>>,
+    ext_graphics_states: BTreeMap<String, ExtGraphicsState>,
+    raw_resources: Rc<BTreeMap<String, Value>>,
+}
+
+#[derive(Clone, Debug)]
+struct Type3Data {
+    font_matrix: [f32; 6],
+    char_procs: BTreeMap<String, Vec<u8>>,
+    glyph_names: [Option<String>; 256],
+    resources: Option<Rc<Type3Resources>>,
+    font_key: String,
 }
 
 #[derive(Clone, Debug)]
@@ -670,6 +811,9 @@ fn font_stream_digest(font: &FontInfo) -> [u8; 32] {
     if let Some(outline) = &font.outline {
         digest.update(b"stream");
         digest.update(outline.sha256().as_bytes());
+    } else if let Some(type3) = &font.type3 {
+        digest.update(b"type3");
+        digest.update(type3.font_key.as_bytes());
     } else {
         digest.update(b"base");
         digest.update(font.base_font.as_bytes());
@@ -706,12 +850,30 @@ fn font_cache_size(font: &FontInfo) -> usize {
         .as_ref()
         .map(|table| table.len().saturating_mul(std::mem::size_of::<u16>()))
         .unwrap_or_default();
+    let cid_cmap = font
+        .cid_cmap
+        .as_ref()
+        .map(|cmap| cmap.byte_size())
+        .unwrap_or_default();
+    let type3 = font
+        .type3
+        .as_ref()
+        .map(|data| {
+            data.char_procs
+                .iter()
+                .fold(data.font_key.len(), |acc, (k, v)| {
+                    acc.saturating_add(k.len()).saturating_add(v.len())
+                })
+        })
+        .unwrap_or_default();
     font.base_font
         .len()
         .saturating_add(decoder)
         .saturating_add(outline)
         .saturating_add(widths)
         .saturating_add(cid_to_gid)
+        .saturating_add(cid_cmap)
+        .saturating_add(type3)
         .saturating_add(std::mem::size_of::<FontInfo>())
 }
 
@@ -769,7 +931,15 @@ impl ToUnicodeMap {
 #[derive(Clone, Debug)]
 pub(crate) enum XObjectEntry {
     Image(std::sync::Arc<docsight_core::DecodedImage>),
-    ImageMetadata { width: u32, height: u32 },
+    ImageMask {
+        width: u32,
+        height: u32,
+        alpha: std::sync::Arc<Vec<u8>>,
+    },
+    ImageMetadata {
+        width: u32,
+        height: u32,
+    },
     Form(Rc<FormXObject>),
     Recursive,
 }
@@ -793,8 +963,7 @@ pub(crate) struct ContentResources {
 pub(crate) struct ParsedContent {
     pub commands: Vec<DisplayCommand>,
     pub text_runs: Vec<TextRun>,
-    pub clip_arena: ClipArena,
-    pub outline_arena: OutlineArena,
+    pub arenas: ParseArenas,
     pub used_xobjects: BTreeSet<String>,
     pub approximated_font: bool,
     pub total_text_codes: u64,
@@ -803,6 +972,79 @@ pub(crate) struct ParsedContent {
     pub visible_non_ws_chars: u64,
     pub operations: usize,
     pub page_visual_issues: Vec<VisualIssue>,
+    pub icc_alternate_used: bool,
+    pub type3_d_width: Option<f32>,
+}
+
+type ResolveXObjectFn<'a> = dyn Fn(
+        &str,
+        &Rc<BTreeMap<String, Value>>,
+        &BTreeSet<ObjectRef>,
+    ) -> Result<Option<XObjectEntry>, DocsightError>
+    + 'a;
+type ResolveColorSpaceFn<'a> =
+    dyn Fn(&str, &Rc<BTreeMap<String, Value>>) -> Result<ColorSpaceResolution, DocsightError> + 'a;
+type ResolveSoftMaskFn<'a> = dyn Fn(
+        &RawSoftMask,
+        &Rc<BTreeMap<String, Value>>,
+        Matrix,
+        PageTransform,
+        usize,
+        usize,
+        &mut BTreeSet<ObjectRef>,
+        &mut BTreeSet<(String, String)>,
+        &mut ParseArenas,
+    ) -> Result<SoftMaskResolution, DocsightError>
+    + 'a;
+type ResolveShadingFn<'a> = dyn Fn(
+        &str,
+        &Rc<BTreeMap<String, Value>>,
+        &mut ParseArenas,
+    ) -> Result<ShadingResolution, DocsightError>
+    + 'a;
+type ResolvePatternFn<'a> = dyn Fn(
+        &str,
+        &Rc<BTreeMap<String, Value>>,
+        Matrix,
+        Option<Color>,
+        usize,
+        usize,
+        &mut BTreeSet<ObjectRef>,
+        &mut BTreeSet<(String, String)>,
+        &mut ParseArenas,
+    ) -> Result<PatternResolution, DocsightError>
+    + 'a;
+type IsWatermarkPropertyFn<'a> =
+    dyn Fn(&str, &Rc<BTreeMap<String, Value>>) -> Result<bool, DocsightError> + 'a;
+type DecodeInlineImageFn<'a> = dyn Fn(
+        &BTreeMap<String, Value>,
+        &[u8],
+        &Rc<BTreeMap<String, Value>>,
+    ) -> Result<(XObjectEntry, bool), DocsightError>
+    + 'a;
+type InlineImageComponentsFn<'a> = dyn Fn(
+        &BTreeMap<String, Value>,
+        &Rc<BTreeMap<String, Value>>,
+    ) -> Result<Option<usize>, DocsightError>
+    + 'a;
+
+pub(crate) struct ContentCallbacks<'a> {
+    pub resolve_xobject: &'a ResolveXObjectFn<'a>,
+    pub resolve_color_space: &'a ResolveColorSpaceFn<'a>,
+    pub resolve_soft_mask: &'a ResolveSoftMaskFn<'a>,
+    pub resolve_shading: &'a ResolveShadingFn<'a>,
+    pub resolve_pattern: &'a ResolvePatternFn<'a>,
+    pub is_watermark_property: &'a IsWatermarkPropertyFn<'a>,
+    pub decode_inline_image: &'a DecodeInlineImageFn<'a>,
+    pub inline_image_components: &'a InlineImageComponentsFn<'a>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Type3Mode {
+    None,
+    Header,
+    Colored,
+    Uncolored,
 }
 
 pub(crate) const MAX_FORM_XOBJECT_DEPTH: usize = 64;
@@ -812,34 +1054,98 @@ pub(crate) enum ContentError {
     Resolver(DocsightError),
 }
 
+pub(crate) struct NestedContentConfig {
+    pub initial_ctm: Matrix,
+    pub initial_clip: Option<[f32; 4]>,
+    pub initial_color: Option<Color>,
+    pub ignore_color_ops: bool,
+    pub depth: usize,
+    pub glyph_depth: usize,
+}
+
 pub(crate) fn parse_content(
     bytes: &[u8],
     page_transform: PageTransform,
     resources: &ContentResources,
     raw_resources: &Rc<BTreeMap<String, Value>>,
-    resolve_xobject: &impl Fn(
-        &str,
-        &Rc<BTreeMap<String, Value>>,
-        &BTreeSet<ObjectRef>,
-    ) -> Result<Option<XObjectEntry>, DocsightError>,
+    callbacks: &ContentCallbacks<'_>,
 ) -> Result<ParsedContent, ContentError> {
-    let mut error_location = ErrorLocation::default();
-    let mut clip_arena = ClipArena::default();
-    let mut outline_arena = OutlineArena::default();
+    let mut arenas = ParseArenas::default();
     let mut visited = BTreeSet::new();
-    let mut resolver_failed = false;
-    let mut parsed = parse_content_inner(
+    let mut visited_type3 = BTreeSet::new();
+    parse_content_into(
         bytes,
         page_transform,
         resources,
         raw_resources,
-        GraphicsState::default(),
-        0,
+        NestedContentConfig {
+            initial_ctm: Matrix::identity(),
+            initial_clip: None,
+            initial_color: None,
+            ignore_color_ops: false,
+            depth: 0,
+            glyph_depth: 0,
+        },
         &mut visited,
-        resolve_xobject,
+        &mut visited_type3,
+        &mut arenas,
+        callbacks,
+    )
+    .map(|mut parsed| {
+        parsed.arenas = arenas;
+        parsed
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_content_into(
+    bytes: &[u8],
+    page_transform: PageTransform,
+    resources: &ContentResources,
+    raw_resources: &Rc<BTreeMap<String, Value>>,
+    config: NestedContentConfig,
+    visited: &mut BTreeSet<ObjectRef>,
+    visited_type3: &mut BTreeSet<(String, String)>,
+    arenas: &mut ParseArenas,
+    callbacks: &ContentCallbacks<'_>,
+) -> Result<ParsedContent, ContentError> {
+    let mut error_location = ErrorLocation::default();
+    let mut resolver_failed = false;
+    let mut initial_state = GraphicsState {
+        ctm: config.initial_ctm,
+        ..GraphicsState::default()
+    };
+    if let Some(color) = config.initial_color {
+        initial_state.fill_color = color;
+        initial_state.stroke_color = color;
+    }
+    if let Some(clip_box) = config.initial_clip {
+        let clip_region =
+            form_bbox_clip(clip_box, &initial_state.ctm, page_transform).map_err(|error| {
+                ContentError::Parse(error.with_error_location(error_location.clone()))
+            })?;
+        let clip_id = arenas.clip_arena.intern(clip_region).map_err(|error| {
+            ContentError::Parse(error.with_error_location(error_location.clone()))
+        })?;
+        initial_state.clips.push(clip_id);
+    }
+    let pattern_parent_ctm = config.initial_ctm;
+    parse_content_inner(
+        bytes,
+        page_transform,
+        resources,
+        raw_resources,
+        initial_state,
+        pattern_parent_ctm,
+        config.ignore_color_ops,
+        config.depth,
+        config.glyph_depth,
+        Type3Mode::None,
+        visited,
+        visited_type3,
+        callbacks,
         &mut resolver_failed,
-        &mut clip_arena,
-        &mut outline_arena,
+        arenas,
         &mut error_location,
     )
     .map_err(|error| {
@@ -848,10 +1154,26 @@ pub(crate) fn parse_content(
         } else {
             ContentError::Parse(error.with_error_location(error_location))
         }
-    })?;
-    parsed.clip_arena = clip_arena;
-    parsed.outline_arena = outline_arena;
-    Ok(parsed)
+    })
+}
+
+type SoftMaskCacheKey = (
+    ObjectRef,
+    SoftMaskSubtype,
+    Vec<u32>,
+    Option<ObjectRef>,
+    [u32; 6],
+);
+
+fn matrix_bits(matrix: Matrix) -> [u32; 6] {
+    [
+        matrix.a.to_bits(),
+        matrix.b.to_bits(),
+        matrix.c.to_bits(),
+        matrix.d.to_bits(),
+        matrix.e.to_bits(),
+        matrix.f.to_bits(),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,16 +1183,16 @@ fn parse_content_inner(
     content_resources: &ContentResources,
     raw_resources: &Rc<BTreeMap<String, Value>>,
     initial_state: GraphicsState,
+    pattern_parent_ctm: Matrix,
+    ignore_color_ops: bool,
     depth: usize,
+    glyph_depth: usize,
+    mut type3_mode: Type3Mode,
     visited: &mut BTreeSet<ObjectRef>,
-    resolve_xobject: &impl Fn(
-        &str,
-        &Rc<BTreeMap<String, Value>>,
-        &BTreeSet<ObjectRef>,
-    ) -> Result<Option<XObjectEntry>, DocsightError>,
+    visited_type3: &mut BTreeSet<(String, String)>,
+    callbacks: &ContentCallbacks<'_>,
     resolver_failed: &mut bool,
-    clip_arena: &mut ClipArena,
-    outline_arena: &mut OutlineArena,
+    arenas: &mut ParseArenas,
     error_location: &mut ErrorLocation,
 ) -> Result<ParsedContent, DocsightError> {
     let fonts = &content_resources.fonts;
@@ -885,7 +1207,7 @@ fn parse_content_inner(
     let mut commands = Vec::new();
     let mut text_runs = Vec::new();
     let mut in_text = false;
-    let mut marked_content_depth = 0usize;
+    let mut marked_content_stack: Vec<Option<u32>> = Vec::new();
     let mut operations = 0usize;
     let mut approximated_font = false;
     let mut total_text_codes = 0_u64;
@@ -893,7 +1215,13 @@ fn parse_content_inner(
     let mut invisible_text_glyphs = 0_u64;
     let mut visible_non_ws_chars = 0_u64;
     let mut page_visual_issues: BTreeSet<VisualIssue> = BTreeSet::new();
-    let mut inline_image = false;
+    let mut icc_alternate_used = false;
+    let mut type3_d_width = None;
+    let mut resolved_color_spaces: BTreeMap<String, Option<ColorSpace>> = BTreeMap::new();
+    type PatternCacheKey = (String, Option<(u8, u8, u8)>);
+    let mut resolved_patterns: BTreeMap<PatternCacheKey, PatternResolution> = BTreeMap::new();
+    let mut resolved_soft_masks: FxHashMap<SoftMaskCacheKey, SoftMaskResolution> =
+        FxHashMap::default();
     loop {
         let token_offset = lexer.cursor as u64;
         error_location.operator = None;
@@ -923,18 +1251,41 @@ fn parse_content_inner(
                     }
                     "BI" => {
                         require_empty(&operands, &operator)?;
-                        inline_image = true;
+                        parse_inline_image(
+                            &mut lexer,
+                            &mut state,
+                            page_transform,
+                            raw_resources,
+                            callbacks,
+                            resolver_failed,
+                            &mut icc_alternate_used,
+                            &mut commands,
+                        )?;
                     }
                     "ID" => {
-                        if !inline_image {
-                            return Err(DocsightError::UnsupportedFeature {
-                                feature: "PDF inline image data marker outside BI/ID/EI".to_owned(),
-                            });
-                        }
-                        validate_inline_image_dictionary(&operands)?;
                         return Err(DocsightError::UnsupportedFeature {
-                            feature: "PDF inline image data".to_owned(),
+                            feature: "PDF inline image data marker outside BI/ID/EI".to_owned(),
                         });
+                    }
+                    "d0" => {
+                        let values = numbers(&operands, 2, &operator)?;
+                        if type3_mode != Type3Mode::Header {
+                            return Err(malformed(
+                                "d0 operator is only valid at the start of a Type3 CharProc",
+                            ));
+                        }
+                        type3_mode = Type3Mode::Colored;
+                        type3_d_width = Some(values[0]);
+                    }
+                    "d1" => {
+                        let values = numbers(&operands, 6, &operator)?;
+                        if type3_mode != Type3Mode::Header {
+                            return Err(malformed(
+                                "d1 operator is only valid at the start of a Type3 CharProc",
+                            ));
+                        }
+                        type3_mode = Type3Mode::Uncolored;
+                        type3_d_width = Some(values[0]);
                     }
                     "q" => {
                         require_empty(&operands, &operator)?;
@@ -971,39 +1322,69 @@ fn parse_content_inner(
                     }
                     "rg" => {
                         let values = numbers(&operands, 3, &operator)?;
-                        state.fill_color_space = ColorSpace::Rgb;
-                        state.fill_color = rgb(values[0], values[1], values[2])?;
-                        state.fill_pattern = None;
+                        let color = rgb(values[0], values[1], values[2])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.fill_color_space = ColorSpace::Rgb;
+                            state.fill_color = color;
+                            state.fill_color_none = false;
+                            state.fill_pattern = None;
+                            state.fill_pattern_id = None;
+                        }
                     }
                     "RG" => {
                         let values = numbers(&operands, 3, &operator)?;
-                        state.stroke_color_space = ColorSpace::Rgb;
-                        state.stroke_color = rgb(values[0], values[1], values[2])?;
-                        state.stroke_pattern = None;
+                        let color = rgb(values[0], values[1], values[2])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.stroke_color_space = ColorSpace::Rgb;
+                            state.stroke_color = color;
+                            state.stroke_color_none = false;
+                            state.stroke_pattern = None;
+                            state.stroke_pattern_id = None;
+                        }
                     }
                     "g" => {
                         let values = numbers(&operands, 1, &operator)?;
-                        state.fill_color_space = ColorSpace::Gray;
-                        state.fill_color = rgb(values[0], values[0], values[0])?;
-                        state.fill_pattern = None;
+                        let color = rgb(values[0], values[0], values[0])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.fill_color_space = ColorSpace::Gray;
+                            state.fill_color = color;
+                            state.fill_color_none = false;
+                            state.fill_pattern = None;
+                            state.fill_pattern_id = None;
+                        }
                     }
                     "G" => {
                         let values = numbers(&operands, 1, &operator)?;
-                        state.stroke_color_space = ColorSpace::Gray;
-                        state.stroke_color = rgb(values[0], values[0], values[0])?;
-                        state.stroke_pattern = None;
+                        let color = rgb(values[0], values[0], values[0])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.stroke_color_space = ColorSpace::Gray;
+                            state.stroke_color = color;
+                            state.stroke_color_none = false;
+                            state.stroke_pattern = None;
+                            state.stroke_pattern_id = None;
+                        }
                     }
                     "k" => {
                         let values = numbers(&operands, 4, &operator)?;
-                        state.fill_color_space = ColorSpace::Cmyk;
-                        state.fill_color = cmyk(values[0], values[1], values[2], values[3])?;
-                        state.fill_pattern = None;
+                        let color = cmyk(values[0], values[1], values[2], values[3])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.fill_color_space = ColorSpace::Cmyk;
+                            state.fill_color = color;
+                            state.fill_color_none = false;
+                            state.fill_pattern = None;
+                            state.fill_pattern_id = None;
+                        }
                     }
                     "K" => {
                         let values = numbers(&operands, 4, &operator)?;
-                        state.stroke_color_space = ColorSpace::Cmyk;
-                        state.stroke_color = cmyk(values[0], values[1], values[2], values[3])?;
-                        state.stroke_pattern = None;
+                        let color = cmyk(values[0], values[1], values[2], values[3])?;
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            state.stroke_color_space = ColorSpace::Cmyk;
+                            state.stroke_color = color;
+                            state.stroke_color_none = false;
+                            state.stroke_pattern = None;
+                            state.stroke_pattern_id = None;
+                        }
                     }
                     "cs" | "CS" => {
                         if operands.len() != 1 {
@@ -1011,16 +1392,67 @@ fn parse_content_inner(
                                 "{operator} requires one color-space name"
                             )));
                         }
-                        let color_space = ColorSpace::parse(name(&operands[0], &operator)?);
-                        if operator == "cs" {
-                            state.fill_color_space = color_space;
-                            state.fill_pattern = None;
-                        } else {
-                            state.stroke_color_space = color_space;
-                            state.stroke_pattern = None;
+                        let cs_name = name(&operands[0], &operator)?;
+                        let color_space = match cs_name {
+                            "DeviceGray" | "G" => ColorSpace::Gray,
+                            "DeviceRGB" | "RGB" => ColorSpace::Rgb,
+                            "DeviceCMYK" | "CMYK" => ColorSpace::Cmyk,
+                            "Pattern" => ColorSpace::Pattern(None),
+                            other => {
+                                if let Some(cached) = resolved_color_spaces.get(other) {
+                                    match cached {
+                                        Some(space) => space.clone(),
+                                        None => ColorSpace::Other(other.to_owned()),
+                                    }
+                                } else {
+                                    match (callbacks.resolve_color_space)(other, raw_resources) {
+                                        Ok(ColorSpaceResolution::Resolved(space, used_alt)) => {
+                                            icc_alternate_used |= used_alt;
+                                            let resolved = ColorSpace::Resolved(Rc::new(space));
+                                            resolved_color_spaces
+                                                .insert(other.to_owned(), Some(resolved.clone()));
+                                            resolved
+                                        }
+                                        Ok(ColorSpaceResolution::Pattern(base, used_alt)) => {
+                                            icc_alternate_used |= used_alt;
+                                            let resolved = ColorSpace::Pattern(base.map(Rc::new));
+                                            resolved_color_spaces
+                                                .insert(other.to_owned(), Some(resolved.clone()));
+                                            resolved
+                                        }
+                                        Ok(ColorSpaceResolution::Unsupported) => {
+                                            resolved_color_spaces.insert(other.to_owned(), None);
+                                            ColorSpace::Other(other.to_owned())
+                                        }
+                                        Err(error) => {
+                                            *resolver_failed = true;
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                            if operator == "cs" {
+                                state.fill_color_space = color_space;
+                                state.fill_color_none = false;
+                                state.fill_pattern = None;
+                                state.fill_pattern_id = None;
+                            } else {
+                                state.stroke_color_space = color_space;
+                                state.stroke_color_none = false;
+                                state.stroke_pattern = None;
+                                state.stroke_pattern_id = None;
+                            }
                         }
                     }
                     "sc" | "SC" | "scn" | "SCN" => {
+                        let is_fill = matches!(operator.as_str(), "sc" | "scn");
+                        let color_space = if is_fill {
+                            state.fill_color_space.clone()
+                        } else {
+                            state.stroke_color_space.clone()
+                        };
                         let patterns: Vec<String> = operands
                             .iter()
                             .filter_map(|value| match value {
@@ -1029,11 +1461,106 @@ fn parse_content_inner(
                             })
                             .collect();
                         if !patterns.is_empty() {
-                            for pattern in patterns {
-                                if matches!(operator.as_str(), "sc" | "scn") {
-                                    state.fill_pattern = Some(pattern);
+                            if matches!(
+                                color_space,
+                                ColorSpace::Gray
+                                    | ColorSpace::Rgb
+                                    | ColorSpace::Cmyk
+                                    | ColorSpace::Resolved(_)
+                            ) {
+                                return Err(malformed(format!(
+                                    "{operator} does not accept pattern names for this color space"
+                                )));
+                            }
+                            if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                                let pat_name = patterns
+                                    .last()
+                                    .cloned()
+                                    .ok_or_else(|| malformed("pattern operand is missing"))?;
+                                let numeric_count = operands.len().saturating_sub(1);
+                                let mut tint_color = None;
+                                let mut tint_valid = true;
+                                if numeric_count > 0 {
+                                    let values = operands[..numeric_count]
+                                        .iter()
+                                        .map(|value| number(value, &operator))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    if let ColorSpace::Pattern(Some(base)) = &color_space {
+                                        match color_space_to_rgba(base, &values) {
+                                            Ok(rgba) => {
+                                                tint_color = Some(Color {
+                                                    red: rgba[0],
+                                                    green: rgba[1],
+                                                    blue: rgba[2],
+                                                });
+                                            }
+                                            Err(_) => tint_valid = false,
+                                        }
+                                    } else {
+                                        tint_valid = false;
+                                    }
+                                }
+                                let resolution = if !tint_valid {
+                                    PatternResolution::Unsupported
                                 } else {
-                                    state.stroke_pattern = Some(pattern);
+                                    let cache_key = (
+                                        pat_name.clone(),
+                                        tint_color.map(|c| (c.red, c.green, c.blue)),
+                                    );
+                                    if let Some(cached) = resolved_patterns.get(&cache_key) {
+                                        *cached
+                                    } else {
+                                        let resolved = (callbacks.resolve_pattern)(
+                                            &pat_name,
+                                            raw_resources,
+                                            pattern_parent_ctm,
+                                            tint_color,
+                                            depth,
+                                            glyph_depth,
+                                            visited,
+                                            visited_type3,
+                                            arenas,
+                                        );
+                                        match resolved {
+                                            Ok(res) => {
+                                                if !matches!(res, PatternResolution::Recursive) {
+                                                    resolved_patterns.insert(cache_key, res);
+                                                }
+                                                res
+                                            }
+                                            Err(error) => {
+                                                *resolver_failed = true;
+                                                return Err(error);
+                                            }
+                                        }
+                                    }
+                                };
+                                match resolution {
+                                    PatternResolution::Resolved(pat_id) => {
+                                        if is_fill {
+                                            state.fill_pattern = None;
+                                            state.fill_pattern_id = Some(pat_id);
+                                            state.fill_color_none = false;
+                                        } else {
+                                            state.stroke_pattern = None;
+                                            state.stroke_pattern_id = Some(pat_id);
+                                            state.stroke_color_none = false;
+                                        }
+                                    }
+                                    PatternResolution::Recursive => {
+                                        return Err(malformed(
+                                            "cycle detected in PDF tiling pattern",
+                                        ));
+                                    }
+                                    PatternResolution::Unsupported => {
+                                        if is_fill {
+                                            state.fill_pattern = Some(pat_name);
+                                            state.fill_pattern_id = None;
+                                        } else {
+                                            state.stroke_pattern = Some(pat_name);
+                                            state.stroke_pattern_id = None;
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -1041,18 +1568,23 @@ fn parse_content_inner(
                                 .iter()
                                 .map(|value| number(value, &operator))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            let color_space = if matches!(operator.as_str(), "sc" | "scn") {
-                                &state.fill_color_space
-                            } else {
-                                &state.stroke_color_space
-                            };
-                            let color = color_space.color(&values, &operator)?;
-                            if matches!(operator.as_str(), "sc" | "scn") {
-                                state.fill_color = color;
-                                state.fill_pattern = None;
-                            } else {
-                                state.stroke_color = color;
-                                state.stroke_pattern = None;
+                            if !ignore_color_ops && type3_mode != Type3Mode::Uncolored {
+                                let (color, is_none) = color_space.color(&values, &operator)?;
+                                if is_fill {
+                                    state.fill_color_none = is_none;
+                                    if !is_none {
+                                        state.fill_color = color;
+                                    }
+                                    state.fill_pattern = None;
+                                    state.fill_pattern_id = None;
+                                } else {
+                                    state.stroke_color_none = is_none;
+                                    if !is_none {
+                                        state.stroke_color = color;
+                                    }
+                                    state.stroke_pattern = None;
+                                    state.stroke_pattern_id = None;
+                                }
                             }
                         }
                     }
@@ -1144,7 +1676,7 @@ fn parse_content_inner(
                             return Err(malformed("stroke operator has no current path"));
                         }
                         let width = state.ctm.stroke_width(state.line_width)?;
-                        commit_pending_clip(&mut state, clip_arena)?;
+                        commit_pending_clip(&mut state, &mut arenas.clip_arena)?;
                         commands.push(DisplayCommand::Stroke {
                             path: std::mem::take(&mut path),
                             paint: state.stroke_paint(),
@@ -1153,6 +1685,9 @@ fn parse_content_inner(
                                 state.ctm.stroke_scale()?,
                                 page_transform.user_unit,
                             ),
+                            blend_mode: state.blend_mode,
+                            soft_mask: state.soft_mask,
+                            pattern: state.stroke_pattern_id,
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Stroke),
                         });
@@ -1162,11 +1697,14 @@ fn parse_content_inner(
                         if path.is_empty() {
                             return Err(malformed("fill operator has no current path"));
                         }
-                        commit_pending_clip(&mut state, clip_arena)?;
+                        commit_pending_clip(&mut state, &mut arenas.clip_arena)?;
                         commands.push(DisplayCommand::Fill {
                             path: std::mem::take(&mut path),
                             paint: state.fill_paint(),
                             even_odd: operator == "f*",
+                            blend_mode: state.blend_mode,
+                            soft_mask: state.soft_mask,
+                            pattern: state.fill_pattern_id,
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Fill),
                         });
@@ -1181,7 +1719,7 @@ fn parse_content_inner(
                         if matches!(operator.as_str(), "b" | "b*") {
                             path.push(PathSegment::Close);
                         }
-                        commit_pending_clip(&mut state, clip_arena)?;
+                        commit_pending_clip(&mut state, &mut arenas.clip_arena)?;
                         let even_odd = matches!(operator.as_str(), "B*" | "b*");
                         let stroke_path = path.clone();
                         let width = state.ctm.stroke_width(state.line_width)?;
@@ -1189,6 +1727,9 @@ fn parse_content_inner(
                             path: std::mem::take(&mut path),
                             paint: state.fill_paint(),
                             even_odd,
+                            blend_mode: state.blend_mode,
+                            soft_mask: state.soft_mask,
+                            pattern: state.fill_pattern_id,
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Fill),
                         });
@@ -1200,13 +1741,16 @@ fn parse_content_inner(
                                 state.ctm.stroke_scale()?,
                                 page_transform.user_unit,
                             ),
+                            blend_mode: state.blend_mode,
+                            soft_mask: state.soft_mask,
+                            pattern: state.stroke_pattern_id,
                             clips: state.clips.clone(),
                             visual_issues: state.visual_issues(PaintScope::Stroke),
                         });
                     }
                     "n" => {
                         require_empty(&operands, &operator)?;
-                        commit_pending_clip(&mut state, clip_arena)?;
+                        commit_pending_clip(&mut state, &mut arenas.clip_arena)?;
                         path.clear();
                     }
                     "BT" => {
@@ -1243,9 +1787,11 @@ fn parse_content_inner(
                             simple_widths: font.simple_widths,
                             outline: font.outline.clone(),
                             cid_identity: font.cid_identity,
+                            cid_cmap: font.cid_cmap.clone(),
                             cid_to_gid: font.cid_to_gid.clone(),
+                            type3: font.type3.clone(),
                         });
-                        approximated_font |= font.outline.is_none();
+                        approximated_font |= font.outline.is_none() && font.type3.is_none();
                     }
                     "Tm" => {
                         require_text(in_text, &operator)?;
@@ -1308,39 +1854,69 @@ fn parse_content_inner(
                     "Tj" => {
                         require_text(in_text, &operator)?;
                         let bytes = string_operand(&operands, &operator)?;
+                        let active_wm_group = marked_content_stack.last().copied().flatten();
                         append_text(
                             bytes,
                             &mut state,
                             page_transform,
+                            content_resources,
+                            raw_resources,
+                            pattern_parent_ctm,
+                            depth,
+                            glyph_depth,
+                            visited,
+                            visited_type3,
+                            callbacks,
+                            resolver_failed,
                             anchor_offset,
                             anchor_length,
-                            outline_arena,
+                            arenas,
+                            active_wm_group,
                             &mut commands,
                             &mut text_runs,
                             &mut total_text_codes,
                             &mut unmapped_text_codes,
                             &mut invisible_text_glyphs,
                             &mut visible_non_ws_chars,
+                            &mut operations,
+                            &mut approximated_font,
+                            &mut page_visual_issues,
+                            &mut icc_alternate_used,
                         )?;
                     }
                     "TJ" => {
                         require_text(in_text, &operator)?;
                         let array = array_operand(&operands, &operator)?;
+                        let active_wm_group = marked_content_stack.last().copied().flatten();
                         for item in array {
                             match item {
                                 ContentValue::String(bytes) => append_text(
                                     bytes,
                                     &mut state,
                                     page_transform,
+                                    content_resources,
+                                    raw_resources,
+                                    pattern_parent_ctm,
+                                    depth,
+                                    glyph_depth,
+                                    visited,
+                                    visited_type3,
+                                    callbacks,
+                                    resolver_failed,
                                     anchor_offset,
                                     anchor_length,
-                                    outline_arena,
+                                    arenas,
+                                    active_wm_group,
                                     &mut commands,
                                     &mut text_runs,
                                     &mut total_text_codes,
                                     &mut unmapped_text_codes,
                                     &mut invisible_text_glyphs,
                                     &mut visible_non_ws_chars,
+                                    &mut operations,
+                                    &mut approximated_font,
+                                    &mut page_visual_issues,
+                                    &mut icc_alternate_used,
                                 )?,
                                 ContentValue::Number(adjustment) => {
                                     let font = state
@@ -1365,19 +1941,84 @@ fn parse_content_inner(
                             state.text.line_matrix.translated(0.0, -state.text.leading);
                         state.text.matrix = state.text.line_matrix;
                         let bytes = string_operand(&operands, &operator)?;
+                        let active_wm_group = marked_content_stack.last().copied().flatten();
                         append_text(
                             bytes,
                             &mut state,
                             page_transform,
+                            content_resources,
+                            raw_resources,
+                            pattern_parent_ctm,
+                            depth,
+                            glyph_depth,
+                            visited,
+                            visited_type3,
+                            callbacks,
+                            resolver_failed,
                             anchor_offset,
                             anchor_length,
-                            outline_arena,
+                            arenas,
+                            active_wm_group,
                             &mut commands,
                             &mut text_runs,
                             &mut total_text_codes,
                             &mut unmapped_text_codes,
                             &mut invisible_text_glyphs,
                             &mut visible_non_ws_chars,
+                            &mut operations,
+                            &mut approximated_font,
+                            &mut page_visual_issues,
+                            &mut icc_alternate_used,
+                        )?;
+                    }
+                    "\"" => {
+                        require_text(in_text, &operator)?;
+                        if operands.len() != 3 {
+                            return Err(malformed(
+                                "\" requires word spacing, character spacing, and string operands",
+                            ));
+                        }
+                        let aw = number(&operands[0], &operator)?;
+                        let ac = number(&operands[1], &operator)?;
+                        let bytes = match &operands[2] {
+                            ContentValue::String(value) => value,
+                            _ => {
+                                return Err(malformed("\" requires a string as its third operand"));
+                            }
+                        };
+                        state.text.word_spacing = aw;
+                        state.text.char_spacing = ac;
+                        state.text.line_matrix =
+                            state.text.line_matrix.translated(0.0, -state.text.leading);
+                        state.text.matrix = state.text.line_matrix;
+                        let active_wm_group = marked_content_stack.last().copied().flatten();
+                        append_text(
+                            bytes,
+                            &mut state,
+                            page_transform,
+                            content_resources,
+                            raw_resources,
+                            pattern_parent_ctm,
+                            depth,
+                            glyph_depth,
+                            visited,
+                            visited_type3,
+                            callbacks,
+                            resolver_failed,
+                            anchor_offset,
+                            anchor_length,
+                            arenas,
+                            active_wm_group,
+                            &mut commands,
+                            &mut text_runs,
+                            &mut total_text_codes,
+                            &mut unmapped_text_codes,
+                            &mut invisible_text_glyphs,
+                            &mut visible_non_ws_chars,
+                            &mut operations,
+                            &mut approximated_font,
+                            &mut page_visual_issues,
+                            &mut icc_alternate_used,
                         )?;
                     }
                     "BMC" => {
@@ -1385,13 +2026,14 @@ fn parse_content_inner(
                             return Err(malformed("BMC requires one tag name"));
                         }
                         name(&operands[0], &operator)?;
-                        if marked_content_depth >= MAX_GRAPHICS_DEPTH {
+                        if marked_content_stack.len() >= MAX_GRAPHICS_DEPTH {
                             return Err(DocsightError::ResourceLimit {
                                 resource: "PDF marked-content depth".to_owned(),
                                 limit: MAX_GRAPHICS_DEPTH as u64,
                             });
                         }
-                        marked_content_depth += 1;
+                        let inherited = marked_content_stack.last().copied().flatten();
+                        marked_content_stack.push(inherited);
                     }
                     "BDC" => {
                         if operands.len() != 2 {
@@ -1399,22 +2041,54 @@ fn parse_content_inner(
                                 "BDC requires a tag name and property-list name",
                             ));
                         }
-                        name(&operands[0], &operator)?;
-                        if !matches!(
-                            operands[1],
-                            ContentValue::Name(_) | ContentValue::Dictionary
-                        ) {
-                            return Err(malformed(
-                                "BDC property list must be a name or inline dictionary",
-                            ));
-                        }
-                        if marked_content_depth >= MAX_GRAPHICS_DEPTH {
+                        let tag = name(&operands[0], &operator)?;
+                        let is_wm_artifact = match &operands[1] {
+                            ContentValue::Dictionary(dict) => {
+                                tag == "Artifact"
+                                    && matches!(
+                                        dict.get("Subtype"),
+                                        Some(ContentValue::Name(subtype)) if subtype == "Watermark"
+                                    )
+                            }
+                            ContentValue::Name(prop_name) => {
+                                if tag == "Artifact" {
+                                    match (callbacks.is_watermark_property)(
+                                        prop_name,
+                                        raw_resources,
+                                    ) {
+                                        Ok(flag) => flag,
+                                        Err(error) => {
+                                            *resolver_failed = true;
+                                            return Err(error);
+                                        }
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => {
+                                return Err(malformed(
+                                    "BDC property list must be a name or inline dictionary",
+                                ));
+                            }
+                        };
+                        if marked_content_stack.len() >= MAX_GRAPHICS_DEPTH {
                             return Err(DocsightError::ResourceLimit {
                                 resource: "PDF marked-content depth".to_owned(),
                                 limit: MAX_GRAPHICS_DEPTH as u64,
                             });
                         }
-                        marked_content_depth += 1;
+                        let inherited = marked_content_stack.last().copied().flatten();
+                        let group = if let Some(existing) = inherited {
+                            Some(existing)
+                        } else if is_wm_artifact {
+                            arenas.next_artifact_watermark_group =
+                                arenas.next_artifact_watermark_group.saturating_add(1);
+                            Some(arenas.next_artifact_watermark_group)
+                        } else {
+                            None
+                        };
+                        marked_content_stack.push(group);
                     }
                     "MP" => {
                         if operands.len() != 1 {
@@ -1429,7 +2103,7 @@ fn parse_content_inner(
                         name(&operands[0], &operator)?;
                         if !matches!(
                             operands[1],
-                            ContentValue::Name(_) | ContentValue::Dictionary
+                            ContentValue::Name(_) | ContentValue::Dictionary(_)
                         ) {
                             return Err(malformed(
                                 "DP property list must be a name or inline dictionary",
@@ -1438,8 +2112,8 @@ fn parse_content_inner(
                     }
                     "EMC" => {
                         require_empty(&operands, &operator)?;
-                        marked_content_depth = marked_content_depth
-                            .checked_sub(1)
+                        marked_content_stack
+                            .pop()
                             .ok_or_else(|| malformed("EMC has no matching BMC or BDC"))?;
                     }
                     "J" | "j" => {
@@ -1509,19 +2183,22 @@ fn parse_content_inner(
                         let entry = match local_xobjects.get(&resource_name) {
                             Some(existing) => existing.clone(),
                             None => {
-                                let resolved =
-                                    match resolve_xobject(&resource_name, raw_resources, visited) {
-                                        Ok(Some(resolved)) => resolved,
-                                        Ok(None) => {
-                                            return Err(malformed(
-                                                "Do references an unknown XObject resource",
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            *resolver_failed = true;
-                                            return Err(error);
-                                        }
-                                    };
+                                let resolved = match (callbacks.resolve_xobject)(
+                                    &resource_name,
+                                    raw_resources,
+                                    visited,
+                                ) {
+                                    Ok(Some(resolved)) => resolved,
+                                    Ok(None) => {
+                                        return Err(malformed(
+                                            "Do references an unknown XObject resource",
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        *resolver_failed = true;
+                                        return Err(error);
+                                    }
+                                };
                                 if !matches!(resolved, XObjectEntry::Recursive) {
                                     local_xobjects.insert(resource_name.clone(), resolved.clone());
                                     if depth == 0 {
@@ -1546,8 +2223,38 @@ fn parse_content_inner(
                                     matrix: state.ctm,
                                     page_transform,
                                     fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                                    blend_mode: state.blend_mode,
+                                    soft_mask: state.soft_mask,
                                     clips: state.clips.clone(),
                                     visual_issues: state.visual_issues(PaintScope::Common),
+                                });
+                            }
+                            XObjectEntry::ImageMask {
+                                width,
+                                height,
+                                alpha,
+                            } => {
+                                let bbox = transformed_unit_bbox(&state.ctm, page_transform)?;
+                                let tinted =
+                                    tint_image_mask(width, height, &alpha, state.fill_color)?;
+                                let fill_alpha = if state.fill_color_none {
+                                    0.0
+                                } else {
+                                    state.fill_alpha.clamp(0.0, 1.0)
+                                };
+                                commands.push(DisplayCommand::Image {
+                                    image: Some(std::sync::Arc::new(tinted)),
+                                    width,
+                                    height,
+                                    bbox,
+                                    resource_name,
+                                    matrix: state.ctm,
+                                    page_transform,
+                                    fill_alpha,
+                                    blend_mode: state.blend_mode,
+                                    soft_mask: state.soft_mask,
+                                    clips: state.clips.clone(),
+                                    visual_issues: state.visual_issues(PaintScope::Fill),
                                 });
                             }
                             XObjectEntry::ImageMetadata { width, height } => {
@@ -1561,6 +2268,8 @@ fn parse_content_inner(
                                     matrix: state.ctm,
                                     page_transform,
                                     fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                                    blend_mode: state.blend_mode,
+                                    soft_mask: state.soft_mask,
                                     clips: state.clips.clone(),
                                     visual_issues: state.visual_issues(PaintScope::Common),
                                 });
@@ -1602,7 +2311,10 @@ fn parse_content_inner(
                                 }
                                 let bbox_clip =
                                     form_bbox_clip(form.bbox, &nested_state.ctm, page_transform)?;
-                                nested_state.clips.push(clip_arena.intern(bbox_clip)?);
+                                nested_state
+                                    .clips
+                                    .push(arenas.clip_arena.intern(bbox_clip)?);
+                                let nested_parent_ctm = nested_state.ctm;
                                 let mut nested_location = ErrorLocation::default();
                                 let nested = parse_content_inner(
                                     &form.content,
@@ -1610,12 +2322,16 @@ fn parse_content_inner(
                                     &form.resources,
                                     &form.raw_resources,
                                     nested_state,
+                                    nested_parent_ctm,
+                                    ignore_color_ops,
                                     depth + 1,
+                                    glyph_depth,
+                                    Type3Mode::None,
                                     visited,
-                                    resolve_xobject,
+                                    visited_type3,
+                                    callbacks,
                                     resolver_failed,
-                                    clip_arena,
-                                    outline_arena,
+                                    arenas,
                                     &mut nested_location,
                                 )?;
                                 if let Some(reference) = form.reference {
@@ -1648,6 +2364,7 @@ fn parse_content_inner(
                                 visible_non_ws_chars = visible_non_ws_chars
                                     .saturating_add(nested.visible_non_ws_chars);
                                 page_visual_issues.extend(nested.page_visual_issues);
+                                icc_alternate_used |= nested.icc_alternate_used;
                             }
                         }
                     }
@@ -1661,8 +2378,90 @@ fn parse_content_inner(
                                 malformed("gs references an unknown ExtGState resource")
                             })?;
                         state.apply_ext_graphics_state(ext_state)?;
+                        if let Some(entry) = &ext_state.soft_mask_raw {
+                            match entry {
+                                SoftMaskEntry::None => {
+                                    state.soft_mask = None;
+                                    state.soft_mask_unsupported = false;
+                                }
+                                SoftMaskEntry::Unsupported => {
+                                    state.soft_mask = None;
+                                    state.soft_mask_unsupported = true;
+                                }
+                                SoftMaskEntry::Valid(raw) => {
+                                    let cache_key = match &raw.group {
+                                        Value::Ref(group_ref) => {
+                                            let tr_ref = match &raw.transfer {
+                                                Some(Value::Ref(r)) => Some(*r),
+                                                None => None,
+                                                Some(_) => None,
+                                            };
+                                            let tr_is_direct = matches!(&raw.transfer, Some(v) if !matches!(v, Value::Ref(_)));
+                                            if !tr_is_direct {
+                                                let bc_bits = raw
+                                                    .backdrop
+                                                    .as_ref()
+                                                    .map(|v| {
+                                                        v.iter().map(|f| f.to_bits()).collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                Some((
+                                                    *group_ref,
+                                                    raw.subtype,
+                                                    bc_bits,
+                                                    tr_ref,
+                                                    matrix_bits(state.ctm),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let resolution = if let Some(key) = &cache_key
+                                        && let Some(cached) = resolved_soft_masks.get(key)
+                                    {
+                                        *cached
+                                    } else {
+                                        let resolved = (callbacks.resolve_soft_mask)(
+                                            raw,
+                                            raw_resources,
+                                            state.ctm,
+                                            page_transform,
+                                            depth,
+                                            glyph_depth,
+                                            visited,
+                                            visited_type3,
+                                            arenas,
+                                        );
+                                        match resolved {
+                                            Ok(res) => {
+                                                if let Some(key) = cache_key {
+                                                    resolved_soft_masks.insert(key, res);
+                                                }
+                                                res
+                                            }
+                                            Err(error) => {
+                                                *resolver_failed = true;
+                                                return Err(error);
+                                            }
+                                        }
+                                    };
+                                    match resolution {
+                                        SoftMaskResolution::Resolved(mask_id) => {
+                                            state.soft_mask = Some(mask_id);
+                                            state.soft_mask_unsupported = false;
+                                        }
+                                        SoftMaskResolution::Unsupported => {
+                                            state.soft_mask = None;
+                                            state.soft_mask_unsupported = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some((font, _)) = &ext_state.font {
-                            approximated_font |= font.outline.is_none();
+                            approximated_font |= font.outline.is_none() && font.type3.is_none();
                         }
                     }
                     "sh" => {
@@ -1670,7 +2469,29 @@ fn parse_content_inner(
                             return Err(malformed("sh requires one shading name"));
                         }
                         let resource_name = name(&operands[0], &operator)?.to_owned();
-                        page_visual_issues.insert(VisualIssue::Shading(resource_name));
+                        let resolved =
+                            (callbacks.resolve_shading)(&resource_name, raw_resources, arenas);
+                        match resolved {
+                            Ok(ShadingResolution::Resolved(shading_id)) => {
+                                commands.push(DisplayCommand::Shading {
+                                    shading: shading_id,
+                                    ctm: state.ctm,
+                                    page_transform,
+                                    fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                                    blend_mode: state.blend_mode,
+                                    soft_mask: state.soft_mask,
+                                    clips: state.clips.clone(),
+                                    visual_issues: state.visual_issues(PaintScope::Common),
+                                });
+                            }
+                            Ok(ShadingResolution::Unsupported) => {
+                                page_visual_issues.insert(VisualIssue::Shading(resource_name));
+                            }
+                            Err(error) => {
+                                *resolver_failed = true;
+                                return Err(error);
+                            }
+                        }
                     }
                     "W" | "W*" => {
                         require_empty(&operands, &operator)?;
@@ -1700,17 +2521,13 @@ fn parse_content_inner(
     if !stack.is_empty() {
         return Err(malformed("unbalanced PDF graphics state"));
     }
-    if marked_content_depth != 0 {
+    if !marked_content_stack.is_empty() {
         return Err(malformed("unbalanced PDF marked content"));
-    }
-    if inline_image {
-        return Err(malformed("unterminated PDF inline image"));
     }
     Ok(ParsedContent {
         commands,
         text_runs,
-        clip_arena: ClipArena::default(),
-        outline_arena: OutlineArena::default(),
+        arenas: ParseArenas::default(),
         used_xobjects,
         approximated_font,
         total_text_codes,
@@ -1719,6 +2536,8 @@ fn parse_content_inner(
         visible_non_ws_chars,
         operations,
         page_visual_issues: page_visual_issues.into_iter().collect(),
+        icc_alternate_used,
+        type3_d_width,
     })
 }
 
@@ -1734,20 +2553,34 @@ fn append_text(
     bytes: &[u8],
     state: &mut GraphicsState,
     page_transform: PageTransform,
+    content_resources: &ContentResources,
+    raw_resources: &Rc<BTreeMap<String, Value>>,
+    pattern_parent_ctm: Matrix,
+    depth: usize,
+    glyph_depth: usize,
+    visited: &mut BTreeSet<ObjectRef>,
+    visited_type3: &mut BTreeSet<(String, String)>,
+    callbacks: &ContentCallbacks<'_>,
+    resolver_failed: &mut bool,
     anchor_offset: u64,
     anchor_length: u64,
-    outline_arena: &mut OutlineArena,
+    arenas: &mut ParseArenas,
+    artifact_watermark_group: Option<u32>,
     commands: &mut Vec<DisplayCommand>,
     text_runs: &mut Vec<TextRun>,
     total_text_codes: &mut u64,
     unmapped_text_codes: &mut u64,
     invisible_text_glyphs: &mut u64,
     visible_non_ws_chars: &mut u64,
+    operations: &mut usize,
+    approximated_font: &mut bool,
+    page_visual_issues: &mut BTreeSet<VisualIssue>,
+    icc_alternate_used: &mut bool,
 ) -> Result<(), DocsightError> {
     let font = state
         .text
         .font
-        .as_ref()
+        .clone()
         .ok_or_else(|| malformed("text showing operator used before Tf"))?;
     let decoded = font.decoder.decode(bytes)?;
     *total_text_codes = total_text_codes.saturating_add(decoded.total_codes);
@@ -1760,19 +2593,48 @@ fn append_text(
         *visible_non_ws_chars = visible_non_ws_chars.saturating_add(non_ws);
     }
     let mut glyphs = Vec::new();
+    let decoded_cids = match &font.cid_cmap {
+        Some(cmap) => Some(cmap.decode(bytes)?),
+        None => None,
+    };
     match &font.outline {
+        Some(program) if decoded_cids.is_some() => {
+            if let Some(cids) = &decoded_cids {
+                program.glyphs_for_cids_into(
+                    cids,
+                    font.cid_to_gid.as_deref().map(Vec::as_slice),
+                    &mut arenas.outline_arena,
+                    &mut glyphs,
+                )?;
+            }
+        }
         Some(program) if font.cid_identity => {
             program.glyphs_for_identity_into(
                 bytes,
                 font.cid_to_gid.as_deref().map(Vec::as_slice),
-                outline_arena,
+                &mut arenas.outline_arena,
                 &mut glyphs,
             )?;
         }
         Some(program) => {
-            program.glyphs_for_simple_text_into(bytes, &text, outline_arena, &mut glyphs)?;
+            program.glyphs_for_simple_text_into(
+                bytes,
+                &text,
+                &mut arenas.outline_arena,
+                &mut glyphs,
+            )?;
         }
         None => {}
+    }
+    if let (Some(metrics), Some(cids)) = (&font.cid_widths, &decoded_cids)
+        && font.outline.is_some()
+    {
+        if glyphs.len() != cids.len() {
+            return Err(malformed("CID font outlines disagree with character codes"));
+        }
+        for (glyph, &cid) in glyphs.iter_mut().zip(cids) {
+            glyph.advance = metrics.width_for(cid) * glyph.units_per_em / 1000.0;
+        }
     }
     if let Some(widths) = &font.simple_widths
         && font.outline.is_some()
@@ -1786,19 +2648,157 @@ fn append_text(
             glyph.advance = widths[usize::from(*code)] * glyph.units_per_em / 1000.0;
         }
     }
+    let mut type3_rendered = false;
+    let mut type3_advance = None;
+    let mut type3_commands = Vec::new();
+    let mut type3_text_runs = Vec::new();
+    if let Some(type3) = &font.type3
+        && state.text.render_mode != 3
+    {
+        type3_rendered = true;
+        let font_matrix = Matrix::new(
+            type3.font_matrix[0],
+            type3.font_matrix[1],
+            type3.font_matrix[2],
+            type3.font_matrix[3],
+            type3.font_matrix[4],
+            type3.font_matrix[5],
+        );
+        let text_scale = Matrix::new(
+            font.size * state.text.horizontal_scale,
+            0.0,
+            0.0,
+            font.size,
+            0.0,
+            state.text.rise,
+        );
+        let mut glyph_tm = state.text.matrix;
+        let mut accumulated = 0.0_f32;
+        let (glyph_resources_storage, glyph_raw_resources) = match &type3.resources {
+            Some(res) => (
+                Some(ContentResources {
+                    fonts: res.fonts.clone(),
+                    ext_graphics_states: res.ext_graphics_states.clone(),
+                }),
+                Rc::clone(&res.raw_resources),
+            ),
+            None => (None, Rc::clone(raw_resources)),
+        };
+        let glyph_resources = glyph_resources_storage
+            .as_ref()
+            .unwrap_or(content_resources);
+        for &code in bytes {
+            let glyph_name = type3.glyph_names[usize::from(code)].as_deref();
+            let proc_bytes = glyph_name.and_then(|name| type3.char_procs.get(name));
+            let mut d_width = None;
+            if let (Some(gname), Some(proc_bytes)) = (glyph_name, proc_bytes) {
+                if glyph_depth >= MAX_TYPE3_GLYPH_DEPTH {
+                    return Err(DocsightError::ResourceLimit {
+                        resource: "PDF Type3 glyph nesting depth".to_owned(),
+                        limit: MAX_TYPE3_GLYPH_DEPTH as u64,
+                    });
+                }
+                let cycle_key = (type3.font_key.clone(), gname.to_owned());
+                if !visited_type3.insert(cycle_key.clone()) {
+                    return Err(malformed("cycle detected in PDF Type3 CharProcs"));
+                }
+                let mut glyph_state = state.clone();
+                glyph_state.ctm = font_matrix
+                    .concat(text_scale)
+                    .concat(glyph_tm)
+                    .concat(state.ctm);
+                if !glyph_state.ctm.is_finite() {
+                    visited_type3.remove(&cycle_key);
+                    return Err(malformed(
+                        "Type3 glyph matrix produced a non-finite transform",
+                    ));
+                }
+                glyph_state.pending_clip = None;
+                let mut nested_location = ErrorLocation::default();
+                let nested = parse_content_inner(
+                    proc_bytes,
+                    page_transform,
+                    glyph_resources,
+                    &glyph_raw_resources,
+                    glyph_state,
+                    pattern_parent_ctm,
+                    false,
+                    depth,
+                    glyph_depth + 1,
+                    Type3Mode::Header,
+                    visited,
+                    visited_type3,
+                    callbacks,
+                    resolver_failed,
+                    arenas,
+                    &mut nested_location,
+                );
+                visited_type3.remove(&cycle_key);
+                let nested = nested?;
+                *operations = operations
+                    .checked_add(nested.operations)
+                    .ok_or_else(operation_limit)?;
+                d_width = nested.type3_d_width;
+                let local_base = type3_text_runs.len();
+                type3_commands.extend(nested.commands.into_iter().map(|command| match command {
+                    DisplayCommand::Text(index) => DisplayCommand::Text(index + local_base),
+                    other => other,
+                }));
+                for mut nested_run in nested.text_runs {
+                    nested_run.source_offset = anchor_offset;
+                    nested_run.source_length = anchor_length;
+                    type3_text_runs.push(nested_run);
+                }
+                *approximated_font |= nested.approximated_font;
+                *total_text_codes = total_text_codes.saturating_add(nested.total_text_codes);
+                *unmapped_text_codes =
+                    unmapped_text_codes.saturating_add(nested.unmapped_text_codes);
+                *invisible_text_glyphs =
+                    invisible_text_glyphs.saturating_add(nested.invisible_text_glyphs);
+                *visible_non_ws_chars =
+                    visible_non_ws_chars.saturating_add(nested.visible_non_ws_chars);
+                page_visual_issues.extend(nested.page_visual_issues);
+                *icc_alternate_used |= nested.icc_alternate_used;
+            }
+            let base_advance = match &font.simple_widths {
+                Some(widths) => widths[usize::from(code)] * font.size / 1000.0,
+                None => d_width.unwrap_or(0.0) * font_matrix.a * font.size,
+            };
+            let step = (base_advance
+                + state.text.char_spacing
+                + if code == b' ' {
+                    state.text.word_spacing
+                } else {
+                    0.0
+                })
+                * state.text.horizontal_scale;
+            if !step.is_finite() {
+                return Err(malformed("Type3 glyph advance is not finite"));
+            }
+            accumulated += base_advance;
+            glyph_tm = glyph_tm.translated(step, 0.0);
+        }
+        if font.simple_widths.is_none() {
+            type3_advance = Some(accumulated);
+        }
+    }
     let character_count = text.chars().count() as f32;
     let spaces = if font.cid_widths.is_some() {
         0.0
     } else {
         bytes.iter().filter(|byte| **byte == b' ').count() as f32
     };
-    let (advance, code_count) = match &font.cid_widths {
-        Some(metrics) => (
+    let (advance, code_count) = match (&font.cid_widths, &decoded_cids) {
+        (Some(metrics), Some(cids)) => (
+            metrics.advance_cids(cids)? * font.size / 1000.0,
+            cids.len() as f32,
+        ),
+        (Some(metrics), None) => (
             metrics.advance(bytes)? * font.size / 1000.0,
             bytes.len() as f32 / 2.0,
         ),
-        None => match &font.simple_widths {
-            Some(widths) => (
+        (None, _) => match (&font.simple_widths, type3_advance) {
+            (Some(widths), _) => (
                 bytes
                     .iter()
                     .map(|code| widths[usize::from(*code)])
@@ -1807,12 +2807,21 @@ fn append_text(
                     / 1000.0,
                 bytes.len() as f32,
             ),
-            None => (character_count * font.size * 0.6, character_count),
+            (None, Some(accumulated)) => (accumulated, bytes.len() as f32),
+            (None, None) => (character_count * font.size * 0.6, character_count),
         },
     };
     let width = advance + code_count * state.text.char_spacing + spaces * state.text.word_spacing;
     let width = width * state.text.horizontal_scale;
     if text.is_empty() || width.abs() <= f32::EPSILON {
+        if !type3_commands.is_empty() {
+            let run_base = text_runs.len();
+            commands.extend(type3_commands.into_iter().map(|command| match command {
+                DisplayCommand::Text(index) => DisplayCommand::Text(index + run_base),
+                other => other,
+            }));
+            text_runs.extend(type3_text_runs);
+        }
         state.text.matrix = state.text.matrix.translated(width, 0.0);
         return Ok(());
     }
@@ -1821,6 +2830,14 @@ fn append_text(
     let baseline_pdf = combined.transform(0.0, state.text.rise);
     let endpoint_pdf = combined.transform(width, state.text.rise);
     let baseline_pub = page_transform.pdf_to_public(baseline_pdf);
+    let endpoint_pub = page_transform.pdf_to_public(endpoint_pdf);
+    let angle_dx = endpoint_pub.x - baseline_pub.x;
+    let angle_dy = endpoint_pub.y - baseline_pub.y;
+    let text_angle_deg = if angle_dx.abs() > 1e-6 || angle_dy.abs() > 1e-6 {
+        angle_dy.atan2(angle_dx).to_degrees()
+    } else {
+        0.0
+    };
     let text_y0 = state.text.rise - font.size * 0.2;
     let text_y1 = state.text.rise + font.size * 0.8;
     let corners = [
@@ -1850,12 +2867,22 @@ fn append_text(
             "text operator at content offset {anchor_offset} produced invalid geometry"
         ))
     })?;
-    let alpha = (state.fill_alpha * 255.0).round() as u32;
+    let fill_alpha = if state.fill_color_none {
+        0.0
+    } else {
+        state.fill_alpha
+    };
+    let alpha = (fill_alpha * 255.0).round() as u32;
     let argb = alpha << 24
         | u32::from(state.fill_color.red) << 16
         | u32::from(state.fill_color.green) << 8
         | u32::from(state.fill_color.blue);
-    let stroke_alpha = (state.stroke_alpha * 255.0).round() as u32;
+    let stroke_alpha_f = if state.stroke_color_none {
+        0.0
+    } else {
+        state.stroke_alpha
+    };
+    let stroke_alpha = (stroke_alpha_f * 255.0).round() as u32;
     let stroke_argb = stroke_alpha << 24
         | u32::from(state.stroke_color.red) << 16
         | u32::from(state.stroke_color.green) << 8
@@ -1881,10 +2908,25 @@ fn append_text(
         clips: state.clips.clone(),
         glyphs,
         visual_issues: state.text_visual_issues(font.size),
+        type3_rendered,
+        blend_mode: state.blend_mode,
+        soft_mask: state.soft_mask,
+        fill_pattern: state.fill_pattern_id,
+        stroke_pattern: state.stroke_pattern_id,
+        text_angle_deg,
+        artifact_watermark_group,
     };
     let run_index = text_runs.len();
     text_runs.push(run);
     commands.push(DisplayCommand::Text(run_index));
+    if !type3_commands.is_empty() {
+        let nested_base = text_runs.len();
+        commands.extend(type3_commands.into_iter().map(|command| match command {
+            DisplayCommand::Text(index) => DisplayCommand::Text(index + nested_base),
+            other => other,
+        }));
+        text_runs.extend(type3_text_runs);
+    }
     state.text.matrix = state.text.matrix.translated(width, 0.0);
     Ok(())
 }
@@ -2014,36 +3056,54 @@ fn cmyk(cyan: f32, magenta: f32, yellow: f32, black: f32) -> Result<Color, Docsi
     })
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
-    Pattern,
+    Pattern(Option<Rc<ImageColorSpace>>),
+    Resolved(Rc<ImageColorSpace>),
     Other(String),
 }
 
 impl ColorSpace {
-    fn parse(name: &str) -> Self {
-        match name {
-            "DeviceGray" | "G" => Self::Gray,
-            "DeviceRGB" | "RGB" => Self::Rgb,
-            "DeviceCMYK" | "CMYK" => Self::Cmyk,
-            "Pattern" => Self::Pattern,
-            _ => Self::Other(name.to_owned()),
-        }
-    }
-
-    fn color(&self, values: &[f32], operator: &str) -> Result<Color, DocsightError> {
+    fn color(&self, values: &[f32], operator: &str) -> Result<(Color, bool), DocsightError> {
         match (self, values) {
-            (Self::Gray, [gray]) => rgb(*gray, *gray, *gray),
-            (Self::Rgb, [red, green, blue]) => rgb(*red, *green, *blue),
-            (Self::Cmyk, [cyan, magenta, yellow, black]) => cmyk(*cyan, *magenta, *yellow, *black),
-            (Self::Other(_), values) if values.iter().all(|value| value.is_finite()) => Ok(Color {
-                red: 0,
-                green: 0,
-                blue: 0,
-            }),
+            (Self::Gray, [gray]) => Ok((rgb(*gray, *gray, *gray)?, false)),
+            (Self::Rgb, [red, green, blue]) => Ok((rgb(*red, *green, *blue)?, false)),
+            (Self::Cmyk, [cyan, magenta, yellow, black]) => {
+                Ok((cmyk(*cyan, *magenta, *yellow, *black)?, false))
+            }
+            (Self::Resolved(space), values) => {
+                let rgba = color_space_to_rgba(space, values)?;
+                if rgba[3] == 0 {
+                    Ok((
+                        Color {
+                            red: 0,
+                            green: 0,
+                            blue: 0,
+                        },
+                        true,
+                    ))
+                } else {
+                    Ok((
+                        Color {
+                            red: rgba[0],
+                            green: rgba[1],
+                            blue: rgba[2],
+                        },
+                        false,
+                    ))
+                }
+            }
+            (Self::Other(_), values) if values.iter().all(|value| value.is_finite()) => Ok((
+                Color {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                },
+                false,
+            )),
             _ => Err(malformed(format!(
                 "{operator} component count does not match the active color space"
             ))),
@@ -2186,18 +3246,438 @@ fn array_operand<'a>(
     }
 }
 
-fn validate_inline_image_dictionary(operands: &[ContentValue]) -> Result<(), DocsightError> {
-    if operands.is_empty() || !operands.len().is_multiple_of(2) {
+fn tint_image_mask(
+    width: u32,
+    height: u32,
+    alpha: &[u8],
+    color: Color,
+) -> Result<docsight_core::DecodedImage, DocsightError> {
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(usize::try_from(height).ok()?))
+        .ok_or_else(|| malformed("image mask dimensions overflow"))?;
+    if alpha.len() != pixel_count {
         return Err(malformed(
-            "inline PDF image dictionary requires key-value pairs",
+            "image mask alpha buffer does not match its dimensions",
         ));
     }
-    for pair in operands.chunks_exact(2) {
-        if !matches!(pair[0], ContentValue::Name(_)) {
-            return Err(malformed("inline PDF image dictionary keys must be names"));
+    let byte_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| malformed("image mask RGBA buffer overflows"))?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(byte_len)
+        .map_err(|_| DocsightError::ResourceLimit {
+            resource: "PDF image mask RGBA bytes".to_owned(),
+            limit: byte_len as u64,
+        })?;
+    for &mask_alpha in alpha {
+        rgba.push(color.red);
+        rgba.push(color.green);
+        rgba.push(color.blue);
+        rgba.push(mask_alpha);
+    }
+    Ok(docsight_core::DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_inline_image(
+    lexer: &mut ContentLexer<'_>,
+    state: &mut GraphicsState,
+    page_transform: PageTransform,
+    raw_resources: &Rc<BTreeMap<String, Value>>,
+    callbacks: &ContentCallbacks<'_>,
+    resolver_failed: &mut bool,
+    icc_alternate_used: &mut bool,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), DocsightError> {
+    let mut dict = BTreeMap::new();
+    loop {
+        lexer.skip_space_and_comments();
+        match lexer.peek() {
+            Some(b'/') => {
+                let raw_key = lexer.parse_name()?;
+                let key = expand_inline_key(&raw_key).to_owned();
+                let value = parse_inline_value(lexer, &key, 0)?;
+                dict.insert(key, value);
+            }
+            Some(_) => {
+                let keyword = lexer.parse_operator()?;
+                if keyword == "ID" {
+                    break;
+                }
+                return Err(malformed(format!(
+                    "inline PDF image dictionary expects key names or ID, found {keyword}"
+                )));
+            }
+            None => return Err(malformed("unterminated PDF inline image dictionary")),
+        }
+    }
+    if dict.is_empty() {
+        return Err(malformed("inline PDF image dictionary cannot be empty"));
+    }
+    let Some(ws_byte) = lexer.peek() else {
+        return Err(malformed("inline PDF image ID has no trailing whitespace"));
+    };
+    if !is_space(ws_byte) {
+        return Err(malformed(
+            "inline PDF image ID must be followed by a whitespace byte",
+        ));
+    }
+    let data_start = lexer.cursor + 1;
+    let mut starts: SmallVec<[usize; 2]> = SmallVec::new();
+    starts.push(data_start);
+    if ws_byte == b'\r' && lexer.bytes.get(data_start) == Some(&b'\n') {
+        starts.push(data_start + 1);
+    }
+    let has_filter = dict.contains_key("Filter");
+    let (entry, used_alt, end_cursor) = if !has_filter {
+        let is_mask = matches!(dict.get("ImageMask"), Some(Value::Bool(true)));
+        let width = match dict.get("Width") {
+            Some(Value::Int(v)) if *v > 0 => *v as u64,
+            _ => {
+                return Err(malformed(
+                    "inline PDF image requires positive integer Width",
+                ));
+            }
+        };
+        let height = match dict.get("Height") {
+            Some(Value::Int(v)) if *v > 0 => *v as u64,
+            _ => {
+                return Err(malformed(
+                    "inline PDF image requires positive integer Height",
+                ));
+            }
+        };
+        let bits = if is_mask {
+            1_u64
+        } else {
+            match dict.get("BitsPerComponent") {
+                Some(Value::Int(v)) if (1..=16).contains(v) => *v as u64,
+                _ => {
+                    return Err(malformed(
+                        "inline PDF image requires valid BitsPerComponent",
+                    ));
+                }
+            }
+        };
+        let components = if is_mask {
+            1_u64
+        } else {
+            match (callbacks.inline_image_components)(&dict, raw_resources) {
+                Ok(Some(count)) => count as u64,
+                Ok(None) => {
+                    return Err(malformed("inline PDF image requires ColorSpace"));
+                }
+                Err(error) => {
+                    *resolver_failed = true;
+                    return Err(error);
+                }
+            }
+        };
+        let row_bytes = width
+            .checked_mul(components)
+            .and_then(|v| v.checked_mul(bits))
+            .and_then(|v| v.checked_add(7))
+            .map(|v| v / 8)
+            .ok_or_else(|| malformed("inline PDF image row length overflows"))?;
+        let expected_len = row_bytes
+            .checked_mul(height)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| malformed("inline PDF image length overflows"))?;
+        let mut matched = None;
+        for &start in &starts {
+            let Some(data_end) = start.checked_add(expected_len) else {
+                continue;
+            };
+            if data_end > lexer.bytes.len() {
+                continue;
+            }
+            let mut ws_end = data_end;
+            while ws_end < lexer.bytes.len() && is_space(lexer.bytes[ws_end]) {
+                ws_end += 1;
+            }
+            if lexer.bytes.get(ws_end..ws_end + 2) == Some(b"EI")
+                && (ws_end + 2 == lexer.bytes.len() || is_delimiter(lexer.bytes[ws_end + 2]))
+            {
+                matched = Some((start, data_end, ws_end + 2));
+                break;
+            }
+        }
+        let Some((start, data_end, ei_end)) = matched else {
+            return Err(malformed(
+                "unterminated or truncated uncompressed PDF inline image",
+            ));
+        };
+        match (callbacks.decode_inline_image)(&dict, &lexer.bytes[start..data_end], raw_resources) {
+            Ok((entry, used_alt)) => (entry, used_alt, ei_end),
+            Err(error) => {
+                *resolver_failed = true;
+                return Err(error);
+            }
+        }
+    } else {
+        let mut found = None;
+        let mut first_error = None;
+        let mut pos = data_start.saturating_add(1);
+        while pos + 2 <= lexer.bytes.len() {
+            if lexer.bytes[pos] == b'E'
+                && lexer.bytes[pos + 1] == b'I'
+                && is_space(lexer.bytes[pos - 1])
+                && (pos + 2 == lexer.bytes.len() || is_delimiter(lexer.bytes[pos + 2]))
+            {
+                for &start in &starts {
+                    let data_end = pos - 1;
+                    if data_end < start {
+                        continue;
+                    }
+                    match (callbacks.decode_inline_image)(
+                        &dict,
+                        &lexer.bytes[start..data_end],
+                        raw_resources,
+                    ) {
+                        Ok((entry, used_alt)) => {
+                            found = Some((entry, used_alt, pos + 2));
+                            break;
+                        }
+                        Err(
+                            error @ (DocsightError::UnsupportedFeature { .. }
+                            | DocsightError::ResourceLimit { .. }),
+                        ) => {
+                            *resolver_failed = true;
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        match found {
+            Some(result) => result,
+            None => {
+                if let Some(error) = first_error {
+                    *resolver_failed = true;
+                    return Err(error);
+                }
+                return Err(malformed("unterminated PDF inline image"));
+            }
+        }
+    };
+    lexer.cursor = end_cursor;
+    *icc_alternate_used |= used_alt;
+    let bbox = transformed_unit_bbox(&state.ctm, page_transform)?;
+    match entry {
+        XObjectEntry::Image(image) => {
+            commands.push(DisplayCommand::Image {
+                image: Some(std::sync::Arc::clone(&image)),
+                width: image.width,
+                height: image.height,
+                bbox,
+                resource_name: "InlineImage".to_owned(),
+                matrix: state.ctm,
+                page_transform,
+                fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                blend_mode: state.blend_mode,
+                soft_mask: state.soft_mask,
+                clips: state.clips.clone(),
+                visual_issues: state.visual_issues(PaintScope::Common),
+            });
+        }
+        XObjectEntry::ImageMask {
+            width,
+            height,
+            alpha,
+        } => {
+            let tinted = tint_image_mask(width, height, &alpha, state.fill_color)?;
+            let fill_alpha = if state.fill_color_none {
+                0.0
+            } else {
+                state.fill_alpha.clamp(0.0, 1.0)
+            };
+            commands.push(DisplayCommand::Image {
+                image: Some(std::sync::Arc::new(tinted)),
+                width,
+                height,
+                bbox,
+                resource_name: "InlineImage".to_owned(),
+                matrix: state.ctm,
+                page_transform,
+                fill_alpha,
+                blend_mode: state.blend_mode,
+                soft_mask: state.soft_mask,
+                clips: state.clips.clone(),
+                visual_issues: state.visual_issues(PaintScope::Fill),
+            });
+        }
+        XObjectEntry::ImageMetadata { width, height } => {
+            commands.push(DisplayCommand::Image {
+                image: None,
+                width,
+                height,
+                bbox,
+                resource_name: "InlineImage".to_owned(),
+                matrix: state.ctm,
+                page_transform,
+                fill_alpha: state.fill_alpha.clamp(0.0, 1.0),
+                blend_mode: state.blend_mode,
+                soft_mask: state.soft_mask,
+                clips: state.clips.clone(),
+                visual_issues: state.visual_issues(PaintScope::Common),
+            });
+        }
+        XObjectEntry::Form(_) | XObjectEntry::Recursive => {
+            return Err(malformed("inline PDF image resolved to a non-image entry"));
         }
     }
     Ok(())
+}
+
+fn expand_inline_key(key: &str) -> &str {
+    match key {
+        "BPC" => "BitsPerComponent",
+        "CS" => "ColorSpace",
+        "D" => "Decode",
+        "DP" => "DecodeParms",
+        "F" => "Filter",
+        "H" => "Height",
+        "IM" => "ImageMask",
+        "I" => "Interpolate",
+        "W" => "Width",
+        other => other,
+    }
+}
+
+fn expand_inline_name<'a>(context_key: &str, name: &'a str) -> &'a str {
+    match context_key {
+        "ColorSpace" => match name {
+            "G" => "DeviceGray",
+            "RGB" => "DeviceRGB",
+            "CMYK" => "DeviceCMYK",
+            "I" => "Indexed",
+            other => other,
+        },
+        "Filter" => match name {
+            "AHx" => "ASCIIHexDecode",
+            "A85" => "ASCII85Decode",
+            "LZW" => "LZWDecode",
+            "Fl" => "FlateDecode",
+            "RL" => "RunLengthDecode",
+            "CCF" => "CCITTFaxDecode",
+            "DCT" => "DCTDecode",
+            other => other,
+        },
+        _ => name,
+    }
+}
+
+fn parse_inline_value(
+    lexer: &mut ContentLexer<'_>,
+    context_key: &str,
+    depth: usize,
+) -> Result<Value, DocsightError> {
+    if depth > MAX_STRING_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "PDF inline image value nesting depth".to_owned(),
+            limit: MAX_STRING_DEPTH as u64,
+        });
+    }
+    lexer.skip_space_and_comments();
+    let byte = lexer
+        .peek()
+        .ok_or_else(|| malformed("unterminated PDF inline image value"))?;
+    match byte {
+        b'/' => {
+            let name = lexer.parse_name()?;
+            Ok(Value::Name(
+                expand_inline_name(context_key, &name).to_owned(),
+            ))
+        }
+        b'(' => Ok(Value::String(lexer.parse_string()?)),
+        b'<' if lexer.bytes.get(lexer.cursor + 1) != Some(&b'<') => {
+            Ok(Value::String(lexer.parse_hex_string()?))
+        }
+        b'<' => {
+            lexer.cursor += 2;
+            let mut dict = BTreeMap::new();
+            loop {
+                lexer.skip_space_and_comments();
+                if lexer.bytes.get(lexer.cursor..lexer.cursor + 2) == Some(b">>") {
+                    lexer.cursor += 2;
+                    return Ok(Value::Dict(dict));
+                }
+                if lexer.peek() != Some(b'/') {
+                    return Err(malformed("inline image sub-dictionary expects name keys"));
+                }
+                let key = lexer.parse_name()?;
+                let value = parse_inline_value(lexer, &key, depth + 1)?;
+                dict.insert(key, value);
+            }
+        }
+        b'[' => {
+            lexer.cursor += 1;
+            let mut items = Vec::new();
+            loop {
+                lexer.skip_space_and_comments();
+                if lexer.peek() == Some(b']') {
+                    lexer.cursor += 1;
+                    return Ok(Value::Array(items));
+                }
+                let item_context = if context_key == "ColorSpace" && !items.is_empty() {
+                    "ColorSpace"
+                } else {
+                    context_key
+                };
+                items.push(parse_inline_value(lexer, item_context, depth + 1)?);
+            }
+        }
+        b'+' | b'-' | b'.' | b'0'..=b'9' => parse_inline_number(lexer),
+        _ => {
+            let keyword = lexer.parse_operator()?;
+            match keyword.as_str() {
+                "true" => Ok(Value::Bool(true)),
+                "false" => Ok(Value::Bool(false)),
+                "null" => Ok(Value::Null),
+                _ => Err(malformed(format!(
+                    "unexpected token in inline PDF image dictionary: {keyword}"
+                ))),
+            }
+        }
+    }
+}
+
+fn parse_inline_number(lexer: &mut ContentLexer<'_>) -> Result<Value, DocsightError> {
+    let start = lexer.cursor;
+    while lexer
+        .peek()
+        .is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        lexer.cursor += 1;
+    }
+    let text = std::str::from_utf8(&lexer.bytes[start..lexer.cursor])
+        .map_err(|_| malformed("PDF inline image number is not ASCII"))?;
+    if !text.contains('.')
+        && let Ok(int_val) = text.parse::<i64>()
+    {
+        return Ok(Value::Int(int_val));
+    }
+    let real_val = text
+        .parse::<f32>()
+        .map_err(|_| malformed("invalid PDF inline image number"))?;
+    if !real_val.is_finite() {
+        return Err(malformed("non-finite PDF inline image number"));
+    }
+    Ok(Value::Real(real_val))
 }
 
 #[derive(Clone)]
@@ -2205,6 +3685,8 @@ struct GraphicsState {
     ctm: Matrix,
     fill_color: Color,
     stroke_color: Color,
+    fill_color_none: bool,
+    stroke_color_none: bool,
     fill_color_space: ColorSpace,
     stroke_color_space: ColorSpace,
     fill_alpha: f32,
@@ -2220,9 +3702,13 @@ struct GraphicsState {
     pending_clip: Option<ClipRegion>,
     fill_pattern: Option<String>,
     stroke_pattern: Option<String>,
+    fill_pattern_id: Option<PatternId>,
+    stroke_pattern_id: Option<PatternId>,
     ignored_ext_keys: BTreeSet<String>,
+    blend_mode: BlendMode,
     blend_modes: Vec<String>,
-    soft_mask: bool,
+    soft_mask: Option<SoftMaskId>,
+    soft_mask_unsupported: bool,
 }
 
 impl Default for GraphicsState {
@@ -2239,6 +3725,8 @@ impl Default for GraphicsState {
                 green: 0,
                 blue: 0,
             },
+            fill_color_none: false,
+            stroke_color_none: false,
             fill_color_space: ColorSpace::Gray,
             stroke_color_space: ColorSpace::Gray,
             fill_alpha: 1.0,
@@ -2254,9 +3742,13 @@ impl Default for GraphicsState {
             pending_clip: None,
             fill_pattern: None,
             stroke_pattern: None,
+            fill_pattern_id: None,
+            stroke_pattern_id: None,
             ignored_ext_keys: BTreeSet::new(),
+            blend_mode: BlendMode::Normal,
             blend_modes: Vec::new(),
-            soft_mask: false,
+            soft_mask: None,
+            soft_mask_unsupported: false,
         }
     }
 }
@@ -2269,7 +3761,7 @@ impl GraphicsState {
             .cloned()
             .map(VisualIssue::ExtGraphicsState)
             .collect::<BTreeSet<_>>();
-        if self.soft_mask {
+        if self.soft_mask_unsupported {
             issues.insert(VisualIssue::SoftMask);
         }
         issues.extend(self.blend_modes.iter().cloned().map(VisualIssue::BlendMode));
@@ -2323,14 +3815,22 @@ impl GraphicsState {
     fn fill_paint(&self) -> Paint {
         Paint {
             color: self.fill_color,
-            alpha: self.fill_alpha,
+            alpha: if self.fill_color_none {
+                0.0
+            } else {
+                self.fill_alpha
+            },
         }
     }
 
     fn stroke_paint(&self) -> Paint {
         Paint {
             color: self.stroke_color,
-            alpha: self.stroke_alpha,
+            alpha: if self.stroke_color_none {
+                0.0
+            } else {
+                self.stroke_alpha
+            },
         }
     }
 
@@ -2382,18 +3882,20 @@ impl GraphicsState {
                 simple_widths: font.simple_widths,
                 outline: font.outline.clone(),
                 cid_identity: font.cid_identity,
+                cid_cmap: font.cid_cmap.clone(),
                 cid_to_gid: font.cid_to_gid.clone(),
+                type3: font.type3.clone(),
             });
         }
         if !state.ignored_keys.is_empty() {
             self.ignored_ext_keys
                 .extend(state.ignored_keys.iter().cloned());
         }
+        if let Some(blend_mode) = state.blend_mode {
+            self.blend_mode = blend_mode;
+        }
         if let Some(blend_modes) = &state.blend_modes {
             self.blend_modes.clone_from(blend_modes);
-        }
-        if let Some(soft_mask) = state.soft_mask {
-            self.soft_mask = soft_mask;
         }
         Ok(())
     }
@@ -2445,7 +3947,9 @@ struct FontSelection {
     simple_widths: Option<[f32; 256]>,
     outline: Option<Rc<FontProgram>>,
     cid_identity: bool,
+    cid_cmap: Option<Rc<CidCMap>>,
     cid_to_gid: Option<Rc<Vec<u16>>>,
+    type3: Option<Rc<Type3Data>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2583,22 +4087,22 @@ fn close_polygon(polygon: &mut Vec<Point>) {
 }
 
 impl Matrix {
-    fn identity() -> Self {
+    pub(crate) fn identity() -> Self {
         Self::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     }
 
-    fn new(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
+    pub(crate) fn new(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
         Self { a, b, c, d, e, f }
     }
 
-    fn transform(self, x: f32, y: f32) -> Point {
+    pub(crate) fn transform(self, x: f32, y: f32) -> Point {
         Point {
             x: x * self.a + y * self.c + self.e,
             y: x * self.b + y * self.d + self.f,
         }
     }
 
-    fn concat(self, other: Self) -> Self {
+    pub(crate) fn concat(self, other: Self) -> Self {
         Self {
             a: self.a * other.a + self.b * other.c,
             b: self.a * other.b + self.b * other.d,
@@ -2609,6 +4113,29 @@ impl Matrix {
         }
     }
 
+    pub(crate) fn invert(self) -> Option<Self> {
+        let a = f64::from(self.a);
+        let b = f64::from(self.b);
+        let c = f64::from(self.c);
+        let d = f64::from(self.d);
+        let e = f64::from(self.e);
+        let f = f64::from(self.f);
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let out = Self {
+            a: (d * inv_det) as f32,
+            b: (-b * inv_det) as f32,
+            c: (-c * inv_det) as f32,
+            d: (a * inv_det) as f32,
+            e: ((c * f - d * e) * inv_det) as f32,
+            f: ((b * e - a * f) * inv_det) as f32,
+        };
+        out.is_finite().then_some(out)
+    }
+
     fn translated(self, x: f32, y: f32) -> Self {
         Self {
             e: self.e + x * self.a + y * self.c,
@@ -2617,7 +4144,7 @@ impl Matrix {
         }
     }
 
-    fn is_finite(self) -> bool {
+    pub(crate) fn is_finite(self) -> bool {
         [self.a, self.b, self.c, self.d, self.e, self.f]
             .iter()
             .all(|value| value.is_finite())
@@ -2660,7 +4187,7 @@ enum ContentValue {
     Name(String),
     String(Vec<u8>),
     Array(Vec<ContentValue>),
-    Dictionary,
+    Dictionary(BTreeMap<String, ContentValue>),
 }
 
 enum ContentToken {
@@ -2690,7 +4217,7 @@ impl<'a> ContentLexer<'a> {
             b'<' if self.bytes.get(self.cursor + 1) != Some(&b'<') => {
                 ContentToken::Operand(ContentValue::String(self.parse_hex_string()?))
             }
-            b'<' => ContentToken::Operand(self.parse_dictionary()?),
+            b'<' => ContentToken::Operand(self.parse_dictionary(0)?),
             b'[' => ContentToken::Operand(ContentValue::Array(self.parse_array()?)),
             b'+' | b'-' | b'.' | b'0'..=b'9' => {
                 ContentToken::Operand(ContentValue::Number(self.parse_number()?))
@@ -2719,7 +4246,7 @@ impl<'a> ContentLexer<'a> {
                 Some(b'<') if self.bytes.get(self.cursor + 1) != Some(&b'<') => {
                     values.push(ContentValue::String(self.parse_hex_string()?));
                 }
-                Some(b'<') => values.push(self.parse_dictionary()?),
+                Some(b'<') => values.push(self.parse_dictionary(0)?),
                 Some(b'/') => values.push(ContentValue::Name(self.parse_name()?)),
                 Some(b'+' | b'-' | b'.' | b'0'..=b'9') => {
                     values.push(ContentValue::Number(self.parse_number()?));
@@ -2730,47 +4257,44 @@ impl<'a> ContentLexer<'a> {
         }
     }
 
-    fn parse_dictionary(&mut self) -> Result<ContentValue, DocsightError> {
+    fn parse_dictionary(&mut self, depth: usize) -> Result<ContentValue, DocsightError> {
+        if depth >= MAX_STRING_DEPTH {
+            return Err(DocsightError::ResourceLimit {
+                resource: "PDF inline dictionary depth".to_owned(),
+                limit: MAX_STRING_DEPTH as u64,
+            });
+        }
         if self.bytes.get(self.cursor..self.cursor + 2) != Some(b"<<") {
             return Err(malformed("invalid inline PDF dictionary"));
         }
         self.cursor += 2;
-        let mut depth = 1usize;
+        let mut entries = BTreeMap::new();
         while self.cursor < self.bytes.len() {
             self.skip_space_and_comments();
-            if self.cursor >= self.bytes.len() {
-                break;
-            }
-            if self.bytes.get(self.cursor..self.cursor + 2) == Some(b"<<") {
-                depth = depth
-                    .checked_add(1)
-                    .ok_or_else(|| malformed("PDF dictionary depth overflow"))?;
-                if depth > MAX_STRING_DEPTH {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "PDF inline dictionary depth".to_owned(),
-                        limit: MAX_STRING_DEPTH as u64,
-                    });
-                }
+            if self.bytes.get(self.cursor..self.cursor + 2) == Some(b">>") {
                 self.cursor += 2;
-            } else if self.bytes.get(self.cursor..self.cursor + 2) == Some(b">>") {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| malformed("unbalanced inline PDF dictionary"))?;
-                self.cursor += 2;
-                if depth == 0 {
-                    return Ok(ContentValue::Dictionary);
-                }
-            } else {
-                match self.peek() {
-                    Some(b'(') => {
-                        self.parse_string()?;
-                    }
-                    Some(b'<') => {
-                        self.parse_hex_string()?;
-                    }
-                    _ => self.cursor += 1,
-                }
+                return Ok(ContentValue::Dictionary(entries));
             }
+            if self.peek() != Some(b'/') {
+                return Err(malformed("inline PDF dictionary key must be a name"));
+            }
+            let key = self.parse_name()?;
+            self.skip_space_and_comments();
+            let value = match self.peek() {
+                Some(b'/') => ContentValue::Name(self.parse_name()?),
+                Some(b'(') => ContentValue::String(self.parse_string()?),
+                Some(b'<') if self.bytes.get(self.cursor + 1) != Some(&b'<') => {
+                    ContentValue::String(self.parse_hex_string()?)
+                }
+                Some(b'<') => self.parse_dictionary(depth + 1)?,
+                Some(b'[') => ContentValue::Array(self.parse_array()?),
+                Some(b'+' | b'-' | b'.' | b'0'..=b'9') => {
+                    ContentValue::Number(self.parse_number()?)
+                }
+                Some(_) => ContentValue::Name(self.parse_operator()?),
+                None => return Err(malformed("unterminated inline PDF dictionary")),
+            };
+            entries.insert(key, value);
         }
         Err(malformed("unterminated inline PDF dictionary"))
     }
@@ -2972,6 +4496,25 @@ pub(crate) fn fonts_from_resources(
     decode_stream_value: impl Fn(&Value) -> Result<Vec<u8>, DocsightError>,
     font_cache: &FontCache,
 ) -> Result<BTreeMap<String, Rc<FontInfo>>, DocsightError> {
+    let mut visited_type3 = BTreeSet::new();
+    fonts_from_resources_inner(
+        resources,
+        &resolve,
+        &decode_stream_value,
+        font_cache,
+        &mut visited_type3,
+        0,
+    )
+}
+
+fn fonts_from_resources_inner(
+    resources: &BTreeMap<String, Value>,
+    resolve: &impl Fn(&Value) -> Result<Value, DocsightError>,
+    decode_stream_value: &impl Fn(&Value) -> Result<Vec<u8>, DocsightError>,
+    font_cache: &FontCache,
+    visited_type3: &mut BTreeSet<ObjectRef>,
+    type3_depth: usize,
+) -> Result<BTreeMap<String, Rc<FontInfo>>, DocsightError> {
     let font_value = match resources.get("Font") {
         Some(value) => resolve(value)?,
         None => return Ok(BTreeMap::new()),
@@ -3081,15 +4624,20 @@ pub(crate) fn fonts_from_resources(
             Some(value) => Some(resolve(value)?),
             None => None,
         };
-        let mut simple_widths = None;
+        let descriptor = match descriptor_value {
+            Some(value) => match resolve(value)? {
+                Value::Dict(descriptor) => Some(descriptor),
+                _ => return Err(malformed("FontDescriptor must resolve to a dictionary")),
+            },
+            None => None,
+        };
+        let simple_widths = if descendant.is_none() {
+            parse_simple_widths(&dict, descriptor.as_ref(), resolve)?
+        } else {
+            None
+        };
         let mut outline = None;
-        if let Some(value) = descriptor_value {
-            let Value::Dict(descriptor) = resolve(value)? else {
-                return Err(malformed("FontDescriptor must resolve to a dictionary"));
-            };
-            if descendant.is_none() {
-                simple_widths = parse_simple_widths(&dict, &descriptor, &resolve)?;
-            }
+        if let Some(descriptor) = &descriptor {
             let files: Vec<_> = ["FontFile", "FontFile2", "FontFile3"]
                 .into_iter()
                 .filter_map(|key| descriptor.get(key).map(|value| (key, value)))
@@ -3102,12 +4650,17 @@ pub(crate) fn fonts_from_resources(
             if let Some((kind, value)) = files.first() {
                 let data = decode_stream_value(value)?;
                 let max_font_bytes = font_cache.max_font_bytes();
+                let program_encoding = if descendant.is_none() {
+                    encoding.as_ref()
+                } else {
+                    None
+                };
                 let program = match *kind {
                     "FontFile2" => FontProgram::parse_with_limit(data, max_font_bytes)?,
                     "FontFile" => FontProgram::postscript_with_limit(
                         data,
                         false,
-                        encoding.as_ref(),
+                        program_encoding,
                         simple_widths,
                         max_font_bytes,
                     )?,
@@ -3122,15 +4675,16 @@ pub(crate) fn fonts_from_resources(
                                 FontProgram::postscript_with_limit(
                                     data,
                                     true,
-                                    encoding.as_ref(),
+                                    program_encoding,
                                     simple_widths,
                                     max_font_bytes,
                                 )?
                             }
+                            Some(Value::Name(name)) if name == "OpenType" => {
+                                FontProgram::parse_with_limit(data, max_font_bytes)?
+                            }
                             _ => return Err(DocsightError::UnsupportedFeature {
-                                feature:
-                                    "embedded FontFile3 format other than Type1C or CIDFontType0C"
-                                        .to_owned(),
+                                feature: "embedded FontFile3 format other than Type1C, CIDFontType0C, or OpenType".to_owned(),
                             }),
                         }
                     }
@@ -3139,12 +4693,71 @@ pub(crate) fn fonts_from_resources(
                 outline = Some(Rc::new(program));
             }
         }
+        let mut cid_to_gid = None;
+        let mut cid_cmap = None;
+        let cid_identity = match &descendant {
+            Some(descendant) => {
+                let is_identity = match encoding.as_ref() {
+                    Some(Value::Name(name)) if name == "Identity-H" => true,
+                    Some(Value::Stream(_)) => {
+                        let raw_encoding = dict
+                            .get("Encoding")
+                            .ok_or_else(|| malformed("Type0 font has no Encoding"))?;
+                        let cmap_bytes = decode_stream_value(raw_encoding)?;
+                        cid_cmap = Some(Rc::new(parse_cid_cmap(&cmap_bytes)?));
+                        false
+                    }
+                    Some(Value::Name(name)) => {
+                        return Err(DocsightError::UnsupportedFeature {
+                            feature: format!("Type0 PDF font encoding {name}"),
+                        });
+                    }
+                    _ => {
+                        return Err(DocsightError::UnsupportedFeature {
+                            feature: "Type0 PDF font requires Identity-H or a CMap stream encoding"
+                                .to_owned(),
+                        });
+                    }
+                };
+                cid_to_gid = match descendant.get("CIDToGIDMap") {
+                    None => None,
+                    Some(Value::Name(name)) if name == "Identity" => None,
+                    Some(value) => {
+                        let table = decode_stream_value(value)?;
+                        if !table.len().is_multiple_of(2) {
+                            return Err(malformed(
+                                "CIDToGIDMap stream must hold two bytes per CID",
+                            ));
+                        }
+                        if table.len() / 2 > MAX_CID_TO_GID_ENTRIES {
+                            return Err(DocsightError::ResourceLimit {
+                                resource: "PDF CIDToGIDMap entries".to_owned(),
+                                limit: MAX_CID_TO_GID_ENTRIES as u64,
+                            });
+                        }
+                        Some(Rc::new(
+                            table
+                                .chunks_exact(2)
+                                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                                .collect::<Vec<u16>>(),
+                        ))
+                    }
+                };
+                is_identity
+            }
+            None => false,
+        };
         let decoder = match dict.get("ToUnicode").or_else(|| {
             descendant
                 .as_ref()
                 .and_then(|descendant| descendant.get("ToUnicode"))
         }) {
             Some(value) => FontDecoder::ToUnicode(parse_to_unicode(&decode_stream_value(value)?)?),
+            None if subtype == "Type0" && cid_cmap.is_some() => {
+                return Err(DocsightError::UnsupportedFeature {
+                    feature: "Type0 PDF font with non-Identity CMap and no ToUnicode".to_owned(),
+                });
+            }
             None if subtype == "Type0" => match &outline {
                 Some(program) if program.has_glyph_unicode() => {
                     FontDecoder::GlyphIdentity(Rc::clone(program))
@@ -3177,44 +4790,39 @@ pub(crate) fn fonts_from_resources(
                 _ => decoder_from_encoding(encoding.as_ref())?,
             },
         };
-        let mut cid_to_gid = None;
-        let cid_identity = match &descendant {
-            Some(descendant) => {
-                if !matches!(encoding.as_ref(), Some(Value::Name(name)) if name == "Identity-H") {
-                    return Err(DocsightError::UnsupportedFeature {
-                        feature: "CID metrics require Identity-H font encoding".to_owned(),
-                    });
-                }
-                cid_to_gid = match descendant.get("CIDToGIDMap") {
-                    None => None,
-                    Some(Value::Name(name)) if name == "Identity" => None,
-                    Some(value) => {
-                        let table = decode_stream_value(value)?;
-                        if !table.len().is_multiple_of(2) {
-                            return Err(malformed(
-                                "CIDToGIDMap stream must hold two bytes per CID",
-                            ));
-                        }
-                        if table.len() / 2 > MAX_CID_TO_GID_ENTRIES {
-                            return Err(DocsightError::ResourceLimit {
-                                resource: "PDF CIDToGIDMap entries".to_owned(),
-                                limit: MAX_CID_TO_GID_ENTRIES as u64,
-                            });
-                        }
-                        Some(Rc::new(
-                            table
-                                .chunks_exact(2)
-                                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                                .collect::<Vec<u16>>(),
-                        ))
-                    }
-                };
-                true
+        let type3 = if subtype == "Type3"
+            && let Some(char_procs_value) = dict.get("CharProcs")
+        {
+            if type3_depth >= MAX_TYPE3_GLYPH_DEPTH {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "PDF Type3 font resource nesting depth".to_owned(),
+                    limit: MAX_TYPE3_GLYPH_DEPTH as u64,
+                });
             }
-            None => false,
+            if let Some(reference) = reference
+                && !visited_type3.insert(reference)
+            {
+                return Err(malformed("cycle detected in PDF Type3 font resources"));
+            }
+            let type3_result = parse_type3_data(
+                &dict,
+                char_procs_value,
+                encoding.as_ref(),
+                resolve,
+                decode_stream_value,
+                font_cache,
+                visited_type3,
+                type3_depth,
+            );
+            if let Some(reference) = reference {
+                visited_type3.remove(&reference);
+            }
+            Some(Rc::new(type3_result?))
+        } else {
+            None
         };
         let cid_widths = match &descendant {
-            Some(descendant) => Some(CidWidths::parse(descendant, &resolve)?),
+            Some(descendant) => Some(CidWidths::parse(descendant, resolve)?),
             None => None,
         };
         let font = Rc::new(FontInfo {
@@ -3225,7 +4833,9 @@ pub(crate) fn fonts_from_resources(
             simple_widths,
             outline,
             cid_identity,
+            cid_cmap,
             cid_to_gid,
+            type3,
         });
         if let Some(reference) = reference {
             let stream_digest = font_stream_digest(&font);
@@ -3234,6 +4844,289 @@ pub(crate) fn fonts_from_resources(
         fonts.insert(resource_name, font);
     }
     Ok(fonts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_type3_data(
+    dict: &BTreeMap<String, Value>,
+    char_procs_value: &Value,
+    encoding: Option<&Value>,
+    resolve: &impl Fn(&Value) -> Result<Value, DocsightError>,
+    decode_stream_value: &impl Fn(&Value) -> Result<Vec<u8>, DocsightError>,
+    font_cache: &FontCache,
+    visited_type3: &mut BTreeSet<ObjectRef>,
+    type3_depth: usize,
+) -> Result<Type3Data, DocsightError> {
+    let matrix_value = dict
+        .get("FontMatrix")
+        .ok_or_else(|| malformed("Type3 font with CharProcs requires FontMatrix"))?;
+    let Value::Array(matrix_items) = resolve(matrix_value)? else {
+        return Err(malformed("Type3 FontMatrix must be an array"));
+    };
+    if matrix_items.len() != 6 {
+        return Err(malformed("Type3 FontMatrix must hold six numbers"));
+    }
+    let mut font_matrix = [0.0_f32; 6];
+    for (slot, item) in font_matrix.iter_mut().zip(matrix_items.iter()) {
+        *slot = match resolve(item)? {
+            Value::Int(value) => value as f32,
+            Value::Real(value) if value.is_finite() => value,
+            _ => return Err(malformed("Type3 FontMatrix entries must be finite numbers")),
+        };
+    }
+    if (font_matrix[0] * font_matrix[3] - font_matrix[1] * font_matrix[2]).abs() <= f32::EPSILON {
+        return Err(malformed("Type3 FontMatrix is singular"));
+    }
+    let Value::Dict(char_procs_dict) = resolve(char_procs_value)? else {
+        return Err(malformed("Type3 CharProcs must be a dictionary"));
+    };
+    let mut char_procs = BTreeMap::new();
+    for (glyph_name, stream_value) in char_procs_dict {
+        let bytes = decode_stream_value(&stream_value)?;
+        char_procs.insert(glyph_name, bytes);
+    }
+    let glyph_names = raw_encoding_glyph_names(encoding)?;
+    let resources = match dict.get("Resources") {
+        Some(value) => {
+            let Value::Dict(raw_dict) = resolve(value)? else {
+                return Err(malformed("Type3 Resources must be a dictionary"));
+            };
+            let fonts = fonts_from_resources_inner(
+                &raw_dict,
+                resolve,
+                decode_stream_value,
+                font_cache,
+                visited_type3,
+                type3_depth + 1,
+            )?;
+            let ext_graphics_states = ext_graphics_states_from_resources_inner(
+                &raw_dict,
+                resolve,
+                decode_stream_value,
+                font_cache,
+                visited_type3,
+                type3_depth + 1,
+            )?;
+            Some(Rc::new(Type3Resources {
+                fonts,
+                ext_graphics_states: ext_graphics_states.states,
+                raw_resources: Rc::new(raw_dict),
+            }))
+        }
+        None => None,
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"docsight-type3/v1");
+    for value in font_matrix {
+        digest.update(value.to_bits().to_le_bytes());
+    }
+    for (code, name) in glyph_names.iter().enumerate() {
+        if let Some(name) = name {
+            digest.update([code as u8]);
+            digest.update((name.len() as u32).to_le_bytes());
+            digest.update(name.as_bytes());
+        }
+    }
+    for (name, bytes) in &char_procs {
+        digest.update((name.len() as u32).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    let font_key = digest
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+            out
+        });
+    Ok(Type3Data {
+        font_matrix,
+        char_procs,
+        glyph_names,
+        resources,
+        font_key,
+    })
+}
+
+fn raw_encoding_glyph_names(
+    encoding: Option<&Value>,
+) -> Result<[Option<String>; 256], DocsightError> {
+    let mut names: [Option<String>; 256] = std::array::from_fn(|_| None);
+    let fill_named =
+        |base: &str, target: &mut [Option<String>; 256]| -> Result<(), DocsightError> {
+            for (code, slot) in target.iter_mut().enumerate() {
+                if let Some(ch) = named_encoding_character(base, code as u8)?
+                    && let Some(glyph) = character_glyph_name(ch)
+                {
+                    *slot = Some(glyph.to_owned());
+                }
+            }
+            Ok(())
+        };
+    match encoding {
+        None => Ok(names),
+        Some(Value::Name(base)) => {
+            fill_named(base, &mut names)?;
+            Ok(names)
+        }
+        Some(Value::Dict(dict)) => {
+            let base = match dict.get("BaseEncoding") {
+                Some(Value::Name(name)) => name.as_str(),
+                None => "StandardEncoding",
+                _ => return Err(malformed("Type3 BaseEncoding must be a name")),
+            };
+            fill_named(base, &mut names)?;
+            if let Some(differences) = dict.get("Differences") {
+                let Value::Array(items) = differences else {
+                    return Err(malformed("Type3 Encoding Differences must be an array"));
+                };
+                let mut code: Option<usize> = None;
+                for item in items {
+                    match item {
+                        Value::Int(start) if (0..256).contains(start) => {
+                            code = Some(*start as usize);
+                        }
+                        Value::Int(_) => {
+                            return Err(malformed("Differences code is out of range"));
+                        }
+                        Value::Name(glyph_name) => {
+                            let slot = code.ok_or_else(|| {
+                                malformed("Differences must start with a character code")
+                            })?;
+                            if slot >= 256 {
+                                return Err(malformed("Differences code is out of range"));
+                            }
+                            names[slot] = Some(glyph_name.clone());
+                            code = Some(slot + 1);
+                        }
+                        _ => {
+                            return Err(malformed("Differences must hold codes and glyph names"));
+                        }
+                    }
+                }
+            }
+            Ok(names)
+        }
+        Some(_) => Err(malformed("Type3 Encoding must be a name or dictionary")),
+    }
+}
+
+fn parse_cid_cmap(bytes: &[u8]) -> Result<CidCMap, DocsightError> {
+    let tokens = tokenize_cmap(bytes)?;
+    let mut ranges = Vec::new();
+    let mut buckets: [Vec<(u32, u16)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut cursor = 0_usize;
+    while cursor < tokens.len() {
+        match tokens.get(cursor) {
+            Some(CMapToken::Keyword(keyword)) if keyword == "usecmap" => {
+                return Err(DocsightError::UnsupportedFeature {
+                    feature: "CID CMap usecmap inheritance".to_owned(),
+                });
+            }
+            Some(CMapToken::Keyword(keyword)) if keyword == "/WMode" => {
+                if let Some(CMapToken::Integer(mode)) = tokens.get(cursor + 1)
+                    && *mode != 0
+                {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: "vertical CID CMap writing mode".to_owned(),
+                    });
+                }
+                cursor += 1;
+            }
+            Some(CMapToken::Keyword(keyword)) if keyword == "begincodespacerange" => {
+                let count = preceding_count(&tokens, cursor)?;
+                cursor += 1;
+                for _ in 0..count {
+                    let start = cmap_hex(&tokens, cursor)?;
+                    let end = cmap_hex(&tokens, cursor + 1)?;
+                    let (code_len, start_val, end_val) = cmap_code_range_bounds(start, end)?;
+                    ranges.push(CidCodeRange {
+                        code_len,
+                        start: u32::try_from(start_val)
+                            .map_err(|_| malformed("CID codespace bound overflows u32"))?,
+                        end: u32::try_from(end_val)
+                            .map_err(|_| malformed("CID codespace bound overflows u32"))?,
+                    });
+                    cursor += 2;
+                }
+            }
+            Some(CMapToken::Keyword(keyword)) if keyword == "begincidchar" => {
+                let count = preceding_count(&tokens, cursor)?;
+                cursor += 1;
+                for _ in 0..count {
+                    let source = cmap_hex(&tokens, cursor)?;
+                    if source.is_empty() || source.len() > 4 {
+                        return Err(malformed("CID CMap source code has invalid width"));
+                    }
+                    let cid = match tokens.get(cursor + 1) {
+                        Some(CMapToken::Integer(val)) => u16::try_from(*val)
+                            .map_err(|_| malformed("CID CMap target exceeds 65535"))?,
+                        _ => return Err(malformed("CID CMap cidchar target must be an integer")),
+                    };
+                    let code = pack_code_be(source);
+                    let seen_key = ((source.len() as u64) << 32) | u64::from(code);
+                    if !seen.insert(seen_key) {
+                        return Err(malformed("CID CMap contains duplicate source codes"));
+                    }
+                    buckets[source.len() - 1].push((code, cid));
+                    cursor += 2;
+                }
+            }
+            Some(CMapToken::Keyword(keyword)) if keyword == "begincidrange" => {
+                let count = preceding_count(&tokens, cursor)?;
+                cursor += 1;
+                for _ in 0..count {
+                    let start = cmap_hex(&tokens, cursor)?;
+                    let end = cmap_hex(&tokens, cursor + 1)?;
+                    let cid_start = match tokens.get(cursor + 2) {
+                        Some(CMapToken::Integer(val)) => u16::try_from(*val)
+                            .map_err(|_| malformed("CID CMap target exceeds 65535"))?,
+                        _ => return Err(malformed("CID CMap cidrange target must be an integer")),
+                    };
+                    let (code_len, start_val, end_val) = cmap_code_range_bounds(start, end)?;
+                    let span = end_val
+                        .checked_sub(start_val)
+                        .ok_or_else(|| malformed("CID CMap range underflows"))?;
+                    for offset in 0..=span {
+                        let cid = u16::try_from(u64::from(cid_start) + offset)
+                            .map_err(|_| malformed("CID CMap range exceeds 65535"))?;
+                        let code = u32::try_from(start_val + offset)
+                            .map_err(|_| malformed("CID CMap code exceeds u32"))?;
+                        let seen_key = ((code_len as u64) << 32) | u64::from(code);
+                        if !seen.insert(seen_key) {
+                            return Err(malformed("CID CMap contains duplicate source codes"));
+                        }
+                        buckets[code_len - 1].push((code, cid));
+                    }
+                    cursor += 3;
+                }
+            }
+            _ => cursor += 1,
+        }
+    }
+    if seen.is_empty() {
+        return Err(malformed("CID CMap has no character-to-CID mappings"));
+    }
+    let mut tables: SmallVec<[CidCMapTable; 2]> = SmallVec::new();
+    for (width_minus_one, mut entries) in buckets.into_iter().enumerate().rev() {
+        if entries.is_empty() {
+            continue;
+        }
+        entries.sort_unstable_by_key(|&(code, _)| code);
+        tables.push(CidCMapTable {
+            code_len: width_minus_one + 1,
+            entries,
+        });
+    }
+    let min_code_len = tables.last().map_or(1, |table| table.code_len);
+    Ok(CidCMap {
+        ranges,
+        tables,
+        min_code_len,
+    })
 }
 
 pub(crate) struct ExtGraphicsStates {
@@ -3245,6 +5138,25 @@ pub(crate) fn ext_graphics_states_from_resources(
     resolve: impl Fn(&Value) -> Result<Value, DocsightError>,
     decode_stream_value: impl Fn(&Value) -> Result<Vec<u8>, DocsightError>,
     font_cache: &FontCache,
+) -> Result<ExtGraphicsStates, DocsightError> {
+    let mut visited_type3 = BTreeSet::new();
+    ext_graphics_states_from_resources_inner(
+        resources,
+        &resolve,
+        &decode_stream_value,
+        font_cache,
+        &mut visited_type3,
+        0,
+    )
+}
+
+fn ext_graphics_states_from_resources_inner(
+    resources: &BTreeMap<String, Value>,
+    resolve: &impl Fn(&Value) -> Result<Value, DocsightError>,
+    decode_stream_value: &impl Fn(&Value) -> Result<Vec<u8>, DocsightError>,
+    font_cache: &FontCache,
+    visited_type3: &mut BTreeSet<ObjectRef>,
+    type3_depth: usize,
 ) -> Result<ExtGraphicsStates, DocsightError> {
     let Some(resource_value) = resources.get("ExtGState") else {
         return Ok(ExtGraphicsStates {
@@ -3292,7 +5204,7 @@ pub(crate) fn ext_graphics_states_from_resources(
                     }
                     state.miter_limit = Some(limit);
                 }
-                "D" => state.dash = Some(ext_dash(&resolve(&value)?, &resolve)?),
+                "D" => state.dash = Some(ext_dash(&resolve(&value)?, resolve)?),
                 "Font" => {
                     let Value::Array(values) = resolve(&value)? else {
                         return Err(malformed("ExtGState Font must be an array"));
@@ -3308,11 +5220,13 @@ pub(crate) fn ext_graphics_states_from_resources(
                             values[0].clone(),
                         )])),
                     )]);
-                    let mut fonts = fonts_from_resources(
+                    let mut fonts = fonts_from_resources_inner(
                         &font_resources,
-                        |font_value| resolve(font_value),
-                        |font_value| decode_stream_value(font_value),
+                        resolve,
+                        decode_stream_value,
                         font_cache,
+                        visited_type3,
+                        type3_depth,
                     )?;
                     let font = fonts
                         .remove("ExtGStateFont")
@@ -3349,14 +5263,13 @@ pub(crate) fn ext_graphics_states_from_resources(
                     state.ignored_keys.insert(key);
                 }
                 "BM" => {
-                    state.blend_modes = Some(non_normal_blend_modes(&resolve(&value)?)?);
+                    let (mode, unsupported) = parse_blend_modes(&resolve(&value)?)?;
+                    state.blend_mode = Some(mode);
+                    state.blend_modes = Some(unsupported);
                 }
-                "SMask" => match resolve(&value)? {
-                    Value::Name(value) if value == "None" => state.soft_mask = Some(false),
-                    _ => {
-                        state.soft_mask = Some(true);
-                    }
-                },
+                "SMask" => {
+                    state.soft_mask_raw = Some(parse_ext_soft_mask(&value, resolve)?);
+                }
                 "AIS" => match resolve(&value)? {
                     Value::Bool(false) => {}
                     Value::Bool(true) => {
@@ -3442,17 +5355,35 @@ fn ext_dash(
     Ok((dash, phase))
 }
 
-fn non_normal_blend_modes(value: &Value) -> Result<Vec<String>, DocsightError> {
+fn supported_blend_mode(name: &str) -> Option<BlendMode> {
+    match name {
+        "Normal" | "Compatible" => Some(BlendMode::Normal),
+        "Multiply" => Some(BlendMode::Multiply),
+        "Screen" => Some(BlendMode::Screen),
+        "Overlay" => Some(BlendMode::Overlay),
+        _ => None,
+    }
+}
+
+fn parse_blend_modes(value: &Value) -> Result<(BlendMode, Vec<String>), DocsightError> {
     match value {
-        Value::Name(value) if value == "Normal" || value == "Compatible" => Ok(Vec::new()),
+        Value::Name(name) => match supported_blend_mode(name) {
+            Some(mode) => Ok((mode, Vec::new())),
+            None => Ok((BlendMode::Normal, vec![name.clone()])),
+        },
         Value::Array(values) => {
-            let mut modes = Vec::new();
+            if values.is_empty() {
+                return Err(malformed("ExtGState BM array cannot be empty"));
+            }
+            let mut unsupported = Vec::new();
             for value in values {
                 match value {
-                    Value::Name(name) if name == "Normal" || name == "Compatible" => {}
                     Value::Name(name) => {
-                        if !modes.contains(name) {
-                            modes.push(name.clone());
+                        if let Some(mode) = supported_blend_mode(name) {
+                            return Ok((mode, Vec::new()));
+                        }
+                        if !unsupported.contains(name) {
+                            unsupported.push(name.clone());
                         }
                     }
                     _ => {
@@ -3460,10 +5391,59 @@ fn non_normal_blend_modes(value: &Value) -> Result<Vec<String>, DocsightError> {
                     }
                 }
             }
-            Ok(modes)
+            Ok((BlendMode::Normal, unsupported))
         }
-        Value::Name(value) => Ok(vec![value.clone()]),
         _ => Err(malformed("ExtGState BM must be a name or name array")),
+    }
+}
+
+fn parse_ext_soft_mask(
+    value: &Value,
+    resolve: &impl Fn(&Value) -> Result<Value, DocsightError>,
+) -> Result<SoftMaskEntry, DocsightError> {
+    let resolved = resolve(value)?;
+    match resolved {
+        Value::Name(name) if name == "None" => Ok(SoftMaskEntry::None),
+        Value::Dict(dict) => {
+            if let Some(type_val) = dict.get("Type") {
+                match resolve(type_val)? {
+                    Value::Name(name) if name == "Mask" => {}
+                    _ => return Ok(SoftMaskEntry::Unsupported),
+                }
+            }
+            let subtype = match dict.get("S") {
+                Some(s_val) => match resolve(s_val)? {
+                    Value::Name(name) if name == "Alpha" => SoftMaskSubtype::Alpha,
+                    Value::Name(name) if name == "Luminosity" => SoftMaskSubtype::Luminosity,
+                    _ => return Ok(SoftMaskEntry::Unsupported),
+                },
+                None => return Ok(SoftMaskEntry::Unsupported),
+            };
+            let Some(group) = dict.get("G").cloned() else {
+                return Ok(SoftMaskEntry::Unsupported);
+            };
+            let backdrop = match dict.get("BC") {
+                Some(bc_val) => match resolve(bc_val)? {
+                    Value::Array(items) => {
+                        let mut components = Vec::with_capacity(items.len());
+                        for item in &items {
+                            components.push(ext_number(&resolve(item)?)?);
+                        }
+                        Some(components)
+                    }
+                    _ => return Ok(SoftMaskEntry::Unsupported),
+                },
+                None => None,
+            };
+            let transfer = dict.get("TR").cloned();
+            Ok(SoftMaskEntry::Valid(RawSoftMask {
+                subtype,
+                group,
+                backdrop,
+                transfer,
+            }))
+        }
+        _ => Ok(SoftMaskEntry::Unsupported),
     }
 }
 
@@ -3522,6 +5502,21 @@ impl CidWidths {
         Ok(Self { default, widths })
     }
 
+    fn width_for(&self, cid: u16) -> f32 {
+        self.widths.get(&cid).copied().unwrap_or(self.default)
+    }
+
+    fn advance_cids(&self, cids: &[u16]) -> Result<f32, DocsightError> {
+        let mut width = 0.0;
+        for &cid in cids {
+            width += self.width_for(cid);
+            if !width.is_finite() {
+                return Err(malformed("CID text width overflow"));
+            }
+        }
+        Ok(width)
+    }
+
     fn advance(&self, bytes: &[u8]) -> Result<f32, DocsightError> {
         if !bytes.len().is_multiple_of(2) {
             return Err(malformed(
@@ -3531,7 +5526,7 @@ impl CidWidths {
         let mut width = 0.0;
         for code in bytes.chunks_exact(2) {
             let code = u16::from_be_bytes([code[0], code[1]]);
-            width += self.widths.get(&code).copied().unwrap_or(self.default);
+            width += self.width_for(code);
             if !width.is_finite() {
                 return Err(malformed("CID text width overflow"));
             }
@@ -3635,7 +5630,9 @@ mod cid_width_tests {
                 simple_widths: None,
                 outline: None,
                 cid_identity: false,
+                cid_cmap: None,
                 cid_to_gid: None,
+                type3: None,
             })
         };
         let font_a = make_font("Alpha");
@@ -3841,10 +5838,10 @@ impl ToUnicodeMap {
                 let Some(end) = cursor.checked_add(table.code_len) else {
                     continue;
                 };
-                let Some(slice) = bytes.get(cursor..end) else {
+                let Some(code_bytes) = bytes.get(cursor..end) else {
                     continue;
                 };
-                let code = pack_code_be(slice);
+                let code = pack_code_be(code_bytes);
                 if let Ok(index) = table
                     .entries
                     .binary_search_by_key(&code, |entry| entry.code)
@@ -3882,7 +5879,7 @@ fn pack_code_be(bytes: &[u8]) -> u32 {
 
 fn parse_simple_widths(
     dict: &BTreeMap<String, Value>,
-    descriptor: &BTreeMap<String, Value>,
+    descriptor: Option<&BTreeMap<String, Value>>,
     resolve: &impl Fn(&Value) -> Result<Value, DocsightError>,
 ) -> Result<Option<[f32; 256]>, DocsightError> {
     let Some(value) = dict.get("Widths") else {
@@ -3909,7 +5906,7 @@ fn parse_simple_widths(
             "simple font Widths does not match FirstChar and LastChar",
         ));
     }
-    let missing = match descriptor.get("MissingWidth") {
+    let missing = match descriptor.and_then(|descriptor| descriptor.get("MissingWidth")) {
         Some(value) => font_width(&resolve(value)?)?,
         None => 0.0,
     };

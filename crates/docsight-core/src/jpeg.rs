@@ -13,6 +13,21 @@ pub struct DecodedGrayImage {
     pub luma: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JpegRawColor {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedJpegRaw {
+    pub width: u32,
+    pub height: u32,
+    pub color: JpegRawColor,
+    pub samples: Vec<u8>,
+}
+
 pub fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
     decode_jpeg_with_limit(bytes, None)
 }
@@ -38,6 +53,66 @@ pub fn decode_jpeg_luma_with_limit(
         width,
         height,
         luma,
+    })
+}
+
+pub fn decode_jpeg_raw_with_limit(
+    bytes: &[u8],
+    max_pixels: Option<u64>,
+) -> Result<DecodedJpegRaw, DocsightError> {
+    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Err(malformed_image("data does not start with a JPEG signature"));
+    }
+    let maximum_dimension = max_pixels
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    let options = DecoderOptions::new_safe()
+        .set_use_unsafe(false)
+        .set_strict_mode(true)
+        .set_max_width(maximum_dimension)
+        .set_max_height(maximum_dimension)
+        .jpeg_set_max_scans(MAX_JPEG_SCANS);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| malformed_image(error.to_string()))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| malformed_image("decoded headers have no dimensions"))?;
+    let input_color = decoder
+        .input_colorspace()
+        .ok_or_else(|| malformed_image("decoded headers have no colorspace"))?;
+    let (out_color, raw_color, channels) = match input_color {
+        ColorSpace::Luma | ColorSpace::LumaA => (ColorSpace::Luma, JpegRawColor::Gray, 1),
+        ColorSpace::CMYK | ColorSpace::YCCK => (ColorSpace::CMYK, JpegRawColor::Cmyk, 4),
+        _ => (ColorSpace::RGB, JpegRawColor::Rgb, 3),
+    };
+    let (width, height, expected_bytes) =
+        validated_dimensions(width, height, channels, max_pixels)?;
+    let options = DecoderOptions::new_safe()
+        .set_use_unsafe(false)
+        .set_strict_mode(true)
+        .set_max_width(maximum_dimension)
+        .set_max_height(maximum_dimension)
+        .jpeg_set_max_scans(MAX_JPEG_SCANS)
+        .jpeg_set_out_colorspace(out_color);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| malformed_image(error.to_string()))?;
+    let samples = decoder
+        .decode()
+        .map_err(|error| malformed_image(error.to_string()))?;
+    if samples.len() != expected_bytes {
+        return Err(malformed_image(
+            "decoded pixels do not match the declared dimensions",
+        ));
+    }
+    Ok(DecodedJpegRaw {
+        width,
+        height,
+        color: raw_color,
+        samples,
     })
 }
 

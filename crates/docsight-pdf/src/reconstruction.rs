@@ -114,7 +114,10 @@ pub(crate) fn reconstruct_page_semantics(
     }
 
     let remaining_run_indices: Vec<usize> = (0..text_runs.len())
-        .filter(|idx| !covered_span_indices.contains(idx))
+        .filter(|idx| {
+            !covered_span_indices.contains(idx)
+                && text_runs[*idx].artifact_watermark_group.is_none()
+        })
         .collect();
 
     let lines = cluster_runs_into_lines(text_runs, &remaining_run_indices);
@@ -617,7 +620,9 @@ fn merge_contiguous_runs_for_spans(runs: &[TextRun]) -> Vec<TextSpanItem> {
     if runs.is_empty() {
         return Vec::new();
     }
-    let mut sorted_indices: Vec<usize> = (0..runs.len()).collect();
+    let mut sorted_indices: Vec<usize> = (0..runs.len())
+        .filter(|idx| runs[*idx].artifact_watermark_group.is_none())
+        .collect();
     sorted_indices.sort_by(|&a, &b| {
         runs[a]
             .bbox
@@ -734,6 +739,13 @@ mod ruling_tests {
                     clips: ClipStack::new(),
                     glyphs: Vec::new(),
                     visual_issues: Vec::new(),
+                    type3_rendered: false,
+                    blend_mode: crate::graphics::BlendMode::Normal,
+                    soft_mask: None,
+                    fill_pattern: None,
+                    stroke_pattern: None,
+                    text_angle_deg: 0.0,
+                    artifact_watermark_group: None,
                 });
             }
         }

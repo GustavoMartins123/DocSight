@@ -193,10 +193,9 @@ pub(crate) fn parse_xref_from_source(
     }
     let mut header = [0_u8; 9];
     read_exact_source(&*source, 0, &mut header)?;
-    if !header.starts_with(b"%PDF-1.")
-        || !header[7].is_ascii_digit()
-        || !matches!(header[8], b'\r' | b'\n')
-    {
+    let valid_v1 = header.starts_with(b"%PDF-1.") && header[7].is_ascii_digit();
+    let valid_v2 = header.starts_with(b"%PDF-2.0");
+    if !(valid_v1 || valid_v2) || !matches!(header[8], b'\r' | b'\n') {
         return Err(malformed("missing PDF header"));
     }
     let eof_marker = b"%%EOF";
