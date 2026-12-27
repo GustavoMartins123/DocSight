@@ -10,11 +10,13 @@ pub use find::{
     find_with_reader_streaming_with_limit,
 };
 
+use crate::find::MAX_FIND_REGEX_BYTES;
 use docsight_core::{
     Block, BlockContent, BlockContinuation, BlockKind, Diagnostic, DocsightError, Document,
-    DocumentFormat, DocumentObject, FxHashMap, ObjectId, Overlay, OverlayKind, Rect, SpatialEntry,
-    SpatialEntryKind, SpatialSidecarIndex, SpatialSidecarReader,
+    DocumentFormat, DocumentObject, FxHashMap, Hyperlink, ObjectId, Overlay, OverlayKind, Rect,
+    SpatialEntry, SpatialSidecarIndex, SpatialSidecarReader, StructureNode, TableCell,
 };
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const RESOLVE_MATCHING: &str = "normalized_lexical";
 const RESOLVE_THRESHOLD: f64 = 0.35;
 const RESOLVE_AMBIGUITY_MARGIN: f64 = 0.03;
+const MAX_DQL_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +120,10 @@ struct Candidate {
     style_id: Option<String>,
     alt_text: Option<String>,
     note_anchor_path: Option<String>,
+    is_caption: bool,
+    cell_row: Option<u32>,
+    cell_col: Option<u32>,
+    link_target: Option<String>,
 }
 
 impl Candidate {
@@ -226,6 +233,836 @@ impl SpatialIndexSource<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CandidateScope {
+    include_blocks_and_overlays: bool,
+    include_table_cells: bool,
+    include_hyperlinks: bool,
+    include_struct_captions: bool,
+}
+
+impl CandidateScope {
+    const PRIMARY: Self = Self {
+        include_blocks_and_overlays: true,
+        include_table_cells: false,
+        include_hyperlinks: false,
+        include_struct_captions: false,
+    };
+
+    fn for_selector(kind: SelectorKind) -> Self {
+        match kind {
+            SelectorKind::TableCell => Self {
+                include_blocks_and_overlays: false,
+                include_table_cells: true,
+                include_hyperlinks: false,
+                include_struct_captions: false,
+            },
+            SelectorKind::Hyperlink => Self {
+                include_blocks_and_overlays: false,
+                include_table_cells: false,
+                include_hyperlinks: true,
+                include_struct_captions: false,
+            },
+            SelectorKind::Caption => Self {
+                include_blocks_and_overlays: true,
+                include_table_cells: false,
+                include_hyperlinks: false,
+                include_struct_captions: true,
+            },
+            _ => Self::PRIMARY,
+        }
+    }
+
+    fn for_query(node: &QueryNode) -> Self {
+        let mut scope = Self::PRIMARY;
+        collect_query_scope(node, &mut scope);
+        scope
+    }
+}
+
+fn collect_query_scope(node: &QueryNode, scope: &mut CandidateScope) {
+    match node {
+        QueryNode::Select(selector) => add_selector_scope(selector.kind, scope),
+        QueryNode::Spatial {
+            selector,
+            reference,
+            ..
+        } => {
+            add_selector_scope(selector.kind, scope);
+            add_selector_scope(reference.kind, scope);
+        }
+        QueryNode::DistanceTo { selector, .. } => add_selector_scope(selector.kind, scope),
+        QueryNode::Not(inner) => collect_query_scope(inner, scope),
+        QueryNode::And(left, right) | QueryNode::Or(left, right) => {
+            collect_query_scope(left, scope);
+            collect_query_scope(right, scope);
+        }
+        QueryNode::Scoped { expr, .. } => collect_query_scope(expr, scope),
+    }
+}
+
+fn add_selector_scope(kind: SelectorKind, scope: &mut CandidateScope) {
+    match kind {
+        SelectorKind::TableCell => scope.include_table_cells = true,
+        SelectorKind::Hyperlink => scope.include_hyperlinks = true,
+        SelectorKind::Caption => scope.include_struct_captions = true,
+        _ => {}
+    }
+}
+
+struct CaptionInfo {
+    block_ids: BTreeSet<ObjectId>,
+    struct_candidates: Vec<Candidate>,
+}
+
+struct CaptionEntry {
+    id: ObjectId,
+    geometries: Vec<(u32, Rect)>,
+    projection: LexicalProjection,
+}
+
+struct CandidateIndex<'a> {
+    document: &'a Document,
+    spatial: Option<SpatialIndexSource<'a>>,
+    caption_info: Option<CaptionInfo>,
+    page_max_orders: FxHashMap<u32, u32>,
+}
+
+impl<'a> CandidateIndex<'a> {
+    fn new(document: &'a Document, spatial: Option<SpatialIndexSource<'a>>) -> Self {
+        Self {
+            document,
+            spatial,
+            caption_info: None,
+            page_max_orders: FxHashMap::default(),
+        }
+    }
+
+    fn validate_object_count(&self) -> Result<usize, DocsightError> {
+        let overlays = self
+            .document
+            .pages
+            .iter()
+            .try_fold(0_usize, |total, page| {
+                total
+                    .checked_add(page.overlays.len())
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "semantic viewport objects".to_owned(),
+                        limit: usize::MAX as u64,
+                    })
+            })?;
+        self.document
+            .blocks
+            .len()
+            .checked_add(overlays)
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "semantic viewport objects".to_owned(),
+                limit: usize::MAX as u64,
+            })
+    }
+
+    fn ensure_caption_info(&mut self) -> Result<&CaptionInfo, DocsightError> {
+        if self.caption_info.is_none() {
+            let built = build_caption_info(self.document, &mut self.page_max_orders)?;
+            self.caption_info = Some(built);
+        }
+        let info = self.caption_info.get_or_insert_with(|| CaptionInfo {
+            block_ids: BTreeSet::new(),
+            struct_candidates: Vec::new(),
+        });
+        Ok(info)
+    }
+
+    fn has_pdf_caption_evidence(&mut self) -> Result<bool, DocsightError> {
+        let has_struct_caption = {
+            let info = self.ensure_caption_info()?;
+            !info.block_ids.is_empty() || !info.struct_candidates.is_empty()
+        };
+        if has_struct_caption {
+            return Ok(true);
+        }
+        Ok(self.document.blocks.iter().any(|block| {
+            block.kind == BlockKind::Paragraph
+                && matches!(
+                    &block.content,
+                    BlockContent::Paragraph(paragraph)
+                        if paragraph
+                            .style_id
+                            .as_deref()
+                            .is_some_and(|style| style.eq_ignore_ascii_case("caption"))
+                )
+        }))
+    }
+
+    fn page_max_block_order(&mut self, page_number: u32) -> u32 {
+        let document = self.document;
+        *self.page_max_orders.entry(page_number).or_insert_with(|| {
+            document
+                .blocks_on_page(page_number)
+                .map(|block| block.reading_order)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    fn overlay_reading_order(
+        &mut self,
+        page_number: u32,
+        overlay_index: usize,
+    ) -> Result<u32, DocsightError> {
+        let max_order = self.page_max_block_order(page_number);
+        let index = u32::try_from(overlay_index + 1).map_err(|_| DocsightError::ResourceLimit {
+            resource: "page overlays".to_owned(),
+            limit: u64::from(u32::MAX),
+        })?;
+        max_order
+            .checked_add(index)
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "page overlay reading order".to_owned(),
+                limit: u64::from(u32::MAX),
+            })
+    }
+
+    fn link_reading_order(
+        &mut self,
+        page_number: u32,
+        link_index_on_page: usize,
+    ) -> Result<u32, DocsightError> {
+        let max_order = self.page_max_block_order(page_number);
+        let overlay_count = self
+            .document
+            .page(page_number)
+            .map(|page| page.overlays.len())
+            .unwrap_or(0);
+        let offset = overlay_count
+            .checked_add(link_index_on_page)
+            .and_then(|value| value.checked_add(1))
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "page floating object reading order".to_owned(),
+                limit: u64::from(u32::MAX),
+            })?;
+        max_order
+            .checked_add(offset)
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "page floating object reading order".to_owned(),
+                limit: u64::from(u32::MAX),
+            })
+    }
+
+    fn is_caption_block(&self, block: &Block) -> bool {
+        if block.kind != BlockKind::Paragraph {
+            return false;
+        }
+        let style_caption = matches!(
+            &block.content,
+            BlockContent::Paragraph(paragraph)
+                if paragraph
+                    .style_id
+                    .as_deref()
+                    .is_some_and(|style| style.eq_ignore_ascii_case("caption"))
+        );
+        style_caption
+            || self
+                .caption_info
+                .as_ref()
+                .is_some_and(|info| info.block_ids.contains(&block.id))
+    }
+
+    fn candidate_from_block(&self, block: &Block) -> Candidate {
+        candidate_from_block_with_caption(block, self.is_caption_block(block))
+    }
+
+    fn collect_selector_candidates(
+        &mut self,
+        pages: Option<PageRange>,
+        selector: &Selector,
+    ) -> Result<Vec<Candidate>, DocsightError> {
+        let _ = self.validate_object_count()?;
+        if selector.kind == SelectorKind::Caption {
+            let _ = self.ensure_caption_info()?;
+        }
+        let scope = CandidateScope::for_selector(selector.kind);
+        let mut entries = Vec::new();
+        if scope.include_blocks_and_overlays {
+            for block in &self.document.blocks {
+                if pages.is_some_and(|range| !block_occupies_range(block, range)) {
+                    continue;
+                }
+                let is_caption = self.is_caption_block(block);
+                if !block_matches_selector(block, is_caption, selector) {
+                    continue;
+                }
+                entries.push(candidate_from_block_with_caption(block, is_caption));
+            }
+            for page in &self.document.pages {
+                if pages.is_some_and(|range| !range.contains(page.number)) {
+                    continue;
+                }
+                for (index, overlay) in page.overlays.iter().enumerate() {
+                    if !overlay_matches_selector(overlay, selector) {
+                        continue;
+                    }
+                    let reading_order = self.overlay_reading_order(page.number, index)?;
+                    entries.push(candidate_from_overlay(overlay, reading_order));
+                }
+            }
+        }
+        if scope.include_struct_captions
+            && let Some(info) = &self.caption_info
+        {
+            for caption in &info.struct_candidates {
+                if pages.is_some_and(|range| {
+                    caption.object.page.is_none_or(|page| !range.contains(page))
+                }) {
+                    continue;
+                }
+                if candidate_matches_selector(caption, selector) {
+                    entries.push(caption.clone());
+                }
+            }
+        }
+        if scope.include_table_cells {
+            visit_table_cells(&self.document.blocks, |table, cell| {
+                let cell_page = cell.page.or(table.page);
+                if pages.is_some_and(|range| !cell_occupies_range(cell_page, cell, range)) {
+                    return Ok(());
+                }
+                if !table_cell_matches_selector(table, cell, selector) {
+                    return Ok(());
+                }
+                entries.push(candidate_from_table_cell(table, cell));
+                Ok(())
+            })?;
+        }
+        if scope.include_hyperlinks {
+            let mut per_page_counts: FxHashMap<u32, usize> = FxHashMap::default();
+            for link in &self.document.links {
+                let page_number = link.page.unwrap_or(0);
+                let link_index = *per_page_counts
+                    .entry(page_number)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+                if pages.is_some_and(|range| link.page.is_none_or(|page| !range.contains(page))) {
+                    continue;
+                }
+                if !hyperlink_matches_selector(link, selector) {
+                    continue;
+                }
+                let reading_order = self.link_reading_order(page_number, link_index)?;
+                entries.push(candidate_from_hyperlink(link, reading_order));
+            }
+        }
+        entries.sort_by(canonical_candidate_cmp);
+        Ok(entries)
+    }
+
+    fn collect_universe(
+        &mut self,
+        pages: Option<PageRange>,
+        scope: CandidateScope,
+    ) -> Result<Vec<Candidate>, DocsightError> {
+        let _ = self.validate_object_count()?;
+        if scope.include_struct_captions {
+            let _ = self.ensure_caption_info()?;
+        }
+        let mut entries = Vec::new();
+        if scope.include_blocks_and_overlays {
+            for block in &self.document.blocks {
+                if pages.is_some_and(|range| !block_occupies_range(block, range)) {
+                    continue;
+                }
+                entries.push(self.candidate_from_block(block));
+            }
+            for page in &self.document.pages {
+                if pages.is_some_and(|range| !range.contains(page.number)) {
+                    continue;
+                }
+                for (index, overlay) in page.overlays.iter().enumerate() {
+                    let reading_order = self.overlay_reading_order(page.number, index)?;
+                    entries.push(candidate_from_overlay(overlay, reading_order));
+                }
+            }
+        }
+        if scope.include_struct_captions
+            && let Some(info) = &self.caption_info
+        {
+            for caption in &info.struct_candidates {
+                if pages.is_some_and(|range| {
+                    caption.object.page.is_none_or(|page| !range.contains(page))
+                }) {
+                    continue;
+                }
+                entries.push(caption.clone());
+            }
+        }
+        if scope.include_table_cells {
+            visit_table_cells(&self.document.blocks, |table, cell| {
+                let cell_page = cell.page.or(table.page);
+                if pages.is_some_and(|range| !cell_occupies_range(cell_page, cell, range)) {
+                    return Ok(());
+                }
+                entries.push(candidate_from_table_cell(table, cell));
+                Ok(())
+            })?;
+        }
+        if scope.include_hyperlinks {
+            let mut per_page_counts: FxHashMap<u32, usize> = FxHashMap::default();
+            for link in &self.document.links {
+                let page_number = link.page.unwrap_or(0);
+                let link_index = *per_page_counts
+                    .entry(page_number)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+                if pages.is_some_and(|range| link.page.is_none_or(|page| !range.contains(page))) {
+                    continue;
+                }
+                let reading_order = self.link_reading_order(page_number, link_index)?;
+                entries.push(candidate_from_hyperlink(link, reading_order));
+            }
+        }
+        entries.sort_by(canonical_candidate_cmp);
+        Ok(entries)
+    }
+
+    fn collect_matching_candidates(
+        &mut self,
+        pages: Option<PageRange>,
+        mut filter: impl FnMut(SemanticKind, Option<&str>, Option<u8>, Option<&str>, &str) -> bool,
+    ) -> Result<Vec<Candidate>, DocsightError> {
+        let _ = self.validate_object_count()?;
+        let mut entries = Vec::new();
+        for block in &self.document.blocks {
+            if pages.is_some_and(|range| !block_occupies_range(block, range)) {
+                continue;
+            }
+            let (heading_level, style_id, alt_text, _) = block_meta(block);
+            let kind: SemanticKind = block.kind.into();
+            if !filter(kind, style_id, heading_level, alt_text, "") {
+                continue;
+            }
+            entries.push(self.candidate_from_block(block));
+        }
+        for page in &self.document.pages {
+            if pages.is_some_and(|range| !range.contains(page.number)) {
+                continue;
+            }
+            for (index, overlay) in page.overlays.iter().enumerate() {
+                let kind: SemanticKind = overlay.kind.into();
+                if !filter(kind, None, None, None, &overlay.text) {
+                    continue;
+                }
+                let reading_order = self.overlay_reading_order(page.number, index)?;
+                entries.push(candidate_from_overlay(overlay, reading_order));
+            }
+        }
+        entries.sort_by(canonical_candidate_cmp);
+        Ok(entries)
+    }
+
+    fn collect_by_kind(
+        &mut self,
+        pages: Option<PageRange>,
+        kind: Option<SemanticKind>,
+    ) -> Result<Vec<Candidate>, DocsightError> {
+        match kind {
+            Some(SemanticKind::TableCell) => {
+                let _ = self.validate_object_count()?;
+                let mut entries = Vec::new();
+                visit_table_cells(&self.document.blocks, |table, cell| {
+                    let cell_page = cell.page.or(table.page);
+                    if pages.is_some_and(|range| !cell_occupies_range(cell_page, cell, range)) {
+                        return Ok(());
+                    }
+                    entries.push(candidate_from_table_cell(table, cell));
+                    Ok(())
+                })?;
+                entries.sort_by(canonical_candidate_cmp);
+                Ok(entries)
+            }
+            Some(SemanticKind::Hyperlink) => {
+                let _ = self.validate_object_count()?;
+                let mut entries = Vec::new();
+                let mut per_page_counts: FxHashMap<u32, usize> = FxHashMap::default();
+                for link in &self.document.links {
+                    let page_number = link.page.unwrap_or(0);
+                    let link_index = *per_page_counts
+                        .entry(page_number)
+                        .and_modify(|count| *count += 1)
+                        .or_insert(0);
+                    if pages.is_some_and(|range| link.page.is_none_or(|page| !range.contains(page)))
+                    {
+                        continue;
+                    }
+                    let reading_order = self.link_reading_order(page_number, link_index)?;
+                    entries.push(candidate_from_hyperlink(link, reading_order));
+                }
+                entries.sort_by(canonical_candidate_cmp);
+                Ok(entries)
+            }
+            _ => self.collect_matching_candidates(pages, |cand_kind, _, _, _, _| {
+                kind.is_none_or(|wanted| cand_kind == wanted)
+            }),
+        }
+    }
+
+    fn candidates_on_pages(&mut self, pages: PageRange) -> Result<Vec<Candidate>, DocsightError> {
+        self.collect_matching_candidates(Some(pages), |_, _, _, _, _| true)
+    }
+
+    fn find_primary_by_id(&mut self, object_id: &str) -> Result<Option<Candidate>, DocsightError> {
+        if let Some(block) = self
+            .document
+            .blocks
+            .iter()
+            .find(|block| block.id.as_str() == object_id)
+        {
+            return Ok(Some(self.candidate_from_block(block)));
+        }
+        for page in &self.document.pages {
+            if let Some((index, overlay)) = page
+                .overlays
+                .iter()
+                .enumerate()
+                .find(|(_, overlay)| overlay.id.as_str() == object_id)
+            {
+                let order = self.overlay_reading_order(page.number, index)?;
+                return Ok(Some(candidate_from_overlay(overlay, order)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_any_by_id(&mut self, object_id: &str) -> Result<Option<Candidate>, DocsightError> {
+        if let Some(found) = self.find_primary_by_id(object_id)? {
+            return Ok(Some(found));
+        }
+        let mut cell_match = None;
+        visit_table_cells(&self.document.blocks, |table, cell| {
+            if cell_match.is_none() && cell.id.as_str() == object_id {
+                cell_match = Some(candidate_from_table_cell(table, cell));
+            }
+            Ok(())
+        })?;
+        if cell_match.is_some() {
+            return Ok(cell_match);
+        }
+        let mut per_page_counts: FxHashMap<u32, usize> = FxHashMap::default();
+        for link in &self.document.links {
+            let page_number = link.page.unwrap_or(0);
+            let link_index = *per_page_counts
+                .entry(page_number)
+                .and_modify(|count| *count += 1)
+                .or_insert(0);
+            if link.id.as_str() == object_id {
+                let order = self.link_reading_order(page_number, link_index)?;
+                return Ok(Some(candidate_from_hyperlink(link, order)));
+            }
+        }
+        if let Some(info) = &self.caption_info
+            && let Some(caption) = info
+                .struct_candidates
+                .iter()
+                .find(|candidate| candidate.object.id.as_str() == object_id)
+        {
+            return Ok(Some(caption.clone()));
+        }
+        Ok(None)
+    }
+
+    fn find_parent_heading(&self, target: &Candidate) -> Option<Candidate> {
+        let target_key = (
+            target.object.page.unwrap_or(u32::MAX),
+            target.object.reading_order,
+            target.object.id,
+        );
+        let target_level = target.heading_level;
+        self.document
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.kind == BlockKind::Heading
+                    && canonical_block_key(block) < target_key
+                    && target_level.is_none_or(|tlevel| match &block.content {
+                        BlockContent::Heading(heading) => heading.level < tlevel,
+                        _ => false,
+                    })
+            })
+            .max_by_key(|block| canonical_block_key(block))
+            .map(|block| self.candidate_from_block(block))
+    }
+
+    fn find_boundary_neighbors(
+        &mut self,
+        first_key: (u32, u32, ObjectId),
+        last_key: (u32, u32, ObjectId),
+    ) -> Result<BoundaryNeighbors, DocsightError> {
+        let mut parent_heading: Option<&Block> = None;
+        let mut prev_block: Option<&Block> = None;
+        let mut next_block: Option<&Block> = None;
+        for block in &self.document.blocks {
+            let key = canonical_block_key(block);
+            if key < first_key {
+                if prev_block.is_none_or(|prev| key > canonical_block_key(prev)) {
+                    prev_block = Some(block);
+                }
+                if block.kind == BlockKind::Heading
+                    && parent_heading.is_none_or(|prev| key > canonical_block_key(prev))
+                {
+                    parent_heading = Some(block);
+                }
+            } else if key > last_key
+                && next_block.is_none_or(|next| key < canonical_block_key(next))
+            {
+                next_block = Some(block);
+            }
+        }
+        let mut prev_cand = prev_block.map(|block| self.candidate_from_block(block));
+        let mut next_cand = next_block.map(|block| self.candidate_from_block(block));
+        for page in &self.document.pages {
+            for (index, overlay) in page.overlays.iter().enumerate() {
+                let order = self.overlay_reading_order(page.number, index)?;
+                let key = (overlay.page, order, overlay.id);
+                if key < first_key
+                    && prev_cand.as_ref().is_none_or(|prev| {
+                        key > (
+                            prev.object.page.unwrap_or(u32::MAX),
+                            prev.object.reading_order,
+                            prev.object.id,
+                        )
+                    })
+                {
+                    prev_cand = Some(candidate_from_overlay(overlay, order));
+                } else if key > last_key
+                    && next_cand.as_ref().is_none_or(|next| {
+                        key < (
+                            next.object.page.unwrap_or(u32::MAX),
+                            next.object.reading_order,
+                            next.object.id,
+                        )
+                    })
+                {
+                    next_cand = Some(candidate_from_overlay(overlay, order));
+                }
+            }
+        }
+        Ok(BoundaryNeighbors {
+            parent_heading: parent_heading.map(|block| self.candidate_from_block(block)),
+            previous: prev_cand,
+            next: next_cand,
+        })
+    }
+
+    fn collect_caption_entries(&mut self) -> Result<Vec<CaptionEntry>, DocsightError> {
+        if !self.document.structure_tree.is_empty() {
+            let _ = self.ensure_caption_info()?;
+        }
+        let mut entries = self
+            .document
+            .blocks
+            .iter()
+            .filter(|block| self.is_caption_block(block))
+            .map(|block| {
+                let text = block.text();
+                CaptionEntry {
+                    id: block.id,
+                    geometries: block.fragments().collect(),
+                    projection: LexicalProjection::new(&text),
+                }
+            })
+            .collect::<Vec<_>>();
+        if let Some(info) = &self.caption_info {
+            for caption in &info.struct_candidates {
+                entries.push(CaptionEntry {
+                    id: caption.object.id,
+                    geometries: caption.geometries(None),
+                    projection: LexicalProjection::new(&caption.search_text),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn execute_relation(
+        &self,
+        selected: &[Candidate],
+        references: &[Candidate],
+        pages: Option<PageRange>,
+        operator: SpatialOperator,
+        unavailable: &mut BTreeSet<String>,
+    ) -> Result<Vec<QueryMatch>, DocsightError> {
+        execute_relation_filtered(
+            selected,
+            references,
+            pages,
+            operator,
+            self.spatial.as_ref(),
+            unavailable,
+        )
+    }
+}
+
+fn build_caption_info(
+    document: &Document,
+    page_max_orders: &mut FxHashMap<u32, u32>,
+) -> Result<CaptionInfo, DocsightError> {
+    let mut block_ids = BTreeSet::new();
+    let mut struct_candidates = Vec::new();
+    if document.structure_tree.is_empty() {
+        return Ok(CaptionInfo {
+            block_ids,
+            struct_candidates,
+        });
+    }
+    let mut stack: Vec<&StructureNode> = document.structure_tree.iter().rev().collect();
+    let mut ordinal = 0_usize;
+    let mut per_page_ordinals: FxHashMap<u32, usize> = FxHashMap::default();
+    while let Some(node) = stack.pop() {
+        if node.role.eq_ignore_ascii_case("caption") {
+            let text = node
+                .actual_text
+                .as_deref()
+                .or(node.alt_text.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let matched_block_id = match (node.page, text) {
+                (Some(page), Some(expected)) => {
+                    let mut matches = document.blocks.iter().filter(|block| {
+                        block.kind == BlockKind::Paragraph
+                            && block.page == Some(page)
+                            && block.text().trim() == expected
+                    });
+                    match (matches.next(), matches.next()) {
+                        (Some(first), None) => Some(first.id),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(block_id) = matched_block_id {
+                block_ids.insert(block_id);
+            } else {
+                let source_path = format!("pdf::struct_tree::caption[{ordinal}]");
+                let id = ObjectId::new("cap", &document.sha256, &source_path)?;
+                let caption_text = text.unwrap_or("").to_owned();
+                let (text_snippet, text_truncated) = semantic_snippet(&caption_text);
+                let reading_order = match node.page {
+                    Some(page) => {
+                        let page_ord = *per_page_ordinals
+                            .entry(page)
+                            .and_modify(|count| *count += 1)
+                            .or_insert(0);
+                        let max_order = *page_max_orders.entry(page).or_insert_with(|| {
+                            document
+                                .blocks_on_page(page)
+                                .map(|block| block.reading_order)
+                                .max()
+                                .unwrap_or(0)
+                        });
+                        let overlay_count = document
+                            .page(page)
+                            .map(|record| record.overlays.len())
+                            .unwrap_or(0);
+                        let link_count = document
+                            .links
+                            .iter()
+                            .filter(|link| link.page == Some(page))
+                            .count();
+                        let offset = overlay_count
+                            .checked_add(link_count)
+                            .and_then(|value| value.checked_add(page_ord))
+                            .and_then(|value| value.checked_add(1))
+                            .and_then(|value| u32::try_from(value).ok())
+                            .ok_or_else(|| DocsightError::ResourceLimit {
+                                resource: "caption reading order".to_owned(),
+                                limit: u64::from(u32::MAX),
+                            })?;
+                        max_order.checked_add(offset).ok_or_else(|| {
+                            DocsightError::ResourceLimit {
+                                resource: "caption reading order".to_owned(),
+                                limit: u64::from(u32::MAX),
+                            }
+                        })?
+                    }
+                    None => u32::try_from(ordinal).map_err(|_| DocsightError::ResourceLimit {
+                        resource: "caption reading order".to_owned(),
+                        limit: u64::from(u32::MAX),
+                    })?,
+                };
+                struct_candidates.push(Candidate {
+                    object: SemanticObject {
+                        id,
+                        kind: SemanticKind::Paragraph,
+                        page: node.page,
+                        bbox: None,
+                        z_index: 0,
+                        reading_order,
+                        source: source_path,
+                        confidence: 1.0,
+                        text_snippet,
+                        text_truncated,
+                        continuations: Vec::new(),
+                    },
+                    search_text: caption_text,
+                    heading_level: None,
+                    style_id: None,
+                    alt_text: node.alt_text.clone(),
+                    note_anchor_path: None,
+                    is_caption: true,
+                    cell_row: None,
+                    cell_col: None,
+                    link_target: None,
+                });
+            }
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or_else(|| DocsightError::ResourceLimit {
+                    resource: "caption structure nodes".to_owned(),
+                    limit: usize::MAX as u64,
+                })?;
+        }
+        for child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(CaptionInfo {
+        block_ids,
+        struct_candidates,
+    })
+}
+
+fn visit_table_cells<'a>(
+    blocks: &'a [Block],
+    mut visit: impl FnMut(&'a Block, &'a TableCell) -> Result<(), DocsightError>,
+) -> Result<(), DocsightError> {
+    let mut stack: Vec<(&'a Block, usize)> = blocks.iter().rev().map(|block| (block, 0)).collect();
+    while let Some((block, depth)) = stack.pop() {
+        if depth > MAX_DQL_DEPTH {
+            return Err(DocsightError::ResourceLimit {
+                resource: "DQL nested table depth".to_owned(),
+                limit: MAX_DQL_DEPTH as u64,
+            });
+        }
+        if let BlockContent::Table(table) = &block.content {
+            for cell in &table.cells {
+                visit(block, cell)?;
+                for nested in cell.blocks.iter().rev() {
+                    stack.push((nested, depth + 1));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cell_occupies_range(cell_page: Option<u32>, cell: &TableCell, pages: PageRange) -> bool {
+    cell_page.is_some_and(|page| pages.contains(page))
+        || cell
+            .continuations
+            .iter()
+            .any(|continuation| pages.contains(continuation.page))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectorKind {
     Object,
@@ -243,6 +1080,41 @@ enum SelectorKind {
     CommentMarker,
     Annotation,
     Caption,
+    TableCell,
+    Hyperlink,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntComparison {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl IntComparison {
+    fn matches(self, actual: u32, expected: u32) -> bool {
+        match self {
+            Self::Eq => actual == expected,
+            Self::Lt => actual < expected,
+            Self::Le => actual <= expected,
+            Self::Gt => actual > expected,
+            Self::Ge => actual >= expected,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledRegex {
+    pattern: String,
+    regex: Regex,
+}
+
+impl PartialEq for CompiledRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,13 +1123,16 @@ enum SelectorFilter {
     ConfidenceGreaterThan(f32),
     AltEquals(String),
     StyleEquals(String),
+    Row(IntComparison, u32),
+    Col(IntComparison, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Selector {
     kind: SelectorKind,
     filters: Vec<SelectorFilter>,
-    contains: Option<String>,
+    contains: Vec<String>,
+    matches: Vec<CompiledRegex>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,23 +1151,25 @@ enum DistanceComparison {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum QueryExpression {
-    Select {
-        pages: Option<PageRange>,
-        selector: Selector,
-    },
+enum QueryNode {
+    Select(Selector),
     Spatial {
-        pages: Option<PageRange>,
         selector: Selector,
         operator: SpatialOperator,
         reference: Selector,
     },
     DistanceTo {
-        pages: Option<PageRange>,
         selector: Selector,
         reference_id: String,
         comparison: DistanceComparison,
         distance_pt: f32,
+    },
+    Not(Box<QueryNode>),
+    And(Box<QueryNode>, Box<QueryNode>),
+    Or(Box<QueryNode>, Box<QueryNode>),
+    Scoped {
+        pages: PageRange,
+        expr: Box<QueryNode>,
     },
 }
 
@@ -315,6 +1192,12 @@ impl PageRange {
 
     pub fn contains(self, page: u32) -> bool {
         page >= self.start && page <= self.end
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (start <= end).then_some(Self { start, end })
     }
 }
 
@@ -398,63 +1281,25 @@ fn execute_spatial_query_inner(
     spatial_index: Option<SpatialIndexSource<'_>>,
 ) -> Result<SpatialQueryExecution, DocsightError> {
     let expression = parse_query(query)?;
-    if document.format == DocumentFormat::Pdf && expression_uses_caption(&expression) {
+    let mut index = CandidateIndex::new(document, spatial_index);
+    if document.format == DocumentFormat::Pdf
+        && expression_uses_caption(&expression)
+        && !index.has_pdf_caption_evidence()?
+    {
         return Err(DocsightError::UnsupportedFeature {
             feature: "DQL caption selector for PDF documents".to_owned(),
         });
     }
+    let universe_scope = CandidateScope::for_query(&expression);
     let mut unavailable = BTreeSet::new();
-    let mut matches = match expression {
-        QueryExpression::Select { pages, selector } => {
-            let selected = collect_selector_candidates(document, pages, &selector)?;
-            selected
-                .into_iter()
-                .map(|candidate| QueryMatch {
-                    object: candidate.object,
-                    relation: None,
-                })
-                .collect()
-        }
-        QueryExpression::Spatial {
-            pages,
-            selector,
-            operator,
-            reference,
-        } => {
-            let selected = collect_selector_candidates(document, pages, &selector)?;
-            let references = collect_selector_candidates(document, None, &reference)?;
-            execute_relation_filtered(
-                &selected,
-                &references,
-                pages,
-                operator,
-                spatial_index,
-                &mut unavailable,
-            )?
-        }
-        QueryExpression::DistanceTo {
-            pages,
-            selector,
-            reference_id,
-            comparison,
-            distance_pt,
-        } => {
-            let reference = find_candidate_by_id(document, &reference_id)?.ok_or_else(|| {
-                DocsightError::ObjectNotFound {
-                    object: reference_id.clone(),
-                }
-            })?;
-            let selected = collect_selector_candidates(document, pages, &selector)?;
-            execute_distance_to_filtered(
-                &selected,
-                &reference,
-                pages,
-                comparison,
-                distance_pt,
-                &mut unavailable,
-            )?
-        }
-    };
+    let matched_map = eval_query_node(
+        &mut index,
+        &expression,
+        None,
+        universe_scope,
+        &mut unavailable,
+    )?;
+    let mut matches = matched_map.into_values().collect::<Vec<_>>();
     matches.sort_by(query_match_cmp);
     let total_matches = matches.len();
     let geometry_unavailable_objects = unavailable.len();
@@ -480,15 +1325,149 @@ fn execute_spatial_query_inner(
     })
 }
 
-fn expression_uses_caption(expression: &QueryExpression) -> bool {
+fn eval_query_node(
+    index: &mut CandidateIndex<'_>,
+    node: &QueryNode,
+    pages: Option<PageRange>,
+    universe_scope: CandidateScope,
+    unavailable: &mut BTreeSet<String>,
+) -> Result<BTreeMap<ObjectId, QueryMatch>, DocsightError> {
+    match node {
+        QueryNode::Select(selector) => {
+            let selected = index.collect_selector_candidates(pages, selector)?;
+            Ok(selected
+                .into_iter()
+                .map(|candidate| {
+                    let id = candidate.object.id;
+                    (
+                        id,
+                        QueryMatch {
+                            object: candidate.object,
+                            relation: None,
+                        },
+                    )
+                })
+                .collect())
+        }
+        QueryNode::Spatial {
+            selector,
+            operator,
+            reference,
+        } => {
+            let selected = index.collect_selector_candidates(pages, selector)?;
+            let references = index.collect_selector_candidates(None, reference)?;
+            let matches =
+                index.execute_relation(&selected, &references, pages, *operator, unavailable)?;
+            Ok(matches
+                .into_iter()
+                .map(|matched| (matched.object.id, matched))
+                .collect())
+        }
+        QueryNode::DistanceTo {
+            selector,
+            reference_id,
+            comparison,
+            distance_pt,
+        } => {
+            let reference = index.find_any_by_id(reference_id)?.ok_or_else(|| {
+                DocsightError::ObjectNotFound {
+                    object: reference_id.clone(),
+                }
+            })?;
+            let selected = index.collect_selector_candidates(pages, selector)?;
+            let matches = execute_distance_to_filtered(
+                &selected,
+                &reference,
+                pages,
+                *comparison,
+                *distance_pt,
+                unavailable,
+            )?;
+            Ok(matches
+                .into_iter()
+                .map(|matched| (matched.object.id, matched))
+                .collect())
+        }
+        QueryNode::Scoped {
+            pages: node_pages,
+            expr,
+        } => {
+            let effective_pages = match pages {
+                Some(outer) => match outer.intersect(*node_pages) {
+                    Some(intersection) => Some(intersection),
+                    None => return Ok(BTreeMap::new()),
+                },
+                None => Some(*node_pages),
+            };
+            eval_query_node(index, expr, effective_pages, universe_scope, unavailable)
+        }
+        QueryNode::And(left, right) => {
+            let left_map = eval_query_node(index, left, pages, universe_scope, unavailable)?;
+            let mut right_map = eval_query_node(index, right, pages, universe_scope, unavailable)?;
+            let mut out = BTreeMap::new();
+            for (id, left_match) in left_map {
+                if let Some(right_match) = right_map.remove(&id) {
+                    out.insert(
+                        id,
+                        QueryMatch {
+                            object: left_match.object,
+                            relation: left_match.relation.or(right_match.relation),
+                        },
+                    );
+                }
+            }
+            Ok(out)
+        }
+        QueryNode::Or(left, right) => {
+            let mut out = eval_query_node(index, left, pages, universe_scope, unavailable)?;
+            let right_map = eval_query_node(index, right, pages, universe_scope, unavailable)?;
+            for (id, right_match) in right_map {
+                out.entry(id)
+                    .and_modify(|existing| {
+                        if existing.relation.is_none() {
+                            existing.relation = right_match.relation.clone();
+                        }
+                    })
+                    .or_insert(right_match);
+            }
+            Ok(out)
+        }
+        QueryNode::Not(inner) => {
+            let excluded = eval_query_node(index, inner, pages, universe_scope, unavailable)?;
+            let universe = index.collect_universe(pages, universe_scope)?;
+            Ok(universe
+                .into_iter()
+                .filter(|candidate| !excluded.contains_key(&candidate.object.id))
+                .map(|candidate| {
+                    let id = candidate.object.id;
+                    (
+                        id,
+                        QueryMatch {
+                            object: candidate.object,
+                            relation: None,
+                        },
+                    )
+                })
+                .collect())
+        }
+    }
+}
+
+fn expression_uses_caption(expression: &QueryNode) -> bool {
     match expression {
-        QueryExpression::Select { selector, .. } => selector.kind == SelectorKind::Caption,
-        QueryExpression::Spatial {
+        QueryNode::Select(selector) => selector.kind == SelectorKind::Caption,
+        QueryNode::Spatial {
             selector,
             reference,
             ..
         } => selector.kind == SelectorKind::Caption || reference.kind == SelectorKind::Caption,
-        QueryExpression::DistanceTo { selector, .. } => selector.kind == SelectorKind::Caption,
+        QueryNode::DistanceTo { selector, .. } => selector.kind == SelectorKind::Caption,
+        QueryNode::Not(inner) | QueryNode::Scoped { expr: inner, .. } => {
+            expression_uses_caption(inner)
+        }
+        QueryNode::And(left, right) | QueryNode::Or(left, right) => {
+            expression_uses_caption(left) || expression_uses_caption(right)
+        }
     }
 }
 
@@ -497,7 +1476,7 @@ fn execute_relation_filtered(
     references: &[Candidate],
     pages: Option<PageRange>,
     operator: SpatialOperator,
-    spatial_index: Option<SpatialIndexSource<'_>>,
+    spatial_index: Option<&SpatialIndexSource<'_>>,
     unavailable: &mut BTreeSet<String>,
 ) -> Result<Vec<QueryMatch>, DocsightError> {
     if spatial_index.is_none() {
@@ -524,12 +1503,22 @@ fn execute_relation_filtered(
     if let Some(spatial_index) = spatial_index {
         let mut ref_by_id: FxHashMap<ObjectId, usize> = FxHashMap::default();
         let mut refs_by_page: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        let mut unindexed_refs_by_page: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
         for (ref_idx, (reference, ref_geometries)) in geometric_references.iter().enumerate() {
-            ref_by_id.insert(reference.object.id, ref_idx);
+            let is_unindexed = reference.object.kind == SemanticKind::TableCell;
+            if !is_unindexed {
+                ref_by_id.insert(reference.object.id, ref_idx);
+            }
             let mut seen_pages = BTreeSet::new();
             for &(page, _) in ref_geometries {
                 if seen_pages.insert(page) {
                     refs_by_page.entry(page).or_default().push(ref_idx);
+                }
+                if is_unindexed {
+                    unindexed_refs_by_page
+                        .entry(page)
+                        .or_default()
+                        .push(ref_idx);
                 }
             }
         }
@@ -559,24 +1548,49 @@ fn execute_relation_filtered(
                 }
                 let mut best: Option<(&Candidate, f64)> = None;
                 for &(page, bbox) in &geometries {
-                    let hits = spatial_index.nearest_where(page, bbox, |entry| {
-                        entry.kind != SpatialEntryKind::Hyperlink
-                            && entry.object_id != candidate.object.id
-                            && ref_by_id.contains_key(&entry.object_id)
-                    })?;
-                    for hit in hits {
-                        if let Some(&ref_idx) = ref_by_id.get(&hit.object_id) {
-                            let reference = geometric_references[ref_idx].0;
-                            let distance = rect_distance(bbox, hit.bbox);
-                            let replace = match best {
-                                None => true,
-                                Some((prev_ref, prev_dist)) => distance
-                                    .total_cmp(&prev_dist)
-                                    .then_with(|| canonical_candidate_cmp(reference, prev_ref))
-                                    .is_lt(),
-                            };
-                            if replace {
-                                best = Some((reference, distance));
+                    if !ref_by_id.is_empty() {
+                        let hits = spatial_index.nearest_where(page, bbox, |entry| {
+                            entry.object_id != candidate.object.id
+                                && ref_by_id.contains_key(&entry.object_id)
+                        })?;
+                        for hit in hits {
+                            if let Some(&ref_idx) = ref_by_id.get(&hit.object_id) {
+                                let reference = geometric_references[ref_idx].0;
+                                let distance = rect_distance(bbox, hit.bbox);
+                                let replace = match best {
+                                    None => true,
+                                    Some((prev_ref, prev_dist)) => distance
+                                        .total_cmp(&prev_dist)
+                                        .then_with(|| canonical_candidate_cmp(reference, prev_ref))
+                                        .is_lt(),
+                                };
+                                if replace {
+                                    best = Some((reference, distance));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(page_unindexed) = unindexed_refs_by_page.get(&page) {
+                        for &ref_idx in page_unindexed {
+                            let (reference, ref_geoms) = &geometric_references[ref_idx];
+                            if reference.object.id == candidate.object.id {
+                                continue;
+                            }
+                            for &(ref_page, ref_bbox) in ref_geoms {
+                                if ref_page != page {
+                                    continue;
+                                }
+                                let distance = rect_distance(bbox, ref_bbox);
+                                let replace = match best {
+                                    None => true,
+                                    Some((prev_ref, prev_dist)) => distance
+                                        .total_cmp(&prev_dist)
+                                        .then_with(|| canonical_candidate_cmp(reference, prev_ref))
+                                        .is_lt(),
+                                };
+                                if replace {
+                                    best = Some((reference, distance));
+                                }
                             }
                         }
                     }
@@ -585,32 +1599,53 @@ fn execute_relation_filtered(
             } else {
                 let mut per_ref: BTreeMap<usize, f64> = BTreeMap::new();
                 for &(page, bbox) in &geometries {
-                    let query_rect = spatial_query_rect(&spatial_index, page, bbox, operator)?;
-                    let hits = match query_rect {
-                        Some(rect) if operator == SpatialOperator::Overlaps => {
-                            spatial_index.query_rect(page, rect)?
+                    if !ref_by_id.is_empty() {
+                        let query_rect = spatial_query_rect(spatial_index, page, bbox, operator)?;
+                        let hits = match query_rect {
+                            Some(rect) if operator == SpatialOperator::Overlaps => {
+                                spatial_index.query_rect(page, rect)?
+                            }
+                            Some(rect) => spatial_index.query_rect_inclusive(page, rect)?,
+                            None => Vec::new(),
+                        };
+                        for hit in hits {
+                            if hit.object_id == candidate.object.id {
+                                continue;
+                            }
+                            if let Some(&ref_idx) = ref_by_id.get(&hit.object_id)
+                                && relation_matches(operator, bbox, hit.bbox)
+                            {
+                                let distance = rect_distance(bbox, hit.bbox);
+                                per_ref
+                                    .entry(ref_idx)
+                                    .and_modify(|existing| {
+                                        if distance < *existing {
+                                            *existing = distance;
+                                        }
+                                    })
+                                    .or_insert(distance);
+                            }
                         }
-                        Some(rect) => spatial_index.query_rect_inclusive(page, rect)?,
-                        None => continue,
-                    };
-                    for hit in hits {
-                        if hit.kind == SpatialEntryKind::Hyperlink
-                            || hit.object_id == candidate.object.id
-                        {
-                            continue;
-                        }
-                        if let Some(&ref_idx) = ref_by_id.get(&hit.object_id)
-                            && relation_matches(operator, bbox, hit.bbox)
-                        {
-                            let distance = rect_distance(bbox, hit.bbox);
-                            per_ref
-                                .entry(ref_idx)
-                                .and_modify(|existing| {
-                                    if distance < *existing {
-                                        *existing = distance;
-                                    }
-                                })
-                                .or_insert(distance);
+                    }
+                    if let Some(page_unindexed) = unindexed_refs_by_page.get(&page) {
+                        for &ref_idx in page_unindexed {
+                            let (reference, ref_geoms) = &geometric_references[ref_idx];
+                            if reference.object.id == candidate.object.id {
+                                continue;
+                            }
+                            for &(ref_page, ref_bbox) in ref_geoms {
+                                if ref_page == page && relation_matches(operator, bbox, ref_bbox) {
+                                    let distance = rect_distance(bbox, ref_bbox);
+                                    per_ref
+                                        .entry(ref_idx)
+                                        .and_modify(|existing| {
+                                            if distance < *existing {
+                                                *existing = distance;
+                                            }
+                                        })
+                                        .or_insert(distance);
+                                }
+                            }
                         }
                     }
                 }
@@ -856,34 +1891,50 @@ fn round_points(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn selector_parts_match(
+#[derive(Clone, Copy)]
+struct SelectorSubject<'a> {
     kind: SemanticKind,
-    style_id: Option<&str>,
+    style_id: Option<&'a str>,
     heading_level: Option<u8>,
-    alt_text: Option<&str>,
-    search_text: &str,
-    selector: &Selector,
-) -> bool {
-    let _ = search_text;
+    alt_text: Option<&'a str>,
+    is_caption: bool,
+    cell_row: Option<u32>,
+    cell_col: Option<u32>,
+}
+
+impl SelectorSubject<'_> {
+    fn from_kind(kind: SemanticKind) -> Self {
+        Self {
+            kind,
+            style_id: None,
+            heading_level: None,
+            alt_text: None,
+            is_caption: false,
+            cell_row: None,
+            cell_col: None,
+        }
+    }
+}
+
+fn selector_parts_match(subject: SelectorSubject<'_>, selector: &Selector) -> bool {
     let kind_ok = match selector.kind {
         SelectorKind::Object => true,
-        SelectorKind::Paragraph => kind == SemanticKind::Paragraph,
-        SelectorKind::Heading => kind == SemanticKind::Heading,
-        SelectorKind::ListItem => kind == SemanticKind::ListItem,
-        SelectorKind::Table => kind == SemanticKind::Table,
-        SelectorKind::Figure => kind == SemanticKind::Figure,
-        SelectorKind::Shape => kind == SemanticKind::Shape,
-        SelectorKind::Note => kind == SemanticKind::Note,
-        SelectorKind::Unknown => kind == SemanticKind::Unknown,
-        SelectorKind::Header => kind == SemanticKind::Header,
-        SelectorKind::Footer => kind == SemanticKind::Footer,
-        SelectorKind::Watermark => kind == SemanticKind::Watermark,
-        SelectorKind::CommentMarker => kind == SemanticKind::CommentMarker,
-        SelectorKind::Annotation => kind == SemanticKind::Annotation,
-        SelectorKind::Caption => {
-            kind == SemanticKind::Paragraph
-                && style_id.is_some_and(|style| style.eq_ignore_ascii_case("caption"))
-        }
+        SelectorKind::Paragraph => subject.kind == SemanticKind::Paragraph,
+        SelectorKind::Heading => subject.kind == SemanticKind::Heading,
+        SelectorKind::ListItem => subject.kind == SemanticKind::ListItem,
+        SelectorKind::Table => subject.kind == SemanticKind::Table,
+        SelectorKind::Figure => subject.kind == SemanticKind::Figure,
+        SelectorKind::Shape => subject.kind == SemanticKind::Shape,
+        SelectorKind::Note => subject.kind == SemanticKind::Note,
+        SelectorKind::Unknown => subject.kind == SemanticKind::Unknown,
+        SelectorKind::Header => subject.kind == SemanticKind::Header,
+        SelectorKind::Footer => subject.kind == SemanticKind::Footer,
+        SelectorKind::Watermark => subject.kind == SemanticKind::Watermark,
+        SelectorKind::CommentMarker => subject.kind == SemanticKind::CommentMarker,
+        SelectorKind::Annotation => subject.kind == SemanticKind::Annotation,
+        SelectorKind::Caption => subject.is_caption,
+        SelectorKind::TableCell => subject.kind == SemanticKind::TableCell,
+        SelectorKind::Hyperlink => subject.kind == SemanticKind::Hyperlink,
     };
     if !kind_ok {
         return false;
@@ -891,11 +1942,17 @@ fn selector_parts_match(
     for filter in &selector.filters {
         let matched = match filter {
             SelectorFilter::HeadingLevelAtMost(level) => {
-                heading_level.is_some_and(|value| value <= *level)
+                subject.heading_level.is_some_and(|value| value <= *level)
             }
             SelectorFilter::ConfidenceGreaterThan(_) => true,
-            SelectorFilter::AltEquals(value) => alt_text == Some(value.as_str()),
-            SelectorFilter::StyleEquals(value) => style_id == Some(value.as_str()),
+            SelectorFilter::AltEquals(value) => subject.alt_text == Some(value.as_str()),
+            SelectorFilter::StyleEquals(value) => subject.style_id == Some(value.as_str()),
+            SelectorFilter::Row(comparison, expected) => subject
+                .cell_row
+                .is_some_and(|actual| comparison.matches(actual, *expected)),
+            SelectorFilter::Col(comparison, expected) => subject
+                .cell_col
+                .is_some_and(|actual| comparison.matches(actual, *expected)),
         };
         if !matched {
             return false;
@@ -906,15 +1963,20 @@ fn selector_parts_match(
 
 fn selector_kind_matches(candidate: &Candidate, kind: SelectorKind) -> bool {
     selector_parts_match(
-        candidate.object.kind,
-        candidate.style_id.as_deref(),
-        candidate.heading_level,
-        candidate.alt_text.as_deref(),
-        &candidate.search_text,
+        SelectorSubject {
+            kind: candidate.object.kind,
+            style_id: candidate.style_id.as_deref(),
+            heading_level: candidate.heading_level,
+            alt_text: candidate.alt_text.as_deref(),
+            is_caption: candidate.is_caption,
+            cell_row: candidate.cell_row,
+            cell_col: candidate.cell_col,
+        },
         &Selector {
             kind,
             filters: Vec::new(),
-            contains: None,
+            contains: Vec::new(),
+            matches: Vec::new(),
         },
     )
 }
@@ -925,24 +1987,6 @@ fn block_occupies_range(block: &Block, pages: PageRange) -> bool {
             .continuations
             .iter()
             .any(|continuation| pages.contains(continuation.page))
-}
-
-fn check_semantic_object_count(document: &Document) -> Result<usize, DocsightError> {
-    let overlays = document.pages.iter().try_fold(0_usize, |total, page| {
-        total
-            .checked_add(page.overlays.len())
-            .ok_or_else(|| DocsightError::ResourceLimit {
-                resource: "semantic viewport objects".to_owned(),
-                limit: usize::MAX as u64,
-            })
-    })?;
-    let object_count = document.blocks.len().checked_add(overlays).ok_or_else(|| {
-        DocsightError::ResourceLimit {
-            resource: "semantic viewport objects".to_owned(),
-            limit: usize::MAX as u64,
-        }
-    })?;
-    Ok(object_count)
 }
 
 fn block_meta(block: &Block) -> (Option<u8>, Option<&str>, Option<&str>, Option<&str>) {
@@ -957,10 +2001,36 @@ fn block_meta(block: &Block) -> (Option<u8>, Option<&str>, Option<&str>, Option<
     }
 }
 
-fn block_matches_selector(block: &Block, selector: &Selector) -> bool {
+fn text_matches_predicates(primary: &str, secondary: Option<&str>, selector: &Selector) -> bool {
+    for needle in &selector.contains {
+        let found =
+            primary.contains(needle) || secondary.is_some_and(|target| target.contains(needle));
+        if !found {
+            return false;
+        }
+    }
+    for compiled in &selector.matches {
+        let found = compiled.regex.is_match(primary)
+            || secondary.is_some_and(|target| compiled.regex.is_match(target));
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn block_matches_selector(block: &Block, is_caption: bool, selector: &Selector) -> bool {
     let (heading_level, style_id, alt_text, _) = block_meta(block);
-    let kind: SemanticKind = block.kind.into();
-    if !selector_parts_match(kind, style_id, heading_level, alt_text, "", selector) {
+    let subject = SelectorSubject {
+        kind: block.kind.into(),
+        style_id,
+        heading_level,
+        alt_text,
+        is_caption,
+        cell_row: None,
+        cell_col: None,
+    };
+    if !selector_parts_match(subject, selector) {
         return false;
     }
     if selector.filters.iter().any(|filter| match filter {
@@ -969,23 +2039,37 @@ fn block_matches_selector(block: &Block, selector: &Selector) -> bool {
     }) {
         return false;
     }
-    if let Some(needle) = selector.contains.as_deref() {
+    if selector.contains.is_empty() && selector.matches.is_empty() {
+        return true;
+    }
+    let mut cached_text: Option<String> = None;
+    for needle in &selector.contains {
         let mut found = false;
         block.visit_text(|chunk| {
             if chunk.contains(needle) {
                 found = true;
             }
         });
-        if !found && !block.text().contains(needle) {
-            return false;
+        if !found {
+            let full = cached_text.get_or_insert_with(|| block.text());
+            if !full.contains(needle) {
+                return false;
+            }
+        }
+    }
+    if !selector.matches.is_empty() {
+        let full = cached_text.get_or_insert_with(|| block.text());
+        for compiled in &selector.matches {
+            if !compiled.regex.is_match(full) {
+                return false;
+            }
         }
     }
     true
 }
 
 fn overlay_matches_selector(overlay: &Overlay, selector: &Selector) -> bool {
-    let kind: SemanticKind = overlay.kind.into();
-    if !selector_parts_match(kind, None, None, None, "", selector) {
+    if !selector_parts_match(SelectorSubject::from_kind(overlay.kind.into()), selector) {
         return false;
     }
     if selector.filters.iter().any(|filter| match filter {
@@ -994,13 +2078,70 @@ fn overlay_matches_selector(overlay: &Overlay, selector: &Selector) -> bool {
     }) {
         return false;
     }
-    selector
-        .contains
-        .as_deref()
-        .is_none_or(|needle| overlay.text.contains(needle))
+    text_matches_predicates(&overlay.text, None, selector)
 }
 
-fn candidate_from_block(block: &Block) -> Candidate {
+fn table_cell_matches_selector(table: &Block, cell: &TableCell, selector: &Selector) -> bool {
+    let subject = SelectorSubject {
+        cell_row: Some(cell.row),
+        cell_col: Some(cell.column),
+        ..SelectorSubject::from_kind(SemanticKind::TableCell)
+    };
+    if !selector_parts_match(subject, selector) {
+        return false;
+    }
+    if selector.filters.iter().any(|filter| match filter {
+        SelectorFilter::ConfidenceGreaterThan(value) => table.confidence <= *value,
+        _ => false,
+    }) {
+        return false;
+    }
+    text_matches_predicates(&cell.text, None, selector)
+}
+
+fn hyperlink_matches_selector(link: &Hyperlink, selector: &Selector) -> bool {
+    if !selector_parts_match(
+        SelectorSubject::from_kind(SemanticKind::Hyperlink),
+        selector,
+    ) {
+        return false;
+    }
+    if selector.filters.iter().any(|filter| match filter {
+        SelectorFilter::ConfidenceGreaterThan(value) => 1.0 <= *value,
+        _ => false,
+    }) {
+        return false;
+    }
+    text_matches_predicates(&link.text, Some(&link.target), selector)
+}
+
+fn candidate_matches_selector(candidate: &Candidate, selector: &Selector) -> bool {
+    let subject = SelectorSubject {
+        kind: candidate.object.kind,
+        style_id: candidate.style_id.as_deref(),
+        heading_level: candidate.heading_level,
+        alt_text: candidate.alt_text.as_deref(),
+        is_caption: candidate.is_caption,
+        cell_row: candidate.cell_row,
+        cell_col: candidate.cell_col,
+    };
+    if !selector_parts_match(subject, selector) {
+        return false;
+    }
+    if selector.filters.iter().any(|filter| match filter {
+        SelectorFilter::ConfidenceGreaterThan(value) => candidate.object.confidence <= *value,
+        _ => false,
+    }) {
+        return false;
+    }
+    text_matches_predicates(
+        &candidate.search_text,
+        candidate.link_target.as_deref(),
+        selector,
+    )
+}
+
+fn candidate_from_block_with_caption(block: &Block, is_caption: bool) -> Candidate {
     let (heading_level, style_id, alt_text, note_anchor_path) = block_meta(block);
     let search_text = block.text();
     let (text_snippet, text_truncated) = semantic_snippet(&search_text);
@@ -1023,29 +2164,11 @@ fn candidate_from_block(block: &Block) -> Candidate {
         style_id: style_id.map(str::to_owned),
         alt_text: alt_text.map(str::to_owned),
         note_anchor_path: note_anchor_path.map(str::to_owned),
+        is_caption,
+        cell_row: None,
+        cell_col: None,
+        link_target: None,
     }
-}
-
-fn overlay_reading_order(
-    document: &Document,
-    page_number: u32,
-    overlay_index: usize,
-) -> Result<u32, DocsightError> {
-    let page_max_order = document
-        .blocks_on_page(page_number)
-        .map(|block| block.reading_order)
-        .max()
-        .unwrap_or(0);
-    let index = u32::try_from(overlay_index + 1).map_err(|_| DocsightError::ResourceLimit {
-        resource: "page overlays".to_owned(),
-        limit: u64::from(u32::MAX),
-    })?;
-    page_max_order
-        .checked_add(index)
-        .ok_or_else(|| DocsightError::ResourceLimit {
-            resource: "page overlay reading order".to_owned(),
-            limit: u64::from(u32::MAX),
-        })
 }
 
 fn candidate_from_overlay(overlay: &Overlay, reading_order: u32) -> Candidate {
@@ -1059,7 +2182,7 @@ fn candidate_from_overlay(overlay: &Overlay, reading_order: u32) -> Candidate {
             z_index: 1,
             reading_order,
             source: overlay.source.path.clone(),
-            confidence: 1.0,
+            confidence: overlay.confidence.unwrap_or(1.0),
             text_snippet,
             text_truncated,
             continuations: Vec::new(),
@@ -1069,139 +2192,67 @@ fn candidate_from_overlay(overlay: &Overlay, reading_order: u32) -> Candidate {
         style_id: None,
         alt_text: None,
         note_anchor_path: None,
+        is_caption: false,
+        cell_row: None,
+        cell_col: None,
+        link_target: None,
     }
 }
 
-fn collect_selector_candidates(
-    document: &Document,
-    pages: Option<PageRange>,
-    selector: &Selector,
-) -> Result<Vec<Candidate>, DocsightError> {
-    let _ = check_semantic_object_count(document)?;
-    let mut entries = Vec::new();
-    for block in &document.blocks {
-        if pages.is_some_and(|range| !block_occupies_range(block, range)) {
-            continue;
-        }
-        if !block_matches_selector(block, selector) {
-            continue;
-        }
-        entries.push(candidate_from_block(block));
+fn candidate_from_table_cell(table: &Block, cell: &TableCell) -> Candidate {
+    let (text_snippet, text_truncated) = semantic_snippet(&cell.text);
+    Candidate {
+        object: SemanticObject {
+            id: cell.id,
+            kind: SemanticKind::TableCell,
+            page: cell.page.or(table.page),
+            bbox: cell.bbox,
+            z_index: table.z_index,
+            reading_order: table.reading_order,
+            source: cell.source.path.clone(),
+            confidence: table.confidence,
+            text_snippet,
+            text_truncated,
+            continuations: cell.continuations.clone(),
+        },
+        search_text: cell.text.clone(),
+        heading_level: None,
+        style_id: None,
+        alt_text: None,
+        note_anchor_path: None,
+        is_caption: false,
+        cell_row: Some(cell.row),
+        cell_col: Some(cell.column),
+        link_target: None,
     }
-    for page in &document.pages {
-        if pages.is_some_and(|range| !range.contains(page.number)) {
-            continue;
-        }
-        let mut page_max_order: Option<u32> = None;
-        for (index, overlay) in page.overlays.iter().enumerate() {
-            if !overlay_matches_selector(overlay, selector) {
-                continue;
-            }
-            let max_order = *page_max_order.get_or_insert_with(|| {
-                document
-                    .blocks_on_page(page.number)
-                    .map(|block| block.reading_order)
-                    .max()
-                    .unwrap_or(0)
-            });
-            let idx = u32::try_from(index + 1).map_err(|_| DocsightError::ResourceLimit {
-                resource: "page overlays".to_owned(),
-                limit: u64::from(u32::MAX),
-            })?;
-            let reading_order =
-                max_order
-                    .checked_add(idx)
-                    .ok_or_else(|| DocsightError::ResourceLimit {
-                        resource: "page overlay reading order".to_owned(),
-                        limit: u64::from(u32::MAX),
-                    })?;
-            entries.push(candidate_from_overlay(overlay, reading_order));
-        }
-    }
-    entries.sort_by(canonical_candidate_cmp);
-    Ok(entries)
 }
 
-fn collect_matching_candidates(
-    document: &Document,
-    pages: Option<PageRange>,
-    mut filter: impl FnMut(SemanticKind, Option<&str>, Option<u8>, Option<&str>, &str) -> bool,
-) -> Result<Vec<Candidate>, DocsightError> {
-    let _ = check_semantic_object_count(document)?;
-    let _ = &mut filter;
-    let mut entries = Vec::new();
-    for block in &document.blocks {
-        if pages.is_some_and(|range| !block_occupies_range(block, range)) {
-            continue;
-        }
-        let (heading_level, style_id, alt_text, _) = block_meta(block);
-        let kind: SemanticKind = block.kind.into();
-        if !filter(kind, style_id, heading_level, alt_text, "") {
-            continue;
-        }
-        entries.push(candidate_from_block(block));
+fn candidate_from_hyperlink(link: &Hyperlink, reading_order: u32) -> Candidate {
+    let (text_snippet, text_truncated) = semantic_snippet(&link.text);
+    Candidate {
+        object: SemanticObject {
+            id: link.id,
+            kind: SemanticKind::Hyperlink,
+            page: link.page,
+            bbox: link.bbox,
+            z_index: 1,
+            reading_order,
+            source: link.source.path.clone(),
+            confidence: 1.0,
+            text_snippet,
+            text_truncated,
+            continuations: Vec::new(),
+        },
+        search_text: link.text.clone(),
+        heading_level: None,
+        style_id: None,
+        alt_text: None,
+        note_anchor_path: None,
+        is_caption: false,
+        cell_row: None,
+        cell_col: None,
+        link_target: Some(link.target.clone()),
     }
-    for page in &document.pages {
-        if pages.is_some_and(|range| !range.contains(page.number)) {
-            continue;
-        }
-        let mut page_max_order: Option<u32> = None;
-        for (index, overlay) in page.overlays.iter().enumerate() {
-            let kind: SemanticKind = overlay.kind.into();
-            if !filter(kind, None, None, None, &overlay.text) {
-                continue;
-            }
-            let max_order = *page_max_order.get_or_insert_with(|| {
-                document
-                    .blocks_on_page(page.number)
-                    .map(|block| block.reading_order)
-                    .max()
-                    .unwrap_or(0)
-            });
-            let idx = u32::try_from(index + 1).map_err(|_| DocsightError::ResourceLimit {
-                resource: "page overlays".to_owned(),
-                limit: u64::from(u32::MAX),
-            })?;
-            let reading_order =
-                max_order
-                    .checked_add(idx)
-                    .ok_or_else(|| DocsightError::ResourceLimit {
-                        resource: "page overlay reading order".to_owned(),
-                        limit: u64::from(u32::MAX),
-                    })?;
-            entries.push(candidate_from_overlay(overlay, reading_order));
-        }
-    }
-    entries.sort_by(canonical_candidate_cmp);
-    Ok(entries)
-}
-
-fn find_candidate_by_id(
-    document: &Document,
-    object_id: &str,
-) -> Result<Option<Candidate>, DocsightError> {
-    if let Some(block) = document.blocks.iter().find(|b| b.id.as_str() == object_id) {
-        return Ok(Some(candidate_from_block(block)));
-    }
-    for page in &document.pages {
-        if let Some((index, overlay)) = page
-            .overlays
-            .iter()
-            .enumerate()
-            .find(|(_, overlay)| overlay.id.as_str() == object_id)
-        {
-            let order = overlay_reading_order(document, page.number, index)?;
-            return Ok(Some(candidate_from_overlay(overlay, order)));
-        }
-    }
-    Ok(None)
-}
-
-fn candidates_on_pages(
-    document: &Document,
-    pages: PageRange,
-) -> Result<Vec<Candidate>, DocsightError> {
-    collect_matching_candidates(document, Some(pages), |_, _, _, _, _| true)
 }
 
 fn semantic_snippet(text: &str) -> (String, bool) {
@@ -1230,57 +2281,188 @@ fn query_match_cmp(left: &QueryMatch, right: &QueryMatch) -> Ordering {
         .then_with(|| left.object.id.cmp(&right.object.id))
 }
 
-fn parse_query(input: &str) -> Result<QueryExpression, DocsightError> {
-    let input = input.trim();
-    if input.is_empty() {
+fn parse_query(input: &str) -> Result<QueryNode, DocsightError> {
+    let mut rest = input.trim();
+    if rest.is_empty() {
         return invalid_query("query must not be empty");
     }
-    let (pages, input) = parse_page_scope(input)?;
-    let (selector, rest) = parse_selector(input)?;
-    let rest = rest.trim_start();
-    if rest.is_empty() {
-        return Ok(QueryExpression::Select { pages, selector });
+    let outer_pages = if let Some((pages, next)) = try_parse_page_scope(rest)? {
+        rest = next;
+        Some(pages)
+    } else {
+        None
+    };
+    let (expr, trailing) = parse_or_expr(rest, 0, outer_pages.is_some())?;
+    if !trailing.trim().is_empty() {
+        return invalid_query("unexpected trailing input");
     }
-    if let Some(rest) = rest.strip_prefix("distance-to(") {
-        let (reference_id, rest) = parse_until_close_paren(rest)?;
-        validate_object_id(reference_id)?;
-        let rest = rest.trim_start();
-        let (comparison, rest) = if let Some(rest) = rest.strip_prefix("<=") {
-            (DistanceComparison::LessThanOrEqual, rest)
-        } else if let Some(rest) = rest.strip_prefix('<') {
-            (DistanceComparison::LessThan, rest)
-        } else {
-            return invalid_query("distance-to requires '<' or '<=' followed by a point distance");
-        };
-        let distance_pt = parse_points(rest.trim_start())?;
-        return Ok(QueryExpression::DistanceTo {
+    Ok(match outer_pages {
+        Some(pages) => QueryNode::Scoped {
             pages,
-            selector,
-            reference_id: reference_id.to_owned(),
-            comparison,
-            distance_pt,
-        });
-    }
-    let (operator, rest) = parse_operator(rest)?;
-    let (reference_input, rest) = parse_until_close_paren(rest)?;
-    if !rest.trim().is_empty() {
-        return invalid_query("unexpected input after spatial relation");
-    }
-    let (reference, remaining) = parse_selector(reference_input)?;
-    if !remaining.trim().is_empty() {
-        return invalid_query("spatial relation reference must contain one selector");
-    }
-    Ok(QueryExpression::Spatial {
-        pages,
-        selector,
-        operator,
-        reference,
+            expr: Box::new(expr),
+        },
+        None => expr,
     })
 }
 
-fn parse_page_scope(input: &str) -> Result<(Option<PageRange>, &str), DocsightError> {
+fn parse_or_expr(
+    input: &str,
+    depth: usize,
+    outer_scoped: bool,
+) -> Result<(QueryNode, &str), DocsightError> {
+    let (mut left, mut rest) = parse_and_expr(input, depth, outer_scoped)?;
+    while let Some(after_kw) = strip_keyword(rest.trim_start(), "OR") {
+        let (right, next) = parse_and_expr(after_kw, depth, outer_scoped)?;
+        left = QueryNode::Or(Box::new(left), Box::new(right));
+        rest = next;
+    }
+    Ok((left, rest))
+}
+
+fn parse_and_expr(
+    input: &str,
+    depth: usize,
+    outer_scoped: bool,
+) -> Result<(QueryNode, &str), DocsightError> {
+    let (mut left, mut rest) = parse_not_expr(input, depth, outer_scoped)?;
+    while let Some(after_kw) = strip_keyword(rest.trim_start(), "AND") {
+        let (right, next) = parse_not_expr(after_kw, depth, outer_scoped)?;
+        left = QueryNode::And(Box::new(left), Box::new(right));
+        rest = next;
+    }
+    Ok((left, rest))
+}
+
+fn parse_not_expr(
+    input: &str,
+    depth: usize,
+    outer_scoped: bool,
+) -> Result<(QueryNode, &str), DocsightError> {
+    let trimmed = input.trim_start();
+    if let Some(after_kw) = strip_keyword(trimmed, "NOT") {
+        let next_depth = next_dql_depth(depth)?;
+        let (inner, rest) = parse_not_expr(after_kw, next_depth, outer_scoped)?;
+        return Ok((QueryNode::Not(Box::new(inner)), rest));
+    }
+    parse_primary_expr(trimmed, depth, outer_scoped)
+}
+
+fn parse_primary_expr(
+    input: &str,
+    depth: usize,
+    outer_scoped: bool,
+) -> Result<(QueryNode, &str), DocsightError> {
+    let trimmed = input.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('(') {
+        let next_depth = next_dql_depth(depth)?;
+        let (inner, after_inner) = parse_or_expr(after_open, next_depth, false)?;
+        let Some(after_close) = after_inner.trim_start().strip_prefix(')') else {
+            return invalid_query("missing closing ')'");
+        };
+        return Ok((inner, after_close));
+    }
+    if let Some((pages, after_scope)) = try_parse_page_scope(trimmed)? {
+        if outer_scoped && depth == 0 {
+            return invalid_query("ambiguous page scope; wrap individual branches in parentheses");
+        }
+        let (expr, rest) = if after_scope.starts_with('(') {
+            parse_primary_expr(after_scope, depth, false)?
+        } else {
+            parse_atom_expr(after_scope)?
+        };
+        return Ok((
+            QueryNode::Scoped {
+                pages,
+                expr: Box::new(expr),
+            },
+            rest,
+        ));
+    }
+    parse_atom_expr(trimmed)
+}
+
+fn parse_atom_expr(input: &str) -> Result<(QueryNode, &str), DocsightError> {
+    let (selector, rest) = parse_selector(input)?;
+    let rest = rest.trim_start();
+    if let Some(after_dist) = rest.strip_prefix("distance-to(") {
+        let (reference_id, after_ref) = parse_until_close_paren(after_dist)?;
+        validate_object_id(reference_id)?;
+        let after_ref = after_ref.trim_start();
+        let (comparison, after_cmp) = if let Some(next) = after_ref.strip_prefix("<=") {
+            (DistanceComparison::LessThanOrEqual, next)
+        } else if let Some(next) = after_ref.strip_prefix('<') {
+            (DistanceComparison::LessThan, next)
+        } else {
+            return invalid_query("distance-to requires '<' or '<=' followed by a point distance");
+        };
+        let (distance_pt, trailing) = parse_points_prefix(after_cmp.trim_start())?;
+        return Ok((
+            QueryNode::DistanceTo {
+                selector,
+                reference_id: reference_id.to_owned(),
+                comparison,
+                distance_pt,
+            },
+            trailing,
+        ));
+    }
+    if let Some((operator, after_op)) = try_parse_operator(rest) {
+        let (reference_input, trailing) = parse_until_close_paren(after_op)?;
+        let (reference, remaining) = parse_selector(reference_input)?;
+        if !remaining.trim().is_empty() {
+            return invalid_query("spatial relation reference must contain one selector");
+        }
+        return Ok((
+            QueryNode::Spatial {
+                selector,
+                operator,
+                reference,
+            },
+            trailing,
+        ));
+    }
+    Ok((QueryNode::Select(selector), rest))
+}
+
+fn next_dql_depth(depth: usize) -> Result<usize, DocsightError> {
+    let next = depth
+        .checked_add(1)
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "DQL nesting depth".to_owned(),
+            limit: MAX_DQL_DEPTH as u64,
+        })?;
+    if next > MAX_DQL_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "DQL nesting depth".to_owned(),
+            limit: MAX_DQL_DEPTH as u64,
+        });
+    }
+    Ok(next)
+}
+
+fn strip_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let bytes = input.as_bytes();
+    let kw_bytes = keyword.as_bytes();
+    if bytes.len() < kw_bytes.len() {
+        return None;
+    }
+    if !bytes[..kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+        return None;
+    }
+    let rest = &input[kw_bytes.len()..];
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn try_parse_page_scope(input: &str) -> Result<Option<(PageRange, &str)>, DocsightError> {
     let Some(rest) = input.strip_prefix("page[") else {
-        return Ok((None, input));
+        return Ok(None);
     };
     let (value, rest) = parse_until_close_bracket(rest)?;
     if !rest.starts_with(char::is_whitespace) {
@@ -1300,7 +2482,7 @@ fn parse_page_scope(input: &str) -> Result<(Option<PageRange>, &str), DocsightEr
         .map_err(|_| DocsightError::InvalidArgument {
             message: "DQL page scope has an invalid end page".to_owned(),
         })?;
-    Ok((Some(PageRange::new(start, end)?), rest.trim_start()))
+    Ok(Some((PageRange::new(start, end)?, rest.trim_start())))
 }
 
 fn parse_selector(input: &str) -> Result<(Selector, &str), DocsightError> {
@@ -1322,27 +2504,59 @@ fn parse_selector(input: &str) -> Result<(Selector, &str), DocsightError> {
         filters.push(parse_filter(kind, filter)?);
         rest = next;
     }
-    let rest_after_space = rest.trim_start();
-    let contains = if let Some(contains_input) = rest_after_space.strip_prefix("contains(") {
-        let (argument, next) = parse_until_close_paren(contains_input)?;
-        let text = serde_json::from_str::<String>(argument).map_err(|_| {
-            DocsightError::InvalidArgument {
-                message: "contains requires a JSON string literal".to_owned(),
-            }
-        })?;
-        rest = next;
-        Some(text)
-    } else {
-        None
-    };
+    let mut contains = Vec::new();
+    let mut matches = Vec::new();
+    loop {
+        let rest_after_space = rest.trim_start();
+        if let Some(contains_input) = rest_after_space.strip_prefix("contains(") {
+            let (argument, next) = parse_until_close_paren(contains_input)?;
+            let text = parse_json_string(argument.trim(), "contains")?;
+            contains.push(text);
+            rest = next;
+        } else if let Some(matches_input) = rest_after_space.strip_prefix("matches(") {
+            let (argument, next) = parse_until_close_paren(matches_input)?;
+            let pattern = parse_json_string(argument.trim(), "matches")?;
+            let regex = compile_dql_regex(&pattern)?;
+            matches.push(CompiledRegex { pattern, regex });
+            rest = next;
+        } else {
+            break;
+        }
+    }
     Ok((
         Selector {
             kind,
             filters,
             contains,
+            matches,
         },
         rest,
     ))
+}
+
+fn compile_dql_regex(pattern: &str) -> Result<Regex, DocsightError> {
+    RegexBuilder::new(pattern)
+        .nest_limit(MAX_FIND_REGEX_NEST_LIMIT)
+        .size_limit(MAX_FIND_REGEX_BYTES)
+        .dfa_size_limit(MAX_FIND_REGEX_BYTES)
+        .build()
+        .map_err(|error| match error {
+            regex::Error::CompiledTooBig(limit) => DocsightError::ResourceLimit {
+                resource: "DQL regex compiled size".to_owned(),
+                limit: limit as u64,
+            },
+            regex::Error::Syntax(message)
+                if message.contains("exceed the maximum number of nested parentheses/brackets") =>
+            {
+                DocsightError::ResourceLimit {
+                    resource: "DQL regex nesting".to_owned(),
+                    limit: u64::from(MAX_FIND_REGEX_NEST_LIMIT),
+                }
+            }
+            other => DocsightError::InvalidArgument {
+                message: format!("invalid DQL regex: {other}"),
+            },
+        })
 }
 
 fn parse_selector_kind(input: &str) -> Result<SelectorKind, DocsightError> {
@@ -1362,6 +2576,8 @@ fn parse_selector_kind(input: &str) -> Result<SelectorKind, DocsightError> {
         "comment_marker" => Ok(SelectorKind::CommentMarker),
         "annotation" => Ok(SelectorKind::Annotation),
         "caption" => Ok(SelectorKind::Caption),
+        "table_cell" => Ok(SelectorKind::TableCell),
+        "hyperlink" => Ok(SelectorKind::Hyperlink),
         _ => Err(DocsightError::UnsupportedFeature {
             feature: format!("DQL selector '{input}'"),
         }),
@@ -1369,6 +2585,22 @@ fn parse_selector_kind(input: &str) -> Result<SelectorKind, DocsightError> {
 }
 
 fn parse_filter(kind: SelectorKind, input: &str) -> Result<SelectorFilter, DocsightError> {
+    if let Some(rest) = input.strip_prefix("row")
+        && let Some((comparison, value)) = parse_int_comparison(rest, "row filter")?
+    {
+        if kind != SelectorKind::TableCell {
+            return invalid_query("row filter is valid only for table_cell selectors");
+        }
+        return Ok(SelectorFilter::Row(comparison, value));
+    }
+    if let Some(rest) = input.strip_prefix("col")
+        && let Some((comparison, value)) = parse_int_comparison(rest, "col filter")?
+    {
+        if kind != SelectorKind::TableCell {
+            return invalid_query("col filter is valid only for table_cell selectors");
+        }
+        return Ok(SelectorFilter::Col(comparison, value));
+    }
     if let Some(value) = input.strip_prefix("level<=") {
         if kind != SelectorKind::Heading {
             return invalid_query("level filter is valid only for heading selectors");
@@ -1414,13 +2646,43 @@ fn parse_filter(kind: SelectorKind, input: &str) -> Result<SelectorFilter, Docsi
     invalid_query("unsupported selector filter")
 }
 
+fn parse_int_comparison(
+    input: &str,
+    label: &str,
+) -> Result<Option<(IntComparison, u32)>, DocsightError> {
+    let (comparison, raw) = if let Some(rest) = input.strip_prefix("<=") {
+        (IntComparison::Le, rest)
+    } else if let Some(rest) = input.strip_prefix(">=") {
+        (IntComparison::Ge, rest)
+    } else if let Some(rest) = input.strip_prefix('=') {
+        (IntComparison::Eq, rest)
+    } else if let Some(rest) = input.strip_prefix('<') {
+        (IntComparison::Lt, rest)
+    } else if let Some(rest) = input.strip_prefix('>') {
+        (IntComparison::Gt, rest)
+    } else {
+        return Ok(None);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DocsightError::InvalidArgument {
+            message: format!("{label} must contain a non-negative integer"),
+        });
+    }
+    let value = raw
+        .parse::<u32>()
+        .map_err(|_| DocsightError::InvalidArgument {
+            message: format!("{label} integer is out of range"),
+        })?;
+    Ok(Some((comparison, value)))
+}
+
 fn parse_json_string(input: &str, label: &str) -> Result<String, DocsightError> {
     serde_json::from_str(input).map_err(|_| DocsightError::InvalidArgument {
         message: format!("{label} requires a JSON string literal"),
     })
 }
 
-fn parse_operator(input: &str) -> Result<(SpatialOperator, &str), DocsightError> {
+fn try_parse_operator(input: &str) -> Option<(SpatialOperator, &str)> {
     for (name, operator) in [
         ("above(", SpatialOperator::Above),
         ("below(", SpatialOperator::Below),
@@ -1429,23 +2691,37 @@ fn parse_operator(input: &str) -> Result<(SpatialOperator, &str), DocsightError>
         ("nearest(", SpatialOperator::Nearest),
     ] {
         if let Some(rest) = input.strip_prefix(name) {
-            return Ok((operator, rest));
+            return Some((operator, rest));
         }
     }
-    invalid_query("expected one of above, below, inside, overlaps, nearest, or distance-to")
+    None
 }
 
 fn parse_until_close_bracket(input: &str) -> Result<(&str, &str), DocsightError> {
-    let Some(index) = input.find(']') else {
-        return invalid_query("selector filter is missing a closing ']'");
-    };
-    Ok((&input[..index], &input[index + 1..]))
+    let mut quote = false;
+    let mut escaped = false;
+    for (index, character) in input.char_indices() {
+        if quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quote = false;
+            }
+        } else if character == '"' {
+            quote = true;
+        } else if character == ']' {
+            return Ok((&input[..index], &input[index + 1..]));
+        }
+    }
+    invalid_query("selector filter is missing a closing ']'")
 }
 
 fn parse_until_close_paren(input: &str) -> Result<(&str, &str), DocsightError> {
     let mut quote = false;
     let mut escaped = false;
-    let mut depth = 0_u32;
+    let mut depth = 0_usize;
     for (index, character) in input.char_indices() {
         if quote {
             if escaped {
@@ -1462,12 +2738,12 @@ fn parse_until_close_paren(input: &str) -> Result<(&str, &str), DocsightError> {
                 .checked_add(1)
                 .ok_or_else(|| DocsightError::ResourceLimit {
                     resource: "DQL parenthesis nesting".to_owned(),
-                    limit: 64,
+                    limit: MAX_DQL_DEPTH as u64,
                 })?;
-            if depth > 64 {
+            if depth > MAX_DQL_DEPTH {
                 return Err(DocsightError::ResourceLimit {
                     resource: "DQL parenthesis nesting".to_owned(),
-                    limit: 64,
+                    limit: MAX_DQL_DEPTH as u64,
                 });
             }
         } else if character == ')' {
@@ -1480,8 +2756,16 @@ fn parse_until_close_paren(input: &str) -> Result<(&str, &str), DocsightError> {
     invalid_query("spatial relation is missing a closing ')'")
 }
 
-fn parse_points(input: &str) -> Result<f32, DocsightError> {
-    let Some(value) = input.strip_suffix("pt") else {
+fn parse_points_prefix(input: &str) -> Result<(f32, &str), DocsightError> {
+    let token_len = input
+        .char_indices()
+        .take_while(|(_, ch)| !ch.is_whitespace() && *ch != ')')
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let token = &input[..token_len];
+    let rest = &input[token_len..];
+    let Some(value) = token.strip_suffix("pt") else {
         return invalid_query("spatial distances must use the 'pt' unit");
     };
     let value = value.trim();
@@ -1493,7 +2777,7 @@ fn parse_points(input: &str) -> Result<f32, DocsightError> {
     if !points.is_finite() || points <= 0.0 {
         return invalid_query("spatial distance must be a finite positive number");
     }
-    Ok(points)
+    Ok((points, rest))
 }
 
 fn validate_object_id(value: &str) -> Result<(), DocsightError> {
@@ -1531,15 +2815,17 @@ pub struct OverviewResult {
 }
 
 pub fn overview(document: &Document) -> Result<OverviewResult, DocsightError> {
-    let landmarks = collect_matching_candidates(document, None, |kind, _, _, _, _| {
-        matches!(
-            kind,
-            SemanticKind::Heading | SemanticKind::Table | SemanticKind::Figure
-        )
-    })?
-    .into_iter()
-    .map(|candidate| candidate.object)
-    .collect::<Vec<_>>();
+    let mut index = CandidateIndex::new(document, None);
+    let landmarks = index
+        .collect_matching_candidates(None, |kind, _, _, _, _| {
+            matches!(
+                kind,
+                SemanticKind::Heading | SemanticKind::Table | SemanticKind::Figure
+            )
+        })?
+        .into_iter()
+        .map(|candidate| candidate.object)
+        .collect::<Vec<_>>();
     let total_landmarks = landmarks.len();
     Ok(OverviewResult {
         format: document.format,
@@ -1610,12 +2896,14 @@ pub fn focus_object(
     object_id: &str,
     include_related: bool,
 ) -> Result<SemanticViewport, DocsightError> {
-    let _ = check_semantic_object_count(document)?;
-    let target = find_candidate_by_id(document, object_id)?.ok_or_else(|| {
-        DocsightError::ObjectNotFound {
-            object: object_id.to_owned(),
-        }
-    })?;
+    let mut index = CandidateIndex::new(document, None);
+    let _ = index.validate_object_count()?;
+    let target =
+        index
+            .find_primary_by_id(object_id)?
+            .ok_or_else(|| DocsightError::ObjectNotFound {
+                object: object_id.to_owned(),
+            })?;
     let (target_page, target_bbox) =
         target
             .geometry()
@@ -1634,7 +2922,7 @@ pub fn focus_object(
             provenance: "explicit_object_id".to_owned(),
         },
     );
-    if let Some(parent) = find_parent_heading_for_target(document, &target) {
+    if let Some(parent) = index.find_parent_heading(&target) {
         add_viewport_entry(
             &mut selected,
             &parent,
@@ -1645,7 +2933,7 @@ pub fn focus_object(
             },
         );
     }
-    let page_candidates = candidates_on_pages(document, PageRange::new(target_page, target_page)?)?;
+    let page_candidates = index.candidates_on_pages(PageRange::new(target_page, target_page)?)?;
     if let Some(position) = page_candidates
         .iter()
         .position(|candidate| candidate.object.id == target.object.id)
@@ -1677,6 +2965,11 @@ pub fn focus_object(
         }
     }
     if include_related {
+        if !index.document.structure_tree.is_empty() {
+            let _ = index.ensure_caption_info()?;
+        }
+        let page_candidates =
+            index.candidates_on_pages(PageRange::new(target_page, target_page)?)?;
         let refs: Vec<&Candidate> = page_candidates.iter().collect();
         if let Some(caption) = nearest_caption(&refs, &target, target_page, target_bbox) {
             add_viewport_entry(
@@ -1733,105 +3026,10 @@ fn canonical_block_key(block: &Block) -> (u32, u32, ObjectId) {
     )
 }
 
-fn find_parent_heading_for_target(document: &Document, target: &Candidate) -> Option<Candidate> {
-    let target_key = (
-        target.object.page.unwrap_or(u32::MAX),
-        target.object.reading_order,
-        target.object.id,
-    );
-    let target_level = target.heading_level;
-    document
-        .blocks
-        .iter()
-        .filter(|block| {
-            block.kind == BlockKind::Heading
-                && canonical_block_key(block) < target_key
-                && target_level.is_none_or(|tlevel| match &block.content {
-                    BlockContent::Heading(heading) => heading.level < tlevel,
-                    _ => false,
-                })
-        })
-        .max_by_key(|block| canonical_block_key(block))
-        .map(candidate_from_block)
-}
-
 struct BoundaryNeighbors {
     parent_heading: Option<Candidate>,
     previous: Option<Candidate>,
     next: Option<Candidate>,
-}
-
-fn find_boundary_neighbors(
-    document: &Document,
-    first_key: (u32, u32, ObjectId),
-    last_key: (u32, u32, ObjectId),
-) -> Result<BoundaryNeighbors, DocsightError> {
-    let mut parent_heading: Option<&Block> = None;
-    let mut prev_block: Option<&Block> = None;
-    let mut next_block: Option<&Block> = None;
-    for block in &document.blocks {
-        let key = canonical_block_key(block);
-        if key < first_key {
-            if prev_block.is_none_or(|prev| key > canonical_block_key(prev)) {
-                prev_block = Some(block);
-            }
-            if block.kind == BlockKind::Heading
-                && parent_heading.is_none_or(|prev| key > canonical_block_key(prev))
-            {
-                parent_heading = Some(block);
-            }
-        } else if key > last_key && next_block.is_none_or(|next| key < canonical_block_key(next)) {
-            next_block = Some(block);
-        }
-    }
-    let mut prev_cand = prev_block.map(candidate_from_block);
-    let mut next_cand = next_block.map(candidate_from_block);
-    for page in &document.pages {
-        let max_order = document
-            .blocks_on_page(page.number)
-            .map(|b| b.reading_order)
-            .max()
-            .unwrap_or(0);
-        for (index, overlay) in page.overlays.iter().enumerate() {
-            let idx = u32::try_from(index + 1).map_err(|_| DocsightError::ResourceLimit {
-                resource: "page overlays".to_owned(),
-                limit: u64::from(u32::MAX),
-            })?;
-            let order = max_order
-                .checked_add(idx)
-                .ok_or_else(|| DocsightError::ResourceLimit {
-                    resource: "page overlay reading order".to_owned(),
-                    limit: u64::from(u32::MAX),
-                })?;
-            let key = (overlay.page, order, overlay.id);
-            if key < first_key
-                && prev_cand.as_ref().is_none_or(|prev| {
-                    key > (
-                        prev.object.page.unwrap_or(u32::MAX),
-                        prev.object.reading_order,
-                        prev.object.id,
-                    )
-                })
-            {
-                prev_cand = Some(candidate_from_overlay(overlay, order));
-            } else if key > last_key
-                && next_cand.as_ref().is_none_or(|next| {
-                    key < (
-                        next.object.page.unwrap_or(u32::MAX),
-                        next.object.reading_order,
-                        next.object.id,
-                    )
-                })
-            {
-                next_cand = Some(candidate_from_overlay(overlay, order));
-            }
-        }
-    }
-    Ok(BoundaryNeighbors {
-        parent_heading: parent_heading.map(candidate_from_block),
-        previous: prev_cand,
-        next: next_cand,
-    })
 }
 
 pub fn focus_pages(
@@ -1849,7 +3047,8 @@ pub fn focus_pages(
             object: format!("page range {}..{}", pages.start, pages.end),
         });
     }
-    let page_candidates = candidates_on_pages(document, pages)?;
+    let mut index = CandidateIndex::new(document, None);
+    let page_candidates = index.candidates_on_pages(pages)?;
     let mut selected = BTreeMap::new();
     for candidate in &page_candidates {
         add_viewport_entry(
@@ -1877,7 +3076,7 @@ pub fn focus_pages(
             parent_heading: parent,
             previous,
             next,
-        } = find_boundary_neighbors(document, first_key, last_key)?;
+        } = index.find_boundary_neighbors(first_key, last_key)?;
         if let Some(parent) = parent {
             add_viewport_entry(
                 &mut selected,
@@ -2067,15 +3266,16 @@ pub fn context_neighborhood(
     object_id: &str,
     include_related: bool,
 ) -> Result<SemanticViewport, DocsightError> {
-    let _ = check_semantic_object_count(document)?;
-    match find_candidate_by_id(document, object_id)? {
-        Some(target) => candidate_neighborhood_lazy(document, &target, include_related),
-        None => resolved_object_neighborhood_lazy(document, object_id, include_related),
+    let mut index = CandidateIndex::new(document, None);
+    let _ = index.validate_object_count()?;
+    match index.find_primary_by_id(object_id)? {
+        Some(target) => candidate_neighborhood_lazy(&mut index, &target, include_related),
+        None => resolved_object_neighborhood_lazy(&mut index, object_id, include_related),
     }
 }
 
 fn candidate_neighborhood_lazy(
-    document: &Document,
+    index: &mut CandidateIndex<'_>,
     target: &Candidate,
     include_related: bool,
 ) -> Result<SemanticViewport, DocsightError> {
@@ -2089,7 +3289,7 @@ fn candidate_neighborhood_lazy(
             provenance: "explicit_object_id".to_owned(),
         },
     );
-    if let Some(parent) = find_parent_heading_for_target(document, target) {
+    if let Some(parent) = index.find_parent_heading(target) {
         add_viewport_entry(
             &mut selected,
             &parent,
@@ -2101,7 +3301,7 @@ fn candidate_neighborhood_lazy(
         );
     }
     if let Some(page) = target.object.page {
-        let page_candidates = candidates_on_pages(document, PageRange::new(page, page)?)?;
+        let page_candidates = index.candidates_on_pages(PageRange::new(page, page)?)?;
         let refs: Vec<&Candidate> = page_candidates
             .iter()
             .filter(|candidate| candidate.object.geometry_on_page(page).is_some())
@@ -2110,7 +3310,7 @@ fn candidate_neighborhood_lazy(
             .iter()
             .position(|candidate| candidate.object.id == target.object.id)
         {
-            if let Some(previous) = position.checked_sub(1).and_then(|index| refs.get(index)) {
+            if let Some(previous) = position.checked_sub(1).and_then(|idx| refs.get(idx)) {
                 add_viewport_entry(
                     &mut selected,
                     previous,
@@ -2134,6 +3334,9 @@ fn candidate_neighborhood_lazy(
             }
         }
         if include_related {
+            if !index.document.structure_tree.is_empty() {
+                let _ = index.ensure_caption_info()?;
+            }
             if let Some(target_geometry) = target.geometry()
                 && let Some(caption) =
                     nearest_caption(&refs, target, target_geometry.0, target_geometry.1)
@@ -2190,21 +3393,23 @@ fn candidate_neighborhood_lazy(
 }
 
 fn resolved_object_neighborhood_lazy(
-    document: &Document,
+    index: &mut CandidateIndex<'_>,
     object_id: &str,
     include_related: bool,
 ) -> Result<SemanticViewport, DocsightError> {
     let object =
-        document
+        index
+            .document
             .resolve_object(object_id)?
             .ok_or_else(|| DocsightError::ObjectNotFound {
                 object: object_id.to_owned(),
             })?;
-    let anchor = anchor_block_for_object(document, &object).map(candidate_from_block);
-    let target = resolved_semantic_object_lazy(document, &object, anchor.as_ref())?;
+    let anchor = anchor_block_for_object(index.document, &object)
+        .map(|block| index.candidate_from_block(block));
+    let target = resolved_semantic_object_lazy(index, &object, anchor.as_ref())?;
 
     let mut viewport = match &anchor {
-        Some(anchor) => candidate_neighborhood_lazy(document, anchor, include_related)?,
+        Some(anchor) => candidate_neighborhood_lazy(index, anchor, include_related)?,
         None => SemanticViewport {
             target: ViewportTarget::Object { id: target.id },
             scope_pages: Vec::new(),
@@ -2266,13 +3471,23 @@ fn anchor_block_for_object<'a>(
 }
 
 fn resolved_semantic_object_lazy(
-    document: &Document,
+    index: &mut CandidateIndex<'_>,
     object: &DocumentObject<'_>,
     anchor: Option<&Candidate>,
 ) -> Result<SemanticObject, DocsightError> {
     let (z_index, reading_order) = match anchor {
         Some(anchor) => (anchor.object.z_index, anchor.object.reading_order),
-        None => (1, floating_reading_order(document, object)?),
+        None => {
+            let page = object.page().unwrap_or(0);
+            let link_position = index
+                .document
+                .links
+                .iter()
+                .filter(|link| link.page == Some(page))
+                .position(|link| link.id == *object.id())
+                .unwrap_or(0);
+            (1, index.link_reading_order(page, link_position)?)
+        }
     };
     let text = object.text();
     let (text_snippet, text_truncated) = semantic_snippet(&text);
@@ -2291,42 +3506,6 @@ fn resolved_semantic_object_lazy(
         text_truncated,
         continuations: object.continuations().to_vec(),
     })
-}
-
-fn floating_reading_order(
-    document: &Document,
-    object: &DocumentObject<'_>,
-) -> Result<u32, DocsightError> {
-    let page = object.page().unwrap_or(0);
-    let block_order = document
-        .blocks_on_page(page)
-        .map(|block| block.reading_order)
-        .max()
-        .unwrap_or(0);
-    let overlays = document
-        .page(page)
-        .map(|record| record.overlays.len())
-        .unwrap_or(0);
-    let link_position = document
-        .links
-        .iter()
-        .filter(|link| link.page == Some(page))
-        .position(|link| link.id == *object.id())
-        .unwrap_or(0);
-    let offset = overlays
-        .checked_add(link_position)
-        .and_then(|value| value.checked_add(1))
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| DocsightError::ResourceLimit {
-            resource: "page floating object reading order".to_owned(),
-            limit: u64::from(u32::MAX),
-        })?;
-    block_order
-        .checked_add(offset)
-        .ok_or_else(|| DocsightError::ResourceLimit {
-            resource: "page floating object reading order".to_owned(),
-            limit: u64::from(u32::MAX),
-        })
 }
 
 fn semantic_kind_of(object: &DocumentObject<'_>) -> SemanticKind {
@@ -2454,36 +3633,14 @@ pub fn resolve(
             message: "resolve --text must contain letters or numbers".to_owned(),
         });
     }
-    let _ = check_semantic_object_count(document)?;
+    let mut index = CandidateIndex::new(document, None);
+    let _ = index.validate_object_count()?;
     let query_projection = QueryLexicalProjection::new(text);
-    let filtered_candidates =
-        collect_matching_candidates(document, pages, |cand_kind, _, _, _, _| {
-            kind.is_none_or(|wanted| cand_kind == wanted)
-        })?;
-    struct CaptionEntry {
-        id: ObjectId,
-        geometries: Vec<(u32, Rect)>,
-        projection: LexicalProjection,
-    }
-    let captions: Vec<CaptionEntry> = if filtered_candidates.is_empty() {
+    let filtered_candidates = index.collect_by_kind(pages, kind)?;
+    let captions = if filtered_candidates.is_empty() {
         Vec::new()
     } else {
-        document
-            .blocks
-            .iter()
-            .filter(|block| {
-                block.kind == BlockKind::Paragraph
-                    && matches!(&block.content, BlockContent::Paragraph(p) if p.style_id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("caption")))
-            })
-            .map(|block| {
-                let text = block.text();
-                CaptionEntry {
-                    id: block.id,
-                    geometries: block.fragments().collect(),
-                    projection: LexicalProjection::new(&text),
-                }
-            })
-            .collect()
+        index.collect_caption_entries()?
     };
     let mut heading_order: Vec<(&Block, (u32, u32, ObjectId))> = document
         .blocks
@@ -2721,53 +3878,234 @@ fn lexical_relation_projected(query: &QueryLexicalProjection, text: &LexicalProj
     }
 }
 
-fn fold_diacritic(character: char) -> Option<char> {
-    if matches!(character, '\u{0300}'..='\u{036f}') {
-        return None;
+fn is_combining_mark(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+enum FoldedBase {
+    Skip,
+    Single(char),
+    Str(&'static str),
+}
+
+fn fold_unicode_base(character: char) -> FoldedBase {
+    if is_combining_mark(character) {
+        return FoldedBase::Skip;
     }
-    Some(match character {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'ď' | 'đ' | 'ð' => 'd',
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'ĥ' | 'ħ' => 'h',
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-        'ĵ' => 'j',
-        'ķ' | 'ĸ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ţ' | 'ť' | 'ŧ' => 't',
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ŵ' => 'w',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'ź' | 'ż' | 'ž' => 'z',
-        other => other,
-    })
+    match character {
+        '\u{00C0}'..='\u{00C5}'
+        | '\u{00E0}'..='\u{00E5}'
+        | '\u{0100}'..='\u{0105}'
+        | '\u{01CD}'..='\u{01CE}'
+        | '\u{01DE}'..='\u{01E1}'
+        | '\u{01FA}'..='\u{01FB}'
+        | '\u{0200}'..='\u{0203}'
+        | '\u{0226}'..='\u{0227}'
+        | '\u{1E00}'..='\u{1E01}'
+        | '\u{1E9A}'
+        | '\u{1EA0}'..='\u{1EB7}'
+        | '\u{2C65}' => FoldedBase::Single('a'),
+        '\u{00C6}' | '\u{00E6}' | '\u{01E2}' | '\u{01E3}' | '\u{01FC}' | '\u{01FD}' => {
+            FoldedBase::Str("ae")
+        }
+        '\u{0180}' | '\u{0183}' | '\u{1E02}'..='\u{1E07}' => FoldedBase::Single('b'),
+        '\u{00C7}'
+        | '\u{00E7}'
+        | '\u{0106}'..='\u{010D}'
+        | '\u{0188}'
+        | '\u{023C}'
+        | '\u{1E08}'..='\u{1E09}' => FoldedBase::Single('c'),
+        '\u{00D0}'
+        | '\u{00F0}'
+        | '\u{010E}'..='\u{0111}'
+        | '\u{018C}'
+        | '\u{0221}'
+        | '\u{1E0A}'..='\u{1E13}' => FoldedBase::Single('d'),
+        '\u{01C4}'..='\u{01C6}' | '\u{01F1}'..='\u{01F3}' => FoldedBase::Str("dz"),
+        '\u{00C8}'..='\u{00CB}'
+        | '\u{00E8}'..='\u{00EB}'
+        | '\u{0112}'..='\u{011B}'
+        | '\u{0204}'..='\u{0207}'
+        | '\u{0228}'..='\u{0229}'
+        | '\u{0247}'
+        | '\u{1E14}'..='\u{1E1D}'
+        | '\u{1EB8}'..='\u{1EC7}' => FoldedBase::Single('e'),
+        '\u{0192}' | '\u{1E1E}'..='\u{1E1F}' => FoldedBase::Single('f'),
+        '\u{FB00}' => FoldedBase::Str("ff"),
+        '\u{FB01}' => FoldedBase::Str("fi"),
+        '\u{FB02}' => FoldedBase::Str("fl"),
+        '\u{FB03}' => FoldedBase::Str("ffi"),
+        '\u{FB04}' => FoldedBase::Str("ffl"),
+        '\u{011C}'..='\u{0123}'
+        | '\u{01E4}'..='\u{01E7}'
+        | '\u{01F4}'..='\u{01F5}'
+        | '\u{1E20}'..='\u{1E21}' => FoldedBase::Single('g'),
+        '\u{0124}'..='\u{0127}'
+        | '\u{021E}'..='\u{021F}'
+        | '\u{1E22}'..='\u{1E2B}'
+        | '\u{1E96}' => FoldedBase::Single('h'),
+        '\u{0195}' => FoldedBase::Str("hv"),
+        '\u{00CC}'..='\u{00CF}'
+        | '\u{00EC}'..='\u{00EF}'
+        | '\u{0128}'..='\u{0131}'
+        | '\u{01CF}'..='\u{01D0}'
+        | '\u{0208}'..='\u{020B}'
+        | '\u{1E2C}'..='\u{1E2F}'
+        | '\u{1EC8}'..='\u{1ECB}' => FoldedBase::Single('i'),
+        '\u{0132}' | '\u{0133}' => FoldedBase::Str("ij"),
+        '\u{0134}'..='\u{0135}' | '\u{01F0}' | '\u{0237}' | '\u{0249}' => FoldedBase::Single('j'),
+        '\u{0136}'..='\u{0138}'
+        | '\u{0199}'
+        | '\u{01E8}'..='\u{01E9}'
+        | '\u{1E30}'..='\u{1E35}' => FoldedBase::Single('k'),
+        '\u{0139}'..='\u{0142}' | '\u{019A}' | '\u{0234}' | '\u{1E36}'..='\u{1E3D}' => {
+            FoldedBase::Single('l')
+        }
+        '\u{01C7}'..='\u{01C9}' => FoldedBase::Str("lj"),
+        '\u{1EFA}' | '\u{1EFB}' => FoldedBase::Str("ll"),
+        '\u{1E3E}'..='\u{1E43}' => FoldedBase::Single('m'),
+        '\u{00D1}'
+        | '\u{00F1}'
+        | '\u{0143}'..='\u{014B}'
+        | '\u{019E}'
+        | '\u{01F8}'..='\u{01F9}'
+        | '\u{0235}'
+        | '\u{1E44}'..='\u{1E4B}' => FoldedBase::Single('n'),
+        '\u{01CA}'..='\u{01CC}' => FoldedBase::Str("nj"),
+        '\u{00D2}'..='\u{00D6}'
+        | '\u{00D8}'
+        | '\u{00F2}'..='\u{00F6}'
+        | '\u{00F8}'
+        | '\u{014C}'..='\u{0151}'
+        | '\u{01A0}'..='\u{01A1}'
+        | '\u{01D1}'..='\u{01D2}'
+        | '\u{01EA}'..='\u{01ED}'
+        | '\u{01FE}'..='\u{01FF}'
+        | '\u{020C}'..='\u{020F}'
+        | '\u{022A}'..='\u{0231}'
+        | '\u{1E4C}'..='\u{1E53}'
+        | '\u{1ECC}'..='\u{1EE3}' => FoldedBase::Single('o'),
+        '\u{0152}' | '\u{0153}' => FoldedBase::Str("oe"),
+        '\u{01A2}' | '\u{01A3}' => FoldedBase::Str("oi"),
+        '\u{0222}' | '\u{0223}' => FoldedBase::Str("ou"),
+        '\u{01A5}' | '\u{1E54}'..='\u{1E57}' => FoldedBase::Single('p'),
+        '\u{024B}' => FoldedBase::Single('q'),
+        '\u{0154}'..='\u{0159}'
+        | '\u{0210}'..='\u{0213}'
+        | '\u{024D}'
+        | '\u{1E58}'..='\u{1E5F}' => FoldedBase::Single('r'),
+        '\u{015A}'..='\u{0161}'
+        | '\u{017F}'
+        | '\u{0218}'..='\u{0219}'
+        | '\u{023F}'
+        | '\u{1E60}'..='\u{1E69}'
+        | '\u{1E9B}'..='\u{1E9D}' => FoldedBase::Single('s'),
+        '\u{00DF}' | '\u{1E9E}' => FoldedBase::Str("ss"),
+        '\u{FB05}' | '\u{FB06}' => FoldedBase::Str("st"),
+        '\u{0162}'..='\u{0167}'
+        | '\u{01AB}'
+        | '\u{01AD}'
+        | '\u{021A}'..='\u{021B}'
+        | '\u{0236}'
+        | '\u{1E6A}'..='\u{1E71}'
+        | '\u{1E97}'
+        | '\u{2C66}' => FoldedBase::Single('t'),
+        '\u{00DE}' | '\u{00FE}' => FoldedBase::Str("th"),
+        '\u{00D9}'..='\u{00DC}'
+        | '\u{00F9}'..='\u{00FC}'
+        | '\u{0168}'..='\u{0173}'
+        | '\u{01AF}'..='\u{01B0}'
+        | '\u{01D3}'..='\u{01DC}'
+        | '\u{0214}'..='\u{0217}'
+        | '\u{0289}'
+        | '\u{1E72}'..='\u{1E7B}'
+        | '\u{1EE4}'..='\u{1EF1}' => FoldedBase::Single('u'),
+        '\u{1E7C}'..='\u{1E7F}' | '\u{1EFC}'..='\u{1EFD}' => FoldedBase::Single('v'),
+        '\u{0174}'..='\u{0175}' | '\u{1E80}'..='\u{1E89}' | '\u{1E98}' => FoldedBase::Single('w'),
+        '\u{1E8A}'..='\u{1E8D}' => FoldedBase::Single('x'),
+        '\u{00DD}'
+        | '\u{00FD}'
+        | '\u{00FF}'
+        | '\u{0176}'..='\u{0178}'
+        | '\u{01B4}'
+        | '\u{0232}'..='\u{0233}'
+        | '\u{024F}'
+        | '\u{1E8E}'..='\u{1E8F}'
+        | '\u{1E99}'
+        | '\u{1EF2}'..='\u{1EF9}'
+        | '\u{1EFE}'..='\u{1EFF}' => FoldedBase::Single('y'),
+        '\u{0179}'..='\u{017E}'
+        | '\u{01B6}'
+        | '\u{0225}'
+        | '\u{0240}'
+        | '\u{1E90}'..='\u{1E95}' => FoldedBase::Single('z'),
+        other => FoldedBase::Single(other),
+    }
+}
+
+fn push_normalized_char(
+    normalized: &mut Vec<char>,
+    source_indices: &mut Vec<usize>,
+    pending_space: &mut bool,
+    index: usize,
+    ch: char,
+) {
+    if ch.is_alphanumeric() {
+        if *pending_space && !normalized.is_empty() {
+            normalized.push(' ');
+            source_indices.push(index);
+        }
+        normalized.push(ch);
+        source_indices.push(index);
+        *pending_space = false;
+    } else {
+        *pending_space = true;
+    }
+}
+
+fn push_normalized_str(normalized: &mut String, pending_space: &mut bool, ch: char) {
+    if ch.is_alphanumeric() {
+        if *pending_space && !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push(ch);
+        *pending_space = false;
+    } else {
+        *pending_space = true;
+    }
 }
 
 fn normalize_lexical(value: &str) -> String {
     let mut normalized = String::new();
     let mut pending_space = false;
-    for character in value
-        .chars()
-        .flat_map(char::to_lowercase)
-        .filter_map(fold_diacritic)
-    {
-        if character.is_alphanumeric() {
-            if pending_space && !normalized.is_empty() {
-                normalized.push(' ');
+    for character in value.chars().flat_map(char::to_lowercase) {
+        match fold_unicode_base(character) {
+            FoldedBase::Skip => {}
+            FoldedBase::Single(ch) => push_normalized_str(&mut normalized, &mut pending_space, ch),
+            FoldedBase::Str(expanded) => {
+                for ch in expanded.chars() {
+                    push_normalized_str(&mut normalized, &mut pending_space, ch);
+                }
             }
-            normalized.push(character);
-            pending_space = false;
-        } else {
-            pending_space = true;
         }
     }
     normalized
+}
+
+fn extend_combining_end(text: &str, end_char: usize) -> usize {
+    let extra = text
+        .chars()
+        .skip(end_char)
+        .take_while(|ch| is_combining_mark(*ch))
+        .count();
+    end_char + extra
 }
 
 fn token_overlap_query(query: &QueryLexicalProjection, text: &LexicalProjection) -> f64 {
@@ -2790,9 +4128,10 @@ fn find_casefold_lazy(text: &str, query_projection: &QueryLexicalProjection) -> 
         .windows(query_projection.casefolded.len())
         .position(|window| window == query_projection.casefolded.as_slice())?;
     let start_char = *casefold_map.get(start)?;
-    let end_char = casefold_map
+    let raw_end_char = casefold_map
         .get(start + query_projection.casefolded.len() - 1)?
         .checked_add(1)?;
+    let end_char = extend_combining_end(text, raw_end_char);
     let matched = text
         .chars()
         .skip(start_char)
@@ -2820,9 +4159,10 @@ fn find_normalized_lazy(
         .windows(query_projection.normalized_chars.len())
         .position(|window| window == query_projection.normalized_chars.as_slice())?;
     let start_char = *normalized_map.get(start)?;
-    let end_char = normalized_map
+    let raw_end_char = normalized_map
         .get(start + query_projection.normalized_chars.len() - 1)?
         .checked_add(1)?;
+    let end_char = extend_combining_end(text, raw_end_char);
     let matched = text
         .chars()
         .skip(start_char)
@@ -2840,17 +4180,27 @@ fn normalized_chars_with_map(value: &str) -> (Vec<char>, Vec<usize>) {
     let mut source_indices = Vec::new();
     let mut pending_space = false;
     for (index, character) in value.chars().enumerate() {
-        for lowered in character.to_lowercase().filter_map(fold_diacritic) {
-            if lowered.is_alphanumeric() {
-                if pending_space && !normalized.is_empty() {
-                    normalized.push(' ');
-                    source_indices.push(index);
+        for lowered in character.to_lowercase() {
+            match fold_unicode_base(lowered) {
+                FoldedBase::Skip => {}
+                FoldedBase::Single(ch) => push_normalized_char(
+                    &mut normalized,
+                    &mut source_indices,
+                    &mut pending_space,
+                    index,
+                    ch,
+                ),
+                FoldedBase::Str(expanded) => {
+                    for ch in expanded.chars() {
+                        push_normalized_char(
+                            &mut normalized,
+                            &mut source_indices,
+                            &mut pending_space,
+                            index,
+                            ch,
+                        );
+                    }
                 }
-                normalized.push(lowered);
-                source_indices.push(index);
-                pending_space = false;
-            } else {
-                pending_space = true;
             }
         }
     }
@@ -3018,6 +4368,7 @@ mod tests {
                     modified: None,
                     in_reply_to: None,
                     quad_points: Vec::new(),
+                    confidence: None,
                 }],
             }],
             blocks: vec![heading, paragraph, table, table_paragraph, caption],
@@ -3657,6 +5008,640 @@ mod tests {
             .find(|r| r.code == ResolveReasonCode::CaptionText)
             .ok_or("caption reason missing")?;
         assert!((caption_reason.score - 0.5).abs() < 0.01);
+        Ok(())
+    }
+
+    fn document_with_cells_and_links() -> Result<Document, Box<dyn std::error::Error>> {
+        let mut doc = document()?;
+        let cell_a = TableCell {
+            id: ObjectId::new("c", &doc.sha256, "tbl_revenue/r0c0")?,
+            row: 0,
+            column: 0,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(12.0, 42.0, 48.0, 58.0)?),
+            page: Some(1),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: "Item".to_owned(),
+            blocks: Vec::new(),
+            source: source("word/document.xml::tbl[1]/tr[1]/tc[1]"),
+        };
+        let cell_b = TableCell {
+            id: ObjectId::new("c", &doc.sha256, "tbl_revenue/r0c1")?,
+            row: 0,
+            column: 1,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(50.0, 42.0, 96.0, 58.0)?),
+            page: Some(1),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: "Total 2026".to_owned(),
+            blocks: Vec::new(),
+            source: source("word/document.xml::tbl[1]/tr[1]/tc[2]"),
+        };
+        let cell_c = TableCell {
+            id: ObjectId::new("c", &doc.sha256, "tbl_revenue/r1c0")?,
+            row: 1,
+            column: 0,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(12.0, 60.0, 48.0, 76.0)?),
+            page: Some(1),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: "North".to_owned(),
+            blocks: Vec::new(),
+            source: source("word/document.xml::tbl[1]/tr[2]/tc[1]"),
+        };
+        let cell_d = TableCell {
+            id: ObjectId::new("c", &doc.sha256, "tbl_revenue/r1c1")?,
+            row: 1,
+            column: 1,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(50.0, 60.0, 96.0, 76.0)?),
+            page: Some(1),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: "420".to_owned(),
+            blocks: Vec::new(),
+            source: source("word/document.xml::tbl[1]/tr[2]/tc[2]"),
+        };
+        if let BlockContent::Table(table) = &mut doc.blocks[2].content {
+            table.rows = 2;
+            table.columns = 2;
+            table.header_rows = 1;
+            table.cells = vec![cell_a, cell_b, cell_c, cell_d];
+        }
+        doc.links.push(Hyperlink {
+            id: ObjectId::new("lnk", &doc.sha256, "link/ref1")?,
+            text: "External Reference".to_owned(),
+            target: "https://example.org/docs".to_owned(),
+            is_external: true,
+            page: Some(1),
+            bbox: Some(Rect::new(10.0, 102.0, 90.0, 114.0)?),
+            anchor_path: Some("word/document.xml".to_owned()),
+            source: source("word/document.xml::hyperlink[1]"),
+        });
+        doc.links.push(Hyperlink {
+            id: ObjectId::new("lnk", &doc.sha256, "link/ref2")?,
+            text: "Internal Note".to_owned(),
+            target: "#appendix".to_owned(),
+            is_external: false,
+            page: Some(1),
+            bbox: Some(Rect::new(10.0, 115.0, 90.0, 119.0)?),
+            anchor_path: None,
+            source: source("word/document.xml::hyperlink[2]"),
+        });
+        Ok(doc)
+    }
+
+    #[test]
+    fn table_cell_row_col_filters_and_invalid_targets() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let row0 = execute_spatial_query(&doc, "table_cell[row=0]")?;
+        assert_eq!(row0.result.total_matches, 2);
+        assert!(
+            row0.result
+                .matches
+                .iter()
+                .all(|m| m.object.kind == SemanticKind::TableCell)
+        );
+        let chained = execute_spatial_query(&doc, "table_cell[row=0][col>=1]")?;
+        assert_eq!(chained.result.total_matches, 1);
+        assert_eq!(chained.result.matches[0].object.text_snippet, "Total 2026");
+
+        let lt = execute_spatial_query(&doc, "table_cell[row<1][col<1]")?;
+        assert_eq!(lt.result.total_matches, 1);
+        assert_eq!(lt.result.matches[0].object.text_snippet, "Item");
+
+        let le = execute_spatial_query(&doc, "table_cell[row<=1][col>0]")?;
+        assert_eq!(le.result.total_matches, 2);
+
+        let gt = execute_spatial_query(&doc, "table_cell[row>0][col>=0]")?;
+        assert_eq!(gt.result.total_matches, 2);
+
+        let bad_target = execute_spatial_query(&doc, "paragraph[row=0]");
+        assert!(matches!(
+            bad_target,
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        let bad_col_target = execute_spatial_query(&doc, "table[col=1]");
+        assert!(matches!(
+            bad_col_target,
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        let bad_neg = execute_spatial_query(&doc, "table_cell[row=-1]");
+        assert!(matches!(
+            bad_neg,
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn hyperlink_selector_matches_text_and_target_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let all = execute_spatial_query(&doc, "hyperlink")?;
+        assert_eq!(all.result.total_matches, 2);
+        assert!(
+            all.result
+                .matches
+                .iter()
+                .all(|m| m.object.kind == SemanticKind::Hyperlink)
+        );
+        assert!(
+            all.result.matches[0].object.reading_order < all.result.matches[1].object.reading_order
+        );
+        let by_target = execute_spatial_query(&doc, "hyperlink matches(\"^https://\")")?;
+        assert_eq!(by_target.result.total_matches, 1);
+        assert_eq!(
+            by_target.result.matches[0].object.text_snippet,
+            "External Reference"
+        );
+        let by_contains = execute_spatial_query(&doc, "hyperlink contains(\"#appendix\")")?;
+        assert_eq!(by_contains.result.total_matches, 1);
+        assert_eq!(
+            by_contains.result.matches[0].object.text_snippet,
+            "Internal Note"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn matches_regex_predicate_and_compile_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let matched = execute_spatial_query(
+            &doc,
+            "table_cell[row=0] matches(\"(Total|Sum) \\\\d+\") contains(\"2026\")",
+        )?;
+        assert_eq!(matched.result.total_matches, 1);
+        assert_eq!(matched.result.matches[0].object.text_snippet, "Total 2026");
+
+        let invalid = execute_spatial_query(&doc, "paragraph matches(\"[unclosed\")");
+        assert!(matches!(
+            invalid,
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+
+        let too_nested_pattern = format!(
+            "{}a{}",
+            "(".repeat(MAX_FIND_REGEX_NEST_LIMIT as usize + 4),
+            ")".repeat(MAX_FIND_REGEX_NEST_LIMIT as usize + 4)
+        );
+        let nested_query = format!("paragraph matches(\"{too_nested_pattern}\")");
+        let nested = execute_spatial_query(&doc, &nested_query);
+        assert!(matches!(nested, Err(DocsightError::ResourceLimit { .. })));
+
+        let too_big = execute_spatial_query(&doc, "paragraph matches(\"a{1000}{1000}\")");
+        assert!(matches!(too_big, Err(DocsightError::ResourceLimit { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_combinators_precedence_and_parentheses() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let prec = execute_spatial_query(&doc, "heading OR paragraph AND contains(\"nope\")");
+        assert!(prec.is_err());
+
+        let combined = execute_spatial_query(
+            &doc,
+            "heading OR paragraph contains(\"Quarterly\") AND paragraph",
+        )?;
+        assert_eq!(combined.result.total_matches, 2);
+
+        let grouped = execute_spatial_query(&doc, "(heading OR table) AND NOT table")?;
+        assert_eq!(grouped.result.total_matches, 1);
+        assert_eq!(grouped.result.matches[0].object.id.as_str(), "h_revenue");
+
+        let case_insens = execute_spatial_query(&doc, "heading or table and not table")?;
+        assert_eq!(case_insens.result.matches, grouped.result.matches);
+
+        let kw_in_quotes =
+            execute_spatial_query(&doc, "paragraph contains(\"AND OR NOT\") OR heading")?;
+        assert_eq!(kw_in_quotes.result.total_matches, 1);
+        assert_eq!(
+            kw_in_quotes.result.matches[0].object.id.as_str(),
+            "h_revenue"
+        );
+
+        let relation_and =
+            execute_spatial_query(&doc, "table below(heading) AND table overlaps(watermark)")?;
+        assert_eq!(relation_and.result.total_matches, 1);
+        assert!(relation_and.result.matches[0].relation.is_some());
+
+        let cell_not = execute_spatial_query(&doc, "table_cell AND NOT table_cell[row=0]")?;
+        assert_eq!(cell_not.result.total_matches, 2);
+        assert!(
+            cell_not
+                .result
+                .matches
+                .iter()
+                .all(|m| m.object.text_snippet == "North" || m.object.text_snippet == "420")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nesting_depth_boundary_enforces_structural_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let doc = document()?;
+        let ok_query = format!(
+            "{}heading{}",
+            "(".repeat(MAX_DQL_DEPTH),
+            ")".repeat(MAX_DQL_DEPTH)
+        );
+        let ok_result = execute_spatial_query(&doc, &ok_query)?;
+        assert_eq!(ok_result.result.total_matches, 1);
+
+        let too_deep = format!(
+            "{}heading{}",
+            "(".repeat(MAX_DQL_DEPTH + 1),
+            ")".repeat(MAX_DQL_DEPTH + 1)
+        );
+        let err = execute_spatial_query(&doc, &too_deep);
+        assert!(matches!(err, Err(DocsightError::ResourceLimit { .. })));
+
+        let not_ok = format!("{}heading", "NOT ".repeat(MAX_DQL_DEPTH));
+        assert!(execute_spatial_query(&doc, &not_ok).is_ok());
+
+        let not_too_deep = format!("{}heading", "NOT ".repeat(MAX_DQL_DEPTH + 1));
+        assert!(matches!(
+            execute_spatial_query(&doc, &not_too_deep),
+            Err(DocsightError::ResourceLimit { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_algebra_invariants_and_canonical_order() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let left_or = execute_spatial_query(&doc, "heading OR table_cell[row=0]")?;
+        let right_or = execute_spatial_query(&doc, "table_cell[row=0] OR heading")?;
+        let left_ids: Vec<_> = left_or.result.matches.iter().map(|m| m.object.id).collect();
+        let right_ids: Vec<_> = right_or
+            .result
+            .matches
+            .iter()
+            .map(|m| m.object.id)
+            .collect();
+        assert_eq!(left_ids, right_ids);
+
+        let left_and = execute_spatial_query(&doc, "table_cell AND table_cell[col=1]")?;
+        let right_and = execute_spatial_query(&doc, "table_cell[col=1] AND table_cell")?;
+        assert_eq!(left_and.result.matches, right_and.result.matches);
+
+        let orig = execute_spatial_query(&doc, "table_cell[row=0]")?;
+        let double_not = execute_spatial_query(&doc, "NOT NOT table_cell[row=0]")?;
+        assert_eq!(orig.result.matches, double_not.result.matches);
+
+        let dedup = execute_spatial_query(&doc, "heading OR heading")?;
+        assert_eq!(dedup.result.total_matches, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn page_scope_leading_branch_and_ambiguous_rejection() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut doc = document()?;
+        let p2 = block(
+            "p_second",
+            BlockKind::Paragraph,
+            2,
+            Rect::new(10.0, 20.0, 100.0, 40.0)?,
+            1,
+            BlockContent::Paragraph(ParagraphBlock {
+                text: "Second page".to_owned(),
+                style_id: None,
+            }),
+        );
+        doc.pages.push(Page {
+            number: 2,
+            width_pt: 120.0,
+            height_pt: 120.0,
+            rotation: 0,
+            user_unit: 1.0,
+            block_ids: vec![p2.id],
+            section_index: None,
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        });
+        doc.blocks.push(p2);
+
+        let scoped_all = execute_spatial_query(&doc, "page[1..2] heading OR paragraph")?;
+        assert!(scoped_all.result.total_matches >= 3);
+
+        let branches = execute_spatial_query(&doc, "(page[1] heading) OR (page[2] paragraph)")?;
+        assert_eq!(branches.result.total_matches, 2);
+
+        let ambiguous = execute_spatial_query(&doc, "page[1] heading OR page[2] paragraph");
+        assert!(matches!(
+            ambiguous,
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_pdf_caption_resolves_and_untagged_pdf_rejects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut untagged = document()?;
+        untagged.format = DocumentFormat::Pdf;
+        if let BlockContent::Paragraph(p) = &mut untagged.blocks[4].content {
+            p.style_id = None;
+        }
+        let err = execute_spatial_query(&untagged, "caption");
+        assert!(matches!(err, Err(DocsightError::UnsupportedFeature { .. })));
+
+        let mut tagged = untagged;
+        tagged.structure_tree.push(StructureNode {
+            role: "Document".to_owned(),
+            origin: docsight_core::Origin::Structural,
+            alt_text: None,
+            actual_text: None,
+            lang: None,
+            page: Some(1),
+            mcids: Vec::new(),
+            children: vec![
+                StructureNode {
+                    role: "Caption".to_owned(),
+                    origin: docsight_core::Origin::Structural,
+                    alt_text: None,
+                    actual_text: Some("Figure caption".to_owned()),
+                    lang: None,
+                    page: Some(1),
+                    mcids: vec![1],
+                    children: Vec::new(),
+                },
+                StructureNode {
+                    role: "Caption".to_owned(),
+                    origin: docsight_core::Origin::Structural,
+                    alt_text: Some("Standalone caption".to_owned()),
+                    actual_text: None,
+                    lang: None,
+                    page: Some(1),
+                    mcids: vec![2],
+                    children: Vec::new(),
+                },
+            ],
+        });
+        let found = execute_spatial_query(&tagged, "caption")?;
+        assert_eq!(found.result.total_matches, 2);
+        assert!(
+            found
+                .result
+                .matches
+                .iter()
+                .any(|m| m.object.id.as_str() == "p_caption" && m.object.bbox.is_some())
+        );
+        assert!(
+            found
+                .result
+                .matches
+                .iter()
+                .any(|m| m.object.text_snippet == "Standalone caption" && m.object.bbox.is_none())
+        );
+        let nearest = execute_spatial_query(&tagged, "table nearest(caption)")?;
+        assert_eq!(nearest.result.total_matches, 1);
+        assert_eq!(
+            nearest.result.matches[0]
+                .relation
+                .as_ref()
+                .ok_or("missing relation")?
+                .anchor
+                .as_str(),
+            "p_caption"
+        );
+        assert!(nearest.result.geometry_unavailable_objects >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_relations_isolate_fragments_per_page() -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = document()?;
+        let p2_heading = block(
+            "h_p2",
+            BlockKind::Heading,
+            2,
+            Rect::new(10.0, 10.0, 100.0, 20.0)?,
+            1,
+            BlockContent::Heading(HeadingBlock {
+                level: 1,
+                text: "Page Two".to_owned(),
+                style_id: None,
+            }),
+        );
+        let p3_table = block(
+            "tbl_p3",
+            BlockKind::Table,
+            3,
+            Rect::new(10.0, 50.0, 100.0, 90.0)?,
+            1,
+            BlockContent::Table(TableBlock {
+                rows: 1,
+                columns: 1,
+                header_rows: 0,
+                cells: Vec::new(),
+                column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
+                detector: None,
+            }),
+        );
+        doc.pages.push(Page {
+            number: 2,
+            width_pt: 120.0,
+            height_pt: 120.0,
+            rotation: 0,
+            user_unit: 1.0,
+            block_ids: vec![p2_heading.id],
+            section_index: None,
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        });
+        doc.pages.push(Page {
+            number: 3,
+            width_pt: 120.0,
+            height_pt: 120.0,
+            rotation: 0,
+            user_unit: 1.0,
+            block_ids: vec![p3_table.id],
+            section_index: None,
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        });
+        let tbl_p3_id = p3_table.id;
+        doc.blocks.push(p2_heading);
+        doc.blocks.push(p3_table);
+
+        let cross_below = execute_spatial_query(&doc, "page[3] table below(heading)")?;
+        assert_eq!(cross_below.result.total_matches, 0);
+
+        let cross_dist = execute_spatial_query(
+            &doc,
+            &format!("page[2] heading distance-to({tbl_p3_id}) < 500pt"),
+        )?;
+        assert_eq!(cross_dist.result.total_matches, 0);
+
+        let index = SpatialSidecarIndex::build(&doc)?;
+        let indexed_below =
+            execute_spatial_query_with_index(&doc, "page[3] table below(heading)", &index)?;
+        assert_eq!(indexed_below.result.total_matches, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_index_handles_table_cells_and_hyperlinks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let doc = document_with_cells_and_links()?;
+        let raw = SpatialSidecarIndex::build(&doc)?.to_bytes()?;
+        let index = SpatialSidecarIndex::from_bytes(&raw)?;
+        let src: std::sync::Arc<dyn docsight_core::ByteSource> =
+            std::sync::Arc::new(docsight_core::MemByteSource::from(raw.as_slice()));
+        let reader = SpatialSidecarReader::open(src)?;
+        for query in [
+            "table_cell inside(table)",
+            "paragraph above(hyperlink)",
+            "hyperlink below(table)",
+            "heading above(table_cell[row=0][col=1])",
+            "table_cell[row=0] nearest(table_cell[row=1])",
+        ] {
+            let expected = execute_spatial_query(&doc, query)?;
+            let with_index = execute_spatial_query_with_index(&doc, query, &index)?;
+            let with_reader = execute_spatial_query_with_reader(&doc, query, &reader)?;
+            assert!(!expected.result.matches.is_empty(), "empty for {query}");
+            assert_eq!(with_index, expected, "index mismatch for {query}");
+            assert_eq!(with_reader, expected, "reader mismatch for {query}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distance_to_supports_table_cells_and_hyperlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let cell_id = match &doc.blocks[2].content {
+            BlockContent::Table(table) => table.cells[0].id,
+            _ => return Err("missing table".into()),
+        };
+        let link_id = doc.links[0].id;
+        let near_cell =
+            execute_spatial_query(&doc, &format!("table_cell distance-to({cell_id}) < 30pt"))?;
+        assert!(!near_cell.result.matches.is_empty());
+        let near_link =
+            execute_spatial_query(&doc, &format!("caption distance-to({link_id}) < 20pt"))?;
+        assert_eq!(near_link.result.total_matches, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_nfd_diacritic_folding_covers_multilingual_text() {
+        assert_eq!(normalize_lexical("tiếng việt"), "tieng viet");
+        assert_eq!(normalize_lexical("phở bò"), "pho bo");
+        assert_eq!(normalize_lexical("đường"), "duong");
+        assert_eq!(normalize_lexical("ĐƯỜNG"), "duong");
+        assert_eq!(normalize_lexical("ắặễệổộửự"), "aaeeoouu");
+        assert_eq!(normalize_lexical("Zażółć gęślą jaźń"), "zazolc gesla jazn");
+        assert_eq!(
+            normalize_lexical("Příliš žluťoučký kůň"),
+            "prilis zlutoucky kun"
+        );
+        assert_eq!(normalize_lexical("İstanbul ışığı"), "istanbul isigi");
+        assert_eq!(normalize_lexical("Atenção coração"), "atencao coracao");
+        assert_eq!(normalize_lexical("Édition naïve"), "edition naive");
+        assert_eq!(normalize_lexical("Straße Größe"), "strasse grosse");
+        assert_eq!(normalize_lexical("cafe\u{0301}"), normalize_lexical("café"));
+        assert_eq!(
+            normalize_lexical("pho\u{031B}\u{0309} bo\u{0300}"),
+            normalize_lexical("phở bò")
+        );
+        assert_eq!(
+            normalize_lexical("a\u{1AB0}\u{1DC0}\u{20D0}\u{FE20}b"),
+            "ab"
+        );
+    }
+
+    #[test]
+    fn unicode_nfd_resolve_returns_exact_decomposed_offsets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = document()?;
+        let nfd_text = "Notice: cafe\u{0301} and pho\u{031B}\u{0309} bo\u{0300}";
+        doc.blocks[1].content = BlockContent::Paragraph(ParagraphBlock {
+            text: nfd_text.to_owned(),
+            style_id: None,
+        });
+        let cafe_res = resolve(&doc, "café", Some(SemanticKind::Paragraph), None)?;
+        assert_eq!(cafe_res.status, ResolveStatus::Resolved);
+        let cafe_match = cafe_res.candidates[0]
+            .matched_range
+            .as_ref()
+            .ok_or("missing cafe match")?;
+        assert_eq!(cafe_match.text, "cafe\u{0301}");
+        let sliced_cafe: String = nfd_text
+            .chars()
+            .skip(cafe_match.start_char)
+            .take(cafe_match.end_char - cafe_match.start_char)
+            .collect();
+        assert_eq!(sliced_cafe, "cafe\u{0301}");
+
+        let pho_res = resolve(&doc, "phở bò", Some(SemanticKind::Paragraph), None)?;
+        let pho_match = pho_res.candidates[0]
+            .matched_range
+            .as_ref()
+            .ok_or("missing pho match")?;
+        assert_eq!(pho_match.text, "pho\u{031B}\u{0309} bo\u{0300}");
+        let sliced_pho: String = nfd_text
+            .chars()
+            .skip(pho_match.start_char)
+            .take(pho_match.end_char - pho_match.start_char)
+            .collect();
+        assert_eq!(sliced_pho, "pho\u{031B}\u{0309} bo\u{0300}");
+
+        let ascii_cafe_res = resolve(&doc, "cafe", Some(SemanticKind::Paragraph), None)?;
+        let ascii_match = ascii_cafe_res.candidates[0]
+            .matched_range
+            .as_ref()
+            .ok_or("missing ascii match")?;
+        assert_eq!(ascii_match.text, "cafe\u{0301}");
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_index_unifies_navigation_and_resolve_for_cells_and_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let doc = document_with_cells_and_links()?;
+        let cell_res = resolve(&doc, "Total 2026", Some(SemanticKind::TableCell), None)?;
+        assert_eq!(cell_res.status, ResolveStatus::Resolved);
+        assert_eq!(cell_res.candidates[0].object.kind, SemanticKind::TableCell);
+
+        let link_res = resolve(
+            &doc,
+            "External Reference",
+            Some(SemanticKind::Hyperlink),
+            None,
+        )?;
+        assert_eq!(link_res.status, ResolveStatus::Resolved);
+        assert_eq!(link_res.candidates[0].object.kind, SemanticKind::Hyperlink);
+
+        let cell_id = cell_res.candidates[0].object.id;
+        let peek = peek_object(&doc, cell_id.as_str(), true)?;
+        assert_eq!(peek.scope_pages, vec![1]);
+        assert!(peek.objects.iter().any(|entry| {
+            entry.object.id == cell_id
+                && entry
+                    .relationships
+                    .iter()
+                    .any(|r| r.role == ViewportRole::Target)
+        }));
+
+        let focused = focus_object(&doc, "tbl_revenue", true)?;
+        assert_eq!(focused.scope_pages, vec![1]);
+        let overview_result = overview(&doc)?;
+        assert_eq!(overview_result.total_landmarks, 2);
+        let ctx = context_neighborhood(&doc, "tbl_revenue", true)?;
+        assert_eq!(ctx.scope_pages, vec![1]);
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 use docsight_core::{
     Block, BlockContent, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource,
-    PngStreamWriter, Rect, ResourceBudget, TableBlock, write_directory_atomic_with,
-    write_file_atomic,
+    NoteKind, OverlayKind, PngStreamWriter, Rect, ResourceBudget, SpatialSidecarIndex, TableBlock,
+    TrackedChangeKind, write_directory_atomic_with, write_file_atomic,
 };
 use docsight_ingest::ingest_with_password_and_budget as load_doc_with_budget;
 use docsight_ooxml::inspect_opc_parts_from_source;
@@ -51,6 +51,10 @@ impl ChangeCounter {
             .saturating_add(self.moved)
     }
 
+    pub fn is_zero(&self) -> bool {
+        self.total() == 0
+    }
+
     pub fn format_images(&self) -> String {
         format!(
             "+{} / -{} / changed {} / moved {}",
@@ -83,7 +87,7 @@ pub struct LineageRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ChangeKind>,
     pub evidence: Vec<LineageEvidence>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<LineageCandidate>,
 }
 
@@ -187,10 +191,35 @@ pub struct SemanticDiff {
     pub paragraphs: ChangeCounter,
     pub tables: ChangeCounter,
     pub images: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub list_items: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub shapes: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub notes: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub unknowns: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub overlays: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub hyperlinks: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub comments: ChangeCounter,
+    #[serde(default, skip_serializing_if = "ChangeCounter::is_zero")]
+    pub tracked_changes: ChangeCounter,
     pub records: Vec<SemanticChangeRecord>,
     pub lineage: Vec<LineageRecord>,
     pub lineage_ambiguous: u32,
     pub evidence_limited_changes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VisualDirtyRegion {
+    pub bbox: Rect,
+    pub changed_pixels: u64,
+    pub before_objects: Vec<String>,
+    pub after_objects: Vec<String>,
+    pub suggested_crop: Rect,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -203,10 +232,16 @@ pub struct PageVisualDiff {
     pub total_pixels: u64,
     pub change_fraction: f32,
     pub changed_regions: Vec<Rect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_regions: Vec<VisualDirtyRegion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<VisualDiffArtifact>,
     #[serde(skip_serializing)]
     pub diff_png: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blink_artifact: Option<VisualDiffArtifact>,
+    #[serde(skip_serializing)]
+    pub blink_gif: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -326,6 +361,8 @@ pub struct DiffOptions {
     pub dpi: u16,
     pub threshold: u8,
     pub emit_visual_artifacts: bool,
+    pub visual_heatmap: bool,
+    pub emit_blink_gif: bool,
 }
 
 impl Default for DiffOptions {
@@ -335,6 +372,8 @@ impl Default for DiffOptions {
             dpi: 144,
             threshold: 8,
             emit_visual_artifacts: false,
+            visual_heatmap: false,
+            emit_blink_gif: false,
         }
     }
 }
@@ -393,6 +432,12 @@ pub fn diff_documents_with_passwords_budget_and_dir(
     output_dir: Option<&std::path::Path>,
 ) -> Result<DocumentDiffResult, DocsightError> {
     budget.validate()?;
+    if (options.visual_heatmap || options.emit_blink_gif) && !options.visual {
+        return Err(DocsightError::InvalidArgument {
+            message: "visual heatmap and blink gif options require visual diff to be enabled"
+                .to_owned(),
+        });
+    }
     let package = diff_package_with_budget(source_before, source_after, budget)?;
     let (
         semantic,
@@ -405,7 +450,7 @@ pub fn diff_documents_with_passwords_budget_and_dir(
         before_warnings,
         after_warnings,
         semantic_warnings,
-    ) = if options.visual || options.emit_visual_artifacts {
+    ) = if options.visual || options.emit_visual_artifacts || options.emit_blink_gif {
         let prepared_before = PreparedDocument::open_with_password_and_budget(
             source_before,
             password_before,
@@ -438,14 +483,19 @@ pub fn diff_documents_with_passwords_budget_and_dir(
                     dpi: options.dpi,
                     threshold: options.threshold,
                     emit_visual_artifacts: options.emit_visual_artifacts,
+                    visual_heatmap: options.visual_heatmap,
+                    emit_blink_gif: options.emit_blink_gif,
                     sink: VisualDiffSink::StagedDirectory(staging_dir),
                 })?;
-                let members = outcome
-                    .0
-                    .page_diffs
-                    .iter()
-                    .filter_map(|page| page.artifact.as_ref().map(|a| a.relative_path.clone()))
-                    .collect();
+                let mut members = Vec::new();
+                for page in &outcome.0.page_diffs {
+                    if let Some(artifact) = &page.artifact {
+                        members.push(artifact.relative_path.clone());
+                    }
+                    if let Some(blink) = &page.blink_artifact {
+                        members.push(blink.relative_path.clone());
+                    }
+                }
                 Ok((outcome, members))
             })?
         } else {
@@ -457,6 +507,8 @@ pub fn diff_documents_with_passwords_budget_and_dir(
                 dpi: options.dpi,
                 threshold: options.threshold,
                 emit_visual_artifacts: options.emit_visual_artifacts,
+                visual_heatmap: options.visual_heatmap,
+                emit_blink_gif: options.emit_blink_gif,
                 sink: VisualDiffSink::Memory,
             })?
         };
@@ -692,6 +744,14 @@ enum TargetKind {
     Paragraph,
     Table,
     Figure,
+    ListItem,
+    Shape,
+    Note,
+    Unknown,
+    Overlay,
+    Hyperlink,
+    Comment,
+    TrackedChange,
 }
 
 #[derive(Clone, Default)]
@@ -2455,6 +2515,166 @@ fn diff_semantic_with_pruning(
         )?
     };
 
+    let list_items = {
+        let b = list_item_align_items(before, &before_sha, &before_neighborhoods);
+        let a = list_item_align_items(after, &after_sha, &after_neighborhoods);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "list_item",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let shapes = {
+        let b = shape_align_items(before, &before_sha, &before_neighborhoods);
+        let a = shape_align_items(after, &after_sha, &after_neighborhoods);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "shape",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let notes = {
+        let b = note_align_items(before, &before_sha, &before_neighborhoods);
+        let a = note_align_items(after, &after_sha, &after_neighborhoods);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "note",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let unknowns = {
+        let b = unknown_align_items(before, &before_sha, &before_neighborhoods);
+        let a = unknown_align_items(after, &after_sha, &after_neighborhoods);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "unknown",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let overlays = {
+        let b = overlay_align_items(before, &before_sha);
+        let a = overlay_align_items(after, &after_sha);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "overlay",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let hyperlinks = {
+        let b = hyperlink_align_items(before, &before_sha);
+        let a = hyperlink_align_items(after, &after_sha);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "hyperlink",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let comments = {
+        let b = comment_align_items(before, &before_sha);
+        let a = comment_align_items(after, &after_sha);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "comment",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
+    let tracked_changes = {
+        let b = tracked_change_align_items(before, &before_sha);
+        let a = tracked_change_align_items(after, &after_sha);
+        diff_collection(
+            &b,
+            &a,
+            &DiffContext {
+                target_type: "tracked_change",
+                before_warnings: &before.warnings,
+                after_warnings: &after.warnings,
+                before_tables: &[],
+                after_tables: &[],
+            },
+            pruning,
+            &mut records,
+            &mut lineage,
+            &mut warnings,
+        )?
+    };
+
     records.sort_by(|left, right| {
         left.target_type.cmp(&right.target_type).then_with(|| {
             left.kind
@@ -2474,7 +2694,15 @@ fn diff_semantic_with_pruning(
         .total()
         .saturating_add(paragraphs.total())
         .saturating_add(tables.total())
-        .saturating_add(images.total());
+        .saturating_add(images.total())
+        .saturating_add(list_items.total())
+        .saturating_add(shapes.total())
+        .saturating_add(notes.total())
+        .saturating_add(unknowns.total())
+        .saturating_add(overlays.total())
+        .saturating_add(hyperlinks.total())
+        .saturating_add(comments.total())
+        .saturating_add(tracked_changes.total());
     let lineage_ambiguous = u32::try_from(
         lineage
             .iter()
@@ -2503,6 +2731,14 @@ fn diff_semantic_with_pruning(
             paragraphs,
             tables,
             images,
+            list_items,
+            shapes,
+            notes,
+            unknowns,
+            overlays,
+            hyperlinks,
+            comments,
+            tracked_changes,
             records,
             lineage,
             lineage_ambiguous,
@@ -2510,6 +2746,499 @@ fn diff_semantic_with_pruning(
         },
         warnings,
     })
+}
+
+fn sha256_fields(tag: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(tag);
+    hasher.update([0]);
+    for field in fields {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field);
+    }
+    hasher.finalize().into()
+}
+
+fn note_kind_label(kind: NoteKind) -> &'static str {
+    match kind {
+        NoteKind::Footnote => "footnote",
+        NoteKind::Endnote => "endnote",
+    }
+}
+
+fn overlay_kind_label(kind: OverlayKind) -> &'static str {
+    match kind {
+        OverlayKind::Header => "header",
+        OverlayKind::Footer => "footer",
+        OverlayKind::Watermark => "watermark",
+        OverlayKind::CommentMarker => "comment_marker",
+        OverlayKind::Annotation => "annotation",
+    }
+}
+
+fn tracked_change_kind_label(kind: TrackedChangeKind) -> &'static str {
+    match kind {
+        TrackedChangeKind::Insert => "insert",
+        TrackedChangeKind::Delete => "delete",
+        TrackedChangeKind::MoveFrom => "move_from",
+        TrackedChangeKind::MoveTo => "move_to",
+    }
+}
+
+fn quantize_coord(value: f32) -> [u8; 8] {
+    ((f64::from(value) * 100.0).round() as i64).to_be_bytes()
+}
+
+fn list_item_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+) -> Vec<AlignItem> {
+    document
+        .list_items()
+        .map(|(block, item)| {
+            let normalized_text = normalize_text(&item.text);
+            let marker = item.marker.as_deref().unwrap_or("");
+            let ordered = match item.ordered {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "",
+            };
+            let format = item.format.as_deref().unwrap_or("");
+            let pattern = item.pattern.as_deref().unwrap_or("");
+            let key = if normalized_text.is_empty() {
+                normalize_text(marker)
+            } else {
+                normalized_text.clone()
+            };
+            let level_bytes = [item.level];
+            let digest = sha256_fields(
+                b"list_item",
+                &[
+                    &level_bytes,
+                    marker.as_bytes(),
+                    ordered.as_bytes(),
+                    format.as_bytes(),
+                    pattern.as_bytes(),
+                    normalized_text.as_bytes(),
+                ],
+            );
+            let display = if marker.is_empty() {
+                format!("[level {}] {}", item.level, item.text)
+            } else {
+                format!("[level {}] {marker} {}", item.level, item.text)
+            };
+            align_item(
+                TargetKind::ListItem,
+                doc_sha,
+                neighborhoods,
+                block,
+                key,
+                Some(digest),
+                display,
+                AlignMetadata {
+                    style_id: item.style_id.clone(),
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn shape_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+) -> Vec<AlignItem> {
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.content {
+            BlockContent::Shape(shape) => Some((block, shape)),
+            _ => None,
+        })
+        .map(|(block, shape)| {
+            let raw_label = shape.label.as_deref().unwrap_or("");
+            let normalized_label = normalize_text(raw_label);
+            let key = if normalized_label.is_empty() {
+                normalize_text(&shape.shape_type)
+            } else {
+                normalized_label.clone()
+            };
+            let page_bytes = block.page.unwrap_or(0).to_be_bytes();
+            let bbox_bytes = block.bbox.map_or([0_u8; 32], |rect| {
+                let mut buf = [0_u8; 32];
+                buf[0..8].copy_from_slice(&quantize_coord(rect.x0));
+                buf[8..16].copy_from_slice(&quantize_coord(rect.y0));
+                buf[16..24].copy_from_slice(&quantize_coord(rect.x1));
+                buf[24..32].copy_from_slice(&quantize_coord(rect.y1));
+                buf
+            });
+            let digest = sha256_fields(
+                b"shape",
+                &[
+                    shape.shape_type.as_bytes(),
+                    normalized_label.as_bytes(),
+                    &page_bytes,
+                    &bbox_bytes,
+                ],
+            );
+            let geom = block
+                .bbox
+                .map(|rect| format!(" @ {}", geometry_label(block.page, rect)))
+                .unwrap_or_default();
+            let display = if raw_label.is_empty() {
+                format!("{}{geom}", shape.shape_type)
+            } else {
+                format!("{} \"{raw_label}\"{geom}", shape.shape_type)
+            };
+            align_item(
+                TargetKind::Shape,
+                doc_sha,
+                neighborhoods,
+                block,
+                key,
+                Some(digest),
+                display,
+                AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn note_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+) -> Vec<AlignItem> {
+    document
+        .notes()
+        .map(|(block, note)| {
+            let kind = note_kind_label(note.kind);
+            let normalized_text = normalize_text(&note.text);
+            let digest = sha256_fields(
+                b"note",
+                &[
+                    kind.as_bytes(),
+                    note.note_id.as_bytes(),
+                    normalized_text.as_bytes(),
+                ],
+            );
+            let display = format!("{kind} [{}] {}", note.note_id, note.text);
+            align_item(
+                TargetKind::Note,
+                doc_sha,
+                neighborhoods,
+                block,
+                normalized_text,
+                Some(digest),
+                display,
+                AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn unknown_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+) -> Vec<AlignItem> {
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.content {
+            BlockContent::Unknown(unknown) => Some((block, unknown)),
+            _ => None,
+        })
+        .map(|(block, unknown)| {
+            let details = unknown.details.as_deref().unwrap_or("");
+            let normalized_details = normalize_text(details);
+            let key = if normalized_details.is_empty() {
+                normalize_text(&unknown.raw_tag)
+            } else {
+                normalized_details
+            };
+            let digest = sha256_fields(
+                b"unknown",
+                &[
+                    unknown.raw_tag.as_bytes(),
+                    details.as_bytes(),
+                    block.source.path.as_bytes(),
+                ],
+            );
+            let display = if details.is_empty() {
+                format!("{} ({})", unknown.raw_tag, block.source.path)
+            } else {
+                format!("{} ({}): {details}", unknown.raw_tag, block.source.path)
+            };
+            align_item(
+                TargetKind::Unknown,
+                doc_sha,
+                neighborhoods,
+                block,
+                key,
+                Some(digest),
+                display,
+                AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn overlay_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+    let mut items = Vec::new();
+    for page in &document.pages {
+        for overlay in &page.overlays {
+            let kind = overlay_kind_label(overlay.kind);
+            let normalized_text = normalize_text(&overlay.text);
+            let subtype = overlay.subtype.as_deref().unwrap_or("");
+            let author = overlay.author.as_deref().unwrap_or("");
+            let subject = overlay.subject.as_deref().unwrap_or("");
+            let key = if normalized_text.is_empty() {
+                normalize_text(if subtype.is_empty() { kind } else { subtype })
+            } else {
+                normalized_text.clone()
+            };
+            let page_bytes = overlay.page.to_be_bytes();
+            let digest = sha256_fields(
+                b"overlay",
+                &[
+                    kind.as_bytes(),
+                    &page_bytes,
+                    normalized_text.as_bytes(),
+                    subtype.as_bytes(),
+                    author.as_bytes(),
+                    subject.as_bytes(),
+                ],
+            );
+            let mut meta_parts = Vec::new();
+            if !subtype.is_empty() {
+                meta_parts.push(subtype.to_owned());
+            }
+            if !author.is_empty() {
+                meta_parts.push(format!("by {author}"));
+            }
+            let meta = if meta_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta_parts.join(" "))
+            };
+            let display = if overlay.text.is_empty() {
+                format!("{kind} [p.{}]{meta}", overlay.page)
+            } else {
+                format!("{kind} [p.{}]{meta} {}", overlay.page, overlay.text)
+            };
+            items.push(align_raw_item(AlignRawItemArgs {
+                target_kind: TargetKind::Overlay,
+                document_sha256: doc_sha,
+                object_id: overlay.id.to_string(),
+                page: Some(overlay.page),
+                bbox: overlay.bbox,
+                source_path: overlay.source.path.clone(),
+                confidence: 1.0,
+                neighborhood: Neighborhood::default(),
+                normalized_key: key,
+                explicit_digest: Some(digest),
+                display,
+                metadata: AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            }));
+        }
+    }
+    items
+}
+
+fn hyperlink_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+    document
+        .links
+        .iter()
+        .map(|link| {
+            let normalized_text = normalize_text(&link.text);
+            let anchor = link.anchor_path.as_deref().unwrap_or("");
+            let external = if link.is_external { "true" } else { "false" };
+            let key = normalize_text(&format!("{} {}", link.text, link.target));
+            let digest = sha256_fields(
+                b"hyperlink",
+                &[
+                    link.target.as_bytes(),
+                    normalized_text.as_bytes(),
+                    external.as_bytes(),
+                    anchor.as_bytes(),
+                ],
+            );
+            let display = if anchor.is_empty() {
+                format!("{} -> {}", link.text, link.target)
+            } else {
+                format!("{} -> {} (anchor: {anchor})", link.text, link.target)
+            };
+            align_raw_item(AlignRawItemArgs {
+                target_kind: TargetKind::Hyperlink,
+                document_sha256: doc_sha,
+                object_id: link.id.to_string(),
+                page: link.page,
+                bbox: link.bbox,
+                source_path: link.source.path.clone(),
+                confidence: 1.0,
+                neighborhood: Neighborhood::default(),
+                normalized_key: key,
+                explicit_digest: Some(digest),
+                display,
+                metadata: AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            })
+        })
+        .collect()
+}
+
+fn comment_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+    document
+        .comments
+        .iter()
+        .map(|comment| {
+            let normalized_text = normalize_text(&comment.text);
+            let author = comment.author.as_deref().unwrap_or("");
+            let date = comment.date.as_deref().unwrap_or("");
+            let anchor = comment.anchor_path.as_deref().unwrap_or("");
+            let digest = sha256_fields(
+                b"comment",
+                &[
+                    author.as_bytes(),
+                    date.as_bytes(),
+                    normalized_text.as_bytes(),
+                    anchor.as_bytes(),
+                ],
+            );
+            let mut meta_parts = Vec::new();
+            if !author.is_empty() {
+                meta_parts.push(author.to_owned());
+            }
+            if !date.is_empty() {
+                meta_parts.push(format!("@ {date}"));
+            }
+            if !anchor.is_empty() {
+                meta_parts.push(format!("anchor={anchor}"));
+            }
+            let display = if meta_parts.is_empty() {
+                comment.text.clone()
+            } else {
+                format!("[{}] {}", meta_parts.join(" "), comment.text)
+            };
+            align_raw_item(AlignRawItemArgs {
+                target_kind: TargetKind::Comment,
+                document_sha256: doc_sha,
+                object_id: comment.id.to_string(),
+                page: comment.page,
+                bbox: None,
+                source_path: comment.source.path.clone(),
+                confidence: 1.0,
+                neighborhood: Neighborhood::default(),
+                normalized_key: normalized_text,
+                explicit_digest: Some(digest),
+                display,
+                metadata: AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            })
+        })
+        .collect()
+}
+
+fn tracked_change_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+    document
+        .tracked_changes
+        .records
+        .iter()
+        .map(|record| {
+            let kind = tracked_change_kind_label(record.kind);
+            let normalized_text = normalize_text(&record.text);
+            let author = record.author.as_deref().unwrap_or("");
+            let date = record.date.as_deref().unwrap_or("");
+            let linked_block = record
+                .block_id
+                .as_ref()
+                .and_then(|id| document.find_block(id.as_str()));
+            let page = linked_block.and_then(|block| block.page);
+            let bbox = linked_block.and_then(|block| block.bbox);
+            let source_path = linked_block.map_or_else(
+                || format!("tracked_change/{kind}/{}", record.id),
+                |block| block.source.path.clone(),
+            );
+            let digest = sha256_fields(
+                b"tracked_change",
+                &[
+                    kind.as_bytes(),
+                    record.id.as_bytes(),
+                    author.as_bytes(),
+                    date.as_bytes(),
+                    normalized_text.as_bytes(),
+                ],
+            );
+            let mut meta_parts = vec![format!("id={}", record.id)];
+            if !author.is_empty() {
+                meta_parts.push(format!("author={author}"));
+            }
+            if !date.is_empty() {
+                meta_parts.push(format!("date={date}"));
+            }
+            let display = if record.kind == TrackedChangeKind::Delete {
+                format!(
+                    "{kind} [{}] deleted=\"{}\"",
+                    meta_parts.join(" "),
+                    record.text
+                )
+            } else {
+                format!("{kind} [{}] {}", meta_parts.join(" "), record.text)
+            };
+            align_raw_item(AlignRawItemArgs {
+                target_kind: TargetKind::TrackedChange,
+                document_sha256: doc_sha,
+                object_id: record.id.clone(),
+                page,
+                bbox,
+                source_path,
+                confidence: 1.0,
+                neighborhood: Neighborhood::default(),
+                normalized_key: normalized_text,
+                explicit_digest: Some(digest),
+                display,
+                metadata: AlignMetadata {
+                    style_id: None,
+                    table_shape: None,
+                    table_index: None,
+                    image_digest: None,
+                },
+            })
+        })
+        .collect()
 }
 
 fn canonical_table_token_text(table: &TableBlock) -> String {
@@ -2535,6 +3264,62 @@ fn target_kind_tag(target_kind: TargetKind) -> &'static [u8] {
         TargetKind::Paragraph => b"paragraph",
         TargetKind::Table => b"table",
         TargetKind::Figure => b"figure",
+        TargetKind::ListItem => b"list_item",
+        TargetKind::Shape => b"shape",
+        TargetKind::Note => b"note",
+        TargetKind::Unknown => b"unknown",
+        TargetKind::Overlay => b"overlay",
+        TargetKind::Hyperlink => b"hyperlink",
+        TargetKind::Comment => b"comment",
+        TargetKind::TrackedChange => b"tracked_change",
+    }
+}
+
+struct AlignRawItemArgs<'a> {
+    target_kind: TargetKind,
+    document_sha256: &'a Arc<str>,
+    object_id: String,
+    page: Option<u32>,
+    bbox: Option<Rect>,
+    source_path: String,
+    confidence: f32,
+    neighborhood: Neighborhood,
+    normalized_key: String,
+    explicit_digest: Option<[u8; 32]>,
+    display: String,
+    metadata: AlignMetadata,
+}
+
+fn align_raw_item(args: AlignRawItemArgs<'_>) -> AlignItem {
+    let (content_digest, key_digest) = match args.explicit_digest {
+        Some(digest) => (digest, digest),
+        None => (
+            sha256_tagged(
+                target_kind_tag(args.target_kind),
+                args.normalized_key.as_bytes(),
+            ),
+            sha256_bytes(args.normalized_key.as_bytes()),
+        ),
+    };
+    let key_tokens = sorted_token_hashes(&args.normalized_key);
+    AlignItem {
+        target_kind: args.target_kind,
+        document_sha256: Arc::clone(args.document_sha256),
+        object_id: args.object_id,
+        page: args.page,
+        bbox: args.bbox,
+        source_path: args.source_path,
+        style_id: args.metadata.style_id,
+        table_shape: args.metadata.table_shape,
+        table_index: args.metadata.table_index,
+        image_digest: args.metadata.image_digest,
+        confidence: args.confidence,
+        neighborhood: args.neighborhood,
+        content_digest,
+        key_digest,
+        key_tokens,
+        normalized_key: args.normalized_key,
+        display: args.display,
     }
 }
 
@@ -2549,33 +3334,20 @@ fn align_item(
     display: String,
     metadata: AlignMetadata,
 ) -> AlignItem {
-    let (content_digest, key_digest) = match explicit_digest {
-        Some(digest) => (digest, digest),
-        None => (
-            sha256_tagged(target_kind_tag(target_kind), normalized_key.as_bytes()),
-            sha256_bytes(normalized_key.as_bytes()),
-        ),
-    };
-    let key_tokens = sorted_token_hashes(&normalized_key);
-    AlignItem {
+    align_raw_item(AlignRawItemArgs {
         target_kind,
-        document_sha256: Arc::clone(document_sha256),
+        document_sha256,
         object_id: block.id.to_string(),
         page: block.page,
         bbox: block.bbox,
         source_path: block.source.path.clone(),
-        style_id: metadata.style_id,
-        table_shape: metadata.table_shape,
-        table_index: metadata.table_index,
-        image_digest: metadata.image_digest,
         confidence: block.confidence,
         neighborhood: neighborhoods.get(&block.id).cloned().unwrap_or_default(),
-        content_digest,
-        key_digest,
-        key_tokens,
         normalized_key,
+        explicit_digest,
         display,
-    }
+        metadata,
+    })
 }
 
 fn cached_text_from_block(block: &Block) -> Option<CachedText> {
@@ -2990,6 +3762,8 @@ struct VisualDiffPreparedInputs<'a> {
     dpi: u16,
     threshold: u8,
     emit_visual_artifacts: bool,
+    visual_heatmap: bool,
+    emit_blink_gif: bool,
     sink: VisualDiffSink<'a>,
 }
 
@@ -3008,10 +3782,14 @@ fn diff_visual_with_passwords(
         dpi: inputs.dpi,
         threshold: inputs.threshold,
         emit_visual_artifacts: inputs.emit_visual_artifacts,
+        visual_heatmap: false,
+        emit_blink_gif: false,
         sink: inputs.sink,
     })?;
     Ok((visual, warnings))
 }
+
+const SUGGESTED_CROP_PADDING_PT: f32 = 8.0;
 
 fn diff_visual_prepared(
     inputs: VisualDiffPreparedInputs<'_>,
@@ -3024,6 +3802,8 @@ fn diff_visual_prepared(
         dpi,
         threshold,
         emit_visual_artifacts,
+        visual_heatmap,
+        emit_blink_gif,
         sink,
     } = inputs;
     let mut reason_code_set: BTreeSet<String> = visual_reason_codes(doc_before, doc_after, None)
@@ -3041,6 +3821,8 @@ fn diff_visual_prepared(
             limit: u64::from(u32::MAX),
         })?;
     let max_pages = pages_before.max(pages_after);
+    let before_spatial = SpatialSidecarIndex::build(doc_before)?;
+    let after_spatial = SpatialSidecarIndex::build(doc_after)?;
 
     let (largest_drift_pt, largest_drift_page) = calculate_largest_drift(doc_before, doc_after);
 
@@ -3078,6 +3860,19 @@ fn diff_visual_prepared(
                 });
             }
         };
+        let (page_width_pt, page_height_pt) = match (&before_page, &after_page) {
+            (Some(before), Some(after)) => (
+                before.metadata().bbox.x1.max(after.metadata().bbox.x1),
+                before.metadata().bbox.y1.max(after.metadata().bbox.y1),
+            ),
+            (Some(before), None) => (before.metadata().bbox.x1, before.metadata().bbox.y1),
+            (None, Some(after)) => (after.metadata().bbox.x1, after.metadata().bbox.y1),
+            (None, None) => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "visual diff page has no source on either side".to_owned(),
+                });
+            }
+        };
         let total_pixels = u64::from(width)
             .checked_mul(u64::from(height))
             .ok_or_else(|| DocsightError::ResourceLimit {
@@ -3088,17 +3883,19 @@ fn diff_visual_prepared(
         let mut page_reason_codes = visual_reason_codes(doc_before, doc_after, Some(p));
         struct RenderedPageOutcome {
             changed_pixels: u64,
-            changed_regions: Vec<Rect>,
+            raw_regions: Vec<DirtyComponent>,
             diff_png: Option<Vec<u8>>,
             artifact: Option<VisualDiffArtifact>,
             size_changed: bool,
             warnings: Vec<Diagnostic>,
         }
-        let render_page =
-            |mut png_writer: Option<PagePngWriter<'_>>| -> Result<RenderedPageOutcome, DocsightError> {
+        let render_page = |mut png_writer: Option<PagePngWriter<'_>>| -> Result<
+            RenderedPageOutcome,
+            DocsightError,
+        > {
             let mut local_warnings = Vec::new();
             let mut local_size_changed = false;
-            let (changed_pixels, changed_regions) = match (&before_page, &after_page) {
+            let (changed_pixels, raw_regions) = match (&before_page, &after_page) {
                 (Some(before), Some(after)) => {
                     let comparison = compare_visual_pages_banded(
                         before,
@@ -3107,6 +3904,7 @@ fn diff_visual_prepared(
                         height,
                         threshold,
                         scale,
+                        visual_heatmap,
                         png_writer.as_mut(),
                     )?;
                     let size_changed = before.metadata().width_px != after.metadata().width_px
@@ -3126,19 +3924,31 @@ fn diff_visual_prepared(
                         ));
                         local_size_changed = true;
                     }
-                    (comparison.changed_pixels, comparison.changed_regions)
+                    (comparison.changed_pixels, comparison.dirty_components)
                 }
                 (Some(before), None) => {
                     if let Some(writer) = png_writer.as_mut() {
-                        write_changed_rows(writer, width, height)?;
+                        write_changed_rows(writer, width, height, threshold, visual_heatmap)?;
                     }
-                    (total_pixels, vec![before.metadata().bbox])
+                    (
+                        total_pixels,
+                        vec![DirtyComponent {
+                            bbox: before.metadata().bbox,
+                            changed_pixels: total_pixels,
+                        }],
+                    )
                 }
                 (None, Some(after)) => {
                     if let Some(writer) = png_writer.as_mut() {
-                        write_changed_rows(writer, width, height)?;
+                        write_changed_rows(writer, width, height, threshold, visual_heatmap)?;
                     }
-                    (total_pixels, vec![after.metadata().bbox])
+                    (
+                        total_pixels,
+                        vec![DirtyComponent {
+                            bbox: after.metadata().bbox,
+                            changed_pixels: total_pixels,
+                        }],
+                    )
                 }
                 (None, None) => {
                     return Err(DocsightError::MalformedDocument {
@@ -3154,7 +3964,7 @@ fn diff_visual_prepared(
             };
             Ok(RenderedPageOutcome {
                 changed_pixels,
-                changed_regions,
+                raw_regions,
                 diff_png,
                 artifact,
                 size_changed: local_size_changed,
@@ -3208,14 +4018,37 @@ fn diff_visual_prepared(
         } else {
             render_page(None)?
         };
+        let (blink_gif, blink_artifact) = if emit_blink_gif {
+            let (bytes, artifact) = encode_blink_gif_for_page(
+                p,
+                width,
+                height,
+                before_page.as_ref(),
+                after_page.as_ref(),
+                &sink,
+            )?;
+            (bytes, Some(artifact))
+        } else {
+            (None, None)
+        };
         let RenderedPageOutcome {
             changed_pixels,
-            changed_regions,
+            raw_regions,
             diff_png,
             artifact,
             size_changed,
             warnings: local_warnings,
         } = rendered;
+        let (changed_regions, dirty_regions) = build_dirty_regions(
+            raw_regions,
+            p,
+            before_page.is_some(),
+            after_page.is_some(),
+            &before_spatial,
+            &after_spatial,
+            page_width_pt,
+            page_height_pt,
+        )?;
         if size_changed {
             visual_warnings.extend(local_warnings);
             if !page_reason_codes
@@ -3266,8 +4099,11 @@ fn diff_visual_prepared(
             total_pixels,
             change_fraction,
             changed_regions,
+            dirty_regions,
             artifact,
             diff_png,
+            blink_artifact,
+            blink_gif,
         });
     }
 
@@ -3353,12 +4189,310 @@ fn visual_reason_codes(before: &Document, after: &Document, page: Option<u32>) -
         .collect()
 }
 
+struct DirtyComponent {
+    bbox: Rect,
+    changed_pixels: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ComponentStats {
+    parent: usize,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    changed_pixels: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RowRun {
+    x0: u32,
+    x1: u32,
+    component: usize,
+}
+
+struct DirtyRectClusterer {
+    active: Vec<ComponentStats>,
+    prev_runs: Vec<RowRun>,
+    curr_runs: Vec<RowRun>,
+    finished: Vec<ComponentStats>,
+    prev_y: Option<u32>,
+}
+
+impl DirtyRectClusterer {
+    fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            prev_runs: Vec::new(),
+            curr_runs: Vec::new(),
+            finished: Vec::new(),
+            prev_y: None,
+        }
+    }
+
+    fn find(slots: &mut [ComponentStats], mut node: usize) -> usize {
+        while slots[node].parent != node {
+            let parent = slots[node].parent;
+            slots[node].parent = slots[parent].parent;
+            node = parent;
+        }
+        node
+    }
+
+    fn union(slots: &mut [ComponentStats], a: usize, b: usize) -> Result<usize, DocsightError> {
+        let ra = Self::find(slots, a);
+        let rb = Self::find(slots, b);
+        if ra == rb {
+            return Ok(ra);
+        }
+        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        let combined_pixels = slots[keep]
+            .changed_pixels
+            .checked_add(slots[drop].changed_pixels)
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "changed visual diff pixels".to_owned(),
+                limit: u64::MAX,
+            })?;
+        slots[keep].min_x = slots[keep].min_x.min(slots[drop].min_x);
+        slots[keep].min_y = slots[keep].min_y.min(slots[drop].min_y);
+        slots[keep].max_x = slots[keep].max_x.max(slots[drop].max_x);
+        slots[keep].max_y = slots[keep].max_y.max(slots[drop].max_y);
+        slots[keep].changed_pixels = combined_pixels;
+        slots[drop].parent = keep;
+        Ok(keep)
+    }
+
+    fn push_run(&mut self, y: u32, x0: u32, x1: u32) -> Result<(), DocsightError> {
+        let id = self.active.len();
+        let count = u64::from(x1 - x0) + 1;
+        self.active.push(ComponentStats {
+            parent: id,
+            min_x: x0,
+            min_y: y,
+            max_x: x1,
+            max_y: y,
+            changed_pixels: count,
+        });
+        self.curr_runs.push(RowRun {
+            x0,
+            x1,
+            component: id,
+        });
+        Ok(())
+    }
+
+    fn flush_active_to_finished(&mut self) {
+        for index in 0..self.active.len() {
+            if self.active[index].parent == index {
+                self.finished.push(self.active[index]);
+            }
+        }
+        self.active.clear();
+        self.prev_runs.clear();
+    }
+
+    fn finish_row(&mut self, y: u32) -> Result<(), DocsightError> {
+        if self.curr_runs.is_empty() {
+            self.flush_active_to_finished();
+            self.prev_y = None;
+            return Ok(());
+        }
+        if self.prev_y.is_none_or(|prev| prev.saturating_add(1) != y) {
+            let new_runs = std::mem::take(&mut self.curr_runs);
+            let mut compacted = Vec::with_capacity(new_runs.len());
+            let mut kept_runs = Vec::with_capacity(new_runs.len());
+            for (new_idx, run) in new_runs.into_iter().enumerate() {
+                let mut stats = self.active[run.component];
+                stats.parent = new_idx;
+                compacted.push(stats);
+                kept_runs.push(RowRun {
+                    x0: run.x0,
+                    x1: run.x1,
+                    component: new_idx,
+                });
+            }
+            for old_idx in 0..(self.active.len().saturating_sub(kept_runs.len())) {
+                if self.active[old_idx].parent == old_idx {
+                    self.finished.push(self.active[old_idx]);
+                }
+            }
+            self.active = compacted;
+            self.prev_runs = kept_runs;
+            self.prev_y = Some(y);
+            return Ok(());
+        }
+        let mut prev_start = 0_usize;
+        for curr_idx in 0..self.curr_runs.len() {
+            let curr = self.curr_runs[curr_idx];
+            while prev_start < self.prev_runs.len()
+                && self.prev_runs[prev_start].x1.saturating_add(1) < curr.x0
+            {
+                prev_start += 1;
+            }
+            let curr_right = curr.x1.saturating_add(1);
+            let mut prev_idx = prev_start;
+            while prev_idx < self.prev_runs.len() && self.prev_runs[prev_idx].x0 <= curr_right {
+                Self::union(
+                    &mut self.active,
+                    curr.component,
+                    self.prev_runs[prev_idx].component,
+                )?;
+                prev_idx += 1;
+            }
+        }
+        let mut remap: Vec<Option<usize>> = vec![None; self.active.len()];
+        let mut next_active = Vec::new();
+        for run in &mut self.curr_runs {
+            let root = Self::find(&mut self.active, run.component);
+            let mapped = if let Some(existing) = remap[root] {
+                existing
+            } else {
+                let idx = next_active.len();
+                let mut stats = self.active[root];
+                stats.parent = idx;
+                next_active.push(stats);
+                remap[root] = Some(idx);
+                idx
+            };
+            run.component = mapped;
+        }
+        for (idx, stats) in self.active.iter().enumerate() {
+            if stats.parent == idx && remap[idx].is_none() {
+                self.finished.push(*stats);
+            }
+        }
+        self.active = next_active;
+        std::mem::swap(&mut self.prev_runs, &mut self.curr_runs);
+        self.curr_runs.clear();
+        self.prev_y = Some(y);
+        Ok(())
+    }
+
+    fn finish(mut self, scale: f32) -> Result<Vec<DirtyComponent>, DocsightError> {
+        self.flush_active_to_finished();
+        let mut components = Vec::with_capacity(self.finished.len());
+        for stats in self.finished {
+            let x0 = stats.min_x as f32 * scale;
+            let y0 = stats.min_y as f32 * scale;
+            let x1 = stats.max_x.saturating_add(1) as f32 * scale;
+            let y1 = stats.max_y.saturating_add(1) as f32 * scale;
+            components.push(DirtyComponent {
+                bbox: Rect::new(x0, y0, x1, y1)?,
+                changed_pixels: stats.changed_pixels,
+            });
+        }
+        components.sort_by(|left, right| {
+            left.bbox
+                .y0
+                .total_cmp(&right.bbox.y0)
+                .then_with(|| left.bbox.x0.total_cmp(&right.bbox.x0))
+                .then_with(|| left.bbox.y1.total_cmp(&right.bbox.y1))
+                .then_with(|| left.bbox.x1.total_cmp(&right.bbox.x1))
+                .then_with(|| left.changed_pixels.cmp(&right.changed_pixels))
+        });
+        Ok(components)
+    }
+}
+
+fn compute_suggested_crop(
+    bbox: Rect,
+    page_width_pt: f32,
+    page_height_pt: f32,
+) -> Result<Rect, DocsightError> {
+    let bound_w = page_width_pt.max(1e-3);
+    let bound_h = page_height_pt.max(1e-3);
+    let raw_x0 = (bbox.x0 - SUGGESTED_CROP_PADDING_PT).max(0.0);
+    let raw_y0 = (bbox.y0 - SUGGESTED_CROP_PADDING_PT).max(0.0);
+    let x1 = (bbox.x1 + SUGGESTED_CROP_PADDING_PT).min(bound_w);
+    let y1 = (bbox.y1 + SUGGESTED_CROP_PADDING_PT).min(bound_h);
+    let x0 = raw_x0.min(x1 - 1e-3).max(0.0);
+    let y0 = raw_y0.min(y1 - 1e-3).max(0.0);
+    Rect::new(x0, y0, x1.max(x0 + 1e-3), y1.max(y0 + 1e-3))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dirty_regions(
+    components: Vec<DirtyComponent>,
+    page: u32,
+    has_before: bool,
+    has_after: bool,
+    before_spatial: &SpatialSidecarIndex,
+    after_spatial: &SpatialSidecarIndex,
+    page_width_pt: f32,
+    page_height_pt: f32,
+) -> Result<(Vec<Rect>, Vec<VisualDirtyRegion>), DocsightError> {
+    let mut changed_regions = Vec::with_capacity(components.len());
+    let mut dirty_regions = Vec::with_capacity(components.len());
+    for component in components {
+        let mut before_objects = if has_before {
+            before_spatial
+                .query_rect(page, component.bbox)
+                .into_iter()
+                .map(|entry| entry.object_id.to_string())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        before_objects.sort();
+        before_objects.dedup();
+        let mut after_objects = if has_after {
+            after_spatial
+                .query_rect(page, component.bbox)
+                .into_iter()
+                .map(|entry| entry.object_id.to_string())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        after_objects.sort();
+        after_objects.dedup();
+        let suggested_crop = compute_suggested_crop(component.bbox, page_width_pt, page_height_pt)?;
+        changed_regions.push(component.bbox);
+        dirty_regions.push(VisualDirtyRegion {
+            bbox: component.bbox,
+            changed_pixels: component.changed_pixels,
+            before_objects,
+            after_objects,
+            suggested_crop,
+        });
+    }
+    Ok((changed_regions, dirty_regions))
+}
+
+fn heatmap_rgb(difference: u8, threshold: u8) -> [u8; 3] {
+    let span = f32::from(u16::from(255_u8.saturating_sub(threshold)).max(1));
+    let t = (f32::from(difference.saturating_sub(threshold)) / span).clamp(0.0, 1.0);
+    if t < 0.333 {
+        let u = t / 0.333;
+        [
+            255,
+            (235.0 - 95.0 * u).round() as u8,
+            (40.0 * (1.0 - u)).round() as u8,
+        ]
+    } else if t < 0.667 {
+        let u = (t - 0.333) / 0.334;
+        [
+            (255.0 - 20.0 * u).round() as u8,
+            (140.0 - 110.0 * u).round() as u8,
+            (20.0 * u).round() as u8,
+        ]
+    } else {
+        let u = (t - 0.667) / 0.333;
+        [
+            (235.0 - 25.0 * u).round() as u8,
+            (30.0 * (1.0 - u)).round() as u8,
+            (20.0 + 180.0 * u).round() as u8,
+        ]
+    }
+}
+
 struct VisualPageComparison {
     changed_pixels: u64,
     missing_pixels: u64,
-    changed_regions: Vec<Rect>,
+    dirty_components: Vec<DirtyComponent>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_visual_pages_banded(
     before: &docsight_render::PreparedPageRender<'_>,
     after: &docsight_render::PreparedPageRender<'_>,
@@ -3366,6 +4500,7 @@ fn compare_visual_pages_banded(
     height: u32,
     threshold: u8,
     scale: f32,
+    visual_heatmap: bool,
     mut png_writer: Option<&mut PagePngWriter<'_>>,
 ) -> Result<VisualPageComparison, DocsightError> {
     let band_height = DEFAULT_BAND_HEIGHT.min(height.max(1));
@@ -3389,12 +4524,11 @@ fn compare_visual_pages_banded(
     };
     let mut changed_pixels = 0_u64;
     let mut missing_pixels = 0_u64;
-    let mut min_x_pt = f32::INFINITY;
-    let mut min_y_pt = f32::INFINITY;
-    let mut max_x_pt = f32::NEG_INFINITY;
-    let mut max_y_pt = f32::NEG_INFINITY;
+    let mut clusterer = DirtyRectClusterer::new();
     let before_stride = before_w as usize * 3;
     let after_stride = after_w as usize * 3;
+    let same_dims =
+        before_w == width && after_w == width && before_h == height && after_h == height;
     let mut y0 = 0_u32;
     while y0 < height {
         let active_h = band_height.min(height - y0);
@@ -3426,6 +4560,39 @@ fn compare_visual_pages_banded(
                     None
                 }
             });
+            let mut run_start: Option<u32> = None;
+            if same_dims
+                && png_writer.is_none()
+                && let (Some(b_row), Some(a_row)) = (before_row, after_row)
+            {
+                for (x_idx, (bp, ap)) in
+                    b_row.chunks_exact(3).zip(a_row.chunks_exact(3)).enumerate()
+                {
+                    let diff = bp[0]
+                        .abs_diff(ap[0])
+                        .max(bp[1].abs_diff(ap[1]))
+                        .max(bp[2].abs_diff(ap[2]));
+                    let x = x_idx as u32;
+                    if diff > threshold {
+                        changed_pixels = changed_pixels.checked_add(1).ok_or_else(|| {
+                            DocsightError::ResourceLimit {
+                                resource: "changed visual diff pixels".to_owned(),
+                                limit: u64::MAX,
+                            }
+                        })?;
+                        if run_start.is_none() {
+                            run_start = Some(x);
+                        }
+                    } else if let Some(start) = run_start.take() {
+                        clusterer.push_run(y, start, x - 1)?;
+                    }
+                }
+                if let Some(start) = run_start.take() {
+                    clusterer.push_run(y, start, width - 1)?;
+                }
+                clusterer.finish_row(y)?;
+                continue;
+            }
             for x in 0..width {
                 let before_rgb = before_row.and_then(|row| {
                     if x < before_w {
@@ -3443,7 +4610,7 @@ fn compare_visual_pages_banded(
                         None
                     }
                 });
-                let (changed, subdued_gray) = match (before_rgb, after_rgb) {
+                let (changed, difference, subdued_gray) = match (before_rgb, after_rgb) {
                     (Some(before_px), Some(after_px)) => {
                         let difference = before_px
                             .0
@@ -3454,7 +4621,7 @@ fn compare_visual_pages_banded(
                             + u16::from(before_px.1)
                             + u16::from(before_px.2))
                             / 3) as u8;
-                        (difference > threshold, Some(220 + (gray / 8)))
+                        (difference > threshold, difference, Some(220 + (gray / 8)))
                     }
                     _ => {
                         missing_pixels = missing_pixels.checked_add(1).ok_or_else(|| {
@@ -3463,7 +4630,7 @@ fn compare_visual_pages_banded(
                                 limit: u64::MAX,
                             }
                         })?;
-                        (true, None)
+                        (true, 255, None)
                     }
                 };
                 if changed {
@@ -3474,45 +4641,47 @@ fn compare_visual_pages_banded(
                         }
                     })?;
                     if !diff_row.is_empty() {
+                        let color = if visual_heatmap {
+                            heatmap_rgb(difference, threshold)
+                        } else {
+                            [235, 40, 40]
+                        };
                         let idx = x as usize * 3;
-                        diff_row[idx] = 235;
-                        diff_row[idx + 1] = 40;
-                        diff_row[idx + 2] = 40;
+                        diff_row[idx] = color[0];
+                        diff_row[idx + 1] = color[1];
+                        diff_row[idx + 2] = color[2];
                     }
-                    let x_pt = x as f32 * scale;
-                    let y_pt = y as f32 * scale;
-                    min_x_pt = min_x_pt.min(x_pt);
-                    min_y_pt = min_y_pt.min(y_pt);
-                    max_x_pt = max_x_pt.max(x_pt);
-                    max_y_pt = max_y_pt.max(y_pt);
-                } else if !diff_row.is_empty() {
-                    let value = subdued_gray.unwrap_or(245);
-                    let idx = x as usize * 3;
-                    diff_row[idx] = value;
-                    diff_row[idx + 1] = value;
-                    diff_row[idx + 2] = value;
+                    if run_start.is_none() {
+                        run_start = Some(x);
+                    }
+                } else {
+                    if let Some(start) = run_start.take() {
+                        clusterer.push_run(y, start, x - 1)?;
+                    }
+                    if !diff_row.is_empty() {
+                        let value = subdued_gray.unwrap_or(245);
+                        let idx = x as usize * 3;
+                        diff_row[idx] = value;
+                        diff_row[idx + 1] = value;
+                        diff_row[idx + 2] = value;
+                    }
                 }
             }
+            if let Some(start) = run_start.take() {
+                clusterer.push_run(y, start, width - 1)?;
+            }
+            clusterer.finish_row(y)?;
             if let Some(writer) = png_writer.as_deref_mut() {
                 writer.write_row(&diff_row)?;
             }
         }
         y0 += active_h;
     }
-    let regions = if changed_pixels == 0 {
-        Vec::new()
-    } else {
-        vec![Rect::new(
-            min_x_pt,
-            min_y_pt,
-            max_x_pt.max(min_x_pt + 1.0),
-            max_y_pt.max(min_y_pt + 1.0),
-        )?]
-    };
+    let dirty_components = clusterer.finish(scale)?;
     Ok(VisualPageComparison {
         changed_pixels,
         missing_pixels,
-        changed_regions: regions,
+        dirty_components,
     })
 }
 
@@ -3520,6 +4689,8 @@ fn write_changed_rows(
     writer: &mut PagePngWriter<'_>,
     width: u32,
     height: u32,
+    threshold: u8,
+    visual_heatmap: bool,
 ) -> Result<(), DocsightError> {
     let row_bytes = usize::try_from(width)
         .ok()
@@ -3528,16 +4699,489 @@ fn write_changed_rows(
             resource: "visual diff raster bytes".to_owned(),
             limit: u64::from(u32::MAX) * 3,
         })?;
+    let color = if visual_heatmap {
+        heatmap_rgb(255, threshold)
+    } else {
+        [235, 40, 40]
+    };
     let mut row = vec![0_u8; row_bytes];
     for pixel in row.chunks_exact_mut(3) {
-        pixel[0] = 235;
-        pixel[1] = 40;
-        pixel[2] = 40;
+        pixel[0] = color[0];
+        pixel[1] = color[1];
+        pixel[2] = color[2];
     }
     for _ in 0..height {
         writer.write_row(&row)?;
     }
     Ok(())
+}
+
+const GIF_TABLE_SLOTS: usize = 8192;
+const GIF_CLEAR_CODE: u16 = 256;
+const GIF_EOI_CODE: u16 = 257;
+const GIF_FIRST_FREE_CODE: u16 = 258;
+const GIF_MAX_CODE: u16 = 4095;
+const GIF_DELAY_CENTISECONDS: u16 = 50;
+const GIF_WHITE_INDEX: u8 = 255;
+
+fn build_gif_palette() -> [u8; 768] {
+    let mut palette = [0_u8; 768];
+    for r in 0..6_u8 {
+        for g in 0..6_u8 {
+            for b in 0..6_u8 {
+                let idx = (usize::from(r) * 36 + usize::from(g) * 6 + usize::from(b)) * 3;
+                palette[idx] = r * 51;
+                palette[idx + 1] = g * 51;
+                palette[idx + 2] = b * 51;
+            }
+        }
+    }
+    for k in 0..40_u16 {
+        let level = ((k * 255 + 19) / 39) as u8;
+        let idx = (216 + usize::from(k)) * 3;
+        palette[idx] = level;
+        palette[idx + 1] = level;
+        palette[idx + 2] = level;
+    }
+    palette
+}
+
+fn quantize_rgb_to_palette(r: u8, g: u8, b: u8) -> u8 {
+    let ri = ((u16::from(r) * 5 + 127) / 255) as u8;
+    let gi = ((u16::from(g) * 5 + 127) / 255) as u8;
+    let bi = ((u16::from(b) * 5 + 127) / 255) as u8;
+    let cr = i32::from(ri * 51);
+    let cg = i32::from(gi * 51);
+    let cb = i32::from(bi * 51);
+    let dr_c = i32::from(r) - cr;
+    let dg_c = i32::from(g) - cg;
+    let db_c = i32::from(b) - cb;
+    let dist_cube = dr_c * dr_c + dg_c * dg_c + db_c * db_c;
+
+    let avg = (u16::from(r) + u16::from(g) + u16::from(b) + 1) / 3;
+    let gk = ((avg * 39 + 127) / 255) as u8;
+    let level = i32::from(((u16::from(gk) * 255 + 19) / 39) as u8);
+    let dr_g = i32::from(r) - level;
+    let dg_g = i32::from(g) - level;
+    let db_g = i32::from(b) - level;
+    let dist_gray = dr_g * dr_g + dg_g * dg_g + db_g * db_g;
+
+    if dist_gray < dist_cube {
+        216 + gk
+    } else {
+        ri * 36 + gi * 6 + bi
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GifLzwEntry {
+    prefix: u16,
+    suffix: u8,
+    code: u16,
+}
+
+impl GifLzwEntry {
+    const EMPTY: Self = Self {
+        prefix: u16::MAX,
+        suffix: 0,
+        code: u16::MAX,
+    };
+}
+
+struct GifLzwEncoder<'a, W: std::io::Write> {
+    writer: &'a mut W,
+    path: &'a std::path::Path,
+    table: Vec<GifLzwEntry>,
+    next_code: u16,
+    code_size: u8,
+    bit_buf: u32,
+    bit_count: u8,
+    sub_block: [u8; 255],
+    sub_len: usize,
+    prefix: Option<u16>,
+}
+
+impl<'a, W: std::io::Write> GifLzwEncoder<'a, W> {
+    fn new(writer: &'a mut W, path: &'a std::path::Path) -> Result<Self, DocsightError> {
+        let mut encoder = Self {
+            writer,
+            path,
+            table: vec![GifLzwEntry::EMPTY; GIF_TABLE_SLOTS],
+            next_code: GIF_FIRST_FREE_CODE,
+            code_size: 9,
+            bit_buf: 0,
+            bit_count: 0,
+            sub_block: [0_u8; 255],
+            sub_len: 0,
+            prefix: None,
+        };
+        encoder.write_all(&[8])?;
+        encoder.emit_code(GIF_CLEAR_CODE)?;
+        Ok(encoder)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), DocsightError> {
+        self.writer
+            .write_all(bytes)
+            .map_err(|source| DocsightError::Io {
+                path: self.path.to_path_buf(),
+                source,
+            })
+    }
+
+    fn flush_sub_block(&mut self) -> Result<(), DocsightError> {
+        if self.sub_len == 0 {
+            return Ok(());
+        }
+        let len_byte = self.sub_len as u8;
+        let mut chunk = [0_u8; 256];
+        chunk[0] = len_byte;
+        chunk[1..=self.sub_len].copy_from_slice(&self.sub_block[..self.sub_len]);
+        self.sub_len = 0;
+        self.write_all(&chunk[..=usize::from(len_byte)])
+    }
+
+    fn emit_byte(&mut self, byte: u8) -> Result<(), DocsightError> {
+        self.sub_block[self.sub_len] = byte;
+        self.sub_len += 1;
+        if self.sub_len == 255 {
+            self.flush_sub_block()?;
+        }
+        Ok(())
+    }
+
+    fn emit_code(&mut self, code: u16) -> Result<(), DocsightError> {
+        self.bit_buf |= u32::from(code) << self.bit_count;
+        self.bit_count += self.code_size;
+        while self.bit_count >= 8 {
+            self.emit_byte(self.bit_buf as u8)?;
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+        Ok(())
+    }
+
+    fn reset_table(&mut self) {
+        self.table.fill(GifLzwEntry::EMPTY);
+        self.next_code = GIF_FIRST_FREE_CODE;
+        self.code_size = 9;
+    }
+
+    fn hash(prefix: u16, suffix: u8) -> usize {
+        let mixed = (usize::from(prefix) << 8) ^ usize::from(suffix);
+        (mixed.wrapping_mul(2654435761)) & (GIF_TABLE_SLOTS - 1)
+    }
+
+    fn lookup(&self, prefix: u16, suffix: u8) -> Option<u16> {
+        let mut slot = Self::hash(prefix, suffix);
+        loop {
+            let entry = self.table[slot];
+            if entry.code == u16::MAX {
+                return None;
+            }
+            if entry.prefix == prefix && entry.suffix == suffix {
+                return Some(entry.code);
+            }
+            slot = (slot + 1) & (GIF_TABLE_SLOTS - 1);
+        }
+    }
+
+    fn insert(&mut self, prefix: u16, suffix: u8, code: u16) {
+        let mut slot = Self::hash(prefix, suffix);
+        while self.table[slot].code != u16::MAX {
+            slot = (slot + 1) & (GIF_TABLE_SLOTS - 1);
+        }
+        self.table[slot] = GifLzwEntry {
+            prefix,
+            suffix,
+            code,
+        };
+    }
+
+    fn push_pixel(&mut self, index: u8) -> Result<(), DocsightError> {
+        let Some(prefix) = self.prefix else {
+            self.prefix = Some(u16::from(index));
+            return Ok(());
+        };
+        if let Some(code) = self.lookup(prefix, index) {
+            self.prefix = Some(code);
+            return Ok(());
+        }
+        self.emit_code(prefix)?;
+        if self.next_code <= GIF_MAX_CODE {
+            self.insert(prefix, index, self.next_code);
+            if self.next_code > ((1_u16 << self.code_size) - 1) && self.code_size < 12 {
+                self.code_size += 1;
+            }
+            self.next_code += 1;
+        } else {
+            self.emit_code(GIF_CLEAR_CODE)?;
+            self.reset_table();
+        }
+        self.prefix = Some(u16::from(index));
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), DocsightError> {
+        if let Some(prefix) = self.prefix.take() {
+            self.emit_code(prefix)?;
+        }
+        self.emit_code(GIF_EOI_CODE)?;
+        if self.bit_count > 0 {
+            self.emit_byte(self.bit_buf as u8)?;
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+        self.flush_sub_block()?;
+        self.write_all(&[0])
+    }
+}
+
+fn write_gif_header<W: std::io::Write>(
+    writer: &mut W,
+    path: &std::path::Path,
+    width: u16,
+    height: u16,
+) -> Result<(), DocsightError> {
+    let palette = build_gif_palette();
+    let map_io = |source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    writer.write_all(b"GIF89a").map_err(map_io)?;
+    writer.write_all(&width.to_le_bytes()).map_err(map_io)?;
+    writer.write_all(&height.to_le_bytes()).map_err(map_io)?;
+    writer
+        .write_all(&[0xF7, GIF_WHITE_INDEX, 0x00])
+        .map_err(map_io)?;
+    writer.write_all(&palette).map_err(map_io)?;
+    writer
+        .write_all(&[
+            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+            0x03, 0x01, 0x00, 0x00, 0x00,
+        ])
+        .map_err(map_io)
+}
+
+fn write_gif_frame_header<W: std::io::Write>(
+    writer: &mut W,
+    path: &std::path::Path,
+    width: u16,
+    height: u16,
+) -> Result<(), DocsightError> {
+    let map_io = |source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let delay = GIF_DELAY_CENTISECONDS.to_le_bytes();
+    writer
+        .write_all(&[0x21, 0xF9, 0x04, 0x04, delay[0], delay[1], 0x00, 0x00])
+        .map_err(map_io)?;
+    let w = width.to_le_bytes();
+    let h = height.to_le_bytes();
+    writer
+        .write_all(&[0x2C, 0x00, 0x00, 0x00, 0x00, w[0], w[1], h[0], h[1], 0x00])
+        .map_err(map_io)
+}
+
+fn stream_page_to_gif_frame<W: std::io::Write>(
+    writer: &mut W,
+    path: &std::path::Path,
+    page: Option<&docsight_render::PreparedPageRender<'_>>,
+    width: u32,
+    height: u32,
+    width_u16: u16,
+    height_u16: u16,
+) -> Result<(), DocsightError> {
+    write_gif_frame_header(writer, path, width_u16, height_u16)?;
+    let mut encoder = GifLzwEncoder::new(writer, path)?;
+    match page {
+        Some(rendered) => {
+            let band_height = DEFAULT_BAND_HEIGHT.min(height.max(1));
+            let page_w = rendered.metadata().width_px;
+            let page_h = rendered.metadata().height_px;
+            let stride = page_w as usize * 3;
+            let mut session = rendered.band_session(band_height)?;
+            let mut y0 = 0_u32;
+            while y0 < height {
+                let active_h = band_height.min(height - y0);
+                let band = if y0 < page_h {
+                    Some(session.render_band(y0, active_h.min(page_h - y0))?)
+                } else {
+                    None
+                };
+                for local_y in 0..active_h {
+                    let y = y0 + local_y;
+                    let row = band.and_then(|data| {
+                        if y < page_h {
+                            let start = local_y as usize * stride;
+                            data.get(start..start + stride)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(src_row) = row {
+                        let copy_w = page_w.min(width);
+                        for pixel in src_row[..copy_w as usize * 3].chunks_exact(3) {
+                            encoder.push_pixel(quantize_rgb_to_palette(
+                                pixel[0], pixel[1], pixel[2],
+                            ))?;
+                        }
+                        for _ in copy_w..width {
+                            encoder.push_pixel(GIF_WHITE_INDEX)?;
+                        }
+                    } else {
+                        for _ in 0..width {
+                            encoder.push_pixel(GIF_WHITE_INDEX)?;
+                        }
+                    }
+                }
+                y0 += active_h;
+            }
+        }
+        None => {
+            for _ in 0..height {
+                for _ in 0..width {
+                    encoder.push_pixel(GIF_WHITE_INDEX)?;
+                }
+            }
+        }
+    }
+    encoder.finish()
+}
+
+fn write_blink_gif_stream<W: std::io::Write>(
+    writer: &mut W,
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    before_page: Option<&docsight_render::PreparedPageRender<'_>>,
+    after_page: Option<&docsight_render::PreparedPageRender<'_>>,
+) -> Result<(), DocsightError> {
+    let width_u16 = u16::try_from(width).map_err(|_| DocsightError::ResourceLimit {
+        resource: "blink GIF width".to_owned(),
+        limit: u64::from(u16::MAX),
+    })?;
+    let height_u16 = u16::try_from(height).map_err(|_| DocsightError::ResourceLimit {
+        resource: "blink GIF height".to_owned(),
+        limit: u64::from(u16::MAX),
+    })?;
+    write_gif_header(writer, path, width_u16, height_u16)?;
+    stream_page_to_gif_frame(
+        writer,
+        path,
+        before_page,
+        width,
+        height,
+        width_u16,
+        height_u16,
+    )?;
+    stream_page_to_gif_frame(
+        writer, path, after_page, width, height, width_u16, height_u16,
+    )?;
+    writer
+        .write_all(&[0x3B])
+        .map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn encode_blink_gif_for_page(
+    page: u32,
+    width: u32,
+    height: u32,
+    before_page: Option<&docsight_render::PreparedPageRender<'_>>,
+    after_page: Option<&docsight_render::PreparedPageRender<'_>>,
+    sink: &VisualDiffSink<'_>,
+) -> Result<(Option<Vec<u8>>, VisualDiffArtifact), DocsightError> {
+    let relative_path = format!("blink_p{page:04}.gif");
+    match sink {
+        VisualDiffSink::Memory => {
+            let mut buffer = Vec::new();
+            let virtual_path = std::path::Path::new(&relative_path);
+            write_blink_gif_stream(
+                &mut buffer,
+                virtual_path,
+                width,
+                height,
+                before_page,
+                after_page,
+            )?;
+            let bytes = u64::try_from(buffer.len()).map_err(|_| DocsightError::ResourceLimit {
+                resource: "blink GIF artifact bytes".to_owned(),
+                limit: u64::MAX,
+            })?;
+            let artifact = VisualDiffArtifact {
+                relative_path,
+                media_type: "image/gif".to_owned(),
+                bytes,
+                sha256: sha256_hex(&buffer),
+                width_px: width,
+                height_px: height,
+            };
+            Ok((Some(buffer), artifact))
+        }
+        VisualDiffSink::Directory(dir) => {
+            let path = dir.join(&relative_path);
+            let (bytes, sha256) = write_file_atomic(&path, |file| {
+                let mut hashing = HashingWrite::new(std::io::BufWriter::new(file), path.clone());
+                write_blink_gif_stream(
+                    &mut hashing,
+                    &path,
+                    width,
+                    height,
+                    before_page,
+                    after_page,
+                )?;
+                hashing.finish()
+            })?;
+            let artifact = VisualDiffArtifact {
+                relative_path,
+                media_type: "image/gif".to_owned(),
+                bytes,
+                sha256,
+                width_px: width,
+                height_px: height,
+            };
+            Ok((None, artifact))
+        }
+        VisualDiffSink::StagedDirectory(dir) => {
+            let path = dir.join(&relative_path);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|source| DocsightError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            let (bytes, sha256) = {
+                let mut hashing =
+                    HashingWrite::new(std::io::BufWriter::new(&mut file), path.clone());
+                write_blink_gif_stream(
+                    &mut hashing,
+                    &path,
+                    width,
+                    height,
+                    before_page,
+                    after_page,
+                )?;
+                hashing.finish()?
+            };
+            file.sync_all()
+                .map_err(|source| DocsightError::Io { path, source })?;
+            let artifact = VisualDiffArtifact {
+                relative_path,
+                media_type: "image/gif".to_owned(),
+                bytes,
+                sha256,
+                width_px: width,
+                height_px: height,
+            };
+            Ok((None, artifact))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4475,6 +6119,8 @@ mod visual_session_tests {
                 dpi: 72,
                 threshold: 0,
                 emit_visual_artifacts: false,
+                visual_heatmap: false,
+                emit_blink_gif: false,
                 sink: super::VisualDiffSink::Memory,
             })?;
         assert_eq!(visual_no_artifacts.layout_changed_pages, 3);
@@ -4503,6 +6149,8 @@ mod visual_session_tests {
                 dpi: 72,
                 threshold: 0,
                 emit_visual_artifacts: true,
+                visual_heatmap: false,
+                emit_blink_gif: false,
                 sink: super::VisualDiffSink::Memory,
             })?;
         assert_eq!(artifact_png_encodes, 3);
@@ -4566,6 +6214,940 @@ mod visual_session_tests {
             })?;
             assert_eq!(Some(disk_bytes.as_slice()), mem_page.diff_png.as_deref());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod extended_diff_tests {
+    use super::{
+        ChangeKind, DiffOptions, DirtyRectClusterer, GifLzwEncoder, VisualDiffPreparedInputs,
+        VisualDiffSink, build_gif_palette, diff_documents, diff_semantic, diff_visual_prepared,
+        quantize_rgb_to_palette, write_blink_gif_stream,
+    };
+    use docsight_core::{
+        Block, BlockContent, BlockKind, Comment, DocsightError, Document, DocumentFormat,
+        DocumentMetadata, DocumentSource, Hyperlink, IrVersion, LayoutFlags, ListItemBlock,
+        NoteBlock, NoteKind, ObjectId, Overlay, OverlayKind, Page, Rect, Section, ShapeBlock,
+        SourceSpan, TrackedChangeKind, TrackedChangeRecord, TrackedChanges, UnknownBlock,
+    };
+    use docsight_render::PreparedDocument;
+    use std::path::Path;
+
+    fn make_block(
+        digest: &str,
+        path: &str,
+        page: u32,
+        bbox: Rect,
+        order: u32,
+        content: BlockContent,
+    ) -> Result<Block, DocsightError> {
+        let (prefix, kind) = match &content {
+            BlockContent::Paragraph(_) => ("p", BlockKind::Paragraph),
+            BlockContent::Heading(_) => ("h", BlockKind::Heading),
+            BlockContent::ListItem(_) => ("li", BlockKind::ListItem),
+            BlockContent::Table(_) => ("tbl", BlockKind::Table),
+            BlockContent::Figure(_) => ("fig", BlockKind::Figure),
+            BlockContent::Shape(_) => ("shp", BlockKind::Shape),
+            BlockContent::Note(_) => ("note", BlockKind::Note),
+            BlockContent::Unknown(_) => ("unk", BlockKind::Unknown),
+        };
+        Ok(Block {
+            id: ObjectId::new(prefix, digest, path)?,
+            kind,
+            page: Some(page),
+            bbox: Some(bbox),
+            z_index: 0,
+            reading_order: order,
+            source: SourceSpan::new(path),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content,
+        })
+    }
+
+    fn make_doc(
+        doc_id: &str,
+        digest: String,
+        blocks: Vec<Block>,
+        overlays: Vec<Overlay>,
+        links: Vec<Hyperlink>,
+        comments: Vec<Comment>,
+        tracked_changes: TrackedChanges,
+    ) -> Result<Document, DocsightError> {
+        let last_block_id = blocks.last().map(|block| block.id);
+        let block_ids = blocks.iter().map(|block| block.id).collect();
+        Ok(Document {
+            version: IrVersion::current(),
+            id: doc_id.to_owned(),
+            sha256: digest.clone(),
+            format: DocumentFormat::Docx,
+            size_bytes: 1,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: vec![Section {
+                id: ObjectId::new("sec", &digest, "/body/sect[1]")?,
+                section_index: 1,
+                page_width_pt: Some(200.0),
+                page_height_pt: Some(200.0),
+                margin_top_pt: Some(10.0),
+                margin_right_pt: Some(10.0),
+                margin_bottom_pt: Some(10.0),
+                margin_left_pt: Some(10.0),
+                header_text: None,
+                footer_text: None,
+                start: Default::default(),
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: None,
+                footer_distance_pt: None,
+                columns: 1,
+                column_spacing_pt: None,
+                column_widths_pt: None,
+                column_spacings_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: Vec::new(),
+                last_block_id,
+            }],
+            pages: vec![Page {
+                number: 1,
+                width_pt: 200.0,
+                height_pt: 200.0,
+                rotation: 0,
+                user_unit: 1.0,
+                section_index: Some(1),
+                block_ids,
+                continued_block_ids: Vec::new(),
+                overlays,
+            }],
+            blocks,
+            resources: Vec::new(),
+            links,
+            comments,
+            tracked_changes,
+            warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
+        })
+    }
+
+    fn build_two_rect_pdf(
+        second_rect_present: bool,
+        first_fill: &str,
+        second_fill: &str,
+    ) -> Vec<u8> {
+        let mut content = format!("q {first_fill} rg 10 170 20 20 re f Q");
+        if second_rect_present {
+            content.push_str(&format!(" q {second_fill} rg 140 20 30 30 re f Q"));
+        }
+        build_single_page_pdf(200, 200, content.into_bytes())
+    }
+
+    fn build_single_page_pdf(width: u32, height: u32, content: Vec<u8>) -> Vec<u8> {
+        let objects = [
+            ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+            ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), None),
+            (
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << >> /Contents 4 0 R >>"
+                ),
+                None,
+            ),
+            (format!("<< /Length {} >>", content.len()), Some(content)),
+        ];
+        assemble_pdf(&objects)
+    }
+
+    fn build_two_page_pdf(width: u32, height: u32) -> Vec<u8> {
+        let content = b"q 0 0 0 rg 10 10 20 20 re f Q".to_vec();
+        let objects = [
+            ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+            (
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
+                None,
+            ),
+            (
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << >> /Contents 5 0 R >>"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << >> /Contents 5 0 R >>"
+                ),
+                None,
+            ),
+            (format!("<< /Length {} >>", content.len()), Some(content)),
+        ];
+        assemble_pdf(&objects)
+    }
+
+    fn assemble_pdf(objects: &[(String, Option<Vec<u8>>)]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, (header, stream)) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            match stream {
+                Some(bytes) => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nstream\n", index + 1).as_bytes(),
+                    );
+                    pdf.extend_from_slice(bytes);
+                    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+                None => {
+                    pdf.extend_from_slice(
+                        format!("{} 0 obj\n{header}\nendobj\n", index + 1).as_bytes(),
+                    );
+                }
+            }
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn decode_gif_lzw(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+        let min_code_size = *data.first().ok_or("missing min code size")?;
+        if min_code_size != 8 {
+            return Err(format!("unexpected min code size {min_code_size}"));
+        }
+        let mut compressed = Vec::new();
+        let mut pos = 1_usize;
+        loop {
+            let len = usize::from(*data.get(pos).ok_or("truncated sub-block length")?);
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            let end = pos + len;
+            compressed.extend_from_slice(data.get(pos..end).ok_or("truncated sub-block")?);
+            pos = end;
+        }
+        let clear = 256_u16;
+        let eoi = 257_u16;
+        let mut bit_pos = 0_usize;
+        let mut code_size = 9_usize;
+        let mut dict: Vec<Vec<u8>> = (0..=255).map(|b| vec![b as u8]).collect();
+        dict.push(Vec::new());
+        dict.push(Vec::new());
+        let mut prev: Option<Vec<u8>> = None;
+        let mut out = Vec::with_capacity(expected_len);
+        let read_code = |bits: &[u8], bp: &mut usize, width: usize| -> Result<u16, String> {
+            let mut value = 0_u32;
+            for shift in 0..width {
+                let byte_idx = *bp / 8;
+                let bit_idx = *bp % 8;
+                let byte = *bits
+                    .get(byte_idx)
+                    .ok_or("unexpected end of LZW bitstream")?;
+                if ((byte >> bit_idx) & 1) != 0 {
+                    value |= 1_u32 << shift;
+                }
+                *bp += 1;
+            }
+            Ok(value as u16)
+        };
+        loop {
+            let code = read_code(&compressed, &mut bit_pos, code_size)?;
+            if code == clear {
+                dict.truncate(258);
+                code_size = 9;
+                prev = None;
+                continue;
+            }
+            if code == eoi {
+                break;
+            }
+            let entry = if usize::from(code) < dict.len() {
+                dict[usize::from(code)].clone()
+            } else if usize::from(code) == dict.len() {
+                let p = prev.as_ref().ok_or("invalid LZW self-reference")?;
+                let mut e = p.clone();
+                e.push(p[0]);
+                e
+            } else {
+                return Err(format!("LZW code {code} exceeds dict len {}", dict.len()));
+            };
+            out.extend_from_slice(&entry);
+            if let Some(p) = prev
+                && dict.len() < 4096
+            {
+                let mut combined = p;
+                combined.push(entry[0]);
+                dict.push(combined);
+                if dict.len() == (1_usize << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+            prev = Some(entry);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn semantic_diff_covers_extended_ir_types() -> Result<(), Box<dyn std::error::Error>> {
+        let da = "a".repeat(64);
+        let db = "b".repeat(64);
+        let r1 = Rect::new(10.0, 10.0, 80.0, 30.0)?;
+        let r2 = Rect::new(10.0, 50.0, 120.0, 90.0)?;
+        let r3 = Rect::new(20.0, 60.0, 130.0, 100.0)?;
+
+        let before_blocks = vec![
+            make_block(
+                &da,
+                "/body/li[1]",
+                1,
+                r1,
+                1,
+                BlockContent::ListItem(ListItemBlock {
+                    numbering_id: Some("1".to_owned()),
+                    marker_format: None,
+                    level: 0,
+                    marker: Some("1.".to_owned()),
+                    format: Some("decimal".to_owned()),
+                    pattern: Some("%1.".to_owned()),
+                    ordered: Some(true),
+                    text: "Review quarterly financial summary".to_owned(),
+                    style_id: Some("ListParagraph".to_owned()),
+                }),
+            )?,
+            make_block(
+                &da,
+                "/body/shp[1]",
+                1,
+                r2,
+                2,
+                BlockContent::Shape(ShapeBlock {
+                    shape_type: "rect".to_owned(),
+                    label: Some("Primary workflow box".to_owned()),
+                }),
+            )?,
+            make_block(
+                &da,
+                "/word/footnotes.xml::note[1]",
+                1,
+                r1,
+                3,
+                BlockContent::Note(NoteBlock {
+                    kind: NoteKind::Footnote,
+                    note_id: "1".to_owned(),
+                    text: "Preliminary source estimate for fiscal year".to_owned(),
+                    anchor_path: Some("/body/p[1]".to_owned()),
+                }),
+            )?,
+            make_block(
+                &da,
+                "/body/custom[1]",
+                1,
+                r1,
+                4,
+                BlockContent::Unknown(UnknownBlock {
+                    raw_tag: "x:diagram".to_owned(),
+                    details: Some("opaque node alpha".to_owned()),
+                }),
+            )?,
+        ];
+        let before_block_id = before_blocks[0].id;
+        let after_blocks = vec![
+            make_block(
+                &db,
+                "/body/li[1]",
+                1,
+                r1,
+                1,
+                BlockContent::ListItem(ListItemBlock {
+                    numbering_id: Some("1".to_owned()),
+                    marker_format: None,
+                    level: 1,
+                    marker: Some("1.".to_owned()),
+                    format: Some("decimal".to_owned()),
+                    pattern: Some("%1.".to_owned()),
+                    ordered: Some(true),
+                    text: "Review quarterly financial summary".to_owned(),
+                    style_id: Some("ListParagraph".to_owned()),
+                }),
+            )?,
+            make_block(
+                &db,
+                "/body/shp[1]",
+                1,
+                r3,
+                2,
+                BlockContent::Shape(ShapeBlock {
+                    shape_type: "rect".to_owned(),
+                    label: Some("Primary workflow box".to_owned()),
+                }),
+            )?,
+            make_block(
+                &db,
+                "/word/footnotes.xml::note[1]",
+                1,
+                r1,
+                3,
+                BlockContent::Note(NoteBlock {
+                    kind: NoteKind::Footnote,
+                    note_id: "1".to_owned(),
+                    text: "Audited source estimate for fiscal year".to_owned(),
+                    anchor_path: Some("/body/p[1]".to_owned()),
+                }),
+            )?,
+            make_block(
+                &db,
+                "/body/custom[1]",
+                1,
+                r1,
+                4,
+                BlockContent::Unknown(UnknownBlock {
+                    raw_tag: "x:diagram".to_owned(),
+                    details: Some("opaque node beta".to_owned()),
+                }),
+            )?,
+        ];
+        let after_block_id = after_blocks[0].id;
+
+        let before = make_doc(
+            "doc_before",
+            da.clone(),
+            before_blocks,
+            vec![Overlay {
+                id: ObjectId::new("ovl", &da, "/header[1]")?,
+                kind: OverlayKind::Header,
+                page: 1,
+                bbox: Some(r1),
+                text: "Draft Header Report".to_owned(),
+                source: SourceSpan::new("/word/header1.xml"),
+                subtype: None,
+                author: None,
+                subject: None,
+                modified: None,
+                in_reply_to: None,
+                quad_points: Vec::new(),
+                confidence: None,
+            }],
+            vec![Hyperlink {
+                id: ObjectId::new("lnk", &da, "/body/lnk[1]")?,
+                text: "Reference portal".to_owned(),
+                target: "https://example.org/old".to_owned(),
+                is_external: true,
+                page: Some(1),
+                bbox: Some(r1),
+                anchor_path: Some("/body/p[1]".to_owned()),
+                source: SourceSpan::new("/body/p[1]/hyperlink[1]"),
+            }],
+            vec![Comment {
+                id: ObjectId::new("cmt", &da, "/comments/1")?,
+                author: Some("Alice".to_owned()),
+                date: Some("2026-01-10T09:00:00Z".to_owned()),
+                text: "Please verify this total figure carefully".to_owned(),
+                page: Some(1),
+                anchor_path: Some("/body/p[1]".to_owned()),
+                source: SourceSpan::new("/word/comments.xml::comment[1]"),
+            }],
+            TrackedChanges {
+                insertions: 1,
+                deletions: 1,
+                records: vec![
+                    TrackedChangeRecord {
+                        id: "tc_1".to_owned(),
+                        kind: TrackedChangeKind::Insert,
+                        author: Some("Alice".to_owned()),
+                        date: Some("2026-01-10T10:00:00Z".to_owned()),
+                        text: "added revenue note".to_owned(),
+                        block_id: Some(before_block_id),
+                    },
+                    TrackedChangeRecord {
+                        id: "tc_2".to_owned(),
+                        kind: TrackedChangeKind::Delete,
+                        author: Some("Bob".to_owned()),
+                        date: Some("2026-01-10T11:00:00Z".to_owned()),
+                        text: "obsolete forecast line".to_owned(),
+                        block_id: Some(before_block_id),
+                    },
+                ],
+            },
+        )?;
+
+        let after = make_doc(
+            "doc_after",
+            db.clone(),
+            after_blocks,
+            vec![
+                Overlay {
+                    id: ObjectId::new("ovl", &db, "/header[1]")?,
+                    kind: OverlayKind::Header,
+                    page: 1,
+                    bbox: Some(r1),
+                    text: "Final Header Report".to_owned(),
+                    source: SourceSpan::new("/word/header1.xml"),
+                    subtype: None,
+                    author: None,
+                    subject: None,
+                    modified: None,
+                    in_reply_to: None,
+                    quad_points: Vec::new(),
+                    confidence: None,
+                },
+                Overlay {
+                    id: ObjectId::new("ovl", &db, "/watermark[1]")?,
+                    kind: OverlayKind::Watermark,
+                    page: 1,
+                    bbox: Some(r2),
+                    text: "CONFIDENTIAL".to_owned(),
+                    source: SourceSpan::new("/word/header2.xml"),
+                    subtype: Some("stamp".to_owned()),
+                    author: Some("System".to_owned()),
+                    subject: None,
+                    modified: None,
+                    in_reply_to: None,
+                    quad_points: Vec::new(),
+                    confidence: None,
+                },
+            ],
+            vec![Hyperlink {
+                id: ObjectId::new("lnk", &db, "/body/lnk[1]")?,
+                text: "Reference portal".to_owned(),
+                target: "https://example.org/new".to_owned(),
+                is_external: true,
+                page: Some(1),
+                bbox: Some(r1),
+                anchor_path: Some("/body/p[1]".to_owned()),
+                source: SourceSpan::new("/body/p[1]/hyperlink[1]"),
+            }],
+            vec![Comment {
+                id: ObjectId::new("cmt", &db, "/comments/1")?,
+                author: Some("Alice".to_owned()),
+                date: Some("2026-01-11T09:00:00Z".to_owned()),
+                text: "Please verify this total figure carefully".to_owned(),
+                page: Some(1),
+                anchor_path: Some("/body/p[1]".to_owned()),
+                source: SourceSpan::new("/word/comments.xml::comment[1]"),
+            }],
+            TrackedChanges {
+                insertions: 1,
+                deletions: 1,
+                records: vec![
+                    TrackedChangeRecord {
+                        id: "tc_1".to_owned(),
+                        kind: TrackedChangeKind::Insert,
+                        author: Some("Alice".to_owned()),
+                        date: Some("2026-01-10T10:00:00Z".to_owned()),
+                        text: "added revenue note".to_owned(),
+                        block_id: Some(after_block_id),
+                    },
+                    TrackedChangeRecord {
+                        id: "tc_2".to_owned(),
+                        kind: TrackedChangeKind::Delete,
+                        author: Some("Carol".to_owned()),
+                        date: Some("2026-01-11T11:00:00Z".to_owned()),
+                        text: "obsolete forecast line".to_owned(),
+                        block_id: Some(after_block_id),
+                    },
+                ],
+            },
+        )?;
+
+        let self_diff = diff_semantic(&before, &before)?;
+        assert_eq!(self_diff.semantic.total_changes, 0);
+
+        let outcome = diff_semantic(&before, &after)?;
+        let semantic = outcome.semantic;
+        assert_eq!(semantic.list_items.modified, 1);
+        assert_eq!(semantic.shapes.modified, 1);
+        assert_eq!(semantic.notes.modified, 1);
+        assert_eq!(semantic.unknowns.modified, 1);
+        assert_eq!(semantic.overlays.modified, 1);
+        assert_eq!(semantic.overlays.added, 1);
+        assert_eq!(semantic.hyperlinks.modified, 1);
+        assert_eq!(semantic.comments.modified, 1);
+        assert_eq!(semantic.tracked_changes.modified, 1);
+        assert_eq!(semantic.total_changes, 9);
+
+        let tc_record = semantic
+            .records
+            .iter()
+            .find(|r| r.target_type == "tracked_change")
+            .ok_or("missing tracked_change record")?;
+        assert_eq!(tc_record.kind, ChangeKind::Modified);
+        assert!(
+            tc_record
+                .before
+                .as_deref()
+                .is_some_and(|text| text.contains("deleted=\"obsolete forecast line\"")
+                    && text.contains("author=Bob"))
+        );
+        assert!(tc_record.after.as_deref().is_some_and(
+            |text| text.contains("author=Carol") && text.contains("date=2026-01-11T11:00:00Z")
+        ));
+
+        let roundtrip: super::SemanticDiff =
+            serde_json::from_slice(&serde_json::to_vec(&semantic)?)?;
+        assert_eq!(roundtrip, semantic);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_rect_clusterer_handles_separated_diagonal_and_u_shapes() -> Result<(), DocsightError> {
+        let mut separated = DirtyRectClusterer::new();
+        for y in 2..=5 {
+            separated.push_run(y, 2, 5)?;
+            separated.finish_row(y)?;
+        }
+        for y in 10..=14 {
+            separated.push_run(y, 20, 24)?;
+            separated.finish_row(y)?;
+        }
+        let comps = separated.finish(1.0)?;
+        assert_eq!(comps.len(), 2);
+        assert_eq!(comps[0].bbox, Rect::new(2.0, 2.0, 6.0, 6.0)?);
+        assert_eq!(comps[0].changed_pixels, 16);
+        assert_eq!(comps[1].bbox, Rect::new(20.0, 10.0, 25.0, 15.0)?);
+        assert_eq!(comps[1].changed_pixels, 25);
+
+        let mut diagonal = DirtyRectClusterer::new();
+        diagonal.push_run(1, 1, 1)?;
+        diagonal.finish_row(1)?;
+        diagonal.push_run(2, 2, 2)?;
+        diagonal.finish_row(2)?;
+        diagonal.push_run(3, 3, 3)?;
+        diagonal.finish_row(3)?;
+        let diag_comps = diagonal.finish(1.0)?;
+        assert_eq!(diag_comps.len(), 1);
+        assert_eq!(diag_comps[0].bbox, Rect::new(1.0, 1.0, 4.0, 4.0)?);
+        assert_eq!(diag_comps[0].changed_pixels, 3);
+
+        let mut gap = DirtyRectClusterer::new();
+        gap.push_run(1, 1, 1)?;
+        gap.push_run(1, 3, 3)?;
+        gap.finish_row(1)?;
+        let gap_comps = gap.finish(1.0)?;
+        assert_eq!(gap_comps.len(), 2);
+
+        let mut u_shape = DirtyRectClusterer::new();
+        u_shape.push_run(0, 0, 1)?;
+        u_shape.push_run(0, 4, 5)?;
+        u_shape.finish_row(0)?;
+        u_shape.push_run(1, 0, 1)?;
+        u_shape.push_run(1, 4, 5)?;
+        u_shape.finish_row(1)?;
+        u_shape.push_run(2, 0, 5)?;
+        u_shape.finish_row(2)?;
+        let u_comps = u_shape.finish(1.0)?;
+        assert_eq!(u_comps.len(), 1);
+        assert_eq!(u_comps[0].bbox, Rect::new(0.0, 0.0, 6.0, 3.0)?);
+        assert_eq!(u_comps[0].changed_pixels, 14);
+        Ok(())
+    }
+
+    #[test]
+    fn visual_diff_reports_distinct_dirty_regions_rtree_objects_and_clamped_crops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before_src = DocumentSource::from_bytes(build_two_rect_pdf(false, "0 0 0", "0 0 0"))?;
+        let after_content = b"q 0 0 0 rg 0 180 20 20 re f Q q 0.6 0.6 0.6 rg 140 20 30 30 re f Q";
+        let after_src =
+            DocumentSource::from_bytes(build_single_page_pdf(200, 200, after_content.to_vec()))?;
+
+        let prepared_before = PreparedDocument::open(&before_src, None)?;
+        let prepared_after = PreparedDocument::open(&after_src, None)?;
+        let mut doc_before = prepared_before.document()?.clone();
+        let mut doc_after = prepared_after.document()?.clone();
+        let corner_block = make_block(
+            &doc_after.sha256,
+            "/pdf/corner",
+            1,
+            Rect::new(0.0, 0.0, 25.0, 25.0)?,
+            1,
+            BlockContent::Shape(ShapeBlock {
+                shape_type: "rect".to_owned(),
+                label: Some("corner".to_owned()),
+            }),
+        )?;
+        let lower_block = make_block(
+            &doc_after.sha256,
+            "/pdf/lower",
+            1,
+            Rect::new(135.0, 145.0, 175.0, 185.0)?,
+            2,
+            BlockContent::Shape(ShapeBlock {
+                shape_type: "rect".to_owned(),
+                label: Some("lower".to_owned()),
+            }),
+        )?;
+        let before_only = make_block(
+            &doc_before.sha256,
+            "/pdf/orig",
+            1,
+            Rect::new(5.0, 5.0, 35.0, 35.0)?,
+            1,
+            BlockContent::Shape(ShapeBlock {
+                shape_type: "rect".to_owned(),
+                label: Some("orig".to_owned()),
+            }),
+        )?;
+        let corner_id = corner_block.id.to_string();
+        let lower_id = lower_block.id.to_string();
+        let before_only_id = before_only.id.to_string();
+        doc_before.blocks.push(before_only);
+        doc_after.blocks.push(corner_block);
+        doc_after.blocks.push(lower_block);
+
+        let (visual_flat, _, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+            prepared_before: &prepared_before,
+            prepared_after: &prepared_after,
+            doc_before: &doc_before,
+            doc_after: &doc_after,
+            dpi: 72,
+            threshold: 4,
+            emit_visual_artifacts: true,
+            visual_heatmap: false,
+            emit_blink_gif: false,
+            sink: VisualDiffSink::Memory,
+        })?;
+        let page = &visual_flat.page_diffs[0];
+        assert!(page.changed_regions.len() >= 2);
+        assert_eq!(page.dirty_regions.len(), page.changed_regions.len());
+        assert!(page.dirty_regions.iter().any(|region| {
+            region.before_objects.contains(&before_only_id)
+                && region.after_objects.contains(&corner_id)
+                && region.suggested_crop.x0 == 0.0
+                && region.suggested_crop.y0 == 0.0
+        }));
+        assert!(
+            page.dirty_regions
+                .iter()
+                .any(|region| region.after_objects.contains(&lower_id)
+                    && region.suggested_crop.x0 >= 0.0
+                    && region.suggested_crop.x1 <= 200.0
+                    && region.suggested_crop.y1 <= 200.0)
+        );
+
+        let (visual_heat, _, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+            prepared_before: &prepared_before,
+            prepared_after: &prepared_after,
+            doc_before: &doc_before,
+            doc_after: &doc_after,
+            dpi: 72,
+            threshold: 4,
+            emit_visual_artifacts: true,
+            visual_heatmap: true,
+            emit_blink_gif: true,
+            sink: VisualDiffSink::Memory,
+        })?;
+        let heat_page = &visual_heat.page_diffs[0];
+        let flat_png = page.diff_png.as_deref().ok_or("missing flat png")?;
+        let heat_png = heat_page.diff_png.as_deref().ok_or("missing heat png")?;
+        assert!(heat_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(flat_png, heat_png);
+        let blink_bytes = heat_page.blink_gif.as_deref().ok_or("missing blink gif")?;
+        assert!(blink_bytes.starts_with(b"GIF89a"));
+        assert_eq!(blink_bytes.last().copied(), Some(0x3B));
+        let blink_artifact = heat_page
+            .blink_artifact
+            .as_ref()
+            .ok_or("missing blink artifact")?;
+        assert_eq!(blink_artifact.media_type, "image/gif");
+        assert_eq!(blink_artifact.relative_path, "blink_p0001.gif");
+
+        let (visual_heat_repeat, _, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+            prepared_before: &prepared_before,
+            prepared_after: &prepared_after,
+            doc_before: &doc_before,
+            doc_after: &doc_after,
+            dpi: 72,
+            threshold: 4,
+            emit_visual_artifacts: true,
+            visual_heatmap: true,
+            emit_blink_gif: true,
+            sink: VisualDiffSink::Memory,
+        })?;
+        assert_eq!(
+            visual_heat_repeat.page_diffs[0].diff_png.as_deref(),
+            Some(heat_png)
+        );
+        assert_eq!(
+            visual_heat_repeat.page_diffs[0].blink_gif.as_deref(),
+            Some(blink_bytes)
+        );
+
+        let one_page = DocumentSource::from_bytes(build_single_page_pdf(
+            100,
+            100,
+            b"q 0 0 0 rg 10 10 20 20 re f Q".to_vec(),
+        ))?;
+        let two_page = DocumentSource::from_bytes(build_two_page_pdf(100, 100))?;
+        let p_one = PreparedDocument::open(&one_page, None)?;
+        let p_two = PreparedDocument::open(&two_page, None)?;
+        let (extra_visual, _, _) = diff_visual_prepared(VisualDiffPreparedInputs {
+            prepared_before: &p_one,
+            prepared_after: &p_two,
+            doc_before: p_one.document()?,
+            doc_after: p_two.document()?,
+            dpi: 72,
+            threshold: 0,
+            emit_visual_artifacts: false,
+            visual_heatmap: false,
+            emit_blink_gif: false,
+            sink: VisualDiffSink::Memory,
+        })?;
+        let added_page = &extra_visual.page_diffs[1];
+        assert_eq!(added_page.dirty_regions.len(), 1);
+        assert_eq!(added_page.dirty_regions[0].changed_pixels, 10_000);
+        assert_eq!(
+            added_page.dirty_regions[0].suggested_crop,
+            Rect::new(0.0, 0.0, 100.0, 100.0)?
+        );
+        assert!(added_page.diff_png.is_none());
+        assert!(added_page.blink_gif.is_none());
+
+        assert!(matches!(
+            diff_documents(
+                &before_src,
+                &after_src,
+                &DiffOptions {
+                    visual: false,
+                    visual_heatmap: true,
+                    ..DiffOptions::default()
+                },
+            ),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            diff_documents(
+                &before_src,
+                &after_src,
+                &DiffOptions {
+                    visual: false,
+                    emit_blink_gif: true,
+                    ..DiffOptions::default()
+                },
+            ),
+            Err(DocsightError::InvalidArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn gif_lzw_round_trips_beyond_clear_code_and_two_frame_blink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pixels = Vec::with_capacity(20_000);
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for _ in 0..20_000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            pixels.push((seed >> 56) as u8);
+        }
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = GifLzwEncoder::new(&mut encoded, Path::new("test.gif"))?;
+            for &px in &pixels {
+                encoder.push_pixel(px)?;
+            }
+            encoder.finish()?;
+        }
+        let decoded = decode_gif_lzw(&encoded, pixels.len())?;
+        assert_eq!(decoded, pixels);
+
+        let before_src = DocumentSource::from_bytes(build_two_rect_pdf(false, "0 0 0", "0 0 0"))?;
+        let after_src =
+            DocumentSource::from_bytes(build_two_rect_pdf(true, "0.9 0.1 0.1", "0.1 0.1 0.9"))?;
+        let p_before = PreparedDocument::open(&before_src, None)?;
+        let p_after = PreparedDocument::open(&after_src, None)?;
+        let r_before = docsight_render::prepare_page_render(
+            &p_before,
+            &docsight_render::RenderRequest {
+                target: docsight_render::RenderTarget::Page { page: 1 },
+                dpi: 36,
+            },
+        )?;
+        let r_after = docsight_render::prepare_page_render(
+            &p_after,
+            &docsight_render::RenderRequest {
+                target: docsight_render::RenderTarget::Page { page: 1 },
+                dpi: 36,
+            },
+        )?;
+        let w = r_before.metadata().width_px;
+        let h = r_before.metadata().height_px;
+        let mut gif = Vec::new();
+        write_blink_gif_stream(
+            &mut gif,
+            Path::new("blink.gif"),
+            w,
+            h,
+            Some(&r_before),
+            Some(&r_after),
+        )?;
+        assert_eq!(&gif[..6], b"GIF89a");
+        assert_eq!(gif[10], 0xF7);
+        assert_eq!(&gif[781..795], b"\x21\xFF\x0BNETSCAPE2.0");
+        let palette = build_gif_palette();
+        assert_eq!(&gif[13..781], &palette[..]);
+        assert_eq!(gif.last().copied(), Some(0x3B));
+
+        let mut cursor = 800_usize;
+        let mut frame_pixels = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(&gif[cursor..cursor + 4], &[0x21, 0xF9, 0x04, 0x04]);
+            assert_eq!(u16::from_le_bytes([gif[cursor + 4], gif[cursor + 5]]), 50);
+            cursor += 8;
+            assert_eq!(gif[cursor], 0x2C);
+            cursor += 10;
+            let start = cursor;
+            cursor += 1;
+            loop {
+                let len = usize::from(gif[cursor]);
+                cursor += 1;
+                if len == 0 {
+                    break;
+                }
+                cursor += len;
+            }
+            frame_pixels.push(decode_gif_lzw(&gif[start..cursor], (w * h) as usize)?);
+        }
+        assert_eq!(cursor + 1, gif.len());
+        assert_ne!(frame_pixels[0], frame_pixels[1]);
+
+        let quant_white = quantize_rgb_to_palette(255, 255, 255);
+        assert!(frame_pixels[0].contains(&quant_white));
+        let mut s_before = r_before.band_session(h)?;
+        let band_before = s_before.render_band(0, h)?;
+        let expected_before: Vec<u8> = band_before
+            .chunks_exact(3)
+            .map(|px| quantize_rgb_to_palette(px[0], px[1], px[2]))
+            .collect();
+        assert_eq!(frame_pixels[0], expected_before);
+        let mut s_after = r_after.band_session(h)?;
+        let band_after = s_after.render_band(0, h)?;
+        let expected_after: Vec<u8> = band_after
+            .chunks_exact(3)
+            .map(|px| quantize_rgb_to_palette(px[0], px[1], px[2]))
+            .collect();
+        assert_eq!(frame_pixels[1], expected_after);
         Ok(())
     }
 }

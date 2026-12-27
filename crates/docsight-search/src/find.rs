@@ -1141,6 +1141,7 @@ mod tests {
                 modified: None,
                 in_reply_to: None,
                 quad_points: Vec::new(),
+                confidence: None,
             }],
         });
         document.blocks[0].page = Some(1);
@@ -1357,6 +1358,7 @@ mod tests {
                 modified: None,
                 in_reply_to: None,
                 quad_points: Vec::new(),
+                confidence: None,
             }],
         });
         document.blocks[0].page = Some(1);
