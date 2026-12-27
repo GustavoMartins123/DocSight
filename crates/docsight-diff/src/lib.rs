@@ -4492,6 +4492,311 @@ struct VisualPageComparison {
     dirty_components: Vec<DirtyComponent>,
 }
 
+struct RowDiffContext {
+    clusterer: DirtyRectClusterer,
+    changed_pixels: u64,
+    missing_pixels: u64,
+    diff_row: Vec<u8>,
+    width: u32,
+    before_w: u32,
+    after_w: u32,
+    threshold: u8,
+    visual_heatmap: bool,
+    same_width: bool,
+}
+
+impl RowDiffContext {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: u32,
+        before_w: u32,
+        after_w: u32,
+        threshold: u8,
+        visual_heatmap: bool,
+        emit_diff_row: bool,
+        row_bytes: usize,
+    ) -> Self {
+        Self {
+            clusterer: DirtyRectClusterer::new(),
+            changed_pixels: 0,
+            missing_pixels: 0,
+            diff_row: if emit_diff_row {
+                vec![245_u8; row_bytes]
+            } else {
+                Vec::new()
+            },
+            width,
+            before_w,
+            after_w,
+            threshold,
+            visual_heatmap,
+            same_width: before_w == width && after_w == width,
+        }
+    }
+
+    fn process_row(
+        &mut self,
+        y: u32,
+        before_row: Option<&[u8]>,
+        after_row: Option<&[u8]>,
+    ) -> Result<(), DocsightError> {
+        let mut run_start: Option<u32> = None;
+        if self.same_width
+            && self.diff_row.is_empty()
+            && let (Some(b_row), Some(a_row)) = (before_row, after_row)
+        {
+            for (x_idx, (bp, ap)) in b_row.chunks_exact(3).zip(a_row.chunks_exact(3)).enumerate() {
+                let diff = bp[0]
+                    .abs_diff(ap[0])
+                    .max(bp[1].abs_diff(ap[1]))
+                    .max(bp[2].abs_diff(ap[2]));
+                let x = x_idx as u32;
+                if diff > self.threshold {
+                    self.changed_pixels = self.changed_pixels.checked_add(1).ok_or_else(|| {
+                        DocsightError::ResourceLimit {
+                            resource: "changed visual diff pixels".to_owned(),
+                            limit: u64::MAX,
+                        }
+                    })?;
+                    if run_start.is_none() {
+                        run_start = Some(x);
+                    }
+                } else if let Some(start) = run_start.take() {
+                    self.clusterer.push_run(y, start, x - 1)?;
+                }
+            }
+            if let Some(start) = run_start.take() {
+                self.clusterer.push_run(y, start, self.width - 1)?;
+            }
+            self.clusterer.finish_row(y)?;
+            return Ok(());
+        }
+        for x in 0..self.width {
+            let before_rgb = before_row.and_then(|row| {
+                if x < self.before_w {
+                    let idx = x as usize * 3;
+                    Some((row[idx], row[idx + 1], row[idx + 2]))
+                } else {
+                    None
+                }
+            });
+            let after_rgb = after_row.and_then(|row| {
+                if x < self.after_w {
+                    let idx = x as usize * 3;
+                    Some((row[idx], row[idx + 1], row[idx + 2]))
+                } else {
+                    None
+                }
+            });
+            let (changed, difference, subdued_gray) = match (before_rgb, after_rgb) {
+                (Some(before_px), Some(after_px)) => {
+                    let difference = before_px
+                        .0
+                        .abs_diff(after_px.0)
+                        .max(before_px.1.abs_diff(after_px.1))
+                        .max(before_px.2.abs_diff(after_px.2));
+                    let gray =
+                        ((u16::from(before_px.0) + u16::from(before_px.1) + u16::from(before_px.2))
+                            / 3) as u8;
+                    (
+                        difference > self.threshold,
+                        difference,
+                        Some(220 + (gray / 8)),
+                    )
+                }
+                _ => {
+                    self.missing_pixels = self.missing_pixels.checked_add(1).ok_or_else(|| {
+                        DocsightError::ResourceLimit {
+                            resource: "missing visual diff pixels".to_owned(),
+                            limit: u64::MAX,
+                        }
+                    })?;
+                    (true, 255, None)
+                }
+            };
+            if changed {
+                self.changed_pixels = self.changed_pixels.checked_add(1).ok_or_else(|| {
+                    DocsightError::ResourceLimit {
+                        resource: "changed visual diff pixels".to_owned(),
+                        limit: u64::MAX,
+                    }
+                })?;
+                if !self.diff_row.is_empty() {
+                    let color = if self.visual_heatmap {
+                        heatmap_rgb(difference, self.threshold)
+                    } else {
+                        [235, 40, 40]
+                    };
+                    let idx = x as usize * 3;
+                    self.diff_row[idx] = color[0];
+                    self.diff_row[idx + 1] = color[1];
+                    self.diff_row[idx + 2] = color[2];
+                }
+                if run_start.is_none() {
+                    run_start = Some(x);
+                }
+            } else {
+                if let Some(start) = run_start.take() {
+                    self.clusterer.push_run(y, start, x - 1)?;
+                }
+                if !self.diff_row.is_empty() {
+                    let value = subdued_gray.unwrap_or(245);
+                    let idx = x as usize * 3;
+                    self.diff_row[idx] = value;
+                    self.diff_row[idx + 1] = value;
+                    self.diff_row[idx + 2] = value;
+                }
+            }
+        }
+        if let Some(start) = run_start.take() {
+            self.clusterer.push_run(y, start, self.width - 1)?;
+        }
+        self.clusterer.finish_row(y)?;
+        Ok(())
+    }
+
+    fn finish(self, scale: f32) -> Result<VisualPageComparison, DocsightError> {
+        let dirty_components = self.clusterer.finish(scale)?;
+        Ok(VisualPageComparison {
+            changed_pixels: self.changed_pixels,
+            missing_pixels: self.missing_pixels,
+            dirty_components,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualBufferDiff {
+    pub changed_pixels: u64,
+    pub missing_pixels: u64,
+    pub regions: Vec<Rect>,
+    pub png: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compare_visual_rgb_buffers(
+    before: &[u8],
+    before_width: u32,
+    before_height: u32,
+    after: &[u8],
+    after_width: u32,
+    after_height: u32,
+    threshold: u8,
+    scale: f32,
+    emit_png: bool,
+    visual_heatmap: bool,
+) -> Result<VisualBufferDiff, DocsightError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(DocsightError::InvalidArgument {
+            message: "visual diff scale must be finite and positive".to_owned(),
+        });
+    }
+    let expected_before = usize::try_from(before_width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(before_height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "visual diff raster bytes".to_owned(),
+            limit: u64::from(u32::MAX) * 3,
+        })?;
+    let expected_after = usize::try_from(after_width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(after_height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "visual diff raster bytes".to_owned(),
+            limit: u64::from(u32::MAX) * 3,
+        })?;
+    if before.len() != expected_before || after.len() != expected_after {
+        return Err(DocsightError::InvalidArgument {
+            message: "visual diff buffer length does not match declared RGB dimensions".to_owned(),
+        });
+    }
+    let width = before_width.max(after_width);
+    let height = before_height.max(after_height);
+    if width == 0 || height == 0 {
+        return Ok(VisualBufferDiff {
+            changed_pixels: 0,
+            missing_pixels: 0,
+            regions: Vec::new(),
+            png: None,
+        });
+    }
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "visual diff raster bytes".to_owned(),
+            limit: u64::from(u32::MAX) * 3,
+        })?;
+    let before_stride = usize::try_from(before_width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "visual diff raster bytes".to_owned(),
+            limit: u64::from(u32::MAX) * 3,
+        })?;
+    let after_stride = usize::try_from(after_width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| DocsightError::ResourceLimit {
+            resource: "visual diff raster bytes".to_owned(),
+            limit: u64::from(u32::MAX) * 3,
+        })?;
+    let mut png_writer = if emit_png {
+        Some(PngStreamWriter::new_rgb(Vec::new(), width, height)?)
+    } else {
+        None
+    };
+    let mut ctx = RowDiffContext::new(
+        width,
+        before_width,
+        after_width,
+        threshold,
+        visual_heatmap,
+        png_writer.is_some(),
+        row_bytes,
+    );
+    for y in 0..height {
+        let before_row = (y < before_height).then(|| {
+            let start = y as usize * before_stride;
+            &before[start..start + before_stride]
+        });
+        let after_row = (y < after_height).then(|| {
+            let start = y as usize * after_stride;
+            &after[start..start + after_stride]
+        });
+        ctx.process_row(y, before_row, after_row)?;
+        if let Some(writer) = png_writer.as_mut() {
+            writer.write_row(&ctx.diff_row)?;
+        }
+    }
+    let png = match png_writer {
+        Some(writer) => Some(writer.finish()?),
+        None => None,
+    };
+    let comparison = ctx.finish(scale)?;
+    let regions = comparison
+        .dirty_components
+        .into_iter()
+        .map(|component| component.bbox)
+        .collect();
+    Ok(VisualBufferDiff {
+        changed_pixels: comparison.changed_pixels,
+        missing_pixels: comparison.missing_pixels,
+        regions,
+        png,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compare_visual_pages_banded(
     before: &docsight_render::PreparedPageRender<'_>,
@@ -4517,18 +4822,17 @@ fn compare_visual_pages_banded(
             resource: "visual diff raster bytes".to_owned(),
             limit: u64::from(u32::MAX) * 3,
         })?;
-    let mut diff_row = if png_writer.is_some() {
-        vec![245_u8; row_bytes]
-    } else {
-        Vec::new()
-    };
-    let mut changed_pixels = 0_u64;
-    let mut missing_pixels = 0_u64;
-    let mut clusterer = DirtyRectClusterer::new();
+    let mut ctx = RowDiffContext::new(
+        width,
+        before_w,
+        after_w,
+        threshold,
+        visual_heatmap,
+        png_writer.is_some(),
+        row_bytes,
+    );
     let before_stride = before_w as usize * 3;
     let after_stride = after_w as usize * 3;
-    let same_dims =
-        before_w == width && after_w == width && before_h == height && after_h == height;
     let mut y0 = 0_u32;
     while y0 < height {
         let active_h = band_height.min(height - y0);
@@ -4560,129 +4864,14 @@ fn compare_visual_pages_banded(
                     None
                 }
             });
-            let mut run_start: Option<u32> = None;
-            if same_dims
-                && png_writer.is_none()
-                && let (Some(b_row), Some(a_row)) = (before_row, after_row)
-            {
-                for (x_idx, (bp, ap)) in
-                    b_row.chunks_exact(3).zip(a_row.chunks_exact(3)).enumerate()
-                {
-                    let diff = bp[0]
-                        .abs_diff(ap[0])
-                        .max(bp[1].abs_diff(ap[1]))
-                        .max(bp[2].abs_diff(ap[2]));
-                    let x = x_idx as u32;
-                    if diff > threshold {
-                        changed_pixels = changed_pixels.checked_add(1).ok_or_else(|| {
-                            DocsightError::ResourceLimit {
-                                resource: "changed visual diff pixels".to_owned(),
-                                limit: u64::MAX,
-                            }
-                        })?;
-                        if run_start.is_none() {
-                            run_start = Some(x);
-                        }
-                    } else if let Some(start) = run_start.take() {
-                        clusterer.push_run(y, start, x - 1)?;
-                    }
-                }
-                if let Some(start) = run_start.take() {
-                    clusterer.push_run(y, start, width - 1)?;
-                }
-                clusterer.finish_row(y)?;
-                continue;
-            }
-            for x in 0..width {
-                let before_rgb = before_row.and_then(|row| {
-                    if x < before_w {
-                        let idx = x as usize * 3;
-                        Some((row[idx], row[idx + 1], row[idx + 2]))
-                    } else {
-                        None
-                    }
-                });
-                let after_rgb = after_row.and_then(|row| {
-                    if x < after_w {
-                        let idx = x as usize * 3;
-                        Some((row[idx], row[idx + 1], row[idx + 2]))
-                    } else {
-                        None
-                    }
-                });
-                let (changed, difference, subdued_gray) = match (before_rgb, after_rgb) {
-                    (Some(before_px), Some(after_px)) => {
-                        let difference = before_px
-                            .0
-                            .abs_diff(after_px.0)
-                            .max(before_px.1.abs_diff(after_px.1))
-                            .max(before_px.2.abs_diff(after_px.2));
-                        let gray = ((u16::from(before_px.0)
-                            + u16::from(before_px.1)
-                            + u16::from(before_px.2))
-                            / 3) as u8;
-                        (difference > threshold, difference, Some(220 + (gray / 8)))
-                    }
-                    _ => {
-                        missing_pixels = missing_pixels.checked_add(1).ok_or_else(|| {
-                            DocsightError::ResourceLimit {
-                                resource: "missing visual diff pixels".to_owned(),
-                                limit: u64::MAX,
-                            }
-                        })?;
-                        (true, 255, None)
-                    }
-                };
-                if changed {
-                    changed_pixels = changed_pixels.checked_add(1).ok_or_else(|| {
-                        DocsightError::ResourceLimit {
-                            resource: "changed visual diff pixels".to_owned(),
-                            limit: u64::MAX,
-                        }
-                    })?;
-                    if !diff_row.is_empty() {
-                        let color = if visual_heatmap {
-                            heatmap_rgb(difference, threshold)
-                        } else {
-                            [235, 40, 40]
-                        };
-                        let idx = x as usize * 3;
-                        diff_row[idx] = color[0];
-                        diff_row[idx + 1] = color[1];
-                        diff_row[idx + 2] = color[2];
-                    }
-                    if run_start.is_none() {
-                        run_start = Some(x);
-                    }
-                } else {
-                    if let Some(start) = run_start.take() {
-                        clusterer.push_run(y, start, x - 1)?;
-                    }
-                    if !diff_row.is_empty() {
-                        let value = subdued_gray.unwrap_or(245);
-                        let idx = x as usize * 3;
-                        diff_row[idx] = value;
-                        diff_row[idx + 1] = value;
-                        diff_row[idx + 2] = value;
-                    }
-                }
-            }
-            if let Some(start) = run_start.take() {
-                clusterer.push_run(y, start, width - 1)?;
-            }
-            clusterer.finish_row(y)?;
+            ctx.process_row(y, before_row, after_row)?;
             if let Some(writer) = png_writer.as_deref_mut() {
-                writer.write_row(&diff_row)?;
+                writer.write_row(&ctx.diff_row)?;
             }
         }
         y0 += active_h;
     }
-    let dirty_components = clusterer.finish(scale)?;
-    Ok(VisualPageComparison {
-        changed_pixels,
-        missing_pixels,
-        dirty_components,
-    })
+    ctx.finish(scale)
 }
 
 fn write_changed_rows(

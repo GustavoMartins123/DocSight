@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const TARGETS: [&str; 14] = [
+const TARGETS: [&str; 25] = [
     "fuzz_opc_container",
     "fuzz_ooxml_relationships",
     "fuzz_styles_cascade",
@@ -17,6 +17,17 @@ const TARGETS: [&str; 14] = [
     "fuzz_hit_test",
     "fuzz_evidence_bundle_manifest",
     "fuzz_cache_entry",
+    "fuzz_diff_semantic_and_package",
+    "fuzz_diff_visual",
+    "fuzz_search_find_regex",
+    "fuzz_search_resolve",
+    "fuzz_font_parse_and_shape",
+    "fuzz_image_codecs",
+    "fuzz_pdf_crypt_and_objstm",
+    "fuzz_pdf_cmap_and_filters",
+    "fuzz_tables_exporters",
+    "fuzz_worker_binary_ipc",
+    "fuzz_mcp_jsonrpc",
 ];
 
 fn root() -> PathBuf {

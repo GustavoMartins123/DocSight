@@ -6,55 +6,52 @@ use libfuzzer_sys::fuzz_target;
 
 mod support;
 
+fn read_f32(bytes: &[u8]) -> f32 {
+    if let Ok(raw) = <[u8; 4]>::try_from(bytes) {
+        f32::from_le_bytes(raw)
+    } else {
+        0.0
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
+    let data = support::bounded(data);
+    if data.len() < 8 {
+        return;
+    }
+    let page_width = read_f32(&data[0..4]);
+    let page_height = read_f32(&data[4..8]);
     let mut spans = Vec::new();
     let mut rulings = Vec::new();
-    for (index, chunk) in support::bounded(data).chunks(8).take(128).enumerate() {
-        let [
-            x,
-            y,
-            width_byte,
-            height_byte,
-            text,
-            font_size,
-            extent,
-            orientation,
-        ] = chunk
-        else {
+    for (index, chunk) in data[8..].chunks(22).enumerate() {
+        if chunk.len() < 18 {
             continue;
-        };
-        let x0 = f32::from(*x) * 2.0;
-        let y0 = f32::from(*y) * 2.0;
-        let width = f32::from(*width_byte % 40) + 1.0;
-        let height = f32::from(*height_byte % 30) + 1.0;
-        if let Ok(bbox) = Rect::new(x0, y0, x0 + width, y0 + height) {
-            spans.push(TextSpanItem {
-                text: format!("{index}:{text}"),
-                bbox,
-                font_size: f32::from(*font_size % 48) + 1.0,
-                bold: *extent & 1 == 1,
-            });
         }
-        let rx = f32::from(*text) * 2.0;
-        let ry = f32::from(*font_size) * 2.0;
-        if *orientation & 1 == 0 {
-            rulings.push(RulingSegment {
-                x0: rx,
-                y0: ry,
-                x1: rx + f32::from(*extent % 80) + 1.0,
-                y1: ry,
-            });
+        let kind = chunk[0];
+        let x0 = read_f32(&chunk[1..5]);
+        let y0 = read_f32(&chunk[5..9]);
+        let x1 = read_f32(&chunk[9..13]);
+        let y1 = read_f32(&chunk[13..17]);
+        if kind & 1 == 0 {
+            let font_size = if chunk.len() >= 22 {
+                read_f32(&chunk[18..22])
+            } else {
+                f32::from(chunk[17].max(1))
+            };
+            if let Ok(bbox) = Rect::new(x0, y0, x1, y1) {
+                spans.push(TextSpanItem {
+                    text: format!("{index}:{}", chunk[17]),
+                    bbox,
+                    font_size,
+                    bold: kind & 2 != 0,
+                });
+            }
         } else {
-            rulings.push(RulingSegment {
-                x0: rx,
-                y0: ry,
-                x1: rx,
-                y1: ry + f32::from(*extent % 80) + 1.0,
-            });
+            rulings.push(RulingSegment { x0, y0, x1, y1 });
         }
     }
-    let first = detect_tables(1, &spans, &rulings, 612.0, 792.0);
-    let second = detect_tables(1, &spans, &rulings, 612.0, 792.0);
+    let first = detect_tables(1, &spans, &rulings, page_width, page_height);
+    let second = detect_tables(1, &spans, &rulings, page_width, page_height);
     match (first, second) {
         (Ok(first), Ok(second)) => assert_eq!(first, second),
         (Err(first), Err(second)) => assert_eq!(first.to_string(), second.to_string()),

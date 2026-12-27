@@ -32,6 +32,17 @@ The required targets are:
 - `fuzz_hit_test`
 - `fuzz_evidence_bundle_manifest`
 - `fuzz_cache_entry`
+- `fuzz_diff_semantic_and_package`
+- `fuzz_diff_visual`
+- `fuzz_search_find_regex`
+- `fuzz_search_resolve`
+- `fuzz_font_parse_and_shape`
+- `fuzz_image_codecs`
+- `fuzz_pdf_crypt_and_objstm`
+- `fuzz_pdf_cmap_and_filters`
+- `fuzz_tables_exporters`
+- `fuzz_worker_binary_ipc`
+- `fuzz_mcp_jsonrpc`
 
 Crashes are written under `fuzz/artifacts/` and remain untracked until they are minimized, understood, and converted into a permanent regression fixture. CI preserves them as a target-specific workflow artifact when a campaign fails. Corpus changes are reviewed like other test-data changes; do not replace or discard a crashing input merely to make a campaign pass.
 

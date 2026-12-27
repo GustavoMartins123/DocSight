@@ -141,7 +141,6 @@ impl LoadedFontData {
 
 enum FontStorage {
     Static(LoadedFontData),
-    #[cfg(test)]
     Owned(LoadedFontData),
     Lazy {
         source: Arc<dyn ByteSource>,
@@ -836,7 +835,6 @@ impl FontFace {
     pub fn is_loaded(&self) -> bool {
         match &self.inner.storage {
             FontStorage::Static(_) => true,
-            #[cfg(test)]
             FontStorage::Owned(_) => true,
             FontStorage::Lazy {
                 cache_key, cache, ..
@@ -847,7 +845,6 @@ impl FontFace {
     fn acquire_data(&self) -> Result<FaceDataGuard<'_>, DocsightError> {
         match &self.inner.storage {
             FontStorage::Static(data) => Ok(FaceDataGuard::Borrowed(data)),
-            #[cfg(test)]
             FontStorage::Owned(data) => Ok(FaceDataGuard::Borrowed(data)),
             FontStorage::Lazy {
                 source,
@@ -941,6 +938,24 @@ impl FontFace {
         Ok((covered, total))
     }
 
+    pub fn parse_bytes(bytes: Arc<[u8]>) -> Result<Self, DocsightError> {
+        Self::parse_owned_with_digest_and_budget(bytes, None, FontCacheBudget::bundled_default())
+    }
+
+    pub fn parse_sfnt_source(
+        source: Arc<dyn ByteSource>,
+        max_font_bytes: Option<u64>,
+    ) -> Result<Self, DocsightError> {
+        let mut budget = FontCacheBudget::bundled_default();
+        budget.max_font_bytes = max_font_bytes;
+        let cache = SlruCache::new(
+            max_font_bytes
+                .and_then(|limit| usize::try_from(limit).ok())
+                .unwrap_or(usize::MAX),
+        );
+        Self::from_lazy_source(source, cache, budget)
+    }
+
     #[cfg(test)]
     fn parse(bytes: Arc<[u8]>) -> Result<Self, DocsightError> {
         let budget = FontCacheBudget::effective()?;
@@ -985,7 +1000,6 @@ impl FontFace {
         })
     }
 
-    #[cfg(test)]
     fn parse_owned_with_digest_and_budget(
         bytes: Arc<[u8]>,
         precomputed_digest: Option<[u8; 32]>,

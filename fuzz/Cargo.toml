@@ -13,7 +13,10 @@ non_kebab_case_bins = "allow"
 
 [dependencies]
 docsight-cache = { path = "../crates/docsight-cache" }
+docsight-cli = { path = "../crates/docsight-cli" }
 docsight-core = { path = "../crates/docsight-core" }
+docsight-diff = { path = "../crates/docsight-diff" }
+docsight-fonts = { path = "../crates/docsight-fonts" }
 docsight-layout = { path = "../crates/docsight-layout" }
 docsight-ooxml = { path = "../crates/docsight-ooxml" }
 docsight-pdf = { path = "../crates/docsight-pdf" }
@@ -21,6 +24,7 @@ docsight-render = { path = "../crates/docsight-render" }
 docsight-search = { path = "../crates/docsight-search" }
 docsight-tables = { path = "../crates/docsight-tables" }
 libfuzzer-sys = "0.4"
+serde_json = { version = "1.0.151", features = ["raw_value"] }
 zip = { version = "6.0.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [[bin]]
@@ -114,12 +118,89 @@ test = false
 doc = false
 bench = false
 
-[workspace]
-members = ["."]
-
 [[bin]]
 name = "fuzz_cache_entry"
 path = "fuzz_targets/fuzz_cache_entry.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_diff_semantic_and_package"
+path = "fuzz_targets/fuzz_diff_semantic_and_package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_visual"
+path = "fuzz_targets/fuzz_diff_visual.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_search_find_regex"
+path = "fuzz_targets/fuzz_search_find_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_search_resolve"
+path = "fuzz_targets/fuzz_search_resolve.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_font_parse_and_shape"
+path = "fuzz_targets/fuzz_font_parse_and_shape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_codecs"
+path = "fuzz_targets/fuzz_image_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pdf_crypt_and_objstm"
+path = "fuzz_targets/fuzz_pdf_crypt_and_objstm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pdf_cmap_and_filters"
+path = "fuzz_targets/fuzz_pdf_cmap_and_filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tables_exporters"
+path = "fuzz_targets/fuzz_tables_exporters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_worker_binary_ipc"
+path = "fuzz_targets/fuzz_worker_binary_ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_jsonrpc"
+path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
