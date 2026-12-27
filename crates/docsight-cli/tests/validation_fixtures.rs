@@ -61,7 +61,35 @@ fn document_text(document: &Document) -> String {
 
 fn assert_generic_document(path: &Path) -> TestResult {
     let source = DocumentSource::open(path)?;
-    let document = docsight_ingest::ingest(&source)?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if matches!(name, "sample_docx_empty.docx" | "sample_pdf_empty_page.pdf") {
+        let document = docsight_ingest::ingest(&source)?;
+        let text = document_text(&document);
+        assert_eq!(
+            document.pages.len(),
+            1,
+            "{} must have one page",
+            path.display()
+        );
+        assert!(text.trim().is_empty(), "{} must stay empty", path.display());
+        return Ok(());
+    }
+    let document = if name == "sample_pdf_encrypted_aes.pdf" {
+        assert!(
+            matches!(
+                docsight_ingest::ingest(&source),
+                Err(docsight_core::DocsightError::EncryptedDocument)
+            ),
+            "{} must require a password",
+            path.display()
+        );
+        docsight_pdf::PdfDocument::open_with_password(&source, b"open-sesame")?.to_document()?
+    } else {
+        docsight_ingest::ingest(&source)?
+    };
     let text = document_text(&document);
     assert!(
         !text.trim().is_empty(),
