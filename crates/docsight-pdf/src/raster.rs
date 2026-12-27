@@ -3152,7 +3152,6 @@ struct StrokePieceRef<'a> {
     closed: bool,
 }
 
-/// Half-open pixel rectangle `[x0, x1) x [y0, y1)` of the raster.
 struct PixelArea {
     x0: i32,
     y0: i32,
@@ -3170,7 +3169,6 @@ impl PixelArea {
     }
 }
 
-/// Axis-aligned bounds in page space that contain every point a stroke primitive can cover.
 struct PointBounds {
     min_x: f32,
     min_y: f32,

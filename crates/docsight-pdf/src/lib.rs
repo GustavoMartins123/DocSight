@@ -5,6 +5,7 @@ mod filters;
 mod font;
 mod function;
 mod graphics;
+mod icc;
 mod images;
 mod postscript;
 mod raster;
@@ -1629,6 +1630,10 @@ impl PdfDocument {
                                     return Err(malformed("ICCBased /N must be 1, 3, or 4"));
                                 }
                             };
+                            let profile_bytes = self.store.decode_stream(&profile_stream)?;
+                            if let Some(profile) = icc::IccProfile::parse(&profile_bytes, n) {
+                                return Ok(ImageColorSpace::IccProfile(Arc::new(profile)));
+                            }
                             let Some(alternate_value) =
                                 self.resolve_optional_field(&profile_stream.dict, "Alternate")?
                             else {
@@ -1822,6 +1827,7 @@ impl PdfDocument {
         &self,
         name: &str,
         resources: &BTreeMap<String, Value>,
+        allow_unsupported: bool,
     ) -> Result<ColorSpaceResolution, DocsightError> {
         let Some(cs_dict_value) = resources.get("ColorSpace") else {
             return Ok(ColorSpaceResolution::Unsupported);
@@ -1830,12 +1836,13 @@ impl PdfDocument {
         let Some(entry) = cs_dict.get(name) else {
             return Ok(ColorSpaceResolution::Unsupported);
         };
-        self.resolve_color_space_entry(entry)
+        self.resolve_color_space_entry(entry, allow_unsupported)
     }
 
     fn resolve_color_space_entry(
         &self,
         entry: &Value,
+        allow_unsupported: bool,
     ) -> Result<ColorSpaceResolution, DocsightError> {
         let resolved = self.store.resolve(entry)?;
         match &resolved {
@@ -1851,14 +1858,24 @@ impl PdfDocument {
                     return Ok(ColorSpaceResolution::Unsupported);
                 }
                 let mut icc_alt = false;
-                let base = self.image_color_space(&items[1], &mut icc_alt, true)?;
-                return Ok(ColorSpaceResolution::Pattern(Some(base), icc_alt));
+                return match self.image_color_space(&items[1], &mut icc_alt, true) {
+                    Ok(base) => Ok(ColorSpaceResolution::Pattern(Some(base), icc_alt)),
+                    Err(DocsightError::UnsupportedFeature { .. }) if allow_unsupported => {
+                        Ok(ColorSpaceResolution::Unsupported)
+                    }
+                    Err(error) => Err(error),
+                };
             }
             _ => {}
         }
         let mut icc_alt = false;
-        let space = self.image_color_space(entry, &mut icc_alt, true)?;
-        Ok(ColorSpaceResolution::Resolved(space, icc_alt))
+        match self.image_color_space(entry, &mut icc_alt, true) {
+            Ok(space) => Ok(ColorSpaceResolution::Resolved(space, icc_alt)),
+            Err(DocsightError::UnsupportedFeature { .. }) if allow_unsupported => {
+                Ok(ColorSpaceResolution::Unsupported)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn is_watermark_property_entry(
@@ -2104,6 +2121,7 @@ impl PdfDocument {
         raw: &RawSoftMask,
         parent_resources: &Rc<BTreeMap<String, Value>>,
         parent_ctm: Matrix,
+        inherited_color: &content::InheritedColorState,
         page_transform: PageTransform,
         depth: usize,
         glyph_depth: usize,
@@ -2259,6 +2277,7 @@ impl PdfDocument {
                     initial_ctm: form_matrix.concat(parent_ctm),
                     initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
                     initial_color: None,
+                    initial_color_state: Some(inherited_color.clone()),
                     ignore_color_ops: false,
                     depth: depth + 1,
                     glyph_depth,
@@ -2426,6 +2445,7 @@ impl PdfDocument {
                     initial_ctm: Matrix::identity(),
                     initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
                     initial_color: if paint_type == 2 { tint_color } else { None },
+                    initial_color_state: None,
                     ignore_color_ops: paint_type == 2,
                     depth: depth + 1,
                     glyph_depth,
@@ -2606,6 +2626,7 @@ impl PdfDocument {
                         initial_ctm: ap_ctm,
                         initial_clip: Some([bbox.x0, bbox.y0, bbox.x1, bbox.y1]),
                         initial_color: None,
+                        initial_color_state: None,
                         ignore_color_ops: false,
                         depth: 1,
                         glyph_depth: 0,
@@ -2665,7 +2686,7 @@ impl PdfDocument {
                 ) =>
             {
                 if let Some(resources) = resources {
-                    match self.resolve_named_color_space(&name, resources)? {
+                    match self.resolve_named_color_space(&name, resources, false)? {
                         ColorSpaceResolution::Resolved(space, used_alt) => {
                             *icc_alt |= used_alt;
                             return Ok(Some(space));
@@ -4176,11 +4197,13 @@ impl<'a> PageResolver<'a> {
             }
         };
         let resolve_color_space = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
-            self.doc.resolve_named_color_space(name, scope)
+            self.doc
+                .resolve_named_color_space(name, scope, self.mode != PageParseMode::FullRender)
         };
         let resolve_soft_mask = |raw: &RawSoftMask,
                                  scope: &Rc<BTreeMap<String, Value>>,
                                  parent_ctm: Matrix,
+                                 inherited_color: &content::InheritedColorState,
                                  transform: PageTransform,
                                  depth: usize,
                                  glyph_depth: usize,
@@ -4191,6 +4214,7 @@ impl<'a> PageResolver<'a> {
                 raw,
                 scope,
                 parent_ctm,
+                inherited_color,
                 transform,
                 depth,
                 glyph_depth,
@@ -4286,11 +4310,13 @@ impl<'a> PageResolver<'a> {
             }
         };
         let resolve_color_space = |name: &str, scope: &Rc<BTreeMap<String, Value>>| {
-            self.doc.resolve_named_color_space(name, scope)
+            self.doc
+                .resolve_named_color_space(name, scope, self.mode != PageParseMode::FullRender)
         };
         let resolve_soft_mask = |raw: &RawSoftMask,
                                  scope: &Rc<BTreeMap<String, Value>>,
                                  parent_ctm: Matrix,
+                                 inherited_color: &content::InheritedColorState,
                                  transform: PageTransform,
                                  depth: usize,
                                  glyph_depth: usize,
@@ -4301,6 +4327,7 @@ impl<'a> PageResolver<'a> {
                 raw,
                 scope,
                 parent_ctm,
+                inherited_color,
                 transform,
                 depth,
                 glyph_depth,
@@ -5559,6 +5586,140 @@ fn content_limit(limit: u64) -> DocsightError {
 pub fn parse_pdf(source: &DocumentSource) -> Result<Document, DocsightError> {
     let pdf = PdfDocument::open(source)?;
     pdf.to_document()
+}
+
+#[doc(hidden)]
+pub mod stream_probe {
+    use super::{content, filters, images, syntax::Value};
+    use docsight_core::DocsightError;
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+
+    pub fn decode_filtered_stream(
+        filter_names: &[&str],
+        predictor: Option<(i64, i64, i64, i64)>,
+        early_change: Option<i64>,
+        data: &[u8],
+        max_output_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, DocsightError> {
+        let mut dict = BTreeMap::new();
+        if filter_names.len() == 1 {
+            dict.insert("Filter".to_owned(), Value::Name(filter_names[0].to_owned()));
+        } else if !filter_names.is_empty() {
+            dict.insert(
+                "Filter".to_owned(),
+                Value::Array(
+                    filter_names
+                        .iter()
+                        .map(|name| Value::Name((*name).to_owned()))
+                        .collect(),
+                ),
+            );
+        }
+        let mut parms = BTreeMap::new();
+        if let Some((pred, colors, bpc, columns)) = predictor {
+            parms.insert("Predictor".to_owned(), Value::Int(pred));
+            parms.insert("Colors".to_owned(), Value::Int(colors));
+            parms.insert("BitsPerComponent".to_owned(), Value::Int(bpc));
+            parms.insert("Columns".to_owned(), Value::Int(columns));
+        }
+        if let Some(early) = early_change {
+            parms.insert("EarlyChange".to_owned(), Value::Int(early));
+        }
+        if !parms.is_empty() {
+            dict.insert("DecodeParms".to_owned(), Value::Dict(parms));
+        }
+        let raw_reader = Box::new(Cursor::new(data));
+        let mut reader =
+            filters::open_decoded_stream_reader(&dict, raw_reader, false, max_output_bytes)?;
+        filters::read_stream_to_vec(&mut reader)
+    }
+
+    pub fn parse_and_decode_to_unicode(
+        cmap_bytes: &[u8],
+        sample: &[u8],
+    ) -> Result<String, DocsightError> {
+        let map = content::parse_to_unicode(cmap_bytes)?;
+        map.decode(sample).map(|decoded| decoded.text)
+    }
+
+    pub fn parse_cid_cmap_bytes(cmap_bytes: &[u8]) -> Result<(), DocsightError> {
+        let _ = content::parse_cid_cmap(cmap_bytes)?;
+        Ok(())
+    }
+
+    pub fn decode_jpx_bytes(
+        data: &[u8],
+        max_raster_pixels: u64,
+    ) -> Result<(u32, u32, usize), DocsightError> {
+        let image = images::decode_jpx(data, max_raster_pixels)?;
+        Ok((image.width, image.height, image.data.len()))
+    }
+
+    pub fn decode_jbig2_bytes(
+        data: &[u8],
+        globals: Option<&[u8]>,
+        declared_width: u32,
+        declared_height: u32,
+        max_raster_pixels: u64,
+    ) -> Result<usize, DocsightError> {
+        let ranges = images::default_decode_ranges(1);
+        let rgba = images::decode_jbig2_to_rgba(
+            data,
+            globals,
+            declared_width,
+            declared_height,
+            images::MonoRgbaParams {
+                ranges: &ranges,
+                alpha: None,
+                color_key: None,
+            },
+            max_raster_pixels,
+        )?;
+        Ok(rgba.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_ccitt_bytes(
+        data: &[u8],
+        columns: u32,
+        rows: u32,
+        k: i32,
+        end_of_line: bool,
+        rows_are_byte_aligned: bool,
+        end_of_block: bool,
+        invert_black: bool,
+        max_raster_pixels: u64,
+    ) -> Result<usize, DocsightError> {
+        let encoding = match k {
+            value if value < 0 => hayro_ccitt::EncodingMode::Group4,
+            0 => hayro_ccitt::EncodingMode::Group3_1D,
+            value => hayro_ccitt::EncodingMode::Group3_2D { k: value as u32 },
+        };
+        let settings = hayro_ccitt::DecodeSettings {
+            columns,
+            rows,
+            end_of_block,
+            end_of_line,
+            rows_are_byte_aligned,
+            encoding,
+            invert_black,
+        };
+        let ranges = images::default_decode_ranges(1);
+        let rgba = images::decode_ccitt_to_rgba(
+            data,
+            settings,
+            columns,
+            rows,
+            images::MonoRgbaParams {
+                ranges: &ranges,
+                alpha: None,
+                color_key: None,
+            },
+            max_raster_pixels,
+        )?;
+        Ok(rgba.len())
+    }
 }
 
 const PDF_DOC_ENCODING_HIGH: [char; 33] = [

@@ -457,7 +457,7 @@ struct CidCMapTable {
 }
 
 #[derive(Clone, Debug)]
-struct CidCMap {
+pub(crate) struct CidCMap {
     ranges: Vec<CidCodeRange>,
     tables: SmallVec<[CidCMapTable; 2]>,
     min_code_len: usize,
@@ -905,7 +905,7 @@ struct ToUnicodeTable {
 }
 
 #[derive(Clone, Debug)]
-struct ToUnicodeMap {
+pub(crate) struct ToUnicodeMap {
     tables: SmallVec<[ToUnicodeTable; 2]>,
     arena: String,
     min_code_len: usize,
@@ -988,6 +988,7 @@ type ResolveSoftMaskFn<'a> = dyn Fn(
         &RawSoftMask,
         &Rc<BTreeMap<String, Value>>,
         Matrix,
+        &InheritedColorState,
         PageTransform,
         usize,
         usize,
@@ -1054,10 +1055,121 @@ pub(crate) enum ContentError {
     Resolver(DocsightError),
 }
 
+#[derive(Clone)]
+pub(crate) struct InheritedColorState {
+    pub fill_color_space: ColorSpace,
+    pub stroke_color_space: ColorSpace,
+    pub fill_color: Color,
+    pub stroke_color: Color,
+    pub fill_color_none: bool,
+    pub stroke_color_none: bool,
+}
+
+impl InheritedColorState {
+    fn cache_key(&self) -> Option<SoftMaskColorKey> {
+        Some(SoftMaskColorKey {
+            fill_color_space: self.fill_color_space.cache_key()?,
+            stroke_color_space: self.stroke_color_space.cache_key()?,
+            fill_color: (
+                self.fill_color.red,
+                self.fill_color.green,
+                self.fill_color.blue,
+            ),
+            stroke_color: (
+                self.stroke_color.red,
+                self.stroke_color.green,
+                self.stroke_color.blue,
+            ),
+            fill_color_none: self.fill_color_none,
+            stroke_color_none: self.stroke_color_none,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ColorSpaceKey {
+    Gray,
+    Rgb,
+    Cmyk,
+    PatternNone,
+    Other(String),
+    Icc([u8; 32]),
+    CalGray([u32; 4]),
+    CalRgb([u32; 15]),
+    Lab([u32; 7]),
+    Indexed {
+        base: Box<ColorSpaceKey>,
+        high: u16,
+        table_sha256: [u8; 32],
+    },
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SoftMaskColorKey {
+    fill_color_space: ColorSpaceKey,
+    stroke_color_space: ColorSpaceKey,
+    fill_color: (u8, u8, u8),
+    stroke_color: (u8, u8, u8),
+    fill_color_none: bool,
+    stroke_color_none: bool,
+}
+
+fn image_color_space_key(space: &ImageColorSpace) -> Option<ColorSpaceKey> {
+    match space {
+        ImageColorSpace::Gray => Some(ColorSpaceKey::Gray),
+        ImageColorSpace::Rgb => Some(ColorSpaceKey::Rgb),
+        ImageColorSpace::Cmyk => Some(ColorSpaceKey::Cmyk),
+        ImageColorSpace::IccProfile(profile) => Some(ColorSpaceKey::Icc(*profile.digest())),
+        ImageColorSpace::CalGray { white, gamma } => Some(ColorSpaceKey::CalGray([
+            white[0].to_bits(),
+            white[1].to_bits(),
+            white[2].to_bits(),
+            gamma.to_bits(),
+        ])),
+        ImageColorSpace::CalRgb {
+            white,
+            gamma,
+            matrix,
+        } => Some(ColorSpaceKey::CalRgb([
+            white[0].to_bits(),
+            white[1].to_bits(),
+            white[2].to_bits(),
+            gamma[0].to_bits(),
+            gamma[1].to_bits(),
+            gamma[2].to_bits(),
+            matrix[0].to_bits(),
+            matrix[1].to_bits(),
+            matrix[2].to_bits(),
+            matrix[3].to_bits(),
+            matrix[4].to_bits(),
+            matrix[5].to_bits(),
+            matrix[6].to_bits(),
+            matrix[7].to_bits(),
+            matrix[8].to_bits(),
+        ])),
+        ImageColorSpace::Lab { white, range } => Some(ColorSpaceKey::Lab([
+            white[0].to_bits(),
+            white[1].to_bits(),
+            white[2].to_bits(),
+            range[0].to_bits(),
+            range[1].to_bits(),
+            range[2].to_bits(),
+            range[3].to_bits(),
+        ])),
+        ImageColorSpace::Indexed { base, high, table } => Some(ColorSpaceKey::Indexed {
+            base: Box::new(image_color_space_key(base)?),
+            high: *high,
+            table_sha256: Sha256::digest(table).into(),
+        }),
+        ImageColorSpace::Separation { .. } | ImageColorSpace::DeviceN { .. } => None,
+    }
+}
+
 pub(crate) struct NestedContentConfig {
     pub initial_ctm: Matrix,
     pub initial_clip: Option<[f32; 4]>,
     pub initial_color: Option<Color>,
+    pub initial_color_state: Option<InheritedColorState>,
     pub ignore_color_ops: bool,
     pub depth: usize,
     pub glyph_depth: usize,
@@ -1082,6 +1194,7 @@ pub(crate) fn parse_content(
             initial_ctm: Matrix::identity(),
             initial_clip: None,
             initial_color: None,
+            initial_color_state: None,
             ignore_color_ops: false,
             depth: 0,
             glyph_depth: 0,
@@ -1115,7 +1228,14 @@ pub(crate) fn parse_content_into(
         ctm: config.initial_ctm,
         ..GraphicsState::default()
     };
-    if let Some(color) = config.initial_color {
+    if let Some(color_state) = config.initial_color_state {
+        initial_state.fill_color_space = color_state.fill_color_space;
+        initial_state.stroke_color_space = color_state.stroke_color_space;
+        initial_state.fill_color = color_state.fill_color;
+        initial_state.stroke_color = color_state.stroke_color;
+        initial_state.fill_color_none = color_state.fill_color_none;
+        initial_state.stroke_color_none = color_state.stroke_color_none;
+    } else if let Some(color) = config.initial_color {
         initial_state.fill_color = color;
         initial_state.stroke_color = color;
     }
@@ -1163,6 +1283,7 @@ type SoftMaskCacheKey = (
     Vec<u32>,
     Option<ObjectRef>,
     [u32; 6],
+    SoftMaskColorKey,
 );
 
 fn matrix_bits(matrix: Matrix) -> [u32; 6] {
@@ -2389,6 +2510,14 @@ fn parse_content_inner(
                                     state.soft_mask_unsupported = true;
                                 }
                                 SoftMaskEntry::Valid(raw) => {
+                                    let inherited_color = InheritedColorState {
+                                        fill_color_space: state.fill_color_space.clone(),
+                                        stroke_color_space: state.stroke_color_space.clone(),
+                                        fill_color: state.fill_color,
+                                        stroke_color: state.stroke_color,
+                                        fill_color_none: state.fill_color_none,
+                                        stroke_color_none: state.stroke_color_none,
+                                    };
                                     let cache_key = match &raw.group {
                                         Value::Ref(group_ref) => {
                                             let tr_ref = match &raw.transfer {
@@ -2397,7 +2526,9 @@ fn parse_content_inner(
                                                 Some(_) => None,
                                             };
                                             let tr_is_direct = matches!(&raw.transfer, Some(v) if !matches!(v, Value::Ref(_)));
-                                            if !tr_is_direct {
+                                            if !tr_is_direct
+                                                && let Some(color_key) = inherited_color.cache_key()
+                                            {
                                                 let bc_bits = raw
                                                     .backdrop
                                                     .as_ref()
@@ -2411,6 +2542,7 @@ fn parse_content_inner(
                                                     bc_bits,
                                                     tr_ref,
                                                     matrix_bits(state.ctm),
+                                                    color_key,
                                                 ))
                                             } else {
                                                 None
@@ -2427,6 +2559,7 @@ fn parse_content_inner(
                                             raw,
                                             raw_resources,
                                             state.ctm,
+                                            &inherited_color,
                                             page_transform,
                                             depth,
                                             glyph_depth,
@@ -3057,7 +3190,7 @@ fn cmyk(cyan: f32, magenta: f32, yellow: f32, black: f32) -> Result<Color, Docsi
 }
 
 #[derive(Clone)]
-enum ColorSpace {
+pub(crate) enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
@@ -3067,6 +3200,18 @@ enum ColorSpace {
 }
 
 impl ColorSpace {
+    fn cache_key(&self) -> Option<ColorSpaceKey> {
+        match self {
+            Self::Gray => Some(ColorSpaceKey::Gray),
+            Self::Rgb => Some(ColorSpaceKey::Rgb),
+            Self::Cmyk => Some(ColorSpaceKey::Cmyk),
+            Self::Pattern(None) => Some(ColorSpaceKey::PatternNone),
+            Self::Pattern(Some(_)) => None,
+            Self::Resolved(space) => image_color_space_key(space),
+            Self::Other(name) => Some(ColorSpaceKey::Other(name.clone())),
+        }
+    }
+
     fn color(&self, values: &[f32], operator: &str) -> Result<(Color, bool), DocsightError> {
         match (self, values) {
             (Self::Gray, [gray]) => Ok((rgb(*gray, *gray, *gray)?, false)),
@@ -5013,7 +5158,7 @@ fn raw_encoding_glyph_names(
     }
 }
 
-fn parse_cid_cmap(bytes: &[u8]) -> Result<CidCMap, DocsightError> {
+pub(crate) fn parse_cid_cmap(bytes: &[u8]) -> Result<CidCMap, DocsightError> {
     let tokens = tokenize_cmap(bytes)?;
     let mut ranges = Vec::new();
     let mut buckets: [Vec<(u32, u16)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -5760,8 +5905,8 @@ fn font_width(value: &Value) -> Result<f32, DocsightError> {
     Ok(width)
 }
 
-struct DecodedText {
-    text: String,
+pub(crate) struct DecodedText {
+    pub(crate) text: String,
     total_codes: u64,
     unmapped_codes: u64,
 }
@@ -5825,7 +5970,7 @@ impl FontDecoder {
 }
 
 impl ToUnicodeMap {
-    fn decode(&self, bytes: &[u8]) -> Result<DecodedText, DocsightError> {
+    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<DecodedText, DocsightError> {
         let mut cursor = 0usize;
         let mut output = String::new();
         let mut total_codes = 0_u64;
@@ -6725,7 +6870,7 @@ impl ToUnicodeBuilder {
     }
 }
 
-fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
+pub(crate) fn parse_to_unicode(bytes: &[u8]) -> Result<ToUnicodeMap, DocsightError> {
     let tokens = tokenize_cmap(bytes)?;
     let mut builder = ToUnicodeBuilder::new();
     let mut cursor = 0usize;

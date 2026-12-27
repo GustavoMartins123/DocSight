@@ -1,4 +1,5 @@
 pub(crate) const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -24,6 +25,7 @@ pub(crate) struct BpfInsn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SeccompArch {
     X86_64,
+    #[cfg(any(target_arch = "aarch64", test))]
     Aarch64,
 }
 
@@ -31,6 +33,7 @@ impl SeccompArch {
     pub(crate) fn audit_arch(self) -> u32 {
         match self {
             Self::X86_64 => AUDIT_ARCH_X86_64,
+            #[cfg(any(target_arch = "aarch64", test))]
             Self::Aarch64 => AUDIT_ARCH_AARCH64,
         }
     }
@@ -48,12 +51,14 @@ const X86_64_DENIED_EPERM: &[u32] = &[
     435,
 ];
 
+#[cfg(any(target_arch = "aarch64", test))]
 const AARCH64_ALLOWED: &[u32] = &[
     17, 23, 24, 25, 29, 34, 35, 38, 46, 48, 49, 56, 57, 59, 61, 62, 63, 64, 65, 66, 67, 68, 73, 78,
     79, 80, 82, 83, 93, 94, 96, 98, 99, 101, 113, 115, 123, 124, 128, 131, 132, 134, 135, 139, 160,
     166, 172, 174, 175, 176, 177, 178, 214, 215, 216, 222, 226, 233, 261, 276, 278, 291, 439,
 ];
 
+#[cfg(any(target_arch = "aarch64", test))]
 const AARCH64_DENIED_EPERM: &[u32] = &[
     198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 220, 221, 242, 243,
     269, 281, 435,
@@ -62,6 +67,7 @@ const AARCH64_DENIED_EPERM: &[u32] = &[
 pub(crate) fn build_allowlist_filter(arch: SeccompArch) -> Vec<BpfInsn> {
     let (allowed, denied_eperm) = match arch {
         SeccompArch::X86_64 => (X86_64_ALLOWED, X86_64_DENIED_EPERM),
+        #[cfg(any(target_arch = "aarch64", test))]
         SeccompArch::Aarch64 => (AARCH64_ALLOWED, AARCH64_DENIED_EPERM),
     };
     let mut filter = Vec::with_capacity(5 + (allowed.len() + denied_eperm.len()) * 2);

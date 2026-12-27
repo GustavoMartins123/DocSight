@@ -1,11 +1,16 @@
 use docsight_core::{DEFAULT_IO_WINDOW_BYTES, DocsightError};
 use sha2::{Digest, Sha256};
+#[cfg(not(unix))]
 use std::collections::hash_map::RandomState;
 use std::fmt;
+#[cfg(not(unix))]
 use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+#[cfg(not(unix))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{Ordering, compiler_fence};
+#[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const KEY_LEN: usize = 32;
@@ -28,6 +33,7 @@ const PDF_PASSWORD_BINDING_DOMAIN: &[u8] = b"docsight-pdf-password-binding-v1";
 const CHACHA20_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 const HMAC_BLOCK_LEN: usize = 64;
 
+#[cfg(not(unix))]
 static SALT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

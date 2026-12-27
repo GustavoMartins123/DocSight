@@ -1044,3 +1044,260 @@ fn artifact_watermark_groups_stay_distinct_across_form_xobjects() -> Result<(), 
     assert_eq!(texts, vec!["FORM MARK", "PAGE MARK"]);
     Ok(())
 }
+
+fn s15_fixed_16_bytes(value: f64) -> [u8; 4] {
+    ((value * 65_536.0).round() as i32).to_be_bytes()
+}
+
+fn build_test_icc_profile(color_space: &[u8; 4], tags: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut data = vec![0_u8; 132 + tags.len() * 12];
+    data[8] = 2;
+    data[12..16].copy_from_slice(b"mntr");
+    data[16..20].copy_from_slice(color_space);
+    data[20..24].copy_from_slice(b"XYZ ");
+    data[36..40].copy_from_slice(b"acsp");
+    data[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (index, (sig, body)) in tags.iter().enumerate() {
+        let offset = data.len() as u32;
+        let size = body.len() as u32;
+        let entry = 132 + index * 12;
+        data[entry..entry + 4].copy_from_slice(sig);
+        data[entry + 4..entry + 8].copy_from_slice(&offset.to_be_bytes());
+        data[entry + 8..entry + 12].copy_from_slice(&size.to_be_bytes());
+        data.extend_from_slice(body);
+    }
+    let total = data.len() as u32;
+    data[0..4].copy_from_slice(&total.to_be_bytes());
+    data
+}
+
+fn test_xyz_tag(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut tag = Vec::with_capacity(20);
+    tag.extend_from_slice(b"XYZ ");
+    tag.extend_from_slice(&[0; 4]);
+    tag.extend_from_slice(&s15_fixed_16_bytes(x));
+    tag.extend_from_slice(&s15_fixed_16_bytes(y));
+    tag.extend_from_slice(&s15_fixed_16_bytes(z));
+    tag
+}
+
+fn test_curv_gamma_tag(gamma: f64) -> Vec<u8> {
+    let mut tag = Vec::with_capacity(14);
+    tag.extend_from_slice(b"curv");
+    tag.extend_from_slice(&[0; 4]);
+    tag.extend_from_slice(&1_u32.to_be_bytes());
+    tag.extend_from_slice(&((gamma * 256.0).round() as u16).to_be_bytes());
+    tag
+}
+
+fn test_srgb_icc_v2() -> Vec<u8> {
+    let trc = test_curv_gamma_tag(2.2);
+    build_test_icc_profile(
+        b"RGB ",
+        &[
+            (
+                *b"rXYZ",
+                test_xyz_tag(0.436_074_7, 0.222_504_5, 0.013_932_2),
+            ),
+            (
+                *b"gXYZ",
+                test_xyz_tag(0.385_064_9, 0.716_878_6, 0.097_104_5),
+            ),
+            (
+                *b"bXYZ",
+                test_xyz_tag(0.143_080_4, 0.060_616_9, 0.714_173_3),
+            ),
+            (*b"rTRC", trc.clone()),
+            (*b"gTRC", trc.clone()),
+            (*b"bTRC", trc),
+        ],
+    )
+}
+
+#[test]
+fn soft_mask_inherits_caller_color_space_and_isolates_cache() -> Result<(), DocsightError> {
+    let icc_z = zlib_compress(&test_srgb_icc_v2())?;
+    let mask_stream = b"0 0 0 scn 0 0 20 40 re f";
+    let xobj_stream = b"1 0 0 scn 0 0 40 40 re f";
+    let content = b"/C1 CS /C1 cs q /E1 gs /X1 Do Q";
+    let extra = [
+        ("[/ICCBased 6 0 R]".to_owned(), None),
+        (
+            format!("<< /N 3 /Filter /FlateDecode /Length {} >>", icc_z.len()),
+            Some(icc_z.clone()),
+        ),
+        (
+            "<< /Type /ExtGState /SMask << /Type /Mask /G 8 0 R /S /Alpha >> >>".to_owned(),
+            None,
+        ),
+        (
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /CS /DeviceRGB >> /Length {} >>",
+                mask_stream.len()
+            ),
+            Some(mask_stream.to_vec()),
+        ),
+        (
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Length {} >>",
+                xobj_stream.len()
+            ),
+            Some(xobj_stream.to_vec()),
+        ),
+    ];
+    let pdf = simple_page_pdf(
+        "[0 0 40 40]",
+        "/ColorSpace << /C1 5 0 R >> /ExtGState << /E1 7 0 R >> /XObject << /X1 9 0 R >>",
+        content,
+        &extra,
+    );
+    let doc = PdfDocument::open(&DocumentSource::from_bytes(pdf)?)?;
+    let raster = doc.rasterize(1, 72, None)?;
+    assert!(
+        !raster
+            .warnings
+            .iter()
+            .any(|w| w.code == "PDF_SOFT_MASK_IGNORED"),
+        "unexpected warning: {:?}",
+        raster.warnings
+    );
+    assert_rgb_near(
+        pixel_rgb(&raster.pixels, 40, 10, 20),
+        [255, 0, 0],
+        3,
+        "inherited smask left opaque",
+    );
+    assert_rgb_near(
+        pixel_rgb(&raster.pixels, 40, 30, 20),
+        [255, 255, 255],
+        2,
+        "inherited smask right transparent",
+    );
+
+    let mismatched_content = b"/C1 cs q /E1 gs /X1 Do Q /DeviceGray cs q /E1 gs /X1 Do Q";
+    let mismatched_pdf = simple_page_pdf(
+        "[0 0 40 40]",
+        "/ColorSpace << /C1 5 0 R >> /ExtGState << /E1 7 0 R >> /XObject << /X1 9 0 R >>",
+        mismatched_content,
+        &extra,
+    );
+    let mismatched_doc = PdfDocument::open(&DocumentSource::from_bytes(mismatched_pdf)?)?;
+    assert!(matches!(
+        mismatched_doc.rasterize(1, 72, None),
+        Err(DocsightError::MalformedDocument { .. } | DocsightError::MalformedDocumentAt { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn icc_matrix_trc_without_alternate_renders_vector_image_and_gray() -> Result<(), DocsightError> {
+    let rgb_icc_z = zlib_compress(&test_srgb_icc_v2())?;
+    let gray_icc_z = zlib_compress(&build_test_icc_profile(
+        b"GRAY",
+        &[(*b"kTRC", test_curv_gamma_tag(2.2))],
+    ))?;
+    let img_z = zlib_compress(&[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0])?;
+    let content = b"/CsRgb cs 0 0.5 1 scn 0 0 20 40 re f q 20 0 0 40 20 0 cm /ImRgb Do Q /CsGray cs 0.5 scn 40 0 20 40 re f";
+    let extra = [
+        ("[/ICCBased 6 0 R]".to_owned(), None),
+        (
+            format!(
+                "<< /N 3 /Filter /FlateDecode /Length {} >>",
+                rgb_icc_z.len()
+            ),
+            Some(rgb_icc_z),
+        ),
+        ("[/ICCBased 8 0 R]".to_owned(), None),
+        (
+            format!(
+                "<< /N 1 /Filter /FlateDecode /Length {} >>",
+                gray_icc_z.len()
+            ),
+            Some(gray_icc_z),
+        ),
+        (
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace 5 0 R /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                img_z.len()
+            ),
+            Some(img_z),
+        ),
+    ];
+    let pdf = simple_page_pdf(
+        "[0 0 60 40]",
+        "/ColorSpace << /CsRgb 5 0 R /CsGray 7 0 R >> /XObject << /ImRgb 9 0 R >>",
+        content,
+        &extra,
+    );
+    let doc = PdfDocument::open(&DocumentSource::from_bytes(pdf)?)?;
+    let raster = doc.rasterize(1, 72, None)?;
+    assert!(
+        !raster
+            .warnings
+            .iter()
+            .any(|w| w.code == "PDF_ICC_ALTERNATE_USED"),
+        "unexpected ICC alternate warning: {:?}",
+        raster.warnings
+    );
+    assert_rgb_near(
+        pixel_rgb(&raster.pixels, 60, 10, 20),
+        [0, 128, 255],
+        4,
+        "ICC RGB vector fill",
+    );
+    assert_rgb_near(
+        pixel_rgb(&raster.pixels, 60, 30, 20),
+        [255, 0, 0],
+        3,
+        "ICC RGB image",
+    );
+    assert_rgb_near(
+        pixel_rgb(&raster.pixels, 60, 50, 20),
+        [128, 128, 128],
+        3,
+        "ICC GRAY vector fill",
+    );
+    Ok(())
+}
+
+#[test]
+fn unsupported_cmyk_icc_allows_inspect_with_warning_but_fails_render() -> Result<(), DocsightError>
+{
+    let cmyk_icc_z = zlib_compress(b"cmyk-clut-placeholder")?;
+    let content = b"/CsCmyk cs 0.1 0.2 0.3 0.4 scn 0 0 20 20 re f BT /F1 12 Tf 4 4 Td (Row) Tj ET";
+    let extra = [
+        ("[/ICCBased 6 0 R]".to_owned(), None),
+        (
+            format!(
+                "<< /N 4 /Filter /FlateDecode /Length {} >>",
+                cmyk_icc_z.len()
+            ),
+            Some(cmyk_icc_z),
+        ),
+        (
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            None,
+        ),
+    ];
+    let pdf = simple_page_pdf(
+        "[0 0 60 40]",
+        "/ColorSpace << /CsCmyk 5 0 R >> /Font << /F1 7 0 R >>",
+        content,
+        &extra,
+    );
+    let doc = PdfDocument::open(&DocumentSource::from_bytes(pdf)?)?;
+    let page = doc.page(1)?;
+    assert_eq!(page.spans[0].text, "Row");
+    assert!(
+        page.warnings
+            .iter()
+            .any(|w| w.code == "PDF_COLOR_SPACE_UNSUPPORTED"),
+        "expected PDF_COLOR_SPACE_UNSUPPORTED, got {:?}",
+        page.warnings
+    );
+    assert!(matches!(
+        doc.rasterize(1, 72, None),
+        Err(DocsightError::UnsupportedFeature { .. })
+    ));
+    Ok(())
+}

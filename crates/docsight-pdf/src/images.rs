@@ -1,8 +1,10 @@
 use crate::function::PdfFunction;
+use crate::icc::IccProfile;
 use crate::syntax::{Value, malformed};
 use docsight_core::{DecodedImage, DocsightError};
 use smallvec::{SmallVec, smallvec};
 use std::io::{self, Read};
+use std::sync::Arc;
 
 const MAX_CHANNELS: usize = 4;
 
@@ -39,6 +41,7 @@ pub(crate) enum ImageColorSpace {
         alternate: Box<ImageColorSpace>,
         transform: Box<PdfFunction>,
     },
+    IccProfile(Arc<IccProfile>),
 }
 
 impl ImageColorSpace {
@@ -48,6 +51,7 @@ impl ImageColorSpace {
             Self::Rgb | Self::CalRgb { .. } | Self::Lab { .. } => 3,
             Self::Cmyk => 4,
             Self::DeviceN { names, .. } => names.len(),
+            Self::IccProfile(profile) => profile.components(),
         }
     }
 }
@@ -699,6 +703,12 @@ fn color_to_rgba(
             let mut alt_values = Vec::with_capacity(alternate.components());
             transform.eval(values, &mut alt_values)?;
             color_to_rgba(alternate, &alt_values, max_raster_pixels)?
+        }
+        ImageColorSpace::IccProfile(profile) => {
+            let rgb = profile
+                .eval_to_srgb(values)
+                .ok_or_else(|| image_error("ICC profile color evaluation failed"))?;
+            [rgb[0], rgb[1], rgb[2], 255]
         }
     })
 }
