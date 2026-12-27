@@ -776,8 +776,6 @@ fn entry_file(cache_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .path())
 }
 
-/// Rewrites the payload of an entry and repairs the header digest, so the entry passes the
-/// parent's integrity check and is only rejected when the worker decodes it.
 fn forge_entry_payload(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     use flate2::Compression;
     use flate2::read::ZlibDecoder;

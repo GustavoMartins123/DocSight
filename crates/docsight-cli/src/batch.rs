@@ -1455,7 +1455,7 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
     let timeout = policy.wall_timeout_secs.map(Duration::from_secs);
     let max_output_bytes = policy.max_output_bytes;
     let mut session =
-        docsight_worker::spawn_isolated_session(Some(&exe), &policy, &raw_args, &environment)?;
+        docsight_worker::spawn_isolated_session(&exe, &policy, &raw_args, &environment)?;
     let (Some(mut child_stdin), Some(child_stdout), Some(mut child_stderr)) = (
         session.take_stdin(),
         session.take_stdout(),

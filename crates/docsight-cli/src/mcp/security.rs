@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(super) const JOB_ENV: &str = "DOCSIGHT_MCP_REQUEST";
-pub(super) const WORKER_ENV: &str = "DOCSIGHT_MCP_WORKER";
-pub(super) const CONTRACT: &str = "docsight.mcp/v2";
+pub const JOB_ENV: &str = "DOCSIGHT_MCP_REQUEST";
+pub const WORKER_ENV: &str = "DOCSIGHT_MCP_WORKER";
+pub const CONTRACT: &str = "docsight.mcp/v2";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Limits {
+pub struct Limits {
     pub max_request_bytes: Option<usize>,
     pub max_response_bytes: Option<usize>,
     pub max_document_bytes: Option<u64>,
@@ -95,7 +95,7 @@ impl Limits {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Policy {
+pub struct Policy {
     pub schema: String,
     pub read_roots: Vec<PathBuf>,
     pub write_root: Option<PathBuf>,
@@ -124,32 +124,32 @@ fn tool_set<'de, D: serde::Deserializer<'de>>(
     Ok(set)
 }
 
-pub(super) fn usage(message: impl Into<String>) -> DocsightError {
+pub fn usage(message: impl Into<String>) -> DocsightError {
     DocsightError::InvalidArgument {
         message: message.into(),
     }
 }
 
-pub(super) fn denied(field: &str) -> DocsightError {
+pub fn denied(field: &str) -> DocsightError {
     DocsightError::AccessDenied {
         operation: format!("MCP {field}"),
     }
 }
 
-pub(super) fn limit(resource: &str, maximum: u64) -> DocsightError {
+pub fn limit(resource: &str, maximum: u64) -> DocsightError {
     DocsightError::ResourceLimit {
         resource: resource.to_owned(),
         limit: maximum,
     }
 }
 
-pub(super) fn path_string(path: &Path) -> Result<String, DocsightError> {
+pub fn path_string(path: &Path) -> Result<String, DocsightError> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| usage("MCP paths must be valid UTF-8"))
 }
 
-pub(super) fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, DocsightError> {
+pub fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, DocsightError> {
     if !std::fs::symlink_metadata(path)
         .map_err(|source| DocsightError::Io {
             path: path.to_path_buf(),
@@ -183,15 +183,8 @@ pub(super) fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, Docsigh
 }
 
 impl Policy {
-    pub fn validate_credentials(&self, cli: &crate::Cli) -> Result<(), DocsightError> {
-        for path in [
-            &cli.password_file,
-            &cli.password_before_file,
-            &cli.password_after_file,
-        ]
-        .into_iter()
-        .flatten()
-        {
+    pub fn validate_credentials(&self, credential_paths: &[&Path]) -> Result<(), DocsightError> {
+        for path in credential_paths {
             let path = path
                 .canonicalize()
                 .map_err(|_| usage("MCP host credential file is unavailable"))?;
@@ -209,8 +202,12 @@ impl Policy {
         }
         Ok(())
     }
-    pub fn load(path: &Path, catalog: &[Value]) -> Result<Self, DocsightError> {
-        let mut policy: Self = serde_json::from_slice(&bounded_file(path, 65_536)?)
+
+    pub fn parse_json(bytes: &[u8], catalog: &[Value]) -> Result<Self, DocsightError> {
+        if bytes.len() as u64 > 65_536 {
+            return Err(limit("MCP file bytes", 65_536));
+        }
+        let policy: Self = serde_json::from_slice(bytes)
             .map_err(|_| usage("invalid MCP policy; expected docsight.mcp-policy/v1"))?;
         if policy.schema != "docsight.mcp-policy/v1"
             || policy.read_roots.is_empty()
@@ -219,25 +216,6 @@ impl Policy {
             return Err(usage(
                 "MCP policy requires its version, non-empty read_roots and allowed_tools",
             ));
-        }
-        let base = path
-            .parent()
-            .ok_or_else(|| usage("MCP policy has no parent"))?;
-        for root in &mut policy.read_roots {
-            *root = canonical_directory(&base.join(&*root))?;
-        }
-        policy.read_roots.sort();
-        policy.read_roots.dedup();
-        policy.write_root = policy
-            .write_root
-            .map(|root| canonical_directory(&base.join(root)))
-            .transpose()?;
-        if let Some(output) = &policy.write_root {
-            for input in &policy.read_roots {
-                if output.starts_with(input) || input.starts_with(output) {
-                    return Err(usage("MCP read and write roots must be disjoint"));
-                }
-            }
         }
         for name in &policy.allowed_tools {
             if !catalog
@@ -259,6 +237,31 @@ impl Policy {
         }
         if policy.max_inline_image_bytes == Some(0) {
             return Err(usage("MCP max_inline_image_bytes must be at least 1"));
+        }
+        Ok(policy)
+    }
+
+    pub fn load(path: &Path, catalog: &[Value]) -> Result<Self, DocsightError> {
+        let bytes = bounded_file(path, 65_536)?;
+        let mut policy = Self::parse_json(&bytes, catalog)?;
+        let base = path
+            .parent()
+            .ok_or_else(|| usage("MCP policy has no parent"))?;
+        for root in &mut policy.read_roots {
+            *root = canonical_directory(&base.join(&*root))?;
+        }
+        policy.read_roots.sort();
+        policy.read_roots.dedup();
+        policy.write_root = policy
+            .write_root
+            .map(|root| canonical_directory(&base.join(root)))
+            .transpose()?;
+        if let Some(output) = &policy.write_root {
+            for input in &policy.read_roots {
+                if output.starts_with(input) || input.starts_with(output) {
+                    return Err(usage("MCP read and write roots must be disjoint"));
+                }
+            }
         }
         Ok(policy)
     }
@@ -414,11 +417,11 @@ fn canonical_directory(path: &Path) -> Result<PathBuf, DocsightError> {
     Ok(path)
 }
 
-pub(super) fn writes_artifact(name: &str) -> bool {
+pub fn writes_artifact(name: &str) -> bool {
     matches!(name, "render_crop" | "create_bundle")
 }
 
-pub(super) fn validate_arguments(
+pub fn validate_arguments(
     name: &str,
     arguments: &Value,
     catalog: &[Value],
@@ -494,7 +497,7 @@ pub(super) fn validate_arguments(
     Ok(())
 }
 
-pub(super) struct BoundedBytes {
+pub struct BoundedBytes {
     bytes: Vec<u8>,
     limit: Option<usize>,
     exceeded: bool,

@@ -1783,7 +1783,7 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
     };
     environment.push((docsight_core::RESOURCE_BUDGET_ENV.to_owned(), budget_json));
     match docsight_worker::run_in_sandbox_streaming_with_env(
-        Some(&exe),
+        &exe,
         &sandbox_policy,
         &raw_args,
         &environment,

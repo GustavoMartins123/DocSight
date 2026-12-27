@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://docsight.dev/schemas/ir/v1/document-ir.json",
+  "$id": "https://docsight.dev/schemas/ir/v1.6/document-ir.json",
   "title": "DocSight Document IR",
   "description": "Normalized, format-independent representation produced by DOCX and PDF ingestion. Every high-level operation reads this contract instead of parser-specific structures.",
   "x-ir-schema-version": "1.6",

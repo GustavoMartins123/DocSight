@@ -7,12 +7,12 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 
-pub(super) const FRAME_HEADER_BYTES: usize = 5;
-pub(super) const ARTIFACT_CHUNK_BYTES: usize = 64 * 1024;
+pub const FRAME_HEADER_BYTES: usize = 5;
+pub const ARTIFACT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FrameKind {
+pub enum FrameKind {
     RequestJson = 1,
     JsonHeader = 2,
     ArtifactChunk = 3,
@@ -34,7 +34,7 @@ impl FrameKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct FrameLimits {
+pub struct FrameLimits {
     pub max_request_bytes: Option<usize>,
     pub max_response_bytes: Option<usize>,
     pub max_artifact_bytes: Option<u64>,
@@ -51,7 +51,7 @@ impl From<&Limits> for FrameLimits {
 }
 
 impl FrameLimits {
-    pub(super) fn max_payload_bytes(self, kind: FrameKind) -> Option<u64> {
+    pub fn max_payload_bytes(self, kind: FrameKind) -> Option<u64> {
         match kind {
             FrameKind::RequestJson => self.max_request_bytes.map(|value| value as u64),
             FrameKind::JsonHeader | FrameKind::ErrorFrame => {
@@ -91,14 +91,14 @@ impl FrameLimits {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct Frame {
+pub struct Frame {
     pub kind: FrameKind,
     pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkerRequest {
+pub struct WorkerRequest {
     pub schema: String,
     pub name: String,
     pub arguments: Value,
@@ -108,7 +108,7 @@ pub(super) struct WorkerRequest {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkerStats {
+pub struct WorkerStats {
     pub worker_pid: u32,
     pub request_count: u64,
     pub cache_hits: u64,
@@ -120,7 +120,7 @@ pub(super) struct WorkerStats {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkerResponseHeader {
+pub struct WorkerResponseHeader {
     pub value_json: Box<RawValue>,
     pub diagnostics_json: Vec<Box<RawValue>>,
     pub artifact_len: Option<u64>,
@@ -130,12 +130,12 @@ pub(super) struct WorkerResponseHeader {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkerErrorPayload {
+pub struct WorkerErrorPayload {
     pub error: AgentErrorRecord,
     pub stats: WorkerStats,
 }
 
-pub(super) enum WorkerReplyHeader {
+pub enum WorkerReplyHeader {
     Output {
         header: WorkerResponseHeader,
         artifact_bytes: u64,
@@ -159,7 +159,7 @@ pub(super) enum WorkerReply {
     Error,
 }
 
-pub(super) fn write_frame(
+pub fn write_frame(
     writer: &mut impl Write,
     kind: FrameKind,
     payload: &[u8],
@@ -182,7 +182,7 @@ pub(super) fn write_frame(
     Ok(total)
 }
 
-pub(super) fn read_frame(
+pub fn read_frame(
     reader: &mut impl Read,
     limits: FrameLimits,
 ) -> Result<Option<Frame>, DocsightError> {
@@ -230,7 +230,7 @@ pub(super) fn read_frame(
     Ok(Some(Frame { kind, payload }))
 }
 
-pub(super) fn read_request(
+pub fn read_request(
     reader: &mut impl Read,
     limits: FrameLimits,
 ) -> Result<Option<WorkerRequest>, DocsightError> {
@@ -245,7 +245,7 @@ pub(super) fn read_request(
     Ok(Some(request))
 }
 
-pub(super) fn write_reply_output_streaming(
+pub fn write_reply_output_streaming(
     writer: &mut impl Write,
     header: &WorkerResponseHeader,
     artifact: Option<&mut dyn Read>,
@@ -329,7 +329,7 @@ pub(super) fn write_reply_output(
     }
 }
 
-pub(super) fn write_reply_error(
+pub fn write_reply_error(
     writer: &mut impl Write,
     record: &AgentErrorRecord,
     stats: WorkerStats,
@@ -356,7 +356,7 @@ pub(super) fn write_reply_error(
     Ok(wire)
 }
 
-pub(super) fn read_reply_streaming<F>(
+pub fn read_reply_streaming<F>(
     reader: &mut impl Read,
     limits: FrameLimits,
     mut on_chunk: F,
@@ -523,7 +523,10 @@ mod tests {
             .cycle()
             .take(ARTIFACT_CHUNK_BYTES * 2 + 137)
             .collect();
-        let sha256 = crate::digest_bytes(&artifact);
+        let sha256 = Sha256::digest(&artifact)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let value_json = RawValue::from_string(r#"{"ok":true}"#.to_owned())?;
         let header = WorkerResponseHeader {
             value_json,

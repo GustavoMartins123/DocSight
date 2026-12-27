@@ -18,10 +18,9 @@ fallback implementation.
 
 Use one native host for each target in `release/targets.json`. Cross-compilation
 alone is not native acceptance. INSTALL.md lists configured baselines, not a
-claim that every baseline has been tested. The packages include both `docsight`
-and `docsight-worker`, with `.exe` on Windows. The CLI retains its existing
-self-spawn isolation path; shipping the worker does not change the agent v2
-protocol or immutable IR contracts.
+claim that every baseline has been tested. Each package ships the single
+`docsight` executable (`.exe` on Windows), which self-spawns for sandbox
+isolation without changing the agent v2 protocol or immutable IR contracts.
 
 ## Automated candidates
 
@@ -31,7 +30,7 @@ architecture gate, formatter, Clippy, workspace tests and workspace release
 build with locked dependencies. Windows keeps static CRT flags in `RUSTFLAGS`.
 The canonical Linux x64 host also enforces the benchmark budgets.
 
-The native packager validates both executable architectures, collects notices,
+The native packager validates the executable architecture, collects notices,
 creates a bounded deterministic ZIP and verifies it. Smoke execution then uses
 a freshly extracted package with an isolated environment and no Rust on PATH.
 Eighteen checks cover version, capabilities, DOCX/PDF inspection, repeated
@@ -97,7 +96,7 @@ cargo xtask release provenance "dist/docsight-$VERSION-$TARGET.zip" --out "dist/
 ```
 
 `release signature` runs on the target's native host. It extracts the verified
-archive, classifies the signature embedded in both executables from their
+archive, classifies the signature embedded in the executable from its
 Mach-O or PE structures (`not-applicable`, `absent`, `ad-hoc` or `cms`, plus the
 hardened runtime flag) and, for a required target, asks the operating system to
 verify it. The receipt (`docsight.release-signature/v1`) records the status
@@ -219,14 +218,14 @@ cargo test --locked --workspace --all-features --target "$TARGET"
 cargo build --locked --release --workspace --all-features --target "$TARGET"
 cargo metadata --locked --format-version 1 --all-features --filter-platform "$TARGET" > target/release-metadata.json
 cargo xtask notices --metadata target/release-metadata.json --out target/THIRD_PARTY_NOTICES.md
-cargo xtask release package --binary "target/$TARGET/release/docsight" --worker "target/$TARGET/release/docsight-worker" --target "$TARGET" --revision "$REVISION" --notices target/THIRD_PARTY_NOTICES.md --out dist
+cargo xtask release package --binary "target/$TARGET/release/docsight" --target "$TARGET" --revision "$REVISION" --notices target/THIRD_PARTY_NOTICES.md --out dist
 cargo xtask release verify "dist/docsight-$VERSION-$TARGET.zip"
 cargo xtask smoke "dist/docsight-$VERSION-$TARGET.zip" --out "dist/smoke-$TARGET.json"
 cargo xtask corpus run --archive "dist/docsight-$VERSION-$TARGET.zip" --out "dist/corpus-$TARGET.json"
 cargo xtask release signature "dist/docsight-$VERSION-$TARGET.zip" --out "dist/signature-$TARGET.json"
 ```
 
-The packager rejects incorrect executable headers, missing workers or resources,
+The packager rejects incorrect executable headers, missing resources,
 unsafe or case-colliding member paths, symlinks, encrypted members, excessive
 expanded sizes, corrupt members, unknown members and inconsistent hashes or
 permissions. It retains all schemas, offline guides, three examples, project

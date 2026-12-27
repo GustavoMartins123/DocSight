@@ -798,9 +798,6 @@ pub fn build_single_envelope_bytes(
     )
 }
 
-/// Merges diagnostics that repeat the same code, severity, message, effect and page, as happens
-/// when one condition affects many objects, keeping the first occurrence's position and recording
-/// how many diagnostics were merged. The object survives only if every merged diagnostic names it.
 pub fn consolidate_warnings(warnings: &[Diagnostic]) -> Vec<Diagnostic> {
     let mut merged: Vec<Diagnostic> = Vec::with_capacity(warnings.len());
     let mut positions: FxHashMap<u64, SmallVec<[usize; 1]>> = FxHashMap::default();
@@ -2105,8 +2102,6 @@ impl<W: Write> NdjsonWriter<W> {
         Ok(true)
     }
 
-    /// Writes the consolidated form of `warnings`, so a condition that affects many objects is
-    /// one record with an occurrence count.
     pub fn write_warnings(&mut self, warnings: &[Diagnostic]) -> Result<(), DocsightError> {
         if self.limits.warning_mode == WarningMode::Full {
             for warning in consolidate_warnings(warnings) {

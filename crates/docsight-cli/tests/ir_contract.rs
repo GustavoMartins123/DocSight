@@ -44,7 +44,7 @@ fn ir_schema() -> Result<Value, Box<dyn std::error::Error>> {
     let path = repository_root()
         .join("schemas")
         .join("ir")
-        .join("v1")
+        .join("v1.6")
         .join("document-ir.json");
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }

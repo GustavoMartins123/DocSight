@@ -183,42 +183,6 @@ pub struct StreamOutput {
     pub stderr_bytes: u64,
 }
 
-pub fn find_worker_binary() -> Result<PathBuf, DocsightError> {
-    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_docsight-worker") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_docsight")
-        && let Some(parent) = Path::new(&path).parent()
-    {
-        let candidate = parent.join(worker_file_name());
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(parent) = current_exe.parent()
-    {
-        let candidate = parent.join(worker_file_name());
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(worker_failure(
-        "docsight-worker binary was not found in environment or binary directory",
-    ))
-}
-
-fn worker_file_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "docsight-worker.exe"
-    } else {
-        "docsight-worker"
-    }
-}
-
 const RELAY_WRITER_CAPACITY: usize = 64 * 1024;
 
 pub struct IsolatedSession {
@@ -330,15 +294,11 @@ impl IsolatedSession {
 }
 
 pub fn spawn_isolated_session(
-    worker_exe: Option<&Path>,
+    worker_exe: &Path,
     policy: &SandboxPolicy,
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<IsolatedSession, DocsightError> {
-    let binary = match worker_exe {
-        Some(path) => path.to_path_buf(),
-        None => find_worker_binary()?,
-    };
     let (read_paths, write_paths) = sandbox_paths(args, extra_env)?;
     let mut environment = extra_env.to_vec();
     environment.push((
@@ -358,7 +318,7 @@ pub fn spawn_isolated_session(
     let oom_before = read_cgroup_oom_kill_count();
     let mut child = platform::spawn_isolated(
         &SpawnRequest {
-            binary: &binary,
+            binary: worker_exe,
             args,
             environment: &environment,
             read_paths: &read_paths,
@@ -445,7 +405,7 @@ fn wipe_directory_contents(directory: &Path) -> Result<(), DocsightError> {
 }
 
 pub fn run_in_sandbox(
-    worker_exe: Option<&Path>,
+    worker_exe: &Path,
     policy: &SandboxPolicy,
     args: &[String],
 ) -> Result<WorkerOutput, DocsightError> {
@@ -453,16 +413,11 @@ pub fn run_in_sandbox(
 }
 
 pub fn run_in_sandbox_with_env(
-    worker_exe: Option<&Path>,
+    worker_exe: &Path,
     policy: &SandboxPolicy,
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<WorkerOutput, DocsightError> {
-    let binary = match worker_exe {
-        Some(path) => path.to_path_buf(),
-        None => find_worker_binary()?,
-    };
-
     let (read_paths, write_paths) = sandbox_paths(args, extra_env)?;
     let mut environment = extra_env.to_vec();
     environment.push((
@@ -484,7 +439,7 @@ pub fn run_in_sandbox_with_env(
     let oom_before = read_cgroup_oom_kill_count();
     let mut child = platform::spawn_isolated(
         &SpawnRequest {
-            binary: &binary,
+            binary: worker_exe,
             args,
             environment: &environment,
             read_paths: &read_paths,
@@ -564,7 +519,7 @@ pub fn run_in_sandbox_with_env(
 }
 
 pub fn run_in_sandbox_streaming(
-    worker_exe: Option<&Path>,
+    worker_exe: &Path,
     policy: &SandboxPolicy,
     args: &[String],
     stdout: impl Write + Send + 'static,
@@ -574,17 +529,13 @@ pub fn run_in_sandbox_streaming(
 }
 
 pub fn run_in_sandbox_streaming_with_env(
-    worker_exe: Option<&Path>,
+    worker_exe: &Path,
     policy: &SandboxPolicy,
     args: &[String],
     extra_env: &[(String, String)],
     stdout: impl Write + Send + 'static,
     stderr: impl Write + Send + 'static,
 ) -> Result<StreamOutput, DocsightError> {
-    let binary = match worker_exe {
-        Some(path) => path.to_path_buf(),
-        None => find_worker_binary()?,
-    };
     let (read_paths, write_paths) = sandbox_paths(args, extra_env)?;
     let mut environment = extra_env.to_vec();
     environment.push((
@@ -604,7 +555,7 @@ pub fn run_in_sandbox_streaming_with_env(
     let oom_before = read_cgroup_oom_kill_count();
     let mut child = platform::spawn_isolated(
         &SpawnRequest {
-            binary: &binary,
+            binary: worker_exe,
             args,
             environment: &environment,
             read_paths: &read_paths,
@@ -1148,7 +1099,6 @@ fn map_process_exit(
     }
 }
 
-/// Exit status Windows assigns to a job process that exceeds its CPU time limit.
 #[cfg(target_os = "windows")]
 const WINDOWS_JOB_QUOTA_EXIT_CODE: i64 = 1816;
 

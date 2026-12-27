@@ -23,7 +23,7 @@ Behaviour in this section is implemented, tested and source-faithful unless a do
 
 ### Document IR
 
-- A single normalized `Document` IR shared by both formats, versioned by `schema_version` and `engine_version` and published as a JSON Schema at `schemas/ir/v1/document-ir.json`.
+- A single normalized `Document` IR shared by both formats, versioned by `schema_version` and `engine_version` and published as a JSON Schema at `schemas/ir/v1.6/document-ir.json`.
 - Modelled entities: document, metadata, styles, sections, pages, blocks, table cells, overlays, resources, hyperlinks, comments, tracked-change counts and diagnostics.
 - Block kinds: paragraph, heading, list item, table, figure, note, unknown.
 - Canonical ordering is a contract, not a convention: pages ascend, blocks ascend by page and reading order, page indexes agree with block placement and every object identifier is unique. Ingestion validates this and fails closed with `BACKEND_FAILURE` if a producer breaks it.

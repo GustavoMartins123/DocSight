@@ -9,15 +9,8 @@ license.workspace = true
 name = "docsight_worker"
 path = "src/lib.rs"
 
-[[bin]]
-name = "docsight-worker"
-path = "src/main.rs"
-
 [dependencies]
-clap.workspace = true
 docsight-core = { path = "../docsight-core" }
-docsight-ingest = { path = "../docsight-ingest" }
-docsight-render = { path = "../docsight-render" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

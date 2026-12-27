@@ -2,7 +2,7 @@ use docsight_core::DocumentSource;
 use docsight_ooxml::parse_docx;
 use docsight_pdf::PdfDocument;
 use docsight_render::trace::reproduction_fingerprint;
-use docsight_worker::{SandboxPolicy, find_worker_binary, run_in_sandbox};
+use docsight_worker::{SandboxPolicy, run_in_sandbox_with_env};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
@@ -190,28 +190,67 @@ fn sandbox_worker_inspect_runs_isolated_process() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn docsight_sandbox_child_without_policy_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let output = docsight()
+        .arg("--help")
+        .env(docsight_worker::SANDBOX_CHILD_ENV, "1")
+        .env_remove(docsight_worker::SANDBOX_POLICY_ENV)
+        .output()?;
+    assert_eq!(output.status.code(), Some(30));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("BACKEND_FAILURE"), "{stderr}");
+    assert!(
+        stderr.contains(docsight_worker::SANDBOX_POLICY_ENV),
+        "{stderr}"
+    );
+    assert!(stderr.contains("missing"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn sandbox_worker_failure_maps_to_backend_failure_exit_code_30()
 -> Result<(), Box<dyn std::error::Error>> {
-    let worker_exe = find_worker_binary()?;
-    let doc_path = fixture("sample_headings.docx");
-    let doc_str = doc_path.to_str().ok_or("invalid path")?;
-
+    let worker_exe = std::env::current_exe()?;
     let policy = SandboxPolicy::default();
-    let res = run_in_sandbox(
-        Some(&worker_exe),
+    let res = run_in_sandbox_with_env(
+        &worker_exe,
         &policy,
         &[
-            "--crash-for-test".to_owned(),
-            "inspect".to_owned(),
-            doc_str.to_owned(),
+            "--exact".to_owned(),
+            "sandbox_crash_probe_fixture".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
         ],
+        &[(
+            docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
+            "1".to_owned(),
+        )],
     );
-    assert!(res.is_err());
-    if let Err(err) = res {
-        assert_eq!(err.exit_code(), 30);
-    }
+    let err = match res {
+        Err(err) => err,
+        Ok(output) => {
+            return Err(format!(
+                "expected BACKEND_FAILURE (exit 30), got Ok exit code {}: stderr={}",
+                output.exit_code,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+    };
+    assert_eq!(err.exit_code(), 30);
 
     Ok(())
+}
+
+#[test]
+#[ignore = "Invoked as a subprocess fixture by sandbox crash test"]
+fn sandbox_crash_probe_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os(docsight_worker::SANDBOX_CHILD_ENV).is_none() {
+        return Err("probe fixture must be invoked with DOCSIGHT_SANDBOX_CHILD=1".into());
+    }
+    docsight_worker::apply_sandbox_limits_if_child()?;
+    std::process::abort();
 }
 
 #[test]
@@ -431,7 +470,7 @@ fn fuzz_pdf_span_cluster_is_deterministic_and_safe() -> Result<(), Box<dyn std::
 #[test]
 fn sandbox_memory_limit_kills_worker_as_backend_failure() -> Result<(), Box<dyn std::error::Error>>
 {
-    let worker_exe = find_worker_binary()?;
+    let worker_exe = std::env::current_exe()?;
     let policy = SandboxPolicy {
         max_memory_bytes: Some(256 * 1024 * 1024),
         cpu_timeout_secs: Some(30),
@@ -439,10 +478,15 @@ fn sandbox_memory_limit_kills_worker_as_backend_failure() -> Result<(), Box<dyn 
         isolated_temp_dir: false,
         max_output_bytes: Some(64 * 1024 * 1024),
     };
-    let res = docsight_worker::run_in_sandbox_with_env(
-        Some(&worker_exe),
+    let res = run_in_sandbox_with_env(
+        &worker_exe,
         &policy,
-        &["--memory-hog-for-test".to_owned(), "inspect".to_owned()],
+        &[
+            "--exact".to_owned(),
+            "sandbox_memory_hog_probe_fixture".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ],
         &[(
             docsight_worker::SANDBOX_CHILD_ENV.to_owned(),
             "1".to_owned(),
@@ -459,8 +503,21 @@ fn sandbox_memory_limit_kills_worker_as_backend_failure() -> Result<(), Box<dyn 
 }
 
 #[test]
+#[ignore = "Invoked as a subprocess fixture by sandbox memory limit test"]
+fn sandbox_memory_hog_probe_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os(docsight_worker::SANDBOX_CHILD_ENV).is_none() {
+        return Err("probe fixture must be invoked with DOCSIGHT_SANDBOX_CHILD=1".into());
+    }
+    docsight_worker::apply_sandbox_limits_if_child()?;
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        buffer.resize(buffer.len().saturating_add(16 * 1024 * 1024), 0xAB);
+    }
+}
+
+#[test]
 fn sandbox_output_limit_drains_worker_without_deadlock() -> Result<(), Box<dyn std::error::Error>> {
-    let worker_exe = find_worker_binary()?;
+    let docsight_exe = std::path::Path::new(env!("CARGO_BIN_EXE_docsight"));
     let directory = tempfile::tempdir()?;
     let doc_path = directory.path().join("large-output.docx");
     let paragraphs = (0..384)
@@ -475,7 +532,7 @@ fn sandbox_output_limit_drains_worker_without_deadlock() -> Result<(), Box<dyn s
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="360" w:footer="360"/></w:sectPr></w:body></w:document>"#
     );
     std::fs::write(&doc_path, package(&xml, None)?)?;
-    let baseline = Command::new(&worker_exe)
+    let baseline = Command::new(docsight_exe)
         .arg("text")
         .arg(&doc_path)
         .output()?;
@@ -486,8 +543,8 @@ fn sandbox_output_limit_drains_worker_without_deadlock() -> Result<(), Box<dyn s
         ..SandboxPolicy::default()
     };
     let start = Instant::now();
-    let result = docsight_worker::run_in_sandbox_with_env(
-        Some(&worker_exe),
+    let result = run_in_sandbox_with_env(
+        docsight_exe,
         &policy,
         &["text".to_owned(), doc_path.to_string_lossy().into_owned()],
         &[(
@@ -1233,6 +1290,203 @@ fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std
         expanded_sheet.status.success(),
         "{}",
         String::from_utf8_lossy(&expanded_sheet.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn adversarial_docx_xxe_in_comment_and_deep_nested_tables_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let xxe_comment = adversarial_fixture("docx_xxe_in_comment.docx");
+    for subcommand in ["inspect", "text"] {
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                subcommand,
+                xxe_comment.to_str().ok_or("xxe comment path")?,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(11), "{subcommand}");
+        assert!(output.stdout.is_empty(), "{subcommand}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "MALFORMED_DOCUMENT", "{subcommand}");
+    }
+
+    let deep_tables = adversarial_fixture("docx_deep_nested_tables.docx");
+    for subcommand in ["inspect", "text"] {
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                subcommand,
+                deep_tables.to_str().ok_or("deep tables path")?,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(13), "{subcommand}");
+        assert!(output.stdout.is_empty(), "{subcommand}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "RESOURCE_LIMIT", "{subcommand}");
+    }
+    Ok(())
+}
+
+#[test]
+fn adversarial_pdf_conflicting_keys_and_cycles_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conflicting = adversarial_fixture("pdf_conflicting_dict_keys.pdf");
+    for subcommand in ["inspect", "text"] {
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                subcommand,
+                conflicting.to_str().ok_or("conflicting pdf path")?,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(11), "{subcommand}");
+        assert!(output.stdout.is_empty(), "{subcommand}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "MALFORMED_DOCUMENT", "{subcommand}");
+    }
+
+    let temp = tempfile::tempdir()?;
+    for (name, expected_fragment) in [
+        ("pdf_cyclic_color_space.pdf", "color space"),
+        ("pdf_cyclic_pattern.pdf", "pattern"),
+        ("pdf_cyclic_smask.pdf", "soft mask"),
+    ] {
+        let path = adversarial_fixture(name);
+        let render_out = temp.path().join(format!("{name}.png"));
+        let output = docsight()
+            .args([
+                "--agent",
+                "--json-errors",
+                "render",
+                path.to_str().ok_or("cyclic pdf path")?,
+                "--page",
+                "1",
+                "--dpi",
+                "72",
+                "--out",
+                render_out.to_str().ok_or("render output path")?,
+            ])
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(11),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!render_out.exists(), "{name}");
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(err["error"]["code"], "MALFORMED_DOCUMENT", "{name}");
+        let message = err["error"]["message"]
+            .as_str()
+            .ok_or("error message")?
+            .to_ascii_lowercase();
+        assert!(
+            message.contains("cycle") && message.contains(expected_fragment),
+            "{name}: unexpected message {message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn adversarial_mcp_deep_json_request_returns_parse_error() -> Result<(), Box<dyn std::error::Error>>
+{
+    let request_bytes = std::fs::read(adversarial_fixture("mcp_deep_json_request.json"))?;
+    let output_dir = tempfile::tempdir()?;
+    let read_root = adversarial_fixture("mcp_deep_json_request.json")
+        .parent()
+        .ok_or("fixture parent")?
+        .canonicalize()?;
+    let mut policy = tempfile::NamedTempFile::new()?;
+    let config = serde_json::json!({
+        "schema": "docsight.mcp-policy/v1",
+        "read_roots": [read_root],
+        "write_root": output_dir.path(),
+        "allowed_tools": ["inspect_document"]
+    });
+    serde_json::to_writer(policy.as_file_mut(), &config)?;
+    policy.flush()?;
+
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        let mut child = docsight()
+            .args(["mcp", "--policy"])
+            .arg(policy.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("child stdin")?;
+        stdin.write_all(&request_bytes)?;
+        if !request_bytes.ends_with(b"\n") {
+            stdin.write_all(b"\n")?;
+        }
+        stdin.flush()?;
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["error"]["code"], -32700);
+        responses.push(output.stdout);
+    }
+    assert_eq!(responses[0], responses[1]);
+    Ok(())
+}
+
+#[test]
+fn adversarial_diff_ambiguous_lineage_is_explicit_and_deterministic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let before = adversarial_fixture("diff_ambiguous_lineage_a.docx");
+    let after = adversarial_fixture("diff_ambiguous_lineage_b.docx");
+    let before_str = before.to_str().ok_or("before path")?;
+    let after_str = after.to_str().ok_or("after path")?;
+
+    let first = docsight()
+        .args(["diff", before_str, after_str, "--json"])
+        .output()?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = docsight()
+        .args(["diff", before_str, after_str, "--json"])
+        .output()?;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout);
+
+    let value: serde_json::Value = serde_json::from_slice(&first.stdout)?;
+    let semantic = &value["result"]["semantic"];
+    assert!(
+        semantic["lineage_ambiguous"]
+            .as_u64()
+            .ok_or("lineage_ambiguous")?
+            >= 1,
+        "unexpected diff result: {semantic}"
+    );
+    assert!(
+        value["result"]["warnings"]
+            .as_array()
+            .ok_or("warnings")?
+            .iter()
+            .any(|warning| warning["code"] == "DIFF_LINEAGE_AMBIGUOUS"),
+        "missing DIFF_LINEAGE_AMBIGUOUS warning: {}",
+        value["result"]["warnings"]
     );
     Ok(())
 }

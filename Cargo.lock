@@ -453,10 +453,7 @@ dependencies = [
 name = "docsight-worker"
 version = "0.0.1"
 dependencies = [
- "clap",
  "docsight-core",
- "docsight-ingest",
- "docsight-render",
  "libc",
  "serde",
  "serde_json",

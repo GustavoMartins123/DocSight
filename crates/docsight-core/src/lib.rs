@@ -82,7 +82,6 @@ pub struct Diagnostic {
     pub object: Option<ObjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
-    /// Number of identical diagnostics an output merged into this one. The IR never sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrences: Option<u32>,
 }
@@ -834,12 +833,8 @@ impl Rect {
     }
 }
 
-/// Leading bytes a PDF header may follow. Readers accept a header within the first 1024 bytes;
-/// DocSight accepts it only after whitespace or NUL bytes.
 pub const MAX_PDF_HEADER_OFFSET: usize = 1024;
 
-/// Offset of the `%PDF-` header, which may follow only whitespace or NUL bytes within the first
-/// [`MAX_PDF_HEADER_OFFSET`] bytes. Offsets inside the PDF are relative to this header.
 pub fn pdf_header_offset(bytes: &[u8]) -> Option<usize> {
     let offset = bytes
         .iter()

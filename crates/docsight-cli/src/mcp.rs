@@ -1,11 +1,13 @@
-mod ipc;
-mod security;
 pub(crate) mod session_cache;
 
 use crate::cache::DocumentLoader;
 use docsight_agent::{
     ProjectionProfile, QueryLimits, WarningMode, apply_bounded_collection, apply_collection_limits,
     format_warnings_json, project_json, truncate_json_text_fields, validate_projection,
+};
+use docsight_cli::mcp_protocol::{
+    JsonRpcRequest, ToolCall, io_error, ipc, list_tools, read_frame, security, serialization_error,
+    validate_request_id,
 };
 use docsight_core::{
     Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat, DocumentSource,
@@ -17,7 +19,7 @@ use docsight_tables::{
     write_table_csv, write_table_html, write_table_json, write_table_markdown, write_table_tsv,
 };
 use ipc::{FrameLimits, WorkerReplyHeader, WorkerRequest, WorkerResponseHeader, WorkerStats};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use session_cache::{SessionCache, SessionCacheKey};
@@ -25,7 +27,7 @@ use sha2::Digest;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,23 +40,6 @@ const SERVER_NAME: &str = "docsight";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TRACE_STDERR_ENV: &str = "DOCSIGHT_MCP_TRACE_STDERR";
 const WORKER_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonRpcRequest {
-    jsonrpc: String,
-    #[serde(default, deserialize_with = "deserialize_present_id")]
-    id: Option<Value>,
-    method: String,
-    params: Option<Value>,
-}
 
 #[derive(Debug, Serialize)]
 struct JsonRpcResponse {
@@ -105,14 +90,6 @@ struct JsonRpcError {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolCall {
-    name: String,
-    arguments: Value,
-    _meta: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -364,7 +341,7 @@ impl WorkerPool {
         ));
 
         let mut session = docsight_worker::spawn_isolated_session(
-            Some(&affinity.executable),
+            &affinity.executable,
             &affinity.sandbox_policy,
             &args,
             &environment,
@@ -532,7 +509,8 @@ impl WorkerPool {
         id: &Value,
         call: &ToolCall,
     ) -> Result<Vec<u8>, DocsightError> {
-        policy.validate_credentials(cli)?;
+        let credentials = credential_paths(cli);
+        policy.validate_credentials(&credentials)?;
         let arguments = policy.authorize(&call.name, &call.arguments, catalog)?;
         let destination = arguments
             .get("out")
@@ -1100,6 +1078,18 @@ fn build_worker_affinity(
     })
 }
 
+fn credential_paths(cli: &crate::Cli) -> Vec<&Path> {
+    [
+        &cli.password_file,
+        &cli.password_before_file,
+        &cli.password_after_file,
+    ]
+    .into_iter()
+    .flatten()
+    .map(PathBuf::as_path)
+    .collect()
+}
+
 pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), DocsightError> {
     let catalog = list_tools()?;
     if std::env::var_os(security::JOB_ENV).is_some() {
@@ -1126,7 +1116,8 @@ pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), Docsig
             source,
         })?;
     let policy = security::Policy::load(&policy_path, &catalog)?;
-    policy.validate_credentials(cli)?;
+    let credentials = credential_paths(cli);
+    policy.validate_credentials(&credentials)?;
     let mut pool = WorkerPool::new(cli);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1147,12 +1138,7 @@ pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), Docsig
         let Some(id) = request.id else {
             continue;
         };
-        if !(id.is_null()
-            || id.as_str().is_some_and(|id| id.len() <= 128)
-            || id.as_i64().is_some()
-            || id.as_u64().is_some())
-            || request.jsonrpc != "2.0"
-        {
+        if !validate_request_id(&request.jsonrpc, &id) {
             write_response(
                 &mut writer,
                 &rpc_error(Value::Null, -32600, "Invalid JSON-RPC identity", None),
@@ -1978,34 +1964,6 @@ fn write_response_or_bounded_error(
     write_frame_bytes(writer, &bytes)
 }
 
-fn read_frame(
-    reader: &mut impl BufRead,
-    maximum: Option<usize>,
-) -> Result<Option<Vec<u8>>, DocsightError> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().map_err(io_error)?;
-        if buffer.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let count = newline.unwrap_or(buffer.len());
-        if let Some(limit) = maximum
-            && line
-                .len()
-                .checked_add(count)
-                .is_none_or(|size| size > limit)
-        {
-            return Err(security::limit("MCP request bytes", limit as u64));
-        }
-        line.extend_from_slice(&buffer[..count]);
-        reader.consume(count + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return Ok(Some(line));
-        }
-    }
-}
-
 fn job_error_response(
     id: Value,
     error: docsight_agent::AgentErrorRecord,
@@ -2017,10 +1975,6 @@ fn job_error_response(
         return Err(security::usage("invalid isolated MCP error code"));
     }
     Ok(error_record_response(id, &error))
-}
-
-fn list_tools() -> Result<Vec<Value>, DocsightError> {
-    serde_json::from_str(include_str!("mcp/tools.json")).map_err(serialization_error)
 }
 
 fn execute_tool(
@@ -3383,20 +3337,6 @@ fn parse_optional_pages(raw: Option<&str>) -> Result<Option<PageRange>, Docsight
             .map(Some)
             .map_err(|msg| DocsightError::InvalidArgument { message: msg }),
         None => Ok(None),
-    }
-}
-
-fn serialization_error(source: serde_json::Error) -> DocsightError {
-    DocsightError::Io {
-        path: PathBuf::from("<mcp-response>"),
-        source: io::Error::other(source),
-    }
-}
-
-fn io_error(source: io::Error) -> DocsightError {
-    DocsightError::Io {
-        path: PathBuf::from("<mcp-stdio>"),
-        source,
     }
 }
 
