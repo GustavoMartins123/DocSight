@@ -38,6 +38,7 @@ fn config(directory: &Path) -> CacheConfig {
         directory: directory.to_path_buf(),
         max_bytes: Some(docsight_cache::DEFAULT_CACHE_MAX_BYTES),
         max_entries: Some(docsight_cache::DEFAULT_CACHE_MAX_ENTRIES),
+        encryption_key: None,
     }
 }
 
@@ -448,6 +449,7 @@ fn zero_limits_are_rejected() -> TestResult {
                 directory: directory.path().to_path_buf(),
                 max_bytes: Some(limits.0),
                 max_entries: Some(limits.1),
+                encryption_key: None,
             },
             engine('a'),
         );

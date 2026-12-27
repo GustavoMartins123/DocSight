@@ -123,6 +123,8 @@ pub struct CacheKey {
     pub document_sha256: String,
     pub document_format: DocumentFormat,
     pub engine: EngineIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_binding: Option<String>,
 }
 
 impl CacheKey {
@@ -133,7 +135,19 @@ impl CacheKey {
             document_sha256: source.sha256().to_owned(),
             document_format: source.format(),
             engine: engine.clone(),
+            password_binding: None,
         }
+    }
+
+    pub fn with_password_binding(mut self, binding: Option<String>) -> Self {
+        self.password_binding = binding;
+        self
+    }
+
+    pub fn without_password_binding(&self) -> Self {
+        let mut copy = self.clone();
+        copy.password_binding = None;
+        copy
     }
 
     pub fn digest_bytes(&self) -> [u8; 32] {
@@ -150,6 +164,10 @@ impl CacheKey {
         update_len_prefixed(&mut hasher, self.engine.ir_schema_version.as_bytes());
         update_len_prefixed(&mut hasher, self.engine.layout_profile.as_bytes());
         update_len_prefixed(&mut hasher, self.engine.layout_font_fingerprint.as_bytes());
+        if let Some(binding) = &self.password_binding {
+            hasher.update([1_u8]);
+            update_len_prefixed(&mut hasher, binding.as_bytes());
+        }
         hasher.finalize().into()
     }
 
@@ -162,10 +180,11 @@ impl CacheKey {
             && self.artifact == DOCUMENT_IR_ARTIFACT
             && is_sha256(&self.document_sha256)
             && is_sha256(&self.engine.executable_sha256)
+            && self.password_binding.as_deref().is_none_or(is_sha256)
     }
 }
 
-fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+pub(crate) fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }

@@ -13,6 +13,7 @@ use std::path::Path;
 
 pub const ENTRY_MAGIC: [u8; 4] = *b"DSCH";
 pub const ENTRY_FORMAT_VERSION: u32 = 2;
+const ENTRY_FORMAT_VERSION_BOUND: u32 = 3;
 const ENTRY_COMPRESSION_LEVEL: u32 = 3;
 const HEADER_PREFIX_BYTES: usize = 12;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -265,6 +266,80 @@ fn stream_encode_payload_returning_writer<W: Write>(
     ))
 }
 
+pub(crate) fn encode_entry_to_anonymous_file(
+    key: &CacheKey,
+    document: &Document,
+    producer: EntryProducer,
+    temp_dir: &Path,
+) -> Result<(File, u64), DocsightError> {
+    validate_encode_inputs(key, document)?;
+    let temp_io_err = |source| DocsightError::Io {
+        path: temp_dir.to_path_buf(),
+        source,
+    };
+    let mut payload_file = tempfile::tempfile_in(temp_dir).map_err(temp_io_err)?;
+    let header = {
+        let buffered = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut payload_file);
+        let (mut writer, header) =
+            stream_encode_payload_returning_writer(key, document, producer, buffered)?;
+        writer.flush().map_err(temp_io_err)?;
+        header
+    };
+    payload_file.seek(SeekFrom::Start(0)).map_err(temp_io_err)?;
+    let header_frame = encode_header_frame(&header)?;
+    let mut out_file = tempfile::tempfile_in(temp_dir).map_err(temp_io_err)?;
+    let copied = write_header_and_payload(
+        &header_frame,
+        &mut payload_file,
+        &header,
+        &mut out_file,
+        temp_dir,
+    )?;
+    out_file.seek(SeekFrom::Start(0)).map_err(temp_io_err)?;
+    let total = (header_frame.len() as u64)
+        .checked_add(copied)
+        .ok_or_else(|| write_rejected("entry total byte count overflow".to_owned()))?;
+    Ok((out_file, total))
+}
+
+fn write_header_and_payload(
+    header_frame: &[u8],
+    payload_file: &mut File,
+    header: &EntryHeader,
+    out_file: &mut File,
+    err_path: &Path,
+) -> Result<u64, DocsightError> {
+    let io_err = |source| DocsightError::Io {
+        path: err_path.to_path_buf(),
+        source,
+    };
+    let mut out = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, out_file);
+    out.write_all(header_frame).map_err(io_err)?;
+    let mut copied = 0_u64;
+    let mut copy_buf = vec![0_u8; DEFAULT_IO_WINDOW_BYTES];
+    loop {
+        let read = payload_file.read(&mut copy_buf).map_err(io_err)?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&copy_buf[..read]).map_err(io_err)?;
+        copied = copied
+            .checked_add(read as u64)
+            .ok_or_else(|| write_rejected("entry byte count overflow".to_owned()))?;
+    }
+    if copied != header.compressed_payload_bytes {
+        return Err(write_rejected(
+            "compressed payload size disagreed with header".to_owned(),
+        ));
+    }
+    out.flush().map_err(io_err)?;
+    let inner = out
+        .into_inner()
+        .map_err(|error| io_err(error.into_error()))?;
+    inner.sync_all().map_err(io_err)?;
+    Ok(copied)
+}
+
 fn encode_header_frame(header: &EntryHeader) -> Result<Vec<u8>, DocsightError> {
     let header_bytes = encode_header(header).map_err(write_rejected)?;
     let header_len = u32::try_from(header_bytes.len())
@@ -274,9 +349,14 @@ fn encode_header_frame(header: &EntryHeader) -> Result<Vec<u8>, DocsightError> {
             "header exceeds {MAX_HEADER_BYTES} bytes"
         )));
     }
+    let version = if header.key.password_binding.is_some() {
+        ENTRY_FORMAT_VERSION_BOUND
+    } else {
+        ENTRY_FORMAT_VERSION
+    };
     let mut frame = Vec::with_capacity(HEADER_PREFIX_BYTES + header_bytes.len());
     frame.extend_from_slice(&ENTRY_MAGIC);
-    frame.extend_from_slice(&ENTRY_FORMAT_VERSION.to_be_bytes());
+    frame.extend_from_slice(&version.to_be_bytes());
     frame.extend_from_slice(&header_len.to_be_bytes());
     frame.extend_from_slice(&header_bytes);
     Ok(frame)
@@ -393,7 +473,7 @@ fn read_entry_header<R: Read>(reader: &mut R) -> Result<EntryHeader, EntryReject
         return Err(EntryRejection::InvalidHeader);
     }
     let version = u32::from_be_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
-    if version != ENTRY_FORMAT_VERSION {
+    if version != ENTRY_FORMAT_VERSION && version != ENTRY_FORMAT_VERSION_BOUND {
         return Err(EntryRejection::InvalidHeader);
     }
     let header_len = u32::from_be_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
@@ -404,7 +484,7 @@ fn read_entry_header<R: Read>(reader: &mut R) -> Result<EntryHeader, EntryReject
     if !read_exact_allowing_short_eof(reader, &mut header_bytes)? {
         return Err(EntryRejection::MissingHeader);
     }
-    decode_header(&header_bytes)
+    decode_header(&header_bytes, version == ENTRY_FORMAT_VERSION_BOUND)
 }
 
 fn read_exact_allowing_short_eof<R: Read>(
@@ -558,6 +638,11 @@ fn encode_header(header: &EntryHeader) -> Result<Vec<u8>, String> {
     write_str(&mut out, &header.key.engine.ir_schema_version)?;
     write_str(&mut out, &header.key.engine.layout_profile)?;
     write_str(&mut out, &header.key.engine.layout_font_fingerprint)?;
+    if let Some(binding) = &header.key.password_binding {
+        let binding_bytes =
+            decode_sha256(binding).ok_or_else(|| "invalid password binding sha256".to_owned())?;
+        out.extend_from_slice(&binding_bytes);
+    }
     out.extend_from_slice(&header.raw_payload_bytes.to_be_bytes());
     out.extend_from_slice(&header.compressed_payload_bytes.to_be_bytes());
     out.extend_from_slice(&header.raw_payload_sha256);
@@ -572,7 +657,7 @@ fn write_str(out: &mut Vec<u8>, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_header(bytes: &[u8]) -> Result<EntryHeader, EntryRejection> {
+fn decode_header(bytes: &[u8], has_password_binding: bool) -> Result<EntryHeader, EntryRejection> {
     let mut reader = HeaderReader { bytes, cursor: 0 };
     let producer = match reader.read_u8()? {
         0 => EntryProducer::InProcess,
@@ -592,6 +677,11 @@ fn decode_header(bytes: &[u8]) -> Result<EntryHeader, EntryRejection> {
     let ir_schema_version = reader.read_str()?;
     let layout_profile = reader.read_str()?;
     let layout_font_fingerprint = reader.read_str()?;
+    let password_binding = if has_password_binding {
+        Some(hex(&reader.read_array::<32>()?))
+    } else {
+        None
+    };
     let raw_payload_bytes = reader.read_u64()?;
     let compressed_payload_bytes = reader.read_u64()?;
     let raw_payload_sha256 = reader.read_array::<32>()?;
@@ -611,6 +701,7 @@ fn decode_header(bytes: &[u8]) -> Result<EntryHeader, EntryRejection> {
             layout_profile,
             layout_font_fingerprint,
         },
+        password_binding,
     };
     if !key.is_well_formed() {
         return Err(EntryRejection::InvalidHeader);
