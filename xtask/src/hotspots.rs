@@ -374,7 +374,7 @@ fn prepare_keep_next(block_count: usize) -> HotspotResult<Box<dyn Workload>> {
             if keep_count != block_count {
                 return Err(HotspotError("keep-next layout changed flags".to_owned()));
             }
-            bounded_json(&laid_out.document)
+            bounded_json(&*laid_out.document)
         })
     }))
 }

@@ -97,8 +97,7 @@
       "items": {
         "type": "integer",
         "minimum": 1
-      },
-      "maxItems": 8
+      }
     },
     "total_objects": {
       "type": "integer",

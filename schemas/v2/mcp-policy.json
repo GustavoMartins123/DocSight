@@ -61,39 +61,60 @@
       "type": "object",
       "properties": {
         "max_request_bytes": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1024,
-          "default": 65536
+          "default": null
         },
         "max_response_bytes": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 32768,
-          "default": 1048576
+          "default": null
         },
         "max_document_bytes": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
-          "default": 67108864
+          "default": null
         },
         "max_artifact_bytes": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
-          "default": 16777216
+          "default": null
         },
         "max_memory_bytes": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
-          "default": 805306368
+          "default": null
         },
         "cpu_timeout_secs": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
-          "default": 30
+          "default": null
         },
         "wall_timeout_secs": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
-          "default": 120
+          "default": null
         },
         "max_output_bytes": {
           "type": [

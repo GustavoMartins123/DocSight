@@ -90,7 +90,7 @@ Do not create empty crates prematurely. Introduce each crate only when there is 
 Treat every document as hostile input.
 
 - Detect format by magic bytes; never rely solely on file extensions.
-- Limit entry count, compressed and uncompressed size, compression ratio, XML depth, token sizes, pages, images, memory, CPU, and layout iterations.
+- Limit entry count, compressed and uncompressed size, compression ratio, XML depth, token sizes, pages, images, memory, CPU, and layout iterations via permanent structural invariants (depths, cycles, compression ratio, amplification, XXE, path guards, checked overflow) plus streaming and OS memory/disk pressure by default, and enforce every opt-in capacity budget (`ResourceBudget`, `--max-*`, MCP policy `limits`) strictly in fail-closed mode.
 - Disable external XML entities (XXE) and external resource resolution.
 - Normalize OPC paths and reject absolute paths, traversal (`..`), invalid relationships, and ambiguous collisions.
 - Validate dimensions and decoded byte buffers before allocating image memory.

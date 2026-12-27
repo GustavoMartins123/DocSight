@@ -586,7 +586,7 @@ fn measure_docx(source: &DocumentSource) -> TaskResult<WorkerMetrics> {
     let layout_time_ns = duration_ns(layout_started.elapsed())?;
     finish_measurement(
         source,
-        laid_out.document,
+        (*laid_out.document).clone(),
         parse_time_ns,
         Some(layout_time_ns),
         None,

@@ -27,7 +27,6 @@
         "minimum": 1
       },
       "minItems": 1,
-      "maxItems": 64,
       "uniqueItems": true
     },
     "labels": {
@@ -36,8 +35,7 @@
         "type": "string",
         "pattern": "^p\\. [0-9]+$"
       },
-      "minItems": 1,
-      "maxItems": 64
+      "minItems": 1
     },
     "limits": {
       "type": "object",
@@ -48,21 +46,32 @@
       ],
       "properties": {
         "max_pages": {
-          "const": 64
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
         },
         "max_output_pixels": {
-          "const": 16000000
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
         },
         "max_source_pixels": {
-          "const": 100000000
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
         }
       },
       "additionalProperties": false
     },
     "dpi": {
       "type": "integer",
-      "minimum": 36,
-      "maximum": 600
+      "minimum": 36
     },
     "columns": {
       "type": "integer",

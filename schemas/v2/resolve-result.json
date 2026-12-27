@@ -223,8 +223,7 @@
       "properties": {
         "text": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
+          "minLength": 1
         },
         "normalized_text": {
           "type": "string"
