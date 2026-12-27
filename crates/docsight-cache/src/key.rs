@@ -1,4 +1,6 @@
-use docsight_core::{DocsightError, DocumentFormat, DocumentSource, IR_SCHEMA_VERSION};
+use docsight_core::{
+    DEFAULT_IO_WINDOW_BYTES, DocsightError, DocumentFormat, DocumentSource, IR_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -9,7 +11,6 @@ use std::time::UNIX_EPOCH;
 
 const KEY_SCHEMA: &str = "docsight.cache-key/v1";
 const DOCUMENT_IR_ARTIFACT: &str = "document-ir";
-const MAX_EXECUTABLE_BYTES: u64 = 1024 * 1024 * 1024;
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 struct CachedExecutableDigest {
@@ -212,22 +213,13 @@ fn file_sha256(path: &Path) -> Result<String, DocsightError> {
         path: path.to_path_buf(),
         source,
     };
-    let file = File::open(path).map_err(io_error)?;
-    let mut reader = file.take(MAX_EXECUTABLE_BYTES + 1);
+    let mut file = File::open(path).map_err(io_error)?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    let mut total = 0_u64;
+    let mut buffer = vec![0_u8; DEFAULT_IO_WINDOW_BYTES];
     loop {
-        let read = reader.read(&mut buffer).map_err(io_error)?;
+        let read = file.read(&mut buffer).map_err(io_error)?;
         if read == 0 {
             break;
-        }
-        total = total.saturating_add(read as u64);
-        if total > MAX_EXECUTABLE_BYTES {
-            return Err(DocsightError::ResourceLimit {
-                resource: "cache engine executable bytes".to_owned(),
-                limit: MAX_EXECUTABLE_BYTES,
-            });
         }
         hasher.update(&buffer[..read]);
     }

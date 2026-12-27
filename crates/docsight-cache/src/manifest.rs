@@ -1,5 +1,7 @@
+use crate::entry::HashingWriter;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
 
 const MANIFEST_MAGIC: [u8; 4] = *b"DSIM";
 const MANIFEST_VERSION: u32 = 1;
@@ -22,7 +24,7 @@ pub(crate) struct CacheManifest {
 }
 
 impl CacheManifest {
-    pub(crate) fn from_records(records: Vec<([u8; 32], u64)>) -> Self {
+    pub(crate) fn from_records(records: impl IntoIterator<Item = ([u8; 32], u64)>) -> Self {
         let mut manifest = Self::default();
         for (digest, size_bytes) in records {
             manifest.upsert(digest, size_bytes);
@@ -74,96 +76,98 @@ impl CacheManifest {
         Some(removed)
     }
 
-    pub(crate) fn drain_over_limit(&mut self, max_bytes: u64, max_entries: u64) -> Vec<[u8; 32]> {
+    pub(crate) fn pop_oldest(&mut self) -> Option<([u8; 32], u64)> {
+        let &(_, digest) = self.by_access.iter().next()?;
+        let removed = self.remove(&digest)?;
+        Some((digest, removed.size_bytes))
+    }
+
+    pub(crate) fn drain_over_limit(
+        &mut self,
+        max_bytes: Option<u64>,
+        max_entries: Option<u64>,
+    ) -> Vec<[u8; 32]> {
         let mut evicted = Vec::new();
-        while self.total_bytes > max_bytes || self.entries.len() as u64 > max_entries {
-            let Some(&(_, digest)) = self.by_access.iter().next() else {
+        while max_bytes.is_some_and(|cap| self.total_bytes > cap)
+            || max_entries.is_some_and(|cap| self.entries.len() as u64 > cap)
+        {
+            let Some((digest, _)) = self.pop_oldest() else {
                 break;
             };
-            self.remove(&digest);
             evicted.push(digest);
         }
         evicted
     }
 
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(HEADER_BYTES + self.entries.len() * RECORD_BYTES + CHECKSUM_BYTES);
-        out.extend_from_slice(&MANIFEST_MAGIC);
-        out.extend_from_slice(&MANIFEST_VERSION.to_be_bytes());
-        out.extend_from_slice(&self.next_access_seq.to_be_bytes());
-        out.extend_from_slice(&(self.entries.len() as u64).to_be_bytes());
+    pub(crate) fn encode_to<W: Write>(&self, writer: W) -> io::Result<()> {
+        let mut out = HashingWriter::new(writer);
+        out.write_all(&MANIFEST_MAGIC)?;
+        out.write_all(&MANIFEST_VERSION.to_be_bytes())?;
+        out.write_all(&self.next_access_seq.to_be_bytes())?;
+        out.write_all(&(self.entries.len() as u64).to_be_bytes())?;
         for (digest, entry) in &self.entries {
-            out.extend_from_slice(digest);
-            out.extend_from_slice(&entry.size_bytes.to_be_bytes());
-            out.extend_from_slice(&entry.access_seq.to_be_bytes());
+            out.write_all(digest)?;
+            out.write_all(&entry.size_bytes.to_be_bytes())?;
+            out.write_all(&entry.access_seq.to_be_bytes())?;
         }
-        let checksum = Sha256::digest(&out);
-        out.extend_from_slice(&checksum);
-        out
+        let (mut writer, checksum, _) = out.finish();
+        writer.write_all(&checksum)?;
+        writer.flush()
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < HEADER_BYTES + CHECKSUM_BYTES {
+    pub(crate) fn decode_from_reader<R: Read>(mut reader: R, file_len: u64) -> Option<Self> {
+        let min_len = (HEADER_BYTES + CHECKSUM_BYTES) as u64;
+        if file_len < min_len {
             return None;
         }
-        if bytes[..4] != MANIFEST_MAGIC {
+        let mut header = [0_u8; HEADER_BYTES];
+        reader.read_exact(&mut header).ok()?;
+        if header[..4] != MANIFEST_MAGIC {
             return None;
         }
-        let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         if version != MANIFEST_VERSION {
             return None;
         }
-        let split = bytes.len() - CHECKSUM_BYTES;
-        let body = &bytes[..split];
-        let checksum = &bytes[split..];
-        if checksum != Sha256::digest(body).as_slice() {
-            return None;
-        }
         let next_access_seq = u64::from_be_bytes([
-            body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
         ]);
         let count = u64::from_be_bytes([
-            body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
         ]);
-        let count_usize = usize::try_from(count).ok()?;
-        let expected_body = count_usize
-            .checked_mul(RECORD_BYTES)?
-            .checked_add(HEADER_BYTES)?;
-        if body.len() != expected_body {
+        let expected_len = count
+            .checked_mul(RECORD_BYTES as u64)?
+            .checked_add(HEADER_BYTES as u64)?
+            .checked_add(CHECKSUM_BYTES as u64)?;
+        if file_len != expected_len {
             return None;
         }
+
+        let mut hasher = Sha256::new();
+        hasher.update(header);
         let mut entries = BTreeMap::new();
         let mut by_access = BTreeSet::new();
         let mut total_bytes = 0_u64;
         let mut previous: Option<[u8; 32]> = None;
-        let mut cursor = HEADER_BYTES;
-        for _ in 0..count_usize {
+        let mut record = [0_u8; RECORD_BYTES];
+        for _ in 0..count {
+            reader.read_exact(&mut record).ok()?;
+            hasher.update(record);
             let mut digest = [0_u8; 32];
-            digest.copy_from_slice(&body[cursor..cursor + 32]);
+            digest.copy_from_slice(&record[..32]);
             if previous.is_some_and(|prev| digest <= prev) {
                 return None;
             }
             previous = Some(digest);
             let size_bytes = u64::from_be_bytes([
-                body[cursor + 32],
-                body[cursor + 33],
-                body[cursor + 34],
-                body[cursor + 35],
-                body[cursor + 36],
-                body[cursor + 37],
-                body[cursor + 38],
-                body[cursor + 39],
+                record[32], record[33], record[34], record[35], record[36], record[37], record[38],
+                record[39],
             ]);
             let access_seq = u64::from_be_bytes([
-                body[cursor + 40],
-                body[cursor + 41],
-                body[cursor + 42],
-                body[cursor + 43],
-                body[cursor + 44],
-                body[cursor + 45],
-                body[cursor + 46],
-                body[cursor + 47],
+                record[40], record[41], record[42], record[43], record[44], record[45], record[46],
+                record[47],
             ]);
             if access_seq > next_access_seq {
                 return None;
@@ -179,7 +183,15 @@ impl CacheManifest {
                     access_seq,
                 },
             );
-            cursor += RECORD_BYTES;
+        }
+        let mut stored_checksum = [0_u8; CHECKSUM_BYTES];
+        reader.read_exact(&mut stored_checksum).ok()?;
+        let mut extra = [0_u8; 1];
+        if reader.read(&mut extra).ok()? != 0 {
+            return None;
+        }
+        if stored_checksum.as_slice() != hasher.finalize().as_slice() {
+            return None;
         }
         Some(Self {
             next_access_seq,

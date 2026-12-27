@@ -7,12 +7,12 @@ use docsight_core::{
     HeaderFooterVariant, ObjectId, Section, SectionHeaderFooter, SectionStart,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
 use std::sync::Arc;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-pub const MAX_SECTION_COLUMNS: u32 = 64;
 pub(crate) const PAGE_PLACEHOLDER: &str = "[PAGE]";
 pub(crate) const NUMPAGES_PLACEHOLDER: &str = "[NUMPAGES]";
 pub(crate) const SECTIONPAGES_PLACEHOLDER: &str = "[SECTIONPAGES]";
@@ -70,11 +70,9 @@ pub(crate) struct SectionSpec {
     references: Vec<HeaderFooterRef>,
 }
 
-pub(crate) fn even_and_odd_headers(settings: Option<&str>) -> Result<bool, DocsightError> {
-    let Some(xml) = settings else {
-        return Ok(false);
-    };
-    let mut reader = XmlReader::new(xml);
+pub(crate) fn even_and_odd_headers<R: BufRead>(
+    reader: &mut XmlReader<R>,
+) -> Result<bool, DocsightError> {
     let mut depth = 0_usize;
     let mut enabled = false;
     loop {
@@ -100,7 +98,7 @@ pub(crate) fn even_and_odd_headers(settings: Option<&str>) -> Result<bool, Docsi
 }
 
 pub(crate) fn handle_field_character(
-    el: &StartElement<'_>,
+    el: &StartElement,
     fields: &mut Vec<OpenField>,
     cached_fields: &mut BTreeSet<String>,
     text: &mut String,
@@ -196,8 +194,8 @@ impl Default for SectionSpec {
     }
 }
 
-pub(crate) fn stream_section_spec(
-    reader: &mut XmlReader<'_>,
+pub(crate) fn stream_section_spec<R: BufRead>(
+    reader: &mut XmlReader<R>,
     rounded_measures: &mut usize,
 ) -> Result<SectionSpec, DocsightError> {
     let mut spec = SectionSpec::default();
@@ -219,7 +217,7 @@ pub(crate) fn stream_section_spec(
                         spec.columns = u32::try_from(raw_col_widths.len()).map_err(|_| {
                             DocsightError::ResourceLimit {
                                 resource: "section column count".to_owned(),
-                                limit: u64::from(MAX_SECTION_COLUMNS),
+                                limit: u64::from(u32::MAX),
                             }
                         })?;
                         spec.column_widths_pt = Some(raw_col_widths);
@@ -272,12 +270,6 @@ pub(crate) fn stream_section_spec(
                     message: "section column spacing must not be negative".to_owned(),
                 });
             }
-            if raw_col_widths.len() >= MAX_SECTION_COLUMNS as usize {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "section column count".to_owned(),
-                    limit: u64::from(MAX_SECTION_COLUMNS),
-                });
-            }
             raw_col_widths.push(width);
             raw_col_spacings.push(space);
         }
@@ -287,11 +279,11 @@ pub(crate) fn stream_section_spec(
     }
 }
 
-fn apply_section_child(spec: &mut SectionSpec, el: &StartElement<'_>) -> Result<(), DocsightError> {
+fn apply_section_child(spec: &mut SectionSpec, el: &StartElement) -> Result<(), DocsightError> {
     if el.name.namespace.as_deref() != Some(W_NS) {
         return Ok(());
     }
-    match el.name.local {
+    match el.name.local.as_str() {
         "type" => {
             if let Some(value) = el.attr(W_NS, "val") {
                 spec.start = match value {
@@ -314,7 +306,7 @@ fn apply_section_child(spec: &mut SectionSpec, el: &StartElement<'_>) -> Result<
         "cols" => {
             if let Some(value) = el.attr(W_NS, "num") {
                 spec.columns = match value.trim().parse::<u32>() {
-                    Ok(columns) if (1..=MAX_SECTION_COLUMNS).contains(&columns) => columns,
+                    Ok(columns) if columns >= 1 => columns,
                     _ => {
                         return Err(DocsightError::MalformedDocument {
                             message: format!(
@@ -664,7 +656,7 @@ fn section_headers_footers(
     Ok(entries.into_values().collect())
 }
 
-fn reference_variant(el: &StartElement<'_>) -> Result<HeaderFooterVariant, DocsightError> {
+fn reference_variant(el: &StartElement) -> Result<HeaderFooterVariant, DocsightError> {
     match el.attr(W_NS, "type") {
         None | Some("default") => Ok(HeaderFooterVariant::Default),
         Some("first") => Ok(HeaderFooterVariant::First),

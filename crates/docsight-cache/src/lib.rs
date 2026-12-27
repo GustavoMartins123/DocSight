@@ -5,7 +5,8 @@ mod store;
 
 pub use entry::{
     ENTRY_FORMAT_VERSION, ENTRY_MAGIC, EntryProducer, EntryRejection, decode_entry,
-    decode_untrusted_entry, encode_entry, verify_entry,
+    decode_entry_from_reader, decode_untrusted_entry, decode_untrusted_entry_from_reader,
+    encode_entry, encode_entry_to_file, verify_entry, verify_entry_from_reader,
 };
 pub use key::{CacheKey, EngineIdentity, cached_executable_sha256};
 pub use store::{

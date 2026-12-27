@@ -198,13 +198,18 @@ fn accepts_xml_resource_boundaries() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn rejects_excessive_xml_token_size() -> Result<(), Box<dyn std::error::Error>> {
-    let text = "x".repeat(1024 * 1024 + 1);
-    let document = format!(
-        r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
-    );
-    let source = DocumentSource::from_bytes(stored_package(&document)?)?;
-    let error = parse_error(&source, "large XML token must be rejected")?;
-    assert_eq!(resource_name(&error), Some("XML token bytes"));
+    let oversized = "x".repeat(1024 * 1024 + 1);
+    for body in [
+        format!(r#"<w:p w:rsidR="{oversized}"/>"#),
+        format!(r#"<w:{oversized}/>"#),
+        format!(r#"<w:p><w:r><w:t>&{oversized};</w:t></w:r></w:p>"#),
+    ] {
+        let document =
+            format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#);
+        let source = DocumentSource::from_bytes(stored_package(&document)?)?;
+        let error = parse_error(&source, "large structural XML token must be rejected")?;
+        assert_eq!(resource_name(&error), Some("XML token bytes"));
+    }
     Ok(())
 }
 
@@ -352,8 +357,17 @@ fn enforces_package_entry_limit_at_boundary() -> Result<(), Box<dyn std::error::
     let accepted = DocumentSource::from_bytes(package_with_entry_count(2_048)?)?;
     parse_docx(&accepted)?;
 
-    let rejected = DocumentSource::from_bytes(package_with_entry_count(2_049)?)?;
-    let error = parse_error(&rejected, "package entry limit must be enforced")?;
+    let beyond_default = DocumentSource::from_bytes(package_with_entry_count(2_049)?)?;
+    parse_docx(&beyond_default)?;
+
+    let budget = docsight_core::ResourceBudget {
+        max_package_entries: Some(2_048),
+        ..docsight_core::ResourceBudget::default()
+    };
+    let error = match docsight_ooxml::parse_docx_with_budget(&beyond_default, &budget) {
+        Err(error) => error,
+        Ok(_) => return Err("package entry limit must be enforced".into()),
+    };
     assert_eq!(resource_name(&error), Some("package entry count"));
     Ok(())
 }
@@ -1475,21 +1489,27 @@ fn single_archive_open_serves_xml_and_media_under_all_policies()
     );
 
     let mut meta_archive = docsight_ooxml::DocxArchive::open(&bytes)?;
-    let meta_parts = meta_archive.read_parts(docsight_ooxml::MediaPolicy::MetadataOnly)?;
+    let media_handles =
+        meta_archive.read_media_handles(docsight_ooxml::MediaPolicy::MetadataOnly)?;
     assert_eq!(meta_archive.stats().preflight_count, 1);
     assert_eq!(meta_archive.stats().archive_open_count, 1);
     assert_eq!(meta_archive.stats().media_decompressed_count, 0);
     assert_eq!(meta_archive.stats().media_hashed_count, 0);
     assert_eq!(meta_archive.stats().media_inflated_bytes, 0);
-    assert_eq!(meta_parts.media_metadata.len(), 5);
+    assert_eq!(media_handles.len(), 5);
     for (index, png) in pngs.iter().enumerate() {
         let path = format!("word/media/img{}.png", index + 1);
-        let entry = meta_parts
-            .media_metadata
-            .get(&path)
-            .ok_or("missing metadata")?;
+        let entry = media_handles.get(&path).ok_or("missing media handle")?;
         assert_eq!(entry.format, "png");
         assert_eq!(entry.declared_size_bytes, png.len() as u64);
+        assert!(entry.sha256.is_none());
+        let mut reader = meta_archive
+            .open_media_handle(entry)?
+            .ok_or("missing media reader")?;
+        let mut handle_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut handle_bytes)?;
+        reader.finish()?;
+        assert_eq!(handle_bytes, *png);
     }
 
     let MultiImagePackage {
@@ -1939,7 +1959,7 @@ fn valid_zip64_docx_parses_and_inspects_cleanly() -> Result<(), Box<dyn std::err
     assert!(parts.contains_key("word/document.xml"));
 
     let tight_budget = docsight_core::ResourceBudget {
-        max_package_entries: 2,
+        max_package_entries: Some(2),
         ..docsight_core::ResourceBudget::default()
     };
     assert!(matches!(
@@ -1949,7 +1969,7 @@ fn valid_zip64_docx_parses_and_inspects_cleanly() -> Result<(), Box<dyn std::err
     ));
 
     let tight_xml = docsight_core::ResourceBudget {
-        max_xml_part_bytes: 16,
+        max_xml_part_bytes: Some(16),
         ..docsight_core::ResourceBudget::default()
     };
     assert!(matches!(
@@ -2036,5 +2056,55 @@ fn adversarial_zip64_archives_fail_closed() -> Result<(), Box<dyn std::error::Er
         parse_docx(&flag_source),
         Err(DocsightError::MalformedDocument { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn streams_multi_megabyte_docx_without_materializing_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let unique = format!(
+        "docsight_stream_docx_{}_{}.docx",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let path = std::env::temp_dir().join(unique);
+    let _guard = TempFileGuard(path.clone());
+
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let filler = "LedgerEntry0123456789ABCDEF ".repeat(100_000);
+    let mut xml = format!(r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>"#);
+    xml.push_str(&filler);
+    xml.push_str("</w:t></w:r></w:p></w:body></w:document>");
+    assert!(xml.len() > 2 * 1024 * 1024);
+
+    let file = std::fs::File::create(&path)?;
+    let mut writer = ZipWriter::new(std::io::BufWriter::new(file));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("[Content_Types].xml", options)?;
+    writer.write_all(content_types)?;
+    writer.start_file("_rels/.rels", options)?;
+    writer.write_all(rels)?;
+    writer.start_file("word/document.xml", options)?;
+    writer.write_all(xml.as_bytes())?;
+    writer.finish()?.into_inner()?;
+
+    let source = DocumentSource::open_streaming(&path)?;
+    assert!(!source.is_materialized());
+    assert!(source.size_bytes() > 2 * 1024 * 1024);
+
+    let parsed = parse_docx(&source)?;
+    assert!(!source.is_materialized());
+    assert_eq!(parsed.blocks.len(), 1);
+    assert_eq!(parsed.blocks[0].text().len(), filler.len());
     Ok(())
 }

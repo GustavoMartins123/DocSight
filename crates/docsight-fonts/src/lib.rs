@@ -1,8 +1,11 @@
-use docsight_core::{ByteLru, DocsightError, ResourceBudget};
+use docsight_core::{
+    ByteLru, ByteSource, DocsightError, EvictionParticipant, FileByteSource, MemoryCoordinator,
+    ResourceBudget, SlruCache, SlruHandle,
+};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,15 +28,19 @@ static FONT_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FontCacheBudget {
-    max_font_bytes: u64,
-    shaping_cache_bytes: usize,
-    glyph_cache_bytes: usize,
+    max_font_bytes: Option<u64>,
+    max_font_files: Option<usize>,
+    font_cache_bytes: Option<usize>,
+    shaping_cache_bytes: Option<usize>,
+    glyph_cache_bytes: Option<usize>,
 }
 
 impl FontCacheBudget {
     fn from_budget(budget: &ResourceBudget) -> Self {
         Self {
             max_font_bytes: budget.max_font_bytes,
+            max_font_files: budget.max_font_files,
+            font_cache_bytes: budget.font_cache_bytes,
             shaping_cache_bytes: budget.shaping_cache_bytes,
             glyph_cache_bytes: budget.glyph_cache_bytes,
         }
@@ -41,9 +48,11 @@ impl FontCacheBudget {
 
     fn bundled_default() -> Self {
         Self {
-            max_font_bytes: MAX_FONT_BYTES,
-            shaping_cache_bytes: DEFAULT_SHAPING_CACHE_BYTES,
-            glyph_cache_bytes: DEFAULT_GLYPH_BITMAP_CACHE_BYTES,
+            max_font_bytes: None,
+            max_font_files: None,
+            font_cache_bytes: None,
+            shaping_cache_bytes: None,
+            glyph_cache_bytes: None,
         }
     }
 
@@ -57,6 +66,105 @@ impl FontCacheBudget {
 
 thread_local! {
     static SHAPE_BUFFER: RefCell<Option<rustybuzz::UnicodeBuffer>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+enum FontBytes {
+    Static(&'static [u8]),
+    Owned(Arc<[u8]>),
+}
+
+impl FontBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(slice) => slice,
+            Self::Owned(arc) => arc.as_ref(),
+        }
+    }
+}
+
+impl Deref for FontBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for FontBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+struct LoadedFontData {
+    bytes: FontBytes,
+    covered_ranges: OnceLock<Vec<(u32, u32)>>,
+    rasterizer: OnceLock<Arc<fontdue::Font>>,
+}
+
+impl LoadedFontData {
+    fn new(bytes: FontBytes) -> Self {
+        Self {
+            bytes,
+            covered_ranges: OnceLock::new(),
+            rasterizer: OnceLock::new(),
+        }
+    }
+
+    fn covered_ranges(&self) -> Result<&[(u32, u32)], DocsightError> {
+        if let Some(ranges) = self.covered_ranges.get() {
+            return Ok(ranges);
+        }
+        let face = rustybuzz::Face::from_slice(self.bytes.as_slice(), 0)
+            .ok_or_else(|| font_error("validated font could not be reopened"))?;
+        let ranges = build_covered_ranges(&face);
+        let _ = self.covered_ranges.set(ranges);
+        self.covered_ranges
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| font_error("font coverage cache could not be initialized"))
+    }
+
+    fn rasterizer(&self) -> Result<Arc<fontdue::Font>, DocsightError> {
+        if let Some(font) = self.rasterizer.get() {
+            return Ok(Arc::clone(font));
+        }
+        let parsed = Arc::new(
+            fontdue::Font::from_bytes(self.bytes.clone(), fontdue::FontSettings::default())
+                .map_err(font_error)?,
+        );
+        let _ = self.rasterizer.set(Arc::clone(&parsed));
+        Ok(self.rasterizer.get().map(Arc::clone).unwrap_or(parsed))
+    }
+}
+
+enum FontStorage {
+    Static(LoadedFontData),
+    #[cfg(test)]
+    Owned(LoadedFontData),
+    Lazy {
+        source: Arc<dyn ByteSource>,
+        size_bytes: u64,
+        cache_key: String,
+        cache: SlruCache<String, LoadedFontData>,
+    },
+}
+
+enum FaceDataGuard<'a> {
+    Borrowed(&'a LoadedFontData),
+    Pinned(SlruHandle<String, LoadedFontData>),
+}
+
+impl Deref for FaceDataGuard<'_> {
+    type Target = LoadedFontData;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Pinned(handle) => handle.deref(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,14 +221,12 @@ struct BitmapKey {
 }
 
 struct FontFaceInner {
-    bytes: Arc<[u8]>,
+    storage: FontStorage,
     units_per_em: f32,
     ascent: f32,
     descent: f32,
     line_gap: f32,
     underline_metrics: Option<(f32, f32)>,
-    covered_ranges: OnceLock<Vec<(u32, u32)>>,
-    rasterizer: OnceLock<Arc<fontdue::Font>>,
     shaping_cache: Mutex<ByteLru<ShapingKey, CachedShapedText>>,
     bitmap_cache: Mutex<ByteLru<BitmapKey, Arc<CachedGlyphBitmap>>>,
 }
@@ -151,13 +257,30 @@ impl PartialEq for FontFace {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct FontBookInner {
     faces: BTreeMap<(String, bool, bool), FontFace>,
     normalized: bool,
     external_files: BTreeMap<String, String>,
     external_keys: BTreeSet<(String, bool, bool)>,
+    external_cache: SlruCache<String, LoadedFontData>,
     fingerprint: OnceLock<String>,
+}
+
+impl std::fmt::Debug for FontBookInner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FontBookInner")
+            .field("faces", &self.faces)
+            .field("normalized", &self.normalized)
+            .field("external_files", &self.external_files)
+            .field("external_keys", &self.external_keys)
+            .field(
+                "loaded_external_bytes",
+                &self.external_cache.resident_bytes(),
+            )
+            .finish()
+    }
 }
 
 impl PartialEq for FontBookInner {
@@ -166,6 +289,44 @@ impl PartialEq for FontBookInner {
             && self.normalized == other.normalized
             && self.external_files == other.external_files
             && self.external_keys == other.external_keys
+    }
+}
+
+impl FontBookInner {
+    fn cached_bytes(&self) -> usize {
+        let mut total = self.external_cache.resident_bytes();
+        for face in self.faces.values() {
+            if let Ok(cache) = face.inner.shaping_cache.lock() {
+                total = total.saturating_add(cache.current_bytes());
+            }
+            if let Ok(cache) = face.inner.bitmap_cache.lock() {
+                total = total.saturating_add(cache.current_bytes());
+            }
+        }
+        total
+    }
+
+    fn trim_caches_to_fraction(&self, retain_fraction: f64) -> usize {
+        let mut freed = self.external_cache.trim_to_fraction(retain_fraction);
+        for face in self.faces.values() {
+            if let Ok(mut cache) = face.inner.shaping_cache.lock() {
+                freed = freed.saturating_add(cache.trim_to_fraction(retain_fraction));
+            }
+            if let Ok(mut cache) = face.inner.bitmap_cache.lock() {
+                freed = freed.saturating_add(cache.trim_to_fraction(retain_fraction));
+            }
+        }
+        freed
+    }
+}
+
+impl EvictionParticipant for FontBookInner {
+    fn resident_bytes(&self) -> usize {
+        self.cached_bytes()
+    }
+
+    fn trim_to_fraction(&self, retain_fraction: f64) -> usize {
+        self.trim_caches_to_fraction(retain_fraction)
     }
 }
 
@@ -203,9 +364,14 @@ impl From<&CachedGlyphBitmap> for GlyphBitmap {
     }
 }
 
+enum ShapingBacking<'a> {
+    Static(Box<rustybuzz::Face<'a>>),
+    Pinned(SlruHandle<String, LoadedFontData>),
+}
+
 pub struct ShapingSession<'a> {
     font: &'a FontFace,
-    face: rustybuzz::Face<'a>,
+    backing: ShapingBacking<'a>,
 }
 
 impl<'a> ShapingSession<'a> {
@@ -259,7 +425,14 @@ impl<'a> ShapingSession<'a> {
         {
             return Ok(cached);
         }
-        let shaped = self.font.shape_with_face(&self.face, text, size, rtl)?;
+        let shaped = match &self.backing {
+            ShapingBacking::Static(face) => self.font.shape_with_face(face, text, size, rtl)?,
+            ShapingBacking::Pinned(handle) => {
+                let face = rustybuzz::Face::from_slice(handle.bytes.as_slice(), 0)
+                    .ok_or_else(|| font_error("validated font could not be reopened"))?;
+                self.font.shape_with_face(&face, text, size, rtl)?
+            }
+        };
         let entry_bytes = shaping_entry_bytes(&key, &shaped);
         lock_cache(&self.font.inner.shaping_cache)?.insert(key, shaped.clone(), entry_bytes);
         Ok(shaped)
@@ -293,15 +466,9 @@ fn canonical_f32_bits(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
 
-fn validate_shape_request(text: &str, size: f32) -> Result<(), DocsightError> {
-    if !size.is_finite() || size <= 0.0 || size > 4096.0 {
-        return Err(font_error("font size must be finite and within 0..4096 pt"));
-    }
-    if text.chars().count() > MAX_SHAPING_CHARACTERS {
-        return Err(DocsightError::ResourceLimit {
-            resource: "shaping characters".to_owned(),
-            limit: MAX_SHAPING_CHARACTERS as u64,
-        });
+fn validate_shape_request(_text: &str, size: f32) -> Result<(), DocsightError> {
+    if !size.is_finite() || size <= 0.0 {
+        return Err(font_error("font size must be finite and greater than 0 pt"));
     }
     Ok(())
 }
@@ -426,7 +593,300 @@ fn configured_font_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os(FONT_DIR_ENV).map(PathBuf::from))
 }
 
+struct ParsedFaceMetrics {
+    family: String,
+    bold: bool,
+    italic: bool,
+    units_per_em: f32,
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+    underline_metrics: Option<(f32, f32)>,
+    unicode_symbol_encoding: bool,
+}
+
+fn extract_face_metrics(bytes: &[u8]) -> Result<ParsedFaceMetrics, DocsightError> {
+    let face = rustybuzz::Face::from_slice(bytes, 0)
+        .ok_or_else(|| font_error("font is not a valid OpenType face"))?;
+    let family =
+        select_family_name(&face).ok_or_else(|| font_error("font has no Unicode family name"))?;
+    let unicode_symbol_encoding = family.eq_ignore_ascii_case("Symbol")
+        && !face.tables().cmap.is_some_and(|table| {
+            table.subtables.into_iter().any(|subtable| {
+                subtable.platform_id == rustybuzz::ttf_parser::PlatformId::Windows
+                    && subtable.encoding_id == 0
+            })
+        });
+    let bold = face.is_bold();
+    let italic = face.is_italic();
+    let units_per_em = face.units_per_em() as f32;
+    if !units_per_em.is_finite() || units_per_em <= 0.0 {
+        return Err(font_error("font has invalid units per em"));
+    }
+    let ascent = face.ascender() as f32;
+    let descent = -face.descender() as f32;
+    let line_gap = face.line_gap() as f32;
+    let underline_metrics = face
+        .underline_metrics()
+        .map(|metrics| (-metrics.position as f32, metrics.thickness as f32));
+    Ok(ParsedFaceMetrics {
+        family,
+        bold,
+        italic,
+        units_per_em,
+        ascent,
+        descent,
+        line_gap,
+        underline_metrics,
+        unicode_symbol_encoding,
+    })
+}
+
+fn read_sfnt_header_subset(
+    source: &dyn ByteSource,
+    max_font_bytes: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let file_len = source.len();
+    if file_len < 12 {
+        return Err(font_error("font file is truncated"));
+    }
+    let mut header = [0_u8; 12];
+    source
+        .read_exact_at(0, &mut header)
+        .map_err(|error| font_error(format!("failed to read font header: {error}")))?;
+    let base_offset = if &header[0..4] == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if num_fonts == 0 {
+            return Err(font_error("font collection contains no faces"));
+        }
+        let mut first_offset_buf = [0_u8; 4];
+        source
+            .read_exact_at(12, &mut first_offset_buf)
+            .map_err(|error| font_error(format!("failed to read TTC offset: {error}")))?;
+        let offset = u64::from(u32::from_be_bytes(first_offset_buf));
+        if offset.checked_add(12).is_none_or(|end| end > file_len) {
+            return Err(font_error("font collection offset is out of bounds"));
+        }
+        source
+            .read_exact_at(offset, &mut header)
+            .map_err(|error| font_error(format!("failed to read TTC face header: {error}")))?;
+        offset
+    } else {
+        0_u64
+    };
+    let sfnt_tag = &header[0..4];
+    let valid_sfnt = sfnt_tag == [0x00, 0x01, 0x00, 0x00]
+        || sfnt_tag == b"OTTO"
+        || sfnt_tag == b"true"
+        || sfnt_tag == b"typ1";
+    if !valid_sfnt {
+        return Err(font_error("font is not a valid OpenType face"));
+    }
+    let num_tables = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    if num_tables == 0 {
+        return Err(font_error("font contains no SFNT tables"));
+    }
+    let dir_len = num_tables
+        .checked_mul(16)
+        .ok_or_else(|| font_error("font table directory overflow"))?;
+    let dir_offset = base_offset
+        .checked_add(12)
+        .ok_or_else(|| font_error("font table directory offset overflow"))?;
+    if dir_offset
+        .checked_add(dir_len as u64)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(font_error("font table directory exceeds file length"));
+    }
+    let mut dir_bytes = vec![0_u8; dir_len];
+    source
+        .read_exact_at(dir_offset, &mut dir_bytes)
+        .map_err(|error| font_error(format!("failed to read font table directory: {error}")))?;
+
+    let mut selected: Vec<([u8; 4], u64, usize)> = Vec::new();
+    let mut sum_src_bytes = 0_u64;
+    for entry in dir_bytes.chunks_exact(16) {
+        let tag = [entry[0], entry[1], entry[2], entry[3]];
+        let table_offset = u64::from(u32::from_be_bytes([
+            entry[8], entry[9], entry[10], entry[11],
+        ]));
+        let table_len = u64::from(u32::from_be_bytes([
+            entry[12], entry[13], entry[14], entry[15],
+        ]));
+        if table_offset
+            .checked_add(table_len)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(font_error("font table extends beyond file length"));
+        }
+        if matches!(
+            &tag,
+            b"head" | b"hhea" | b"maxp" | b"OS/2" | b"name" | b"post" | b"cmap"
+        ) {
+            if selected.iter().any(|(existing, _, _)| *existing == tag) {
+                return Err(font_error("font contains duplicate metadata tables"));
+            }
+            sum_src_bytes = sum_src_bytes
+                .checked_add(table_len)
+                .ok_or_else(|| font_error("font metadata byte count overflow"))?;
+            if sum_src_bytes > file_len || sum_src_bytes > max_font_bytes {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "font bytes".to_owned(),
+                    limit: max_font_bytes.min(file_len),
+                });
+            }
+            let len_usize = usize::try_from(table_len)
+                .map_err(|_| font_error("font metadata table exceeds usize"))?;
+            selected.push((tag, table_offset, len_usize));
+        }
+    }
+    if selected.is_empty() {
+        return Err(font_error("font contains no metadata tables"));
+    }
+    let mut source_ranges: Vec<(u64, u64)> = selected
+        .iter()
+        .filter(|(_, _, len)| *len > 0)
+        .map(|(_, offset, len)| (*offset, offset.saturating_add(*len as u64)))
+        .collect();
+    source_ranges.sort_unstable_by_key(|(start, _)| *start);
+    for pair in source_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(font_error("font metadata tables overlap in source file"));
+        }
+    }
+    selected.sort_by_key(|(tag, _, _)| *tag);
+
+    let out_count = u16::try_from(selected.len())
+        .map_err(|_| font_error("font metadata table count exceeds u16"))?;
+    let header_len = 12_usize
+        .checked_add(
+            selected
+                .len()
+                .checked_mul(16)
+                .ok_or_else(|| font_error("reconstructed SFNT header overflow"))?,
+        )
+        .ok_or_else(|| font_error("reconstructed SFNT header overflow"))?;
+    let mut compact = Vec::with_capacity(header_len);
+    compact.extend_from_slice(sfnt_tag);
+    compact.extend_from_slice(&out_count.to_be_bytes());
+    let mut max_pow2 = 1_u16;
+    let mut entry_selector = 0_u16;
+    while max_pow2.saturating_mul(2) <= out_count {
+        max_pow2 *= 2;
+        entry_selector += 1;
+    }
+    let search_range = max_pow2.saturating_mul(16);
+    let range_shift = out_count.saturating_mul(16).saturating_sub(search_range);
+    compact.extend_from_slice(&search_range.to_be_bytes());
+    compact.extend_from_slice(&entry_selector.to_be_bytes());
+    compact.extend_from_slice(&range_shift.to_be_bytes());
+
+    let max_padding = (selected.len() as u64).saturating_mul(3);
+    let max_compact_bytes = file_len
+        .min(max_font_bytes)
+        .checked_add(max_padding)
+        .ok_or_else(|| font_error("reconstructed SFNT size overflow"))?;
+    let mut next_offset = header_len;
+    let mut data_ranges = Vec::with_capacity(selected.len());
+    for &(tag, src_offset, len) in &selected {
+        let out_offset = u32::try_from(next_offset)
+            .map_err(|_| font_error("reconstructed SFNT table offset overflow"))?;
+        let out_len = u32::try_from(len)
+            .map_err(|_| font_error("reconstructed SFNT table length overflow"))?;
+        compact.extend_from_slice(&tag);
+        compact.extend_from_slice(&0_u32.to_be_bytes());
+        compact.extend_from_slice(&out_offset.to_be_bytes());
+        compact.extend_from_slice(&out_len.to_be_bytes());
+        let padded = len
+            .checked_add(3)
+            .map(|value| value & !3)
+            .ok_or_else(|| font_error("reconstructed SFNT table padding overflow"))?;
+        next_offset = next_offset
+            .checked_add(padded)
+            .ok_or_else(|| font_error("reconstructed SFNT size overflow"))?;
+        if (next_offset as u64) > max_compact_bytes {
+            return Err(DocsightError::ResourceLimit {
+                resource: "font bytes".to_owned(),
+                limit: max_font_bytes.min(file_len),
+            });
+        }
+        data_ranges.push((src_offset, len, padded));
+    }
+    compact
+        .try_reserve_exact(next_offset.saturating_sub(compact.len()))
+        .map_err(|_| font_error("font metadata buffer allocation failed"))?;
+    for (src_offset, len, padded) in data_ranges {
+        let start = compact.len();
+        compact.resize(start + len, 0);
+        source
+            .read_exact_at(src_offset, &mut compact[start..start + len])
+            .map_err(|error| font_error(format!("failed to read font metadata table: {error}")))?;
+        if padded > len {
+            compact.resize(start + padded, 0);
+        }
+    }
+    Ok(compact)
+}
+
 impl FontFace {
+    pub fn is_static(&self) -> bool {
+        matches!(self.inner.storage, FontStorage::Static(_))
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        match &self.inner.storage {
+            FontStorage::Static(_) => true,
+            #[cfg(test)]
+            FontStorage::Owned(_) => true,
+            FontStorage::Lazy {
+                cache_key, cache, ..
+            } => cache.contains_key(cache_key),
+        }
+    }
+
+    fn acquire_data(&self) -> Result<FaceDataGuard<'_>, DocsightError> {
+        match &self.inner.storage {
+            FontStorage::Static(data) => Ok(FaceDataGuard::Borrowed(data)),
+            #[cfg(test)]
+            FontStorage::Owned(data) => Ok(FaceDataGuard::Borrowed(data)),
+            FontStorage::Lazy {
+                source,
+                size_bytes,
+                cache_key,
+                cache,
+            } => {
+                if let Some(handle) = cache.get_pinned(cache_key) {
+                    return Ok(FaceDataGuard::Pinned(handle));
+                }
+                let expected_len = usize::try_from(*size_bytes)
+                    .map_err(|_| font_error("font file exceeds addressable memory"))?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(expected_len)
+                    .map_err(|_| font_error("font buffer allocation failed"))?;
+                bytes.resize(expected_len, 0);
+                source
+                    .read_exact_at(0, &mut bytes)
+                    .map_err(|error| font_error(format!("failed to read font bytes: {error}")))?;
+                let actual_sha256 = format_sha256_hex(&Sha256::digest(&bytes).into());
+                if actual_sha256 != self.sha256 {
+                    return Err(DocsightError::VerificationFailed {
+                        message: format!(
+                            "external font {} changed after directory scan",
+                            self.family
+                        ),
+                    });
+                }
+                let data = Arc::new(LoadedFontData::new(FontBytes::Owned(Arc::from(bytes))));
+                Ok(FaceDataGuard::Pinned(cache.insert_or_pin(
+                    cache_key.clone(),
+                    data,
+                    expected_len,
+                )))
+            }
+        }
+    }
+
     pub fn decoded_text(&self, text: &str) -> Result<String, DocsightError> {
         text.chars()
             .map(|character| self.decode_character(character))
@@ -457,23 +917,9 @@ impl FontFace {
         Ok((position * scale, thickness * scale))
     }
 
-    fn covered_ranges(&self) -> Result<&[(u32, u32)], DocsightError> {
-        if let Some(ranges) = self.inner.covered_ranges.get() {
-            return Ok(ranges);
-        }
-        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
-            .ok_or_else(|| font_error("validated font could not be reopened"))?;
-        let ranges = build_covered_ranges(&face);
-        let _ = self.inner.covered_ranges.set(ranges);
-        self.inner
-            .covered_ranges
-            .get()
-            .map(Vec::as_slice)
-            .ok_or_else(|| font_error("font coverage cache could not be initialized"))
-    }
-
     pub fn has_glyph(&self, character: char) -> Result<bool, DocsightError> {
-        let ranges = self.covered_ranges()?;
+        let data = self.acquire_data()?;
+        let ranges = data.covered_ranges()?;
         Ok(ranges_contain(
             ranges,
             u32::from(self.decode_character(character)?),
@@ -481,7 +927,8 @@ impl FontFace {
     }
 
     pub fn glyph_coverage(&self, text: &str) -> Result<(u64, u64), DocsightError> {
-        let ranges = self.covered_ranges()?;
+        let data = self.acquire_data()?;
+        let ranges = data.covered_ranges()?;
         let mut total = 0_u64;
         let mut covered = 0_u64;
         for character in text.chars().filter(|character| !character.is_control()) {
@@ -497,51 +944,62 @@ impl FontFace {
     #[cfg(test)]
     fn parse(bytes: Arc<[u8]>) -> Result<Self, DocsightError> {
         let budget = FontCacheBudget::effective()?;
-        Self::parse_with_digest_and_budget(bytes, None, budget)
+        Self::parse_owned_with_digest_and_budget(bytes, None, budget)
+    }
+
+    fn parse_static_with_digest_and_budget(
+        bytes: &'static [u8],
+        precomputed_digest: [u8; 32],
+        budget: FontCacheBudget,
+    ) -> Result<Self, DocsightError> {
+        if let Some(limit) = budget.max_font_bytes
+            && bytes.len() as u64 > limit
+        {
+            return Err(DocsightError::ResourceLimit {
+                resource: "font bytes".to_owned(),
+                limit,
+            });
+        }
+        let metrics = extract_face_metrics(bytes)?;
+        let sha256 = format_sha256_hex(&precomputed_digest);
+        Ok(Self {
+            inner: Arc::new(FontFaceInner {
+                storage: FontStorage::Static(LoadedFontData::new(FontBytes::Static(bytes))),
+                units_per_em: metrics.units_per_em,
+                ascent: metrics.ascent,
+                descent: metrics.descent,
+                line_gap: metrics.line_gap,
+                underline_metrics: metrics.underline_metrics,
+                shaping_cache: Mutex::new(ByteLru::new(
+                    budget.shaping_cache_bytes.unwrap_or(usize::MAX),
+                )),
+                bitmap_cache: Mutex::new(ByteLru::new(
+                    budget.glyph_cache_bytes.unwrap_or(usize::MAX),
+                )),
+            }),
+            family: metrics.family,
+            bold: metrics.bold,
+            italic: metrics.italic,
+            sha256,
+            unicode_symbol_encoding: metrics.unicode_symbol_encoding,
+        })
     }
 
     #[cfg(test)]
-    fn parse_with_digest(
-        bytes: Arc<[u8]>,
-        precomputed_digest: Option<[u8; 32]>,
-    ) -> Result<Self, DocsightError> {
-        Self::parse_with_digest_and_budget(bytes, precomputed_digest, FontCacheBudget::effective()?)
-    }
-
-    fn parse_with_digest_and_budget(
+    fn parse_owned_with_digest_and_budget(
         bytes: Arc<[u8]>,
         precomputed_digest: Option<[u8; 32]>,
         budget: FontCacheBudget,
     ) -> Result<Self, DocsightError> {
-        if bytes.len() as u64 > budget.max_font_bytes {
+        if let Some(limit) = budget.max_font_bytes
+            && bytes.len() as u64 > limit
+        {
             return Err(DocsightError::ResourceLimit {
                 resource: "font bytes".to_owned(),
-                limit: budget.max_font_bytes,
+                limit,
             });
         }
-        let face = rustybuzz::Face::from_slice(&bytes, 0)
-            .ok_or_else(|| font_error("font is not a valid OpenType face"))?;
-        let family = select_family_name(&face)
-            .ok_or_else(|| font_error("font has no Unicode family name"))?;
-        let unicode_symbol_encoding = family.eq_ignore_ascii_case("Symbol")
-            && !face.tables().cmap.is_some_and(|table| {
-                table.subtables.into_iter().any(|subtable| {
-                    subtable.platform_id == rustybuzz::ttf_parser::PlatformId::Windows
-                        && subtable.encoding_id == 0
-                })
-            });
-        let bold = face.is_bold();
-        let italic = face.is_italic();
-        let units_per_em = face.units_per_em() as f32;
-        if !units_per_em.is_finite() || units_per_em <= 0.0 {
-            return Err(font_error("font has invalid units per em"));
-        }
-        let ascent = face.ascender() as f32;
-        let descent = -face.descender() as f32;
-        let line_gap = face.line_gap() as f32;
-        let underline_metrics = face
-            .underline_metrics()
-            .map(|metrics| (-metrics.position as f32, metrics.thickness as f32));
+        let metrics = extract_face_metrics(&bytes)?;
         let digest = match precomputed_digest {
             Some(digest) => digest,
             None => Sha256::digest(&bytes).into(),
@@ -549,29 +1007,95 @@ impl FontFace {
         let sha256 = format_sha256_hex(&digest);
         Ok(Self {
             inner: Arc::new(FontFaceInner {
-                bytes,
-                units_per_em,
-                ascent,
-                descent,
-                line_gap,
-                underline_metrics,
-                covered_ranges: OnceLock::new(),
-                rasterizer: OnceLock::new(),
-                shaping_cache: Mutex::new(ByteLru::new(budget.shaping_cache_bytes)),
-                bitmap_cache: Mutex::new(ByteLru::new(budget.glyph_cache_bytes)),
+                storage: FontStorage::Owned(LoadedFontData::new(FontBytes::Owned(bytes))),
+                units_per_em: metrics.units_per_em,
+                ascent: metrics.ascent,
+                descent: metrics.descent,
+                line_gap: metrics.line_gap,
+                underline_metrics: metrics.underline_metrics,
+                shaping_cache: Mutex::new(ByteLru::new(
+                    budget.shaping_cache_bytes.unwrap_or(usize::MAX),
+                )),
+                bitmap_cache: Mutex::new(ByteLru::new(
+                    budget.glyph_cache_bytes.unwrap_or(usize::MAX),
+                )),
             }),
-            family,
-            bold,
-            italic,
+            family: metrics.family,
+            bold: metrics.bold,
+            italic: metrics.italic,
             sha256,
-            unicode_symbol_encoding,
+            unicode_symbol_encoding: metrics.unicode_symbol_encoding,
+        })
+    }
+
+    fn from_lazy_source(
+        source: Arc<dyn ByteSource>,
+        cache: SlruCache<String, LoadedFontData>,
+        budget: FontCacheBudget,
+    ) -> Result<Self, DocsightError> {
+        let size_bytes = source.len();
+        if let Some(limit) = budget.max_font_bytes
+            && size_bytes > limit
+        {
+            return Err(DocsightError::ResourceLimit {
+                resource: "font bytes".to_owned(),
+                limit,
+            });
+        }
+        let header_subset =
+            read_sfnt_header_subset(&*source, budget.max_font_bytes.unwrap_or(u64::MAX))?;
+        let metrics = extract_face_metrics(&header_subset)?;
+        drop(header_subset);
+        let sha256 = source
+            .stream_sha256_hex()
+            .map_err(|error| DocsightError::Io {
+                path: source
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("<font-source>")),
+                source: error,
+            })?;
+        Ok(Self {
+            inner: Arc::new(FontFaceInner {
+                storage: FontStorage::Lazy {
+                    source,
+                    size_bytes,
+                    cache_key: sha256.clone(),
+                    cache,
+                },
+                units_per_em: metrics.units_per_em,
+                ascent: metrics.ascent,
+                descent: metrics.descent,
+                line_gap: metrics.line_gap,
+                underline_metrics: metrics.underline_metrics,
+                shaping_cache: Mutex::new(ByteLru::new(
+                    budget.shaping_cache_bytes.unwrap_or(usize::MAX),
+                )),
+                bitmap_cache: Mutex::new(ByteLru::new(
+                    budget.glyph_cache_bytes.unwrap_or(usize::MAX),
+                )),
+            }),
+            family: metrics.family,
+            bold: metrics.bold,
+            italic: metrics.italic,
+            sha256,
+            unicode_symbol_encoding: metrics.unicode_symbol_encoding,
         })
     }
 
     pub fn shaping_session(&self) -> Result<ShapingSession<'_>, DocsightError> {
-        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
-            .ok_or_else(|| font_error("validated font could not be reopened"))?;
-        Ok(ShapingSession { font: self, face })
+        let backing = match self.acquire_data()? {
+            FaceDataGuard::Borrowed(data) => {
+                let face = rustybuzz::Face::from_slice(data.bytes.as_slice(), 0)
+                    .ok_or_else(|| font_error("validated font could not be reopened"))?;
+                ShapingBacking::Static(Box::new(face))
+            }
+            FaceDataGuard::Pinned(handle) => ShapingBacking::Pinned(handle),
+        };
+        Ok(ShapingSession {
+            font: self,
+            backing,
+        })
     }
 
     fn empty_shaped(&self, size: f32) -> CachedShapedText {
@@ -622,7 +1146,8 @@ impl FontFace {
         if let Some(cached) = lock_cache(&self.inner.shaping_cache)?.get(&key).cloned() {
             return Ok(cached);
         }
-        let face = rustybuzz::Face::from_slice(&self.inner.bytes, 0)
+        let data = self.acquire_data()?;
+        let face = rustybuzz::Face::from_slice(data.bytes.as_slice(), 0)
             .ok_or_else(|| font_error("validated font could not be reopened"))?;
         let shaped = self.shape_with_face(&face, text, size, rtl)?;
         let entry_bytes = shaping_entry_bytes(&key, &shaped);
@@ -722,23 +1247,8 @@ impl FontFace {
     }
 
     pub fn rasterizer(&self) -> Result<RasterFont, DocsightError> {
-        let font = if let Some(font) = self.inner.rasterizer.get() {
-            Arc::clone(font)
-        } else {
-            let parsed = Arc::new(
-                fontdue::Font::from_bytes(
-                    self.inner.bytes.clone(),
-                    fontdue::FontSettings::default(),
-                )
-                .map_err(font_error)?,
-            );
-            let _ = self.inner.rasterizer.set(Arc::clone(&parsed));
-            self.inner
-                .rasterizer
-                .get()
-                .map(Arc::clone)
-                .unwrap_or(parsed)
-        };
+        let data = self.acquire_data()?;
+        let font = data.rasterizer()?;
         Ok(RasterFont {
             font,
             inner: Arc::clone(&self.inner),
@@ -747,8 +1257,14 @@ impl FontFace {
 
     #[cfg(test)]
     fn shares_rasterizer(&self, other: &Self) -> bool {
-        match (self.inner.rasterizer.get(), other.inner.rasterizer.get()) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        match (&self.inner.storage, &other.inner.storage) {
+            (FontStorage::Static(left), FontStorage::Static(right))
+            | (FontStorage::Owned(left), FontStorage::Owned(right)) => {
+                match (left.rasterizer.get(), right.rasterizer.get()) {
+                    (Some(l), Some(r)) => Arc::ptr_eq(l, r),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -770,8 +1286,10 @@ impl RasterFont {
         id: u16,
         pixels_per_em: f32,
     ) -> Result<Arc<CachedGlyphBitmap>, DocsightError> {
-        if !pixels_per_em.is_finite() || !(0.0..=4096.0).contains(&pixels_per_em) {
-            return Err(font_error("glyph raster size is outside 0..4096 pixels"));
+        if !pixels_per_em.is_finite() || pixels_per_em < 0.0 {
+            return Err(font_error(
+                "glyph raster size must be finite and non-negative",
+            ));
         }
         let key = BitmapKey {
             glyph_id: id,
@@ -781,14 +1299,12 @@ impl RasterFont {
             return Ok(cached);
         }
         let metrics = self.font.metrics_indexed(id, pixels_per_em);
-        let pixels = metrics
-            .width
-            .checked_mul(metrics.height)
-            .filter(|count| *count <= MAX_GLYPH_RASTER_PIXELS)
-            .ok_or_else(|| DocsightError::ResourceLimit {
+        let pixels = metrics.width.checked_mul(metrics.height).ok_or_else(|| {
+            DocsightError::ResourceLimit {
                 resource: "glyph raster pixels".to_owned(),
-                limit: MAX_GLYPH_RASTER_PIXELS as u64,
-            })?;
+                limit: usize::MAX as u64,
+            }
+        })?;
         let (metrics, coverage) = self.font.rasterize_indexed(id, pixels_per_em);
         if coverage.len() != pixels {
             return Err(font_error(
@@ -822,19 +1338,19 @@ impl FontBook {
             normalized,
             external_files: BTreeMap::new(),
             external_keys: BTreeSet::new(),
+            external_cache: SlruCache::new(cache_budget.font_cache_bytes.unwrap_or(usize::MAX)),
             fingerprint: OnceLock::new(),
         };
         let bundled_budget = FontCacheBudget {
-            max_font_bytes: MAX_FONT_BYTES,
+            max_font_bytes: None,
+            max_font_files: None,
+            font_cache_bytes: cache_budget.font_cache_bytes,
             shaping_cache_bytes: cache_budget.shaping_cache_bytes,
             glyph_cache_bytes: cache_budget.glyph_cache_bytes,
         };
-        for (bytes, digest) in BUNDLED.iter().zip(BUNDLED_SHA256) {
-            let face = FontFace::parse_with_digest_and_budget(
-                Arc::from(*bytes),
-                Some(digest),
-                bundled_budget,
-            )?;
+        for (&bytes, digest) in BUNDLED.iter().zip(BUNDLED_SHA256) {
+            let face =
+                FontFace::parse_static_with_digest_and_budget(bytes, digest, bundled_budget)?;
             insert_face(&mut inner, face, None)?;
         }
         Ok(Self {
@@ -860,9 +1376,7 @@ impl FontBook {
         if let Some(directory) = configured_font_dir() {
             return Self::normalized_with_dir_and_limits(&directory, budget).map(Arc::new);
         }
-        if budget.shaping_cache_bytes != DEFAULT_SHAPING_CACHE_BYTES
-            || budget.glyph_cache_bytes != DEFAULT_GLYPH_BITMAP_CACHE_BYTES
-        {
+        if budget.shaping_cache_bytes.is_some() || budget.glyph_cache_bytes.is_some() {
             return Self::build_bundled_with_budget(true, budget).map(Arc::new);
         }
         if let Some(book) = NORMALIZED_BOOK.get() {
@@ -883,9 +1397,7 @@ impl FontBook {
         if let Some(directory) = configured_font_dir() {
             return Self::normalized_with_dir_and_limits(&directory, cache_budget);
         }
-        if cache_budget.shaping_cache_bytes == DEFAULT_SHAPING_CACHE_BYTES
-            && cache_budget.glyph_cache_bytes == DEFAULT_GLYPH_BITMAP_CACHE_BYTES
-        {
+        if cache_budget.shaping_cache_bytes.is_none() && cache_budget.glyph_cache_bytes.is_none() {
             if let Some(book) = NORMALIZED_BOOK.get() {
                 return Ok(Self::clone(book.as_ref()));
             }
@@ -924,8 +1436,26 @@ impl FontBook {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub fn cached_bytes(&self) -> usize {
+        self.inner.cached_bytes()
+    }
+
+    pub fn trim_caches_to_fraction(&self, retain_fraction: f64) -> usize {
+        self.inner.trim_caches_to_fraction(retain_fraction)
+    }
+
+    pub fn register_with_coordinator(&self, coordinator: &MemoryCoordinator) {
+        let participant: Arc<dyn EvictionParticipant> =
+            Arc::clone(&self.inner) as Arc<dyn EvictionParticipant>;
+        coordinator.register(Arc::downgrade(&participant));
+    }
+
     pub fn has_external_fonts(&self) -> bool {
         !self.inner.external_files.is_empty()
+    }
+
+    pub fn loaded_external_face_bytes(&self) -> usize {
+        self.inner.external_cache.resident_bytes()
     }
 
     pub fn read_directory(&mut self, directory: &Path) -> Result<(), DocsightError> {
@@ -938,7 +1468,7 @@ impl FontBook {
         max_font_bytes: u64,
     ) -> Result<(), DocsightError> {
         let mut budget = FontCacheBudget::effective()?;
-        budget.max_font_bytes = max_font_bytes;
+        budget.max_font_bytes = Some(max_font_bytes);
         self.read_directory_with_budget(directory, budget)
     }
 
@@ -948,9 +1478,7 @@ impl FontBook {
         budget: FontCacheBudget,
     ) -> Result<(), DocsightError> {
         let max_font_bytes = budget.max_font_bytes;
-        let read_limit = max_font_bytes
-            .checked_add(1)
-            .ok_or_else(|| font_error("max_font_bytes overflows read bound"))?;
+        let max_font_files = budget.max_font_files;
         let entries = std::fs::read_dir(directory).map_err(|source| DocsightError::Io {
             path: directory.to_path_buf(),
             source,
@@ -967,16 +1495,19 @@ impl FontBook {
                 extension.eq_ignore_ascii_case("ttf") || extension.eq_ignore_ascii_case("otf")
             }) {
                 paths.push(path);
-                if paths.len() > MAX_FONT_FILES {
+                if let Some(limit) = max_font_files
+                    && paths.len() > limit
+                {
                     return Err(DocsightError::ResourceLimit {
                         resource: "font files".to_owned(),
-                        limit: MAX_FONT_FILES as u64,
+                        limit: limit as u64,
                     });
                 }
             }
         }
         paths.sort();
         let inner = Arc::make_mut(&mut self.inner);
+        let cache = inner.external_cache.clone();
         for path in paths {
             let metadata =
                 std::fs::symlink_metadata(&path).map_err(|source| DocsightError::Io {
@@ -988,25 +1519,25 @@ impl FontBook {
                     "font path must be a regular file without symlinks",
                 ));
             }
-            if metadata.len() > max_font_bytes {
+            if let Some(limit) = max_font_bytes
+                && metadata.len() > limit
+            {
                 return Err(DocsightError::ResourceLimit {
                     resource: "font bytes".to_owned(),
-                    limit: max_font_bytes,
+                    limit,
                 });
             }
             let file_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .ok_or_else(|| font_error("font path has no file name"))?;
-            let file = std::fs::File::open(&path).map_err(|source| DocsightError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            let mut bytes = Vec::new();
-            file.take(read_limit)
-                .read_to_end(&mut bytes)
-                .map_err(|source| DocsightError::Io { path, source })?;
-            let face = FontFace::parse_with_digest_and_budget(Arc::from(bytes), None, budget)?;
+            let source: Arc<dyn ByteSource> = Arc::new(FileByteSource::open(&path).map_err(
+                |source| DocsightError::Io {
+                    path: path.clone(),
+                    source,
+                },
+            )?);
+            let face = FontFace::from_lazy_source(source, cache.clone(), budget)?;
             insert_face(inner, face, Some(file_name))?;
         }
         inner.fingerprint = OnceLock::new();
@@ -1188,6 +1719,7 @@ mod tests {
                 normalized: false,
                 external_files: BTreeMap::new(),
                 external_keys: BTreeSet::new(),
+                external_cache: SlruCache::new(docsight_core::DEFAULT_FONT_CACHE_BYTES),
                 fingerprint: OnceLock::new(),
             }),
         }
@@ -1280,10 +1812,15 @@ mod tests {
         assert!(Arc::ptr_eq(&norm_first, &norm_second));
         assert!(FontBook::bundled()?.shares_storage(&FontBook::bundled()?));
         assert!(FontBook::normalized()?.shares_storage(&FontBook::normalized()?));
-        for (bytes, precomputed) in BUNDLED.iter().zip(BUNDLED_SHA256) {
+        for (&bytes, precomputed) in BUNDLED.iter().zip(BUNDLED_SHA256) {
             let fresh: [u8; 32] = Sha256::digest(bytes).into();
             assert_eq!(precomputed, fresh);
-            let face = FontFace::parse_with_digest(Arc::from(*bytes), Some(precomputed))?;
+            let face = FontFace::parse_static_with_digest_and_budget(
+                bytes,
+                precomputed,
+                FontCacheBudget::bundled_default(),
+            )?;
+            assert!(face.is_static());
             assert_eq!(face.sha256, format_sha256_hex(&fresh));
         }
         Ok(())
@@ -1361,7 +1898,7 @@ mod tests {
     }
 
     #[test]
-    fn external_font_dir_changes_fingerprint_and_fails_closed()
+    fn external_font_dir_changes_fingerprint_and_loads_lazily()
     -> Result<(), Box<dyn std::error::Error>> {
         let missing = tempfile::tempdir()?.path().join("missing-fonts");
         assert!(FontBook::normalized_with_dir(&missing).is_err());
@@ -1369,18 +1906,43 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let extra = build_synthetic_named_ttf(&[(3, 1, 0x0409, 16, "Extra Synthetic")]);
         std::fs::write(directory.path().join("extra.ttf"), extra)?;
+        std::fs::write(directory.path().join("bundled_copy.ttf"), BUNDLED[0])?;
+        let unused_bytes = BUNDLED[4];
+        std::fs::write(directory.path().join("unused_liberation.ttf"), unused_bytes)?;
         let default_book = FontBook::build_bundled(true)?;
         let custom_book = FontBook::normalized_with_dir(directory.path())?;
         assert!(custom_book.has_external_fonts());
+        assert_eq!(custom_book.loaded_external_face_bytes(), 0);
         assert_ne!(custom_book.fingerprint(), default_book.fingerprint());
         assert_eq!(
             custom_book.fingerprint(),
             FontBook::normalized_with_dir(directory.path())?.fingerprint()
         );
-        assert_eq!(
-            custom_book.resolve("Extra Synthetic", false, false)?.family,
-            "Extra Synthetic"
-        );
+        let extra_face = custom_book.resolve("Extra Synthetic", false, false)?;
+        assert_eq!(extra_face.family, "Extra Synthetic");
+        assert!(!extra_face.is_static());
+        assert!(!extra_face.is_loaded());
+        assert_eq!(custom_book.loaded_external_face_bytes(), 0);
+        assert_eq!(extra_face.ascent(12.0)?, 9.6);
+        assert!(!extra_face.is_loaded());
+
+        let used_dir = tempfile::tempdir()?;
+        let mut renamed_a = BUNDLED[0].to_vec();
+        let renamed_b = BUNDLED[4].to_vec();
+        std::fs::write(used_dir.path().join("face_a.ttf"), &renamed_a)?;
+        std::fs::write(used_dir.path().join("face_b.ttf"), &renamed_b)?;
+        renamed_a.clear();
+        let mut lazy_book = empty_book();
+        lazy_book.read_directory(used_dir.path())?;
+        assert_eq!(lazy_book.loaded_external_face_bytes(), 0);
+        let face_a = lazy_book.resolve("DejaVu Sans", false, false)?;
+        let face_b = lazy_book.resolve("Liberation Sans", false, false)?;
+        assert!(!face_a.is_loaded());
+        assert!(!face_b.is_loaded());
+        assert!(face_a.shape("abc", 12.0)?.width > 0.0);
+        assert!(face_a.is_loaded());
+        assert!(!face_b.is_loaded());
+        assert!(lazy_book.loaded_external_face_bytes() >= BUNDLED[0].len());
         Ok(())
     }
 
@@ -1392,13 +1954,13 @@ mod tests {
         let mut bytes = BUNDLED[0].to_vec();
         bytes.resize(usize::try_from(MAX_FONT_BYTES)?, 0);
         std::fs::write(&path, &bytes)?;
-        empty_book().read_directory(directory.path())?;
+        empty_book().read_directory_with_limit(directory.path(), MAX_FONT_BYTES)?;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)?
             .set_len(MAX_FONT_BYTES + 1)?;
         assert!(
-            matches!(FontBook::bundled()?.read_directory(directory.path()), Err(DocsightError::ResourceLimit { resource, limit: MAX_FONT_BYTES }) if resource == "font bytes")
+            matches!(FontBook::bundled()?.read_directory_with_limit(directory.path(), MAX_FONT_BYTES), Err(DocsightError::ResourceLimit { resource, limit: MAX_FONT_BYTES }) if resource == "font bytes")
         );
         let twenty_mib = 20_u64 * 1024 * 1024;
         let large_dir = tempfile::tempdir()?;
@@ -1406,22 +1968,23 @@ mod tests {
         let mut large_bytes = build_synthetic_named_ttf(&[(3, 1, 0x0409, 16, "Wide Synthetic")]);
         large_bytes.resize(usize::try_from(twenty_mib)?, 0);
         std::fs::write(&large_path, &large_bytes)?;
-        assert!(
-            matches!(FontBook::normalized_with_dir(large_dir.path()), Err(DocsightError::ResourceLimit { resource, limit: MAX_FONT_BYTES }) if resource == "font bytes")
-        );
+        let default_loaded = FontBook::normalized_with_dir(large_dir.path())?;
+        assert!(default_loaded.has_external_fonts());
+        assert_eq!(default_loaded.loaded_external_face_bytes(), 0);
         let expanded_budget = ResourceBudget {
-            max_font_bytes: 24 * 1024 * 1024,
+            max_font_bytes: Some(24 * 1024 * 1024),
             ..ResourceBudget::default()
         };
         let loaded = FontBook::normalized_with_dir_and_budget(large_dir.path(), &expanded_budget)?;
         assert!(loaded.has_external_fonts());
+        assert_eq!(loaded.loaded_external_face_bytes(), 0);
         let exact_budget = ResourceBudget {
-            max_font_bytes: twenty_mib,
+            max_font_bytes: Some(twenty_mib),
             ..ResourceBudget::default()
         };
         assert!(FontBook::normalized_with_dir_and_budget(large_dir.path(), &exact_budget).is_ok());
         let too_tight = ResourceBudget {
-            max_font_bytes: twenty_mib - 1,
+            max_font_bytes: Some(twenty_mib - 1),
             ..ResourceBudget::default()
         };
         assert!(
@@ -1431,10 +1994,19 @@ mod tests {
         for index in 0..MAX_FONT_FILES {
             std::fs::write(directory.path().join(format!("{index:03}.ttf")), BUNDLED[0])?;
         }
-        FontBook::bundled()?.read_directory(directory.path())?;
+        let exact_files_budget = ResourceBudget {
+            max_font_files: Some(MAX_FONT_FILES),
+            ..ResourceBudget::default()
+        };
+        FontBook::normalized_with_dir_and_budget(directory.path(), &exact_files_budget)?;
         std::fs::write(directory.path().join("extra.ttf"), BUNDLED[0])?;
         assert!(
-            matches!(FontBook::bundled()?.read_directory(directory.path()), Err(DocsightError::ResourceLimit { resource, limit }) if resource == "font files" && limit == MAX_FONT_FILES as u64)
+            FontBook::bundled()?
+                .read_directory(directory.path())
+                .is_ok()
+        );
+        assert!(
+            matches!(FontBook::normalized_with_dir_and_budget(directory.path(), &exact_files_budget), Err(DocsightError::ResourceLimit { resource, limit }) if resource == "font files" && limit == MAX_FONT_FILES as u64)
         );
         Ok(())
     }
@@ -1459,10 +2031,11 @@ mod tests {
                 .is_err()
         );
         let face = FontBook::bundled()?.resolve(DEFAULT_FAMILY, false, false)?;
-        for size in [0.0, -1.0, f32::NAN, f32::INFINITY, 4097.0] {
+        for size in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert!(face.shape("text", size).is_err());
         }
         assert!(face.shape("text", 4096.0).is_ok());
+        assert!(face.shape("text", 8192.0).is_ok());
         Ok(())
     }
 
@@ -1494,6 +2067,7 @@ mod tests {
     fn real_metrics_shaping_and_raster_share_one_face() -> Result<(), DocsightError> {
         let book = FontBook::bundled()?;
         let face = book.resolve(DEFAULT_FAMILY, false, false)?;
+        assert!(face.is_static());
         let shaped = face.shape("office Café", 12.0)?;
         assert!(shaped.width > 30.0);
         assert!(face.shape("WW", 12.0)?.width > face.shape("ii", 12.0)?.width);
@@ -1506,8 +2080,8 @@ mod tests {
         );
         assert_eq!(book.fingerprint(), FontBook::bundled()?.fingerprint());
         let custom_budget = ResourceBudget {
-            shaping_cache_bytes: 1234,
-            glyph_cache_bytes: 5678,
+            shaping_cache_bytes: Some(1234),
+            glyph_cache_bytes: Some(5678),
             ..ResourceBudget::default()
         };
         let custom_norm = FontBook::normalized_with_budget(&custom_budget)?;
@@ -1532,6 +2106,64 @@ mod tests {
                 .shape("\u{10FFFF}", 12.0)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_duplicate_and_overlapping_sfnt_tables_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = build_synthetic_named_ttf(&[(3, 1, 0x0409, 16, "Amplify Test")]);
+        let table_len = 64_u32;
+        let table_offset = 12_u32 + 64_u32 * 16;
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        dup.extend_from_slice(&64_u16.to_be_bytes());
+        dup.extend_from_slice(&1024_u16.to_be_bytes());
+        dup.extend_from_slice(&6_u16.to_be_bytes());
+        dup.extend_from_slice(&0_u16.to_be_bytes());
+        for _ in 0..64 {
+            dup.extend_from_slice(b"cmap");
+            dup.extend_from_slice(&0_u32.to_be_bytes());
+            dup.extend_from_slice(&table_offset.to_be_bytes());
+            dup.extend_from_slice(&table_len.to_be_bytes());
+        }
+        dup.resize((table_offset + table_len) as usize, 0);
+        let dup_src = docsight_core::MemByteSource::from(dup);
+        assert!(read_sfnt_header_subset(&dup_src, MAX_FONT_BYTES).is_err());
+
+        let mut overlap = Vec::new();
+        overlap.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        overlap.extend_from_slice(&2_u16.to_be_bytes());
+        overlap.extend_from_slice(&32_u16.to_be_bytes());
+        overlap.extend_from_slice(&1_u16.to_be_bytes());
+        overlap.extend_from_slice(&0_u16.to_be_bytes());
+        let data_offset = 12_u32 + 2 * 16;
+        overlap.extend_from_slice(b"head");
+        overlap.extend_from_slice(&0_u32.to_be_bytes());
+        overlap.extend_from_slice(&data_offset.to_be_bytes());
+        overlap.extend_from_slice(&54_u32.to_be_bytes());
+        overlap.extend_from_slice(b"cmap");
+        overlap.extend_from_slice(&0_u32.to_be_bytes());
+        overlap.extend_from_slice(&(data_offset + 16).to_be_bytes());
+        overlap.extend_from_slice(&32_u32.to_be_bytes());
+        overlap.resize((data_offset + 54) as usize, 0);
+        let overlap_src = docsight_core::MemByteSource::from(overlap);
+        assert!(read_sfnt_header_subset(&overlap_src, MAX_FONT_BYTES).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mutable.ttf");
+        std::fs::write(&path, &base)?;
+        let mut book = empty_book();
+        book.read_directory(dir.path())?;
+        let face = book.resolve("Amplify Test", false, false)?;
+        let mut modified = base;
+        let last = modified.len() - 1;
+        modified[last] ^= 0xff;
+        std::fs::write(&path, modified)?;
+        assert!(matches!(
+            face.shape("a", 12.0),
+            Err(DocsightError::VerificationFailed { .. })
+        ));
         Ok(())
     }
 }
@@ -1586,6 +2218,54 @@ mod normalization_tests {
         assert_eq!(face.decoded_text("\u{f0b7}")?, "•");
         assert!(face.shape("\u{f0b7}", 11.0)?.width > 0.0);
         assert!(face.shape("\u{10ffff}", 11.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn trim_caches_to_fraction_and_coordinator_reclaim_font_cache_bytes()
+    -> Result<(), DocsightError> {
+        use docsight_core::{DiskSpaceSnapshot, PressureProbe, SystemMemorySnapshot};
+
+        struct FixedProbe(SystemMemorySnapshot);
+        impl PressureProbe for FixedProbe {
+            fn memory_snapshot(&self) -> Option<SystemMemorySnapshot> {
+                Some(self.0)
+            }
+            fn disk_snapshot(&self, _path: &Path) -> Option<DiskSpaceSnapshot> {
+                None
+            }
+        }
+
+        let book = FontBook::build_bundled(false)?;
+        let face = book.resolve(DEFAULT_FAMILY, false, false)?;
+        let _ = face.shape("alpha beta gamma delta", 12.0)?;
+        let _ = face.rasterizer()?.rasterize_cached(1, 24.0)?;
+        let before = book.cached_bytes();
+        assert!(before > 0);
+
+        let freed = book.trim_caches_to_fraction(0.0);
+        assert!(freed > 0);
+        assert_eq!(book.cached_bytes(), 0);
+
+        let _ = face.shape("epsilon zeta eta theta", 14.0)?;
+        let _ = face.rasterizer()?.rasterize_cached(2, 24.0)?;
+        assert!(book.cached_bytes() > 0);
+
+        let coordinator = MemoryCoordinator::with_refresh_interval(
+            Arc::new(FixedProbe(SystemMemorySnapshot {
+                total_bytes: 1_000_000,
+                available_bytes: 10_000,
+                process_rss_bytes: None,
+                cgroup_limit_bytes: None,
+                cgroup_current_bytes: None,
+                psi_some_avg10_millipct: None,
+            })),
+            std::time::Duration::ZERO,
+        );
+        book.register_with_coordinator(&coordinator);
+        let level = coordinator.refresh_and_enforce();
+        assert_eq!(level, docsight_core::PressureLevel::Critical);
+        assert_eq!(book.cached_bytes(), 0);
         Ok(())
     }
 }

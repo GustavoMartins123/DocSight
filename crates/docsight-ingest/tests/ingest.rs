@@ -53,7 +53,7 @@ fn docx_layout_material_agrees_with_the_ingested_document() -> Result<(), Box<dy
     let laid_out = ingest_docx(&source)?;
     let document = ingest(&source)?;
 
-    assert_eq!(laid_out.document, document);
+    assert_eq!(*laid_out.document, document);
     assert_eq!(laid_out.pages.len(), document.pages.len());
     Ok(())
 }
@@ -105,7 +105,7 @@ fn publishes_every_declared_ingestion_limit() {
 
 #[test]
 fn declared_limits_match_the_enforced_constants() {
-    use docsight_ingest::INGESTION_LIMITS;
+    use docsight_ingest::{INGESTION_LIMITS, runtime_limits_for_budget};
 
     let declared = |name: &str| {
         INGESTION_LIMITS
@@ -113,22 +113,11 @@ fn declared_limits_match_the_enforced_constants() {
             .find(|limit| limit.name == name)
             .map(|limit| limit.value)
     };
-    let expected: [(&str, u64); 28] = [
-        ("document_bytes", docsight_core::MAX_INSPECT_BYTES),
-        (
-            "package_entries",
-            docsight_ooxml::MAX_PACKAGE_ENTRIES as u64,
-        ),
-        (
-            "package_uncompressed_bytes",
-            docsight_ooxml::MAX_TOTAL_UNCOMPRESSED_BYTES,
-        ),
+    let expected: [(&str, u64); 9] = [
         (
             "package_compression_ratio",
             docsight_ooxml::MAX_COMPRESSION_RATIO,
         ),
-        ("xml_part_bytes", docsight_ooxml::MAX_XML_PART_BYTES),
-        ("binary_part_bytes", docsight_ooxml::MAX_BINARY_PART_BYTES),
         ("xml_element_depth", docsight_ooxml::MAX_XML_DEPTH as u64),
         (
             "xml_token_bytes",
@@ -137,36 +126,9 @@ fn declared_limits_match_the_enforced_constants() {
         ("docx_style_depth", docsight_ooxml::MAX_STYLE_DEPTH as u64),
         ("docx_table_depth", docsight_ooxml::MAX_TABLE_DEPTH as u64),
         (
-            "docx_section_columns",
-            docsight_ooxml::MAX_SECTION_COLUMNS as u64,
-        ),
-        ("docx_table_rows", docsight_layout::MAX_TABLE_ROWS as u64),
-        (
-            "docx_table_columns",
-            docsight_layout::MAX_TABLE_COLUMNS as u64,
-        ),
-        ("layout_pages", docsight_layout::MAX_LAYOUT_PAGES as u64),
-        (
             "layout_stabilization_passes",
             docsight_layout::MAX_LAYOUT_STABILIZATION_PASSES as u64,
         ),
-        ("font_bytes", docsight_fonts::MAX_FONT_BYTES),
-        ("font_files", docsight_fonts::MAX_FONT_FILES as u64),
-        (
-            "shaping_characters",
-            docsight_fonts::MAX_SHAPING_CHARACTERS as u64,
-        ),
-        (
-            "glyph_raster_pixels",
-            docsight_fonts::MAX_GLYPH_RASTER_PIXELS as u64,
-        ),
-        ("pdf_pages", docsight_pdf::MAX_PAGES as u64),
-        ("pdf_page_annotations", docsight_pdf::MAX_ANNOTATIONS as u64),
-        (
-            "pdf_content_operations",
-            docsight_pdf::PDF_MAX_CONTENT_OPERATIONS as u64,
-        ),
-        ("pdf_font_bytes", docsight_pdf::PDF_MAX_FONT_BYTES as u64),
         (
             "pdf_postscript_glyph_outline_points",
             docsight_pdf::PDF_MAX_GLYPH_OUTLINE_POINTS as u64,
@@ -176,21 +138,38 @@ fn declared_limits_match_the_enforced_constants() {
             docsight_pdf::PDF_MAX_DICTIONARY_NORMALIZATIONS as u64,
         ),
         (
-            "pdf_inferred_table_cells",
-            docsight_pdf::PDF_MAX_INFERRED_TABLE_CELLS as u64,
+            "jpeg_progressive_scans",
+            docsight_core::MAX_JPEG_SCANS as u64,
         ),
-        ("raster_pixels", docsight_pdf::PDF_MAX_RASTER_PIXELS),
-        ("embedded_image_pixels", docsight_core::MAX_IMAGE_PIXELS),
     ];
     for (name, value) in expected {
         assert_eq!(declared(name), Some(value), "{name}");
     }
-    assert_eq!(
-        declared("jpeg_progressive_scans"),
-        Some(docsight_core::MAX_JPEG_SCANS as u64)
-    );
+    assert_eq!(declared("document_bytes"), None);
+    assert_eq!(declared("font_bytes"), None);
+    assert_eq!(declared("pdf_pages"), None);
     assert_eq!(declared("xml_nodes"), None);
-    assert_eq!(INGESTION_LIMITS.len(), expected.len() + 1);
+    assert_eq!(INGESTION_LIMITS.len(), expected.len());
+
+    let custom = docsight_core::ResourceBudget {
+        max_document_bytes: Some(4096),
+        max_font_bytes: Some(16 * 1024 * 1024),
+        max_pages: Some(10),
+        ..docsight_core::ResourceBudget::default()
+    };
+    let effective = runtime_limits_for_budget(&custom);
+    let lookup = |name: &str| {
+        effective
+            .iter()
+            .find(|limit| limit.name == name)
+            .map(|limit| limit.value)
+    };
+    assert_eq!(lookup("document_bytes"), Some(4096));
+    assert_eq!(lookup("font_bytes"), Some(16 * 1024 * 1024));
+    assert_eq!(lookup("pdf_font_bytes"), Some(16 * 1024 * 1024));
+    assert_eq!(lookup("layout_pages"), Some(10));
+    assert_eq!(lookup("pdf_pages"), Some(10));
+    assert_eq!(lookup("package_entries"), None);
 }
 
 #[test]
@@ -234,5 +213,37 @@ fn semantic_ingestion_and_layout_keep_source_identity_and_fonts_separate()
             .any(|warning| warning.code == "DOCX_FONT_NORMALIZED")
     );
     assert!(canonical_violations(&semantic).is_empty());
+    Ok(())
+}
+
+#[test]
+fn streaming_docx_ingestion_never_materializes_source_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = DocumentSource::open_streaming(fixture("sample_report.docx"))?;
+    assert!(!source.is_materialized());
+    let laid_out = docsight_ingest::ingest_docx_with_budget(
+        &source,
+        &docsight_core::ResourceBudget::default(),
+    )?;
+    assert!(!source.is_materialized());
+    assert!(!laid_out.document.pages.is_empty());
+    assert!(canonical_violations(&laid_out.document).is_empty());
+    Ok(())
+}
+
+#[test]
+fn streaming_pdf_ingestion_never_materializes_source_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = DocumentSource::open_streaming(fixture("sample_semantic.pdf"))?;
+    assert!(!source.is_materialized());
+    let document = docsight_ingest::ingest_with_password_and_budget(
+        &source,
+        b"",
+        &docsight_core::ResourceBudget::default(),
+    )?;
+    assert!(!source.is_materialized());
+    assert!(!document.pages.is_empty());
+    assert!(!document.blocks.is_empty());
+    assert!(canonical_violations(&document).is_empty());
     Ok(())
 }

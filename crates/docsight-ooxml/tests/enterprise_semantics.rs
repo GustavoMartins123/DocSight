@@ -897,10 +897,9 @@ fn font_table_custom_xml_table_sdt_precedence_and_complex_field_guards() -> Test
         ),
         ("word/document.xml", bad_cols_doc.into_bytes()),
     ])?;
-    assert!(matches!(
-        parse_docx(&bad_cols_src),
-        Err(DocsightError::ResourceLimit { .. })
-    ));
+    let many_cols = parse_docx(&bad_cols_src)?;
+    assert_eq!(many_cols.sections.len(), 1);
+    assert_eq!(many_cols.sections[0].columns, 65);
     Ok(())
 }
 

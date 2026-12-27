@@ -2,7 +2,7 @@ use docsight_cache::{
     CacheConfig, CacheKey, DocumentCache, ENTRY_EXTENSION, ENTRY_FORMAT_VERSION, ENTRY_MAGIC,
     EngineIdentity, EntryLookup, EntryProducer, EntryRejection, LEGACY_ENTRY_EXTENSION, Lookup,
     QuarantineReason, SidecarLookup, StoreOutcome, cached_executable_sha256, decode_entry,
-    encode_entry,
+    decode_entry_from_reader, encode_entry, verify_entry_from_reader,
 };
 use docsight_core::{Document, DocumentFormat, DocumentSource};
 use docsight_ingest::ingest;
@@ -36,8 +36,8 @@ fn engine(executable_marker: char) -> EngineIdentity {
 fn config(directory: &Path) -> CacheConfig {
     CacheConfig {
         directory: directory.to_path_buf(),
-        max_bytes: docsight_cache::DEFAULT_CACHE_MAX_BYTES,
-        max_entries: docsight_cache::DEFAULT_CACHE_MAX_ENTRIES,
+        max_bytes: Some(docsight_cache::DEFAULT_CACHE_MAX_BYTES),
+        max_entries: Some(docsight_cache::DEFAULT_CACHE_MAX_ENTRIES),
     }
 }
 
@@ -336,7 +336,7 @@ fn oversized_entries_are_quarantined_before_reading() -> TestResult {
     let bytes = encode(&key, &document)?;
     let cache = DocumentCache::open(
         &CacheConfig {
-            max_bytes: bytes.len() as u64 - 1,
+            max_bytes: Some(bytes.len() as u64 - 1),
             ..config(directory.path())
         },
         engine('a'),
@@ -376,7 +376,7 @@ fn least_recently_used_entries_are_evicted_at_the_entry_limit() -> TestResult {
     let directory = tempfile::tempdir()?;
     let cache = DocumentCache::open(
         &CacheConfig {
-            max_entries: 2,
+            max_entries: Some(2),
             ..config(directory.path())
         },
         engine('a'),
@@ -420,7 +420,7 @@ fn byte_limit_is_enforced_at_the_exact_boundary() -> TestResult {
         let directory = tempfile::tempdir()?;
         let cache = DocumentCache::open(
             &CacheConfig {
-                max_bytes,
+                max_bytes: Some(max_bytes),
                 ..config(directory.path())
             },
             engine('a'),
@@ -446,8 +446,8 @@ fn zero_limits_are_rejected() -> TestResult {
         let result = DocumentCache::open(
             &CacheConfig {
                 directory: directory.path().to_path_buf(),
-                max_bytes: limits.0,
-                max_entries: limits.1,
+                max_bytes: Some(limits.0),
+                max_entries: Some(limits.1),
             },
             engine('a'),
         );
@@ -930,5 +930,94 @@ fn tampered_other_engine_entry_is_quarantined_by_verify() -> TestResult {
         QuarantineReason::Entry(EntryRejection::PayloadDigest)
     );
     assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn streaming_entry_and_sidecar_readers_match_in_memory_results() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(directory.path()), engine('a'))?;
+    let (source, document) = load("sample_table_ruled.pdf")?;
+    let key = cache.key_for(&source);
+    store(&cache, &key, &document)?;
+
+    let path = entry_path(directory.path(), &key)?;
+    let verify_reader = std::io::BufReader::new(fs::File::open(&path)?);
+    verify_entry_from_reader(verify_reader, &key)
+        .map_err(|rejection| format!("verify failed: {rejection:?}"))?;
+    let decode_reader = std::io::BufReader::new(fs::File::open(&path)?);
+    let streamed_doc = decode_entry_from_reader(decode_reader, &key)
+        .map_err(|rejection| format!("decode failed: {rejection:?}"))?;
+    assert_eq!(streamed_doc, document);
+
+    let SidecarLookup::Hit(search_index) = cache.get_search_index(&key)? else {
+        return Err("expected search index hit".into());
+    };
+    let SidecarLookup::Hit(search_reader) = cache.get_search_reader(&key)? else {
+        return Err("expected search reader hit".into());
+    };
+    search_reader.verify_checksum()?;
+    assert_eq!(search_reader.materialize()?, search_index);
+    for needle in ["margin", "table", "absent_token_xyz"] {
+        assert_eq!(
+            search_reader.query_token(needle)?,
+            search_index.query_token(needle)
+        );
+        assert_eq!(
+            search_reader.candidate_indices_for_literal(needle)?,
+            search_index.candidate_indices_for_literal(needle)
+        );
+    }
+
+    let SidecarLookup::Hit(spatial_index) = cache.get_spatial_index(&key)? else {
+        return Err("expected spatial index hit".into());
+    };
+    let SidecarLookup::Hit(spatial_reader) = cache.get_spatial_reader(&key)? else {
+        return Err("expected spatial reader hit".into());
+    };
+    spatial_reader.verify_checksum()?;
+    assert_eq!(spatial_reader.materialize()?, spatial_index);
+    assert_eq!(spatial_reader.page_count(), spatial_index.page_count());
+    let rect = docsight_core::Rect::new(0.0, 0.0, 400.0, 500.0)?;
+    for page in 1..=(spatial_index.page_count() as u32) {
+        assert_eq!(
+            spatial_reader.page_bounds(page)?,
+            spatial_index.page_bounds(page)
+        );
+        let expected_rect: Vec<_> = spatial_index
+            .query_rect(page, rect)
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(spatial_reader.query_rect(page, rect)?, expected_rect);
+        let expected_near: Vec<_> = spatial_index
+            .nearest(page, rect)
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(spatial_reader.nearest(page, rect)?, expected_near);
+    }
+
+    let stale_dir = tempfile::tempdir()?;
+    let stale_cache = DocumentCache::open(&config(stale_dir.path()), engine('a'))?;
+    let stale_search_path = search_index_path(stale_dir.path(), &key)?;
+    let stale_spatial_path = spatial_index_path(stale_dir.path(), &key)?;
+    let mut old_search = b"DSSI".to_vec();
+    old_search.extend_from_slice(&1_u32.to_be_bytes());
+    old_search.resize(128, 0);
+    let mut old_spatial = b"DSRI".to_vec();
+    old_spatial.extend_from_slice(&1_u32.to_be_bytes());
+    old_spatial.resize(128, 0);
+    fs::write(&stale_search_path, old_search)?;
+    fs::write(&stale_spatial_path, old_spatial)?;
+    assert_eq!(store(&stale_cache, &key, &document)?, StoreOutcome::Stored);
+    let SidecarLookup::Hit(rebuilt_search) = stale_cache.get_search_reader(&key)? else {
+        return Err("expected rebuilt search reader".into());
+    };
+    rebuilt_search.verify_checksum()?;
+    let SidecarLookup::Hit(rebuilt_spatial) = stale_cache.get_spatial_reader(&key)? else {
+        return Err("expected rebuilt spatial reader".into());
+    };
+    rebuilt_spatial.verify_checksum()?;
     Ok(())
 }

@@ -1,9 +1,9 @@
 use crate::xml_stream::{XmlEvent, XmlReader};
 use docsight_core::{DocsightError, FontDeclaration};
 use std::collections::BTreeMap;
+use std::io::BufRead;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-
 const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const CUSTOM_PROPS_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
@@ -97,12 +97,8 @@ fn parse_rgb_hex(value: &str) -> Option<u32> {
         .map(|rgb| rgb | 0xFF00_0000)
 }
 
-pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError> {
+pub(crate) fn parse_theme<R: BufRead>(reader: &mut XmlReader<R>) -> Result<Theme, DocsightError> {
     let mut theme = Theme::default();
-    let Some(xml) = xml_opt else {
-        return Ok(theme);
-    };
-    let mut reader = XmlReader::new(xml);
     let mut stack: Vec<String> = Vec::new();
     let mut active_color_slot: Option<String> = None;
     let mut active_font_group: Option<&'static str> = None;
@@ -114,7 +110,7 @@ pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError>
                 if name.local == "majorFont" || name.local == "minorFont" {
                     active_font_group = None;
                 }
-                if active_color_slot.as_deref() == Some(name.local) {
+                if active_color_slot.as_deref() == Some(name.local.as_str()) {
                     active_color_slot = None;
                 }
                 stack.pop();
@@ -129,10 +125,10 @@ pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError>
         if in_drawing_ns && in_clr_scheme {
             if stack.last().map(String::as_str) == Some("clrScheme") {
                 if !is_empty {
-                    active_color_slot = Some(el.name.local.to_owned());
+                    active_color_slot = Some(el.name.local.clone());
                 }
             } else if let Some(slot) = active_color_slot.as_deref() {
-                let raw_hex = match el.name.local {
+                let raw_hex = match el.name.local.as_str() {
                     "srgbClr" => el.attr_local("val"),
                     "sysClr" => el.attr_local("lastClr").or_else(|| el.attr_local("val")),
                     _ => None,
@@ -142,7 +138,7 @@ pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError>
                 }
             }
         } else if in_drawing_ns && in_font_scheme {
-            match el.name.local {
+            match el.name.local.as_str() {
                 "majorFont" if !is_empty => active_font_group = Some("major"),
                 "minorFont" if !is_empty => active_font_group = Some("minor"),
                 "latin" | "ea" | "cs" => {
@@ -151,7 +147,7 @@ pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError>
                     {
                         let trimmed = typeface.trim();
                         if !trimmed.is_empty() {
-                            let target = match (group, el.name.local) {
+                            let target = match (group, el.name.local.as_str()) {
                                 ("major", "latin") => &mut theme.major_latin,
                                 ("major", "ea") => &mut theme.major_ea,
                                 ("major", "cs") => &mut theme.major_cs,
@@ -168,19 +164,15 @@ pub(crate) fn parse_theme(xml_opt: Option<&str>) -> Result<Theme, DocsightError>
             }
         }
         if !is_empty {
-            stack.push(el.name.local.to_owned());
+            stack.push(el.name.local);
         }
     }
 }
 
-pub(crate) fn parse_custom_properties(
-    xml_opt: Option<&str>,
+pub(crate) fn parse_custom_properties<R: BufRead>(
+    reader: &mut XmlReader<R>,
 ) -> Result<BTreeMap<String, String>, DocsightError> {
     let mut properties = BTreeMap::new();
-    let Some(xml) = xml_opt else {
-        return Ok(properties);
-    };
-    let mut reader = XmlReader::new(xml);
     let mut depth = 0_usize;
     let mut current_name: Option<String> = None;
     let mut current_value = String::new();
@@ -227,14 +219,10 @@ pub(crate) fn parse_custom_properties(
     }
 }
 
-pub(crate) fn parse_font_table(
-    xml_opt: Option<&str>,
+pub(crate) fn parse_font_table<R: BufRead>(
+    reader: &mut XmlReader<R>,
 ) -> Result<Vec<FontDeclaration>, DocsightError> {
     let mut fonts = Vec::new();
-    let Some(xml) = xml_opt else {
-        return Ok(fonts);
-    };
-    let mut reader = XmlReader::new(xml);
     let mut depth = 0_usize;
     let mut current: Option<FontDeclaration> = None;
     loop {
@@ -281,7 +269,7 @@ pub(crate) fn parse_font_table(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned);
-            match el.name.local {
+            match el.name.local.as_str() {
                 "altName" => decl.alt_name = value,
                 "panose1" => decl.panose1 = value,
                 "charset" => decl.charset = value,

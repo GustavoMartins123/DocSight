@@ -18,6 +18,7 @@ use docsight_core::{
     TrackedChangeRecord, TrackedChanges, UnknownBlock, VerticalAlignment, validate_canonical,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::BufRead;
 use std::sync::Arc;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -141,7 +142,7 @@ impl Default for TableLook {
 }
 
 impl TableLook {
-    fn from_element(el: &StartElement<'_>) -> Self {
+    fn from_element(el: &StartElement) -> Self {
         let mut look = Self::default();
         if let Some(hex) = el.attr(W_NS, "val")
             && let Ok(bits) = u16::from_str_radix(hex.trim(), 16)
@@ -184,12 +185,12 @@ struct StyleLayoutFlags {
 }
 
 impl StyleLayoutFlags {
-    fn apply_child(&mut self, el: &StartElement<'_>) {
+    fn apply_child(&mut self, el: &StartElement) {
         if el.name.namespace.as_deref() != Some(W_NS) {
             return;
         }
         let val = on_off_value(el.attr(W_NS, "val"));
-        match el.name.local {
+        match el.name.local.as_str() {
             "pageBreakBefore" => self.page_break_before = Some(val),
             "keepNext" => self.keep_with_next = Some(val),
             "keepLines" => self.keep_lines = Some(val),
@@ -251,13 +252,13 @@ struct ResolvedStyle {
 
 #[derive(Default)]
 struct ResolvedStyles {
-    map: HashMap<String, ResolvedStyle>,
+    map: HashMap<String, Arc<ResolvedStyle>>,
     order: Vec<String>,
 }
 
 impl ResolvedStyles {
     fn get(&self, style_id: &str) -> Option<&ResolvedStyle> {
-        self.map.get(style_id)
+        self.map.get(style_id).map(Arc::as_ref)
     }
 
     fn heading_level(&self, style_id: Option<&str>) -> Option<u8> {
@@ -308,7 +309,7 @@ struct NumberingLevel {
 #[derive(Clone, Debug, Default)]
 struct NumberingDefinitions {
     numbers: BTreeMap<String, String>,
-    levels: BTreeMap<(String, u8), NumberingLevel>,
+    levels: BTreeMap<(String, u8), Arc<NumberingLevel>>,
 }
 
 #[derive(Clone, Debug)]
@@ -389,7 +390,8 @@ struct HeaderFieldState {
 }
 
 struct HeaderFooterStore<'a> {
-    raw_parts: BTreeMap<&'a str, &'a str>,
+    archive: &'a mut DocxArchive,
+    hf_parts: &'a BTreeSet<String>,
     part_rels: &'a BTreeMap<String, BTreeMap<String, (String, String)>>,
     media_policy: MediaPolicy,
     media_paths: &'a BTreeSet<String>,
@@ -413,31 +415,47 @@ impl<'a> HeaderFooterStore<'a> {
         if let Some(existing) = self.cache.get(part_name) {
             return Ok(Some(Arc::clone(existing)));
         }
-        let Some(&xml) = self.raw_parts.get(part_name) else {
+        if !self.hf_parts.contains(part_name) {
             return Ok(None);
-        };
+        }
         let part_path = format!("/{part_name}");
         let owner_dir = part_dir(part_name);
         let empty_rels = BTreeMap::new();
         let rels = self.part_rels.get(part_name).unwrap_or(&empty_rels);
         let mut warnings = Vec::new();
-        let parsed = Arc::new(parse_header_footer_once(
-            xml,
-            &part_path,
-            owner_dir,
-            rels,
-            self.source,
-            self.styles,
-            self.defaults,
-            self.theme,
-            self.media_policy,
-            self.media_paths,
-            self.binary_part_digests,
-            self.binary_part_formats,
-            &mut self.extra_resources,
-            &mut self.extra_links,
-            &mut warnings,
-        )?);
+        let styles = self.styles;
+        let defaults = self.defaults;
+        let theme = self.theme;
+        let source = self.source;
+        let media_policy = self.media_policy;
+        let media_paths = self.media_paths;
+        let binary_part_digests = self.binary_part_digests;
+        let binary_part_formats = self.binary_part_formats;
+        let extra_resources = &mut self.extra_resources;
+        let extra_links = &mut self.extra_links;
+        let Some(parsed_raw) = self.archive.with_xml_reader(part_name, |reader| {
+            parse_header_footer_once(
+                reader,
+                &part_path,
+                owner_dir,
+                rels,
+                source,
+                styles,
+                defaults,
+                theme,
+                media_policy,
+                media_paths,
+                binary_part_digests,
+                binary_part_formats,
+                extra_resources,
+                extra_links,
+                &mut warnings,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let parsed = Arc::new(parsed_raw);
         self.deferred_warnings.extend(warnings);
         self.cache.insert(part_name.to_owned(), Arc::clone(&parsed));
         Ok(Some(parsed))
@@ -478,13 +496,13 @@ pub fn parse_docx_with_media_policy_and_budget(
             format: source.format(),
         });
     }
-    let mut archive = DocxArchive::open_with_budget(source.bytes(), budget)?;
+    let mut archive = DocxArchive::open_from_source(Arc::clone(source.source()), budget)?;
     parse_docx_from_archive(source, &mut archive, media_policy)
 }
 
 pub fn parse_docx_from_archive(
     source: &DocumentSource,
-    archive: &mut DocxArchive<'_>,
+    archive: &mut DocxArchive,
     media_policy: MediaPolicy,
 ) -> Result<Document, DocsightError> {
     if source.format() != DocumentFormat::Docx {
@@ -493,21 +511,42 @@ pub fn parse_docx_from_archive(
             format: source.format(),
         });
     }
-    let parts = archive.read_parts(media_policy)?;
-    let doc_dir = part_dir(&parts.document_path);
-    let doc_prefix = format!("/{}", parts.document_path);
-    let rels = parse_relationships(parts.rels.as_deref(), doc_dir)?;
-    let mut part_rels_map: BTreeMap<String, BTreeMap<String, (String, String)>> = BTreeMap::new();
-    for (owner_part, xml) in &parts.part_rels {
-        part_rels_map.insert(
-            owner_part.clone(),
-            parse_relationships(Some(xml.as_str()), part_dir(owner_part))?,
-        );
-    }
-    let even_and_odd = even_and_odd_headers(parts.settings.as_deref())?;
-    let theme = parse_theme(parts.theme.as_deref())?;
-    let font_table = parse_font_table(parts.font_table.as_deref())?;
-    let custom_xml_parts: Vec<CustomXmlPart> = parts
+    let manifest = archive.read_manifest(media_policy)?;
+    let doc_dir = part_dir(&manifest.document_path);
+    let doc_prefix = format!("/{}", manifest.document_path);
+    let rels = &manifest.doc_rels;
+    let part_rels_map = &manifest.part_rels;
+    let even_and_odd = match manifest.settings_path.as_deref() {
+        Some(path) => match archive.open_xml_part(path)? {
+            Some(mut part) => {
+                let result = even_and_odd_headers(part.reader());
+                part.finish_with(result)?
+            }
+            None => false,
+        },
+        None => false,
+    };
+    let theme = match manifest.theme_path.as_deref() {
+        Some(path) => match archive.open_xml_part(path)? {
+            Some(mut part) => {
+                let result = parse_theme(part.reader());
+                part.finish_with(result)?
+            }
+            None => Theme::default(),
+        },
+        None => Theme::default(),
+    };
+    let font_table = match manifest.font_table_path.as_deref() {
+        Some(path) => match archive.open_xml_part(path)? {
+            Some(mut part) => {
+                let result = parse_font_table(part.reader());
+                part.finish_with(result)?
+            }
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let custom_xml_parts: Vec<CustomXmlPart> = manifest
         .custom_xml_digests
         .iter()
         .map(|(path, sha256)| CustomXmlPart {
@@ -516,30 +555,23 @@ pub fn parse_docx_from_archive(
         })
         .collect();
     let mut rounded_measures = 0_usize;
-    let (styles, paragraph_defaults) =
-        parse_styles_and_defaults(parts.styles.as_deref(), &theme, &mut rounded_measures)?;
-    let numbering = parse_numbering(parts.numbering.as_deref(), &theme)?;
-
-    let mut raw_hf_parts: BTreeMap<&str, &str> = BTreeMap::new();
-    for (name, xml) in parts.headers.iter().chain(&parts.footers) {
-        raw_hf_parts.insert(name.as_str(), xml.as_str());
-    }
-    let mut hf_store = HeaderFooterStore {
-        raw_parts: raw_hf_parts,
-        part_rels: &part_rels_map,
-        media_policy,
-        media_paths: &parts.media_paths,
-        binary_part_digests: &parts.binary_part_digests,
-        binary_part_formats: &parts.binary_part_formats,
-        cache: BTreeMap::new(),
-        deferred_warnings: Vec::new(),
-        extra_resources: Vec::new(),
-        extra_links: Vec::new(),
-        source,
-        styles: &styles,
-        defaults: &paragraph_defaults,
-        theme: &theme,
+    let (styles, paragraph_defaults) = match manifest.styles_path.as_deref() {
+        Some(path) => archive
+            .with_xml_reader(path, |reader| {
+                parse_styles_and_defaults(reader, &theme, &mut rounded_measures)
+            })?
+            .unwrap_or_default(),
+        None => (ResolvedStyles::default(), ParagraphDefaults::default()),
     };
+    let numbering = match manifest.numbering_path.as_deref() {
+        Some(path) => archive
+            .with_xml_reader(path, |reader| parse_numbering(reader, &theme))?
+            .unwrap_or_default(),
+        None => NumberingDefinitions::default(),
+    };
+
+    let mut hf_parts: BTreeSet<String> = manifest.header_paths.clone();
+    hf_parts.extend(manifest.footer_paths.iter().cloned());
 
     let mut blocks = Vec::new();
     let mut sections = Vec::new();
@@ -548,20 +580,20 @@ pub fn parse_docx_from_archive(
     let mut links = Vec::new();
     preserve_inert_parts(
         source,
-        &parts.inert_part_digests,
+        &manifest.inert_part_digests,
         &mut resources,
         &mut warnings,
     )?;
 
     let mut body_ctx = BodyContext {
         source,
-        document_path: &parts.document_path,
+        document_path: &manifest.document_path,
         doc_dir,
-        rels: &rels,
+        rels,
         media_policy,
-        media_paths: &parts.media_paths,
-        binary_part_digests: &parts.binary_part_digests,
-        binary_part_formats: &parts.binary_part_formats,
+        media_paths: &manifest.media_paths,
+        binary_part_digests: &manifest.binary_part_digests,
+        binary_part_formats: &manifest.binary_part_formats,
         resources: &mut resources,
         links: &mut links,
         link_counter: 0,
@@ -575,8 +607,7 @@ pub fn parse_docx_from_archive(
         warnings: &mut warnings,
     };
 
-    let mut reader = XmlReader::new(&parts.document);
-    let mut found_body = false;
+    let mut pending_sections: Vec<(SectionSpec, String, Option<ObjectId>)> = Vec::new();
     let mut body_open = false;
     let mut sdt_stack: Vec<usize> = Vec::new();
     let mut custom_xml_stack: Vec<usize> = Vec::new();
@@ -595,278 +626,268 @@ pub fn parse_docx_from_archive(
         numbering: &numbering,
         theme: &theme,
         drawing_ctx: Some(TableDrawingContext {
-            document_path: &parts.document_path,
+            document_path: &manifest.document_path,
             doc_dir,
-            rels: &rels,
+            rels,
             media_policy,
-            media_paths: &parts.media_paths,
-            binary_part_digests: &parts.binary_part_digests,
-            binary_part_formats: &parts.binary_part_formats,
+            media_paths: &manifest.media_paths,
+            binary_part_digests: &manifest.binary_part_digests,
+            binary_part_formats: &manifest.binary_part_formats,
         }),
     };
 
-    loop {
-        let event = reader.next_event()?;
-        if !body_open {
-            match event {
-                XmlEvent::Start(el) => {
-                    rounded_measures += count_element_rounded_measures(&el);
-                    if !found_body && el.has_name(W_NS, "body") {
-                        found_body = true;
-                        body_open = true;
+    let found_body = archive
+        .with_xml_reader(&manifest.document_path, |reader| {
+            let mut found_body = false;
+            loop {
+                let event = reader.next_event()?;
+                if !body_open {
+                    match event {
+                        XmlEvent::Start(el) => {
+                            rounded_measures += count_element_rounded_measures(&el);
+                            if !found_body && el.has_name(W_NS, "body") {
+                                found_body = true;
+                                body_open = true;
+                            }
+                        }
+                        XmlEvent::Empty(el) => {
+                            rounded_measures += count_element_rounded_measures(&el);
+                            if !found_body && el.has_name(W_NS, "body") {
+                                found_body = true;
+                            }
+                        }
+                        XmlEvent::End { .. } | XmlEvent::Text(_) => {}
+                        XmlEvent::Eof => break,
                     }
+                    continue;
                 }
-                XmlEvent::Empty(el) => {
-                    rounded_measures += count_element_rounded_measures(&el);
-                    if !found_body && el.has_name(W_NS, "body") {
-                        found_body = true;
-                    }
-                }
-                XmlEvent::End { .. } | XmlEvent::Text(_) => {}
-                XmlEvent::Eof => break,
-            }
-            continue;
-        }
 
-        let (el, is_empty) = match event {
-            XmlEvent::Start(el) => (el, false),
-            XmlEvent::Empty(el) => (el, true),
-            XmlEvent::End { name, .. } => {
-                if name.has_name(W_NS, "customXml") && !custom_xml_stack.is_empty() {
-                    custom_xml_stack.pop();
-                } else if (name.has_name(W_NS, "ins")
-                    || name.has_name(W_NS, "del")
-                    || name.has_name(W_NS, "moveFrom")
-                    || name.has_name(W_NS, "moveTo"))
-                    && body_rev_depth > 0
+                let (el, is_empty) = match event {
+                    XmlEvent::Start(el) => (el, false),
+                    XmlEvent::Empty(el) => (el, true),
+                    XmlEvent::End { name, .. } => {
+                        if name.has_name(W_NS, "customXml") && !custom_xml_stack.is_empty() {
+                            custom_xml_stack.pop();
+                        } else if (name.has_name(W_NS, "ins")
+                            || name.has_name(W_NS, "del")
+                            || name.has_name(W_NS, "moveFrom")
+                            || name.has_name(W_NS, "moveTo"))
+                            && body_rev_depth > 0
+                        {
+                            body_rev_depth -= 1;
+                        } else if let Some(depth) = sdt_stack.last_mut() {
+                            if *depth == 0 {
+                                sdt_stack.pop();
+                            } else {
+                                *depth -= 1;
+                            }
+                        } else {
+                            body_open = false;
+                        }
+                        continue;
+                    }
+                    XmlEvent::Text(_) => continue,
+                    XmlEvent::Eof => break,
+                };
+                rounded_measures += count_element_rounded_measures(&el);
+                count_tracked_change(&el, &mut insertions, &mut deletions);
+                record_outside_tracked_change(&el, &mut body_ctx.tracked_records);
+
+                if tracked_change_kind(&el).is_some() {
+                    if !is_empty {
+                        body_rev_depth += 1;
+                    }
+                    continue;
+                }
+                if el.has_name(W_NS, "customXml") {
+                    if !is_empty {
+                        custom_xml_stack.push(0);
+                    }
+                    continue;
+                }
+                if el.has_name(W_NS, "customXmlPr") && !custom_xml_stack.is_empty() {
+                    if !is_empty {
+                        skip_element(reader)?;
+                    }
+                    continue;
+                }
+                if el.has_name(W_NS, "sdt") {
+                    if !is_empty {
+                        sdt_stack.push(0);
+                    }
+                    continue;
+                }
+                if el.has_name(W_NS, "sdtContent") && !sdt_stack.is_empty() {
+                    if !is_empty && let Some(depth) = sdt_stack.last_mut() {
+                        *depth += 1;
+                    }
+                    continue;
+                }
+                if (el.has_name(W_NS, "sdtPr") || el.has_name(W_NS, "sdtEndPr"))
+                    && !sdt_stack.is_empty()
                 {
-                    body_rev_depth -= 1;
-                } else if let Some(depth) = sdt_stack.last_mut() {
-                    if *depth == 0 {
-                        sdt_stack.pop();
-                    } else {
-                        *depth -= 1;
+                    if !is_empty {
+                        skip_element(reader)?;
                     }
-                } else {
-                    body_open = false;
+                    continue;
                 }
-                continue;
-            }
-            XmlEvent::Text(_) => continue,
-            XmlEvent::Eof => break,
-        };
-        rounded_measures += count_element_rounded_measures(&el);
-        count_tracked_change(&el, &mut insertions, &mut deletions);
-        record_outside_tracked_change(&el, &mut body_ctx.tracked_records);
+                if el.has_name(W_NS, "bookmarkStart") {
+                    if let (Some(id), Some(name)) = (
+                        el.attr_ns_or_local(W_NS, "id"),
+                        el.attr_ns_or_local(W_NS, "name"),
+                    ) {
+                        body_ctx
+                            .pending_bookmarks
+                            .push((id.to_owned(), name.to_owned()));
+                    }
+                    if !is_empty {
+                        skip_element(reader)?;
+                    }
+                    continue;
+                }
+                if el.has_name(W_NS, "bookmarkEnd") {
+                    if !is_empty {
+                        skip_element(reader)?;
+                    }
+                    continue;
+                }
 
-        if tracked_change_kind(&el).is_some() {
-            if !is_empty {
-                body_rev_depth += 1;
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "customXml") {
-            if !is_empty {
-                custom_xml_stack.push(0);
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "customXmlPr") && !custom_xml_stack.is_empty() {
-            if !is_empty {
-                skip_element(&mut reader)?;
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "sdt") {
-            if !is_empty {
-                sdt_stack.push(0);
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "sdtContent") && !sdt_stack.is_empty() {
-            if !is_empty && let Some(depth) = sdt_stack.last_mut() {
-                *depth += 1;
-            }
-            continue;
-        }
-        if (el.has_name(W_NS, "sdtPr") || el.has_name(W_NS, "sdtEndPr")) && !sdt_stack.is_empty() {
-            if !is_empty {
-                skip_element(&mut reader)?;
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "bookmarkStart") {
-            if let (Some(id), Some(name)) = (
-                el.attr_ns_or_local(W_NS, "id"),
-                el.attr_ns_or_local(W_NS, "name"),
-            ) {
-                body_ctx
-                    .pending_bookmarks
-                    .push((id.to_owned(), name.to_owned()));
-            }
-            if !is_empty {
-                skip_element(&mut reader)?;
-            }
-            continue;
-        }
-        if el.has_name(W_NS, "bookmarkEnd") {
-            if !is_empty {
-                skip_element(&mut reader)?;
-            }
-            continue;
-        }
-
-        if el.has_name(W_NS, "p") {
-            paragraph_index = paragraph_index
-                .checked_add(1)
-                .ok_or_else(block_count_error)?;
-            let paragraph_path = format!("{doc_prefix}::body/p[{paragraph_index}]");
-            let streamed = stream_paragraph(
-                &mut reader,
-                is_empty,
-                &paragraph_path,
-                source,
-                &styles,
-                &paragraph_defaults,
-                &numbering,
-                &theme,
-                &mut reading_order,
-                Some(&mut body_ctx),
-                &mut rounded_measures,
-                &mut insertions,
-                &mut deletions,
-            )?;
-            body_ctx.warnings.extend(streamed.warnings);
-            if let Some(first_block) = streamed.blocks.first() {
-                for (bm_id, bm_name) in body_ctx.pending_bookmarks.drain(..) {
-                    body_ctx.bookmarks.push(Bookmark {
-                        id: bm_id,
-                        name: bm_name,
-                        block_id: Some(first_block.id),
+                if el.has_name(W_NS, "p") {
+                    paragraph_index = paragraph_index
+                        .checked_add(1)
+                        .ok_or_else(block_count_error)?;
+                    let paragraph_path = format!("{doc_prefix}::body/p[{paragraph_index}]");
+                    let streamed = stream_paragraph(
+                        reader,
+                        is_empty,
+                        &paragraph_path,
+                        source,
+                        &styles,
+                        &paragraph_defaults,
+                        &numbering,
+                        &theme,
+                        &mut reading_order,
+                        Some(&mut body_ctx),
+                        &mut rounded_measures,
+                        &mut insertions,
+                        &mut deletions,
+                    )?;
+                    body_ctx.warnings.extend(streamed.warnings);
+                    if let Some(first_block) = streamed.blocks.first() {
+                        for (bm_id, bm_name) in body_ctx.pending_bookmarks.drain(..) {
+                            body_ctx.bookmarks.push(Bookmark {
+                                id: bm_id,
+                                name: bm_name,
+                                block_id: Some(first_block.id),
+                                page: None,
+                            });
+                        }
+                    }
+                    blocks.extend(streamed.blocks);
+                    if let Some(spec) = streamed.section_spec {
+                        let source_path = format!("{paragraph_path}/pPr/sectPr");
+                        let last_block_id = section_last_block(&blocks, section_start_block);
+                        pending_sections.push((spec, source_path, last_block_id));
+                        section_start_block = blocks.len();
+                    }
+                } else if el.has_name(W_NS, "tbl") {
+                    table_index = table_index.checked_add(1).ok_or_else(block_count_error)?;
+                    reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
+                    let source_path = format!("{doc_prefix}::body/tbl[{table_index}]");
+                    let mut table_out = TableBodyOut {
+                        bookmarks: &mut body_ctx.bookmarks,
+                        revisions: &mut body_ctx.tracked_records,
+                        resources: body_ctx.resources,
+                        figure_index: &mut body_ctx.figure_index,
+                        footnote_anchors: &mut body_ctx.footnote_anchors,
+                        endnote_anchors: &mut body_ctx.endnote_anchors,
+                        comment_anchors: &mut body_ctx.comment_anchors,
+                    };
+                    let (id, table_block, span) = stream_table_at(
+                        reader,
+                        is_empty,
+                        source_path,
+                        source,
+                        0,
+                        &table_ctx,
+                        None,
+                        Some(&mut table_out),
+                        body_ctx.warnings,
+                        &mut rounded_measures,
+                        &mut insertions,
+                        &mut deletions,
+                    )?;
+                    for (bm_id, bm_name) in body_ctx.pending_bookmarks.drain(..) {
+                        body_ctx.bookmarks.push(Bookmark {
+                            id: bm_id,
+                            name: bm_name,
+                            block_id: Some(id),
+                            page: None,
+                        });
+                    }
+                    blocks.push(Block {
+                        id,
+                        kind: BlockKind::Table,
                         page: None,
+                        bbox: None,
+                        z_index: 0,
+                        reading_order,
+                        source: span,
+                        confidence: 1.0,
+                        flags: LayoutFlags::default(),
+                        format: Default::default(),
+                        continuations: Vec::new(),
+                        inline_runs: Vec::new(),
+                        content: BlockContent::Table(table_block),
                     });
+                } else if el.has_name(W_NS, "sectPr") {
+                    body_section_index = body_section_index
+                        .checked_add(1)
+                        .ok_or_else(block_count_error)?;
+                    let spec = if is_empty {
+                        SectionSpec::default()
+                    } else {
+                        stream_section_spec(reader, &mut rounded_measures)?
+                    };
+                    let source_path = format!("{doc_prefix}::body/sectPr[{body_section_index}]");
+                    let last_block_id = section_last_block(&blocks, section_start_block);
+                    pending_sections.push((spec, source_path, last_block_id));
+                    section_start_block = blocks.len();
+                } else {
+                    unknown_index = unknown_index.checked_add(1).ok_or_else(block_count_error)?;
+                    reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
+                    let raw_tag = el.name.local.clone();
+                    let child_names = if is_empty {
+                        BTreeSet::new()
+                    } else {
+                        stream_unknown_children(
+                            reader,
+                            &mut rounded_measures,
+                            &mut insertions,
+                            &mut deletions,
+                            Some(&mut body_ctx.tracked_records),
+                        )?
+                    };
+                    blocks.push(build_unknown_body_element(
+                        raw_tag,
+                        child_names,
+                        unknown_index,
+                        source,
+                        &doc_prefix,
+                        reading_order,
+                        body_ctx.warnings,
+                    )?);
                 }
             }
-            blocks.extend(streamed.blocks);
-            if let Some(spec) = streamed.section_spec {
-                let source_path = format!("{paragraph_path}/pPr/sectPr");
-                push_section(
-                    spec,
-                    &source_path,
-                    &blocks,
-                    &mut section_start_block,
-                    &mut sections,
-                    source,
-                    doc_dir,
-                    &rels,
-                    even_and_odd,
-                    &mut hf_store,
-                    body_ctx.warnings,
-                )?;
-            }
-        } else if el.has_name(W_NS, "tbl") {
-            table_index = table_index.checked_add(1).ok_or_else(block_count_error)?;
-            reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-            let source_path = format!("{doc_prefix}::body/tbl[{table_index}]");
-            let mut table_out = TableBodyOut {
-                bookmarks: &mut body_ctx.bookmarks,
-                revisions: &mut body_ctx.tracked_records,
-                resources: body_ctx.resources,
-                figure_index: &mut body_ctx.figure_index,
-                footnote_anchors: &mut body_ctx.footnote_anchors,
-                endnote_anchors: &mut body_ctx.endnote_anchors,
-                comment_anchors: &mut body_ctx.comment_anchors,
-            };
-            let (id, table_block, span) = stream_table_at(
-                &mut reader,
-                is_empty,
-                source_path,
-                source,
-                0,
-                &table_ctx,
-                None,
-                Some(&mut table_out),
-                body_ctx.warnings,
-                &mut rounded_measures,
-                &mut insertions,
-                &mut deletions,
-            )?;
-            for (bm_id, bm_name) in body_ctx.pending_bookmarks.drain(..) {
-                body_ctx.bookmarks.push(Bookmark {
-                    id: bm_id,
-                    name: bm_name,
-                    block_id: Some(id),
-                    page: None,
-                });
-            }
-            blocks.push(Block {
-                id,
-                kind: BlockKind::Table,
-                page: None,
-                bbox: None,
-                z_index: 0,
-                reading_order,
-                source: span,
-                confidence: 1.0,
-                flags: LayoutFlags::default(),
-                format: Default::default(),
-                continuations: Vec::new(),
-                inline_runs: Vec::new(),
-                content: BlockContent::Table(table_block),
-            });
-        } else if el.has_name(W_NS, "sectPr") {
-            body_section_index = body_section_index
-                .checked_add(1)
-                .ok_or_else(block_count_error)?;
-            let spec = if is_empty {
-                SectionSpec::default()
-            } else {
-                stream_section_spec(&mut reader, &mut rounded_measures)?
-            };
-            let source_path = format!("{doc_prefix}::body/sectPr[{body_section_index}]");
-            push_section(
-                spec,
-                &source_path,
-                &blocks,
-                &mut section_start_block,
-                &mut sections,
-                source,
-                doc_dir,
-                &rels,
-                even_and_odd,
-                &mut hf_store,
-                body_ctx.warnings,
-            )?;
-        } else {
-            unknown_index = unknown_index.checked_add(1).ok_or_else(block_count_error)?;
-            reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
-            let raw_tag = el.name.local.to_owned();
-            let child_names = if is_empty {
-                BTreeSet::new()
-            } else {
-                stream_unknown_children(
-                    &mut reader,
-                    &mut rounded_measures,
-                    &mut insertions,
-                    &mut deletions,
-                    Some(&mut body_ctx.tracked_records),
-                )?
-            };
-            blocks.push(build_unknown_body_element(
-                raw_tag,
-                child_names,
-                unknown_index,
-                source,
-                &doc_prefix,
-                reading_order,
-                body_ctx.warnings,
-            )?);
-        }
-    }
+            Ok(found_body)
+        })?
+        .ok_or_else(|| DocsightError::MalformedDocument {
+            message: format!("required OOXML part is missing: {}", manifest.document_path),
+        })?;
 
     if !found_body {
         return Err(DocsightError::MalformedDocument {
-            message: format!("{} has no w:body", parts.document_path),
+            message: format!("{} has no w:body", manifest.document_path),
         });
     }
 
@@ -883,6 +904,48 @@ pub fn parse_docx_from_archive(
         });
     }
     let tracked_records = std::mem::take(&mut body_ctx.tracked_records);
+
+    let mut hf_store = HeaderFooterStore {
+        archive,
+        hf_parts: &hf_parts,
+        part_rels: part_rels_map,
+        media_policy,
+        media_paths: &manifest.media_paths,
+        binary_part_digests: &manifest.binary_part_digests,
+        binary_part_formats: &manifest.binary_part_formats,
+        cache: BTreeMap::new(),
+        deferred_warnings: Vec::new(),
+        extra_resources: Vec::new(),
+        extra_links: Vec::new(),
+        source,
+        styles: &styles,
+        defaults: &paragraph_defaults,
+        theme: &theme,
+    };
+    for (spec, source_path, last_block_id) in pending_sections {
+        let location = SectionLocation {
+            index: next_section_index(&sections)?,
+            source_path: &source_path,
+            last_block_id,
+        };
+        let section = build_section(
+            spec,
+            location,
+            sections.last(),
+            source,
+            doc_dir,
+            rels,
+            even_and_odd,
+            &mut |part_name| hf_store.resolve(part_name),
+            &mut warnings,
+        )?;
+        sections.push(section);
+    }
+
+    let mut extra_resources = std::mem::take(&mut hf_store.extra_resources);
+    let mut extra_links = std::mem::take(&mut hf_store.extra_links);
+    let mut hf_warnings = std::mem::take(&mut hf_store.deferred_warnings);
+    drop(hf_store);
 
     if rounded_measures > 0 {
         warnings.push(Diagnostic::warning(
@@ -917,97 +980,121 @@ pub fn parse_docx_from_archive(
         )?);
     }
 
-    for resource in hf_store.extra_resources.drain(..) {
+    for resource in extra_resources.drain(..) {
         if !resources.iter().any(|existing| existing.id == resource.id) {
             resources.push(resource);
         }
     }
-    links.append(&mut hf_store.extra_links);
+    links.append(&mut extra_links);
 
     let empty_rels = BTreeMap::new();
-    let fn_path = parts
+    let fn_path = manifest
         .footnotes_path
         .as_deref()
         .unwrap_or("word/footnotes.xml");
     let fn_rels = part_rels_map.get(fn_path).unwrap_or(&empty_rels);
-    blocks.extend(parse_notes(
-        parts.footnotes.as_deref(),
-        fn_path,
-        part_dir(fn_path),
-        fn_rels,
-        source,
-        "footnote",
-        NoteKind::Footnote,
-        &mut reading_order,
-        &footnote_anchors,
-        media_policy,
-        &parts.media_paths,
-        &parts.binary_part_digests,
-        &parts.binary_part_formats,
-        &mut resources,
-        &mut links,
-        &mut warnings,
-    )?);
+    if let Some(fn_blocks) = archive.with_xml_reader(fn_path, |reader| {
+        parse_notes(
+            reader,
+            fn_path,
+            part_dir(fn_path),
+            fn_rels,
+            source,
+            "footnote",
+            NoteKind::Footnote,
+            &mut reading_order,
+            &footnote_anchors,
+            media_policy,
+            &manifest.media_paths,
+            &manifest.binary_part_digests,
+            &manifest.binary_part_formats,
+            &mut resources,
+            &mut links,
+            &mut warnings,
+        )
+    })? {
+        blocks.extend(fn_blocks);
+    }
 
-    let en_path = parts
+    let en_path = manifest
         .endnotes_path
         .as_deref()
         .unwrap_or("word/endnotes.xml");
     let en_rels = part_rels_map.get(en_path).unwrap_or(&empty_rels);
-    blocks.extend(parse_notes(
-        parts.endnotes.as_deref(),
-        en_path,
-        part_dir(en_path),
-        en_rels,
-        source,
-        "endnote",
-        NoteKind::Endnote,
-        &mut reading_order,
-        &endnote_anchors,
-        media_policy,
-        &parts.media_paths,
-        &parts.binary_part_digests,
-        &parts.binary_part_formats,
-        &mut resources,
-        &mut links,
-        &mut warnings,
-    )?);
+    if let Some(en_blocks) = archive.with_xml_reader(en_path, |reader| {
+        parse_notes(
+            reader,
+            en_path,
+            part_dir(en_path),
+            en_rels,
+            source,
+            "endnote",
+            NoteKind::Endnote,
+            &mut reading_order,
+            &endnote_anchors,
+            media_policy,
+            &manifest.media_paths,
+            &manifest.binary_part_digests,
+            &manifest.binary_part_formats,
+            &mut resources,
+            &mut links,
+            &mut warnings,
+        )
+    })? {
+        blocks.extend(en_blocks);
+    }
 
-    let cmt_path = parts
+    let cmt_path = manifest
         .comments_path
         .as_deref()
         .unwrap_or("word/comments.xml");
     let cmt_rels = part_rels_map.get(cmt_path).unwrap_or(&empty_rels);
-    let comments = parse_comments(
-        parts.comments.as_deref(),
-        cmt_path,
-        part_dir(cmt_path),
-        cmt_rels,
-        source,
-        &comment_anchors,
-        media_policy,
-        &parts.media_paths,
-        &parts.binary_part_digests,
-        &parts.binary_part_formats,
-        &mut resources,
-        &mut links,
-        &mut warnings,
-    )?;
+    let comments = archive
+        .with_xml_reader(cmt_path, |reader| {
+            parse_comments(
+                reader,
+                cmt_path,
+                part_dir(cmt_path),
+                cmt_rels,
+                source,
+                &comment_anchors,
+                media_policy,
+                &manifest.media_paths,
+                &manifest.binary_part_digests,
+                &manifest.binary_part_formats,
+                &mut resources,
+                &mut links,
+                &mut warnings,
+            )
+        })?
+        .unwrap_or_default();
     let tracked_changes = TrackedChanges {
         insertions,
         deletions,
         records: tracked_records,
     };
 
-    warnings.append(&mut hf_store.deferred_warnings);
+    warnings.append(&mut hf_warnings);
     realize_numbering(&mut blocks, &numbering, &mut BTreeMap::new())?;
     let converted_styles = styles.exported();
 
-    let mut metadata = document_metadata(
-        parts.core_properties.as_deref(),
-        parts.extended_properties.as_deref(),
-    )?;
-    metadata.custom_properties = parse_custom_properties(parts.custom_properties.as_deref())?;
+    let mut metadata = DocumentMetadata::default();
+    if let Some(core_path) = manifest.core_path.as_deref() {
+        let _ = archive.with_xml_reader(core_path, |reader| {
+            parse_core_metadata(reader, &mut metadata)
+        })?;
+    }
+    if let Some(ext_path) = manifest.extended_path.as_deref() {
+        let _ = archive.with_xml_reader(ext_path, |reader| {
+            parse_extended_metadata(reader, &mut metadata)
+        })?;
+    }
+    if let Some(custom_path) = manifest.custom_path.as_deref()
+        && let Some(mut part) = archive.open_xml_part(custom_path)?
+    {
+        let result = parse_custom_properties(part.reader());
+        metadata.custom_properties = part.finish_with(result)?;
+    }
 
     let document = Document {
         version: IrVersion::current(),
@@ -1039,7 +1126,7 @@ pub fn parse_docx_from_archive(
     Ok(document)
 }
 
-fn record_outside_tracked_change(el: &StartElement<'_>, records: &mut Vec<TrackedChangeRecord>) {
+fn record_outside_tracked_change(el: &StartElement, records: &mut Vec<TrackedChangeRecord>) {
     if let Some(kind) = tracked_change_kind(el) {
         records.push(TrackedChangeRecord {
             id: el.attr_ns_or_local(W_NS, "id").unwrap_or("").to_owned(),
@@ -1052,7 +1139,7 @@ fn record_outside_tracked_change(el: &StartElement<'_>, records: &mut Vec<Tracke
     }
 }
 
-fn count_tracked_change(el: &StartElement<'_>, insertions: &mut usize, deletions: &mut usize) {
+fn count_tracked_change(el: &StartElement, insertions: &mut usize, deletions: &mut usize) {
     if el.name.namespace.as_deref() == Some(W_NS) {
         if el.name.local == "ins" || el.name.local == "moveTo" {
             *insertions += 1;
@@ -1062,7 +1149,7 @@ fn count_tracked_change(el: &StartElement<'_>, insertions: &mut usize, deletions
     }
 }
 
-fn skip_element(reader: &mut XmlReader<'_>) -> Result<(), DocsightError> {
+fn skip_element<R: BufRead>(reader: &mut XmlReader<R>) -> Result<(), DocsightError> {
     let mut depth = 1_usize;
     loop {
         match reader.next_event()? {
@@ -1083,8 +1170,8 @@ fn skip_element(reader: &mut XmlReader<'_>) -> Result<(), DocsightError> {
     }
 }
 
-fn stream_unknown_children(
-    reader: &mut XmlReader<'_>,
+fn stream_unknown_children<R: BufRead>(
+    reader: &mut XmlReader<R>,
     rounded_measures: &mut usize,
     insertions: &mut usize,
     deletions: &mut usize,
@@ -1116,7 +1203,7 @@ fn stream_unknown_children(
             record_outside_tracked_change(&el, records);
         }
         if depth == 1 {
-            child_names.insert(el.name.local.to_owned());
+            child_names.insert(el.name.local);
         }
         if !is_empty {
             depth += 1;
@@ -1124,91 +1211,89 @@ fn stream_unknown_children(
     }
 }
 
-fn document_metadata(
-    core_xml: Option<&str>,
-    extended_xml: Option<&str>,
-) -> Result<DocumentMetadata, DocsightError> {
-    let mut metadata = DocumentMetadata::default();
-    if let Some(xml) = core_xml {
-        let mut reader = XmlReader::new(xml);
-        let mut depth = 0_usize;
-        let mut active: Option<&'static str> = None;
-        let mut text = String::new();
-        loop {
-            match reader.next_event()? {
-                XmlEvent::Start(el) => {
-                    depth += 1;
-                    if depth == 2 && el.name.namespace.as_deref() == Some(DC_NS) {
-                        active = match el.name.local {
-                            "title" => Some("title"),
-                            "creator" => Some("creator"),
-                            "subject" => Some("subject"),
-                            _ => None,
-                        };
-                        text.clear();
-                    }
+fn parse_core_metadata<R: BufRead>(
+    reader: &mut XmlReader<R>,
+    metadata: &mut DocumentMetadata,
+) -> Result<(), DocsightError> {
+    let mut depth = 0_usize;
+    let mut active: Option<&'static str> = None;
+    let mut text = String::new();
+    loop {
+        match reader.next_event()? {
+            XmlEvent::Start(el) => {
+                depth += 1;
+                if depth == 2 && el.name.namespace.as_deref() == Some(DC_NS) {
+                    active = match el.name.local.as_str() {
+                        "title" => Some("title"),
+                        "creator" => Some("creator"),
+                        "subject" => Some("subject"),
+                        _ => None,
+                    };
+                    text.clear();
                 }
-                XmlEvent::Empty(_) => {}
-                XmlEvent::Text(chunk) => {
-                    if active.is_some() && depth == 2 {
-                        text.push_str(&chunk);
-                    }
+            }
+            XmlEvent::Empty(_) => {}
+            XmlEvent::Text(chunk) => {
+                if active.is_some() && depth == 2 {
+                    text.push_str(&chunk);
                 }
-                XmlEvent::End { .. } => {
-                    if depth == 2
-                        && let Some(field) = active.take()
-                    {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            match field {
-                                "title" => metadata.title = Some(trimmed.to_owned()),
-                                "creator" => metadata.author = Some(trimmed.to_owned()),
-                                "subject" => metadata.subject = Some(trimmed.to_owned()),
-                                _ => {}
-                            }
+            }
+            XmlEvent::End { .. } => {
+                if depth == 2
+                    && let Some(field) = active.take()
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        match field {
+                            "title" => metadata.title = Some(trimmed.to_owned()),
+                            "creator" => metadata.author = Some(trimmed.to_owned()),
+                            "subject" => metadata.subject = Some(trimmed.to_owned()),
+                            _ => {}
                         }
                     }
-                    depth = depth.saturating_sub(1);
                 }
-                XmlEvent::Eof => break,
+                depth = depth.saturating_sub(1);
             }
+            XmlEvent::Eof => return Ok(()),
         }
     }
-    if let Some(xml) = extended_xml {
-        let mut reader = XmlReader::new(xml);
-        let mut depth = 0_usize;
-        let mut in_app = false;
-        let mut text = String::new();
-        loop {
-            match reader.next_event()? {
-                XmlEvent::Start(el) => {
-                    depth += 1;
-                    if depth == 2 && el.has_name(EXTENDED_PROPERTIES_NS, "Application") {
-                        in_app = true;
-                        text.clear();
-                    }
+}
+
+fn parse_extended_metadata<R: BufRead>(
+    reader: &mut XmlReader<R>,
+    metadata: &mut DocumentMetadata,
+) -> Result<(), DocsightError> {
+    let mut depth = 0_usize;
+    let mut in_app = false;
+    let mut text = String::new();
+    loop {
+        match reader.next_event()? {
+            XmlEvent::Start(el) => {
+                depth += 1;
+                if depth == 2 && el.has_name(EXTENDED_PROPERTIES_NS, "Application") {
+                    in_app = true;
+                    text.clear();
                 }
-                XmlEvent::Empty(_) => {}
-                XmlEvent::Text(chunk) => {
-                    if in_app && depth == 2 {
-                        text.push_str(&chunk);
-                    }
-                }
-                XmlEvent::End { .. } => {
-                    if depth == 2 && in_app {
-                        in_app = false;
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            metadata.producer = Some(trimmed.to_owned());
-                        }
-                    }
-                    depth = depth.saturating_sub(1);
-                }
-                XmlEvent::Eof => break,
             }
+            XmlEvent::Empty(_) => {}
+            XmlEvent::Text(chunk) => {
+                if in_app && depth == 2 {
+                    text.push_str(&chunk);
+                }
+            }
+            XmlEvent::End { .. } => {
+                if depth == 2 && in_app {
+                    in_app = false;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        metadata.producer = Some(trimmed.to_owned());
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            XmlEvent::Eof => return Ok(()),
         }
     }
-    Ok(metadata)
 }
 
 fn preserve_inert_parts(
@@ -1244,41 +1329,6 @@ fn preserve_inert_parts(
             occurrences: None,
         });
     }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_section(
-    spec: SectionSpec,
-    source_path: &str,
-    blocks: &[Block],
-    section_start_block: &mut usize,
-    sections: &mut Vec<Section>,
-    source: &DocumentSource,
-    doc_dir: &str,
-    rels: &BTreeMap<String, (String, String)>,
-    even_and_odd: bool,
-    hf_store: &mut HeaderFooterStore<'_>,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<(), DocsightError> {
-    let location = SectionLocation {
-        index: next_section_index(sections)?,
-        source_path,
-        last_block_id: section_last_block(blocks, *section_start_block),
-    };
-    let section = build_section(
-        spec,
-        location,
-        sections.last(),
-        source,
-        doc_dir,
-        rels,
-        even_and_odd,
-        &mut |part_name| hf_store.resolve(part_name),
-        warnings,
-    )?;
-    sections.push(section);
-    *section_start_block = blocks.len();
     Ok(())
 }
 
@@ -1333,15 +1383,11 @@ pub(crate) fn normalize_internal_target(source_dir: &str, target: &str) -> Optio
     Some(segments.join("/"))
 }
 
-fn parse_relationships(
-    xml_opt: Option<&str>,
+pub(crate) fn parse_relationships_reader<R: BufRead>(
+    reader: &mut XmlReader<R>,
     source_dir: &str,
 ) -> Result<BTreeMap<String, (String, String)>, DocsightError> {
     let mut map = BTreeMap::new();
-    let Some(xml) = xml_opt else {
-        return Ok(map);
-    };
-    let mut reader = XmlReader::new(xml);
     loop {
         let el = match reader.next_event()? {
             XmlEvent::Start(el) | XmlEvent::Empty(el) => el,
@@ -1424,8 +1470,8 @@ struct DrawingFacts {
 }
 
 impl DrawingFacts {
-    fn observe(&mut self, el: &StartElement<'_>) {
-        match el.name.local {
+    fn observe(&mut self, el: &StartElement) {
+        match el.name.local.as_str() {
             "anchor" => {
                 self.is_anchor = true;
             }
@@ -1886,8 +1932,8 @@ fn register_part_image(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_notes(
-    xml_opt: Option<&str>,
+fn parse_notes<R: BufRead>(
+    reader: &mut XmlReader<R>,
     part_path: &str,
     owner_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
@@ -1905,11 +1951,7 @@ fn parse_notes(
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Block>, DocsightError> {
     let mut blocks = Vec::new();
-    let Some(xml) = xml_opt else {
-        return Ok(blocks);
-    };
     let part_prefix = format!("/{part_path}");
-    let mut reader = XmlReader::new(xml);
     let mut note_depth = 0_usize;
     let mut note_id: Option<String> = None;
     let mut paragraphs: Vec<String> = Vec::new();
@@ -2198,8 +2240,8 @@ fn push_note(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_comments(
-    xml_opt: Option<&str>,
+fn parse_comments<R: BufRead>(
+    reader: &mut XmlReader<R>,
     part_path: &str,
     owner_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
@@ -2214,11 +2256,7 @@ fn parse_comments(
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Comment>, DocsightError> {
     let mut comments = Vec::new();
-    let Some(xml) = xml_opt else {
-        return Ok(comments);
-    };
     let part_prefix = format!("/{part_path}");
-    let mut reader = XmlReader::new(xml);
     let mut depth = 0_usize;
     let mut current_meta: Option<(String, Option<String>, Option<String>)> = None;
     let mut paragraphs: Vec<String> = Vec::new();
@@ -2500,12 +2538,12 @@ fn build_unknown_body_element(
     })
 }
 
-fn simple_field_placeholder(el: &StartElement<'_>) -> Option<&'static str> {
+fn simple_field_placeholder(el: &StartElement) -> Option<&'static str> {
     el.attr_any_local("instr")
         .and_then(crate::sections::field_placeholder)
 }
 
-fn is_page_break_element(el: &StartElement<'_>) -> bool {
+fn is_page_break_element(el: &StartElement) -> bool {
     el.has_name(W_NS, "br")
         && el
             .attr_ns_or_local(W_NS, "type")
@@ -2544,7 +2582,7 @@ fn twips_value(value: &str) -> Option<(i64, bool)> {
     Some((rounded as i64, true))
 }
 
-pub(crate) fn count_element_rounded_measures(el: &StartElement<'_>) -> usize {
+pub(crate) fn count_element_rounded_measures(el: &StartElement) -> usize {
     if el.name.namespace.as_deref() != Some(W_NS) {
         return 0;
     }
@@ -2578,7 +2616,7 @@ pub(crate) fn twips_to_points(value: &str, field: &str) -> Result<f32, DocsightE
 }
 
 fn attr_points(
-    el: &StartElement<'_>,
+    el: &StartElement,
     names: &[&str],
     field: &str,
 ) -> Result<Option<f32>, DocsightError> {
@@ -2622,12 +2660,12 @@ fn parse_half_point_size_val(value: Option<&str>) -> Result<f32, DocsightError> 
 
 fn apply_paragraph_format_child(
     format: &mut ParagraphFormat,
-    el: &StartElement<'_>,
+    el: &StartElement,
 ) -> Result<(), DocsightError> {
     if el.name.namespace.as_deref() != Some(W_NS) {
         return Ok(());
     }
-    match el.name.local {
+    match el.name.local.as_str() {
         "contextualSpacing" => {
             format.contextual_spacing = Some(on_off_value(el.attr(W_NS, "val")));
         }
@@ -2689,7 +2727,7 @@ fn apply_paragraph_format_child(
 }
 
 fn parse_border_element(
-    el: &StartElement<'_>,
+    el: &StartElement,
     theme: &Theme,
 ) -> Result<Option<CellBorder>, DocsightError> {
     let style = el.attr(W_NS, "val").unwrap_or("single");
@@ -2729,13 +2767,13 @@ fn parse_border_element(
 
 fn apply_run_format_child(
     format: &mut RunFormat,
-    el: &StartElement<'_>,
+    el: &StartElement,
     theme: &Theme,
 ) -> Result<(), DocsightError> {
     if el.name.namespace.as_deref() != Some(W_NS) {
         return Ok(());
     }
-    match el.name.local {
+    match el.name.local.as_str() {
         "rFonts" => {
             let latin = el
                 .attr(W_NS, "ascii")
@@ -2857,8 +2895,8 @@ fn parse_outline_level_val(value: Option<&str>) -> Result<Option<u8>, DocsightEr
     ))
 }
 
-fn stream_paragraph_properties(
-    reader: &mut XmlReader<'_>,
+fn stream_paragraph_properties<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     allow_sect_pr: bool,
     theme: &Theme,
@@ -2902,7 +2940,7 @@ fn stream_paragraph_properties(
         };
         *rounded_measures += count_element_rounded_measures(&el);
         if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
-            match el.name.local {
+            match el.name.local.as_str() {
                 "pStyle" => {
                     if props.style_id.is_none() {
                         props.style_id = el.attr(W_NS, "val").map(str::to_owned);
@@ -2946,7 +2984,7 @@ fn stream_paragraph_properties(
                 }
             }
         } else if depth == 2 && in_p_bdr && el.name.namespace.as_deref() == Some(W_NS) {
-            let side = match el.name.local {
+            let side = match el.name.local.as_str() {
                 "top" => Some(0),
                 "right" | "end" => Some(1),
                 "bottom" => Some(2),
@@ -2983,7 +3021,7 @@ fn stream_paragraph_properties(
             && el.name.namespace.as_deref() == Some(W_NS)
             && let Some(num) = props.numbering.as_mut()
         {
-            match el.name.local {
+            match el.name.local.as_str() {
                 "numId" => num.num_id = el.attr(W_NS, "val").map(str::to_owned),
                 "ilvl" => {
                     num.level = el
@@ -3003,8 +3041,8 @@ fn stream_paragraph_properties(
     }
 }
 
-fn stream_run_properties(
-    reader: &mut XmlReader<'_>,
+fn stream_run_properties<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     theme: &Theme,
     rounded_measures: &mut usize,
@@ -3059,8 +3097,8 @@ struct TableProps {
     tbl_look: Option<TableLook>,
 }
 
-fn stream_cell_format_patch(
-    reader: &mut XmlReader<'_>,
+fn stream_cell_format_patch<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     theme: &Theme,
     rounded_measures: &mut usize,
@@ -3094,7 +3132,7 @@ fn stream_cell_format_patch(
         };
         *rounded_measures += count_element_rounded_measures(&el);
         if depth == 1 && el.name.namespace.as_deref() == Some(W_NS) {
-            match el.name.local {
+            match el.name.local.as_str() {
                 "tcMar" | "tblCellMar" => {
                     if !child_empty {
                         section = "mar";
@@ -3173,7 +3211,7 @@ fn stream_cell_format_patch(
         } else if depth == 2 && el.name.namespace.as_deref() == Some(W_NS) {
             match section {
                 "mar" => {
-                    let index = match el.name.local {
+                    let index = match el.name.local.as_str() {
                         "top" => Some(0),
                         "end" | "right" => Some(1),
                         "bottom" => Some(2),
@@ -3185,7 +3223,7 @@ fn stream_cell_format_patch(
                     }
                 }
                 "borders" => {
-                    let index = match el.name.local {
+                    let index = match el.name.local.as_str() {
                         "top" => Some(0),
                         "right" => Some(1),
                         "bottom" => Some(2),
@@ -3313,17 +3351,13 @@ fn merge_cell_patch(target: &mut CellFormatPatch, source: &CellFormatPatch) {
     }
 }
 
-fn parse_styles_and_defaults(
-    xml_opt: Option<&str>,
+fn parse_styles_and_defaults<R: BufRead>(
+    reader: &mut XmlReader<R>,
     theme: &Theme,
     rounded_measures: &mut usize,
 ) -> Result<(ResolvedStyles, ParagraphDefaults), DocsightError> {
-    let Some(xml) = xml_opt else {
-        return Ok((ResolvedStyles::default(), ParagraphDefaults::default()));
-    };
     let mut raw_styles: BTreeMap<String, StyleDefinition> = BTreeMap::new();
     let mut defaults = ParagraphDefaults::default();
-    let mut reader = XmlReader::new(xml);
     let mut depth = 0_usize;
     let mut in_doc_defaults = false;
     let mut default_section = "";
@@ -3391,25 +3425,19 @@ fn parse_styles_and_defaults(
             }
         } else if in_doc_defaults && depth == 3 && el.name.namespace.as_deref() == Some(W_NS) {
             if default_section == "p" && el.name.local == "pPr" {
-                let (props, _) = stream_paragraph_properties(
-                    &mut reader,
-                    is_empty,
-                    false,
-                    theme,
-                    rounded_measures,
-                )?;
+                let (props, _) =
+                    stream_paragraph_properties(reader, is_empty, false, theme, rounded_measures)?;
                 defaults.paragraph_format = props.paragraph_format;
                 defaults.layout_flags = props.layout_flags;
                 continue;
             } else if default_section == "r" && el.name.local == "rPr" {
-                let (_, fmt) =
-                    stream_run_properties(&mut reader, is_empty, theme, rounded_measures)?;
+                let (_, fmt) = stream_run_properties(reader, is_empty, theme, rounded_measures)?;
                 defaults.run_format = fmt;
                 continue;
             }
         } else if depth == 2 && active_style.is_some() && el.name.namespace.as_deref() == Some(W_NS)
         {
-            match el.name.local {
+            match el.name.local.as_str() {
                 "name" => {
                     if let Some((_, def)) = active_style.as_mut() {
                         def.name = el.attr(W_NS, "val").map(str::to_owned);
@@ -3422,7 +3450,7 @@ fn parse_styles_and_defaults(
                 }
                 "pPr" => {
                     let (props, _) = stream_paragraph_properties(
-                        &mut reader,
+                        reader,
                         is_empty,
                         false,
                         theme,
@@ -3438,7 +3466,7 @@ fn parse_styles_and_defaults(
                 }
                 "rPr" => {
                     let (_, fmt) =
-                        stream_run_properties(&mut reader, is_empty, theme, rounded_measures)?;
+                        stream_run_properties(reader, is_empty, theme, rounded_measures)?;
                     if let Some((_, def)) = active_style.as_mut() {
                         def.run_format = fmt;
                     }
@@ -3446,7 +3474,7 @@ fn parse_styles_and_defaults(
                 }
                 "tcPr" => {
                     let table_props =
-                        stream_cell_format_patch(&mut reader, is_empty, theme, rounded_measures)?;
+                        stream_cell_format_patch(reader, is_empty, theme, rounded_measures)?;
                     if let Some((_, def)) = active_style.as_mut() {
                         def.tc_patch = Some(table_props.patch);
                     }
@@ -3454,7 +3482,7 @@ fn parse_styles_and_defaults(
                 }
                 "tblPr" => {
                     let table_props =
-                        stream_cell_format_patch(&mut reader, is_empty, theme, rounded_measures)?;
+                        stream_cell_format_patch(reader, is_empty, theme, rounded_measures)?;
                     if let Some((_, def)) = active_style.as_mut() {
                         def.tbl_patch = Some(table_props.patch);
                     }
@@ -3473,8 +3501,7 @@ fn parse_styles_and_defaults(
             && el.name.namespace.as_deref() == Some(W_NS)
             && (el.name.local == "tcPr" || el.name.local == "tblPr")
         {
-            let table_props =
-                stream_cell_format_patch(&mut reader, is_empty, theme, rounded_measures)?;
+            let table_props = stream_cell_format_patch(reader, is_empty, theme, rounded_measures)?;
             if !table_props.patch.is_empty() {
                 let entry = def.tbl_style_prs.entry(cond_type.to_owned()).or_default();
                 merge_cell_patch(entry, &table_props.patch);
@@ -3496,7 +3523,7 @@ fn resolve_styles(
     let mut order = Vec::with_capacity(raw_styles.len());
     for style_id in raw_styles.keys() {
         let resolved = resolve_single_style(style_id, raw_styles)?;
-        map.insert(style_id.clone(), resolved);
+        map.insert(style_id.clone(), Arc::new(resolved));
         order.push(style_id.clone());
     }
     Ok(ResolvedStyles { map, order })
@@ -3599,18 +3626,14 @@ struct RawNumberDef {
     overrides: Vec<(u8, Option<u32>, Option<NumberingLevel>)>,
 }
 
-fn parse_numbering(
-    xml: Option<&str>,
+fn parse_numbering<R: BufRead>(
+    reader: &mut XmlReader<R>,
     theme: &Theme,
 ) -> Result<NumberingDefinitions, DocsightError> {
-    let Some(xml) = xml else {
-        return Ok(NumberingDefinitions::default());
-    };
-    let mut abstract_numbers: BTreeMap<String, BTreeMap<u8, NumberingLevel>> = BTreeMap::new();
+    let mut abstract_numbers: BTreeMap<String, BTreeMap<u8, Arc<NumberingLevel>>> = BTreeMap::new();
     let mut raw_nums: Vec<RawNumberDef> = Vec::new();
-    let mut reader = XmlReader::new(xml);
     let mut depth = 0_usize;
-    let mut current_abstract: Option<(String, BTreeMap<u8, NumberingLevel>)> = None;
+    let mut current_abstract: Option<(String, BTreeMap<u8, Arc<NumberingLevel>>)> = None;
     let mut current_lvl: Option<(u8, NumberingLevel)> = None;
     let mut current_num: Option<RawNumberDef> = None;
     let mut current_override: Option<(u8, Option<u32>, Option<NumberingLevel>)> = None;
@@ -3627,7 +3650,7 @@ fn parse_numbering(
                     && let Some((ilvl, def)) = current_lvl.take()
                     && let Some((_, levels)) = current_abstract.as_mut()
                 {
-                    levels.insert(ilvl, def);
+                    levels.insert(ilvl, Arc::new(def));
                 }
                 if depth == 4 && in_override_lvl && name.has_name(W_NS, "lvl") {
                     in_override_lvl = false;
@@ -3681,10 +3704,10 @@ fn parse_numbering(
                     if let Some((_, levels)) = current_abstract.as_mut() {
                         levels.insert(
                             level,
-                            NumberingLevel {
+                            Arc::new(NumberingLevel {
                                 start: 1,
                                 ..Default::default()
-                            },
+                            }),
                         );
                     }
                 } else {
@@ -3701,7 +3724,7 @@ fn parse_numbering(
                     && apply_numbering_lvl_child(
                         def,
                         &el,
-                        &mut reader,
+                        reader,
                         is_empty,
                         theme,
                         &mut dummy_rounded,
@@ -3780,14 +3803,7 @@ fn parse_numbering(
             } else if depth == 4
                 && in_override_lvl
                 && let Some((_, _, Some(def))) = current_override.as_mut()
-                && apply_numbering_lvl_child(
-                    def,
-                    &el,
-                    &mut reader,
-                    is_empty,
-                    theme,
-                    &mut dummy_rounded,
-                )?
+                && apply_numbering_lvl_child(def, &el, reader, is_empty, theme, &mut dummy_rounded)?
             {
                 continue;
             }
@@ -3806,12 +3822,12 @@ fn parse_numbering(
         numbers.insert(raw.num_id.clone(), abstract_id.clone());
         if let Some(abstract_levels) = abstract_numbers.get(&abstract_id) {
             for (level, definition) in abstract_levels {
-                levels.insert((raw.num_id.clone(), *level), definition.clone());
+                levels.insert((raw.num_id.clone(), *level), Arc::clone(definition));
             }
         }
         for (level, start_override, lvl_override) in raw.overrides {
             if let Some(custom_lvl) = lvl_override {
-                levels.insert((raw.num_id.clone(), level), custom_lvl);
+                levels.insert((raw.num_id.clone(), level), Arc::new(custom_lvl));
             }
             if let Some(start) = start_override {
                 let definition = levels
@@ -3819,22 +3835,22 @@ fn parse_numbering(
                     .ok_or_else(|| DocsightError::MalformedDocument {
                         message: "numbering start override has no level definition".to_owned(),
                     })?;
-                definition.start = start;
+                Arc::make_mut(definition).start = start;
             }
         }
     }
     Ok(NumberingDefinitions { numbers, levels })
 }
 
-fn apply_numbering_lvl_child(
+fn apply_numbering_lvl_child<R: BufRead>(
     def: &mut NumberingLevel,
-    el: &StartElement<'_>,
-    reader: &mut XmlReader<'_>,
+    el: &StartElement,
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     theme: &Theme,
     dummy_rounded: &mut usize,
 ) -> Result<bool, DocsightError> {
-    match el.name.local {
+    match el.name.local.as_str() {
         "numFmt" => {
             def.format = el.attr(W_NS, "val").map(str::to_owned);
             Ok(false)
@@ -4092,11 +4108,11 @@ struct StreamedParagraph {
     note_anchors: Vec<(u8, String)>,
 }
 
-fn tracked_change_kind(el: &StartElement<'_>) -> Option<TrackedChangeKind> {
+fn tracked_change_kind(el: &StartElement) -> Option<TrackedChangeKind> {
     if el.name.namespace.as_deref() != Some(W_NS) {
         return None;
     }
-    match el.name.local {
+    match el.name.local.as_str() {
         "ins" => Some(TrackedChangeKind::Insert),
         "del" => Some(TrackedChangeKind::Delete),
         "moveFrom" => Some(TrackedChangeKind::MoveFrom),
@@ -4110,8 +4126,8 @@ fn complex_fields_suppress_text(fields: &[OpenField]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_paragraph(
-    reader: &mut XmlReader<'_>,
+fn stream_paragraph<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     base_path: &str,
     source: &DocumentSource,
@@ -4127,7 +4143,6 @@ fn stream_paragraph(
 ) -> Result<StreamedParagraph, DocsightError> {
     let mut props = ParagraphProps::default();
     let mut section_spec = None;
-    let mut texts = vec![String::new()];
     let mut leading_page_break = false;
     let mut unknown = BTreeSet::new();
     let mut run_segments: Vec<Vec<RawRun>> = vec![Vec::new()];
@@ -4201,13 +4216,17 @@ fn stream_paragraph(
                                 buf.push_str(&chunk);
                             }
                         } else {
-                            if let Some(last) = texts.last_mut() {
-                                last.push_str(&chunk);
-                            }
                             if active_run_depth == 2
                                 && let Some(run) = active_run.as_mut()
                             {
                                 run.text_buf.push_str(&chunk);
+                            } else if let Some(seg) = run_segments.last_mut() {
+                                seg.push(RawRun {
+                                    text: chunk.clone(),
+                                    r_style: None,
+                                    direct_format: RunFormat::default(),
+                                    source_suffix: format!("t[{}]", seg.len() + 1),
+                                });
                             }
                             for (_, link) in &mut hyperlink_stack {
                                 link.text.push_str(&chunk);
@@ -4361,13 +4380,13 @@ fn stream_paragraph(
             }
 
             if depth_in_p == 0 {
-                if !KNOWN_PARAGRAPH_CHILDREN.contains(&el.name.local) {
+                if !KNOWN_PARAGRAPH_CHILDREN.contains(&el.name.local.as_str()) {
                     unknown.insert(format!("p/{}", el.name.local));
                 }
             } else if depth_in_p == 1
                 && let Some(parent_name) = tag_stack.last()
                 && RUN_CONTAINERS.contains(&parent_name.as_str())
-                && !KNOWN_RUN_CHILDREN.contains(&el.name.local)
+                && !KNOWN_RUN_CHILDREN.contains(&el.name.local.as_str())
             {
                 unknown.insert(format!("{parent_name}/{}", el.name.local));
             }
@@ -4426,14 +4445,14 @@ fn stream_paragraph(
                 }
             }
             if matches!(
-                el.name.local,
+                el.name.local.as_str(),
                 "footnoteReference" | "endnoteReference" | "commentRangeStart"
             ) && let Some(id) = el.attr_ns_or_local(W_NS, "id")
                 && id != "-1"
                 && id != "0"
             {
                 if let Some(ctx) = body_ctx.as_deref_mut() {
-                    let target = match el.name.local {
+                    let target = match el.name.local.as_str() {
                         "commentRangeStart" => &mut ctx.comment_anchors,
                         "footnoteReference" => &mut ctx.footnote_anchors,
                         _ => &mut ctx.endnote_anchors,
@@ -4442,7 +4461,7 @@ fn stream_paragraph(
                         .entry(id.to_owned())
                         .or_insert_with(|| base_path.to_owned());
                 } else {
-                    let kind = match el.name.local {
+                    let kind = match el.name.local.as_str() {
                         "footnoteReference" => 0_u8,
                         "endnoteReference" => 1_u8,
                         _ => 2_u8,
@@ -4539,9 +4558,6 @@ fn stream_paragraph(
                                 field.phase = FieldPhase::Result;
                                 field.placeholder = field_placeholder(&field.instruction);
                                 if let Some(placeholder) = field.placeholder {
-                                    if let Some(last) = texts.last_mut() {
-                                        last.push_str(placeholder);
-                                    }
                                     for (_, link) in &mut hyperlink_stack {
                                         link.text.push_str(placeholder);
                                     }
@@ -4568,9 +4584,6 @@ fn stream_paragraph(
                                 && field.phase == FieldPhase::Instruction
                                 && let Some(placeholder) = field_placeholder(&field.instruction)
                             {
-                                if let Some(last) = texts.last_mut() {
-                                    last.push_str(placeholder);
-                                }
                                 for (_, link) in &mut hyperlink_stack {
                                     link.text.push_str(placeholder);
                                 }
@@ -4609,9 +4622,6 @@ fn stream_paragraph(
                     }
                 } else if is_placeholder_fld {
                     if let Some(placeholder) = simple_field_placeholder(&el) {
-                        if let Some(last) = texts.last_mut() {
-                            last.push_str(placeholder);
-                        }
                         for (_, link) in &mut hyperlink_stack {
                             link.text.push_str(placeholder);
                         }
@@ -4668,13 +4678,17 @@ fn stream_paragraph(
                             buf.push('\t');
                         }
                     } else if !complex_fields_suppress_text(&complex_fields) {
-                        if let Some(last) = texts.last_mut() {
-                            last.push('\t');
-                        }
                         if active_run_depth == 1
                             && let Some(run) = active_run.as_mut()
                         {
                             run.text_buf.push('\t');
+                        } else if let Some(seg) = run_segments.last_mut() {
+                            seg.push(RawRun {
+                                text: "\t".to_owned(),
+                                r_style: None,
+                                direct_format: RunFormat::default(),
+                                source_suffix: format!("tab[{}]", seg.len() + 1),
+                            });
                         }
                         for (_, link) in &mut hyperlink_stack {
                             link.text.push('\t');
@@ -4689,13 +4703,17 @@ fn stream_paragraph(
                             buf.push('\u{2011}');
                         }
                     } else if !complex_fields_suppress_text(&complex_fields) {
-                        if let Some(last) = texts.last_mut() {
-                            last.push('\u{2011}');
-                        }
                         if active_run_depth == 1
                             && let Some(run) = active_run.as_mut()
                         {
                             run.text_buf.push('\u{2011}');
+                        } else if let Some(seg) = run_segments.last_mut() {
+                            seg.push(RawRun {
+                                text: "\u{2011}".to_owned(),
+                                r_style: None,
+                                direct_format: RunFormat::default(),
+                                source_suffix: format!("nbh[{}]", seg.len() + 1),
+                            });
                         }
                         for (_, link) in &mut hyperlink_stack {
                             link.text.push('\u{2011}');
@@ -4710,13 +4728,17 @@ fn stream_paragraph(
                             buf.push('\u{00AD}');
                         }
                     } else if !complex_fields_suppress_text(&complex_fields) {
-                        if let Some(last) = texts.last_mut() {
-                            last.push('\u{00AD}');
-                        }
                         if active_run_depth == 1
                             && let Some(run) = active_run.as_mut()
                         {
                             run.text_buf.push('\u{00AD}');
+                        } else if let Some(seg) = run_segments.last_mut() {
+                            seg.push(RawRun {
+                                text: "\u{00AD}".to_owned(),
+                                r_style: None,
+                                direct_format: RunFormat::default(),
+                                source_suffix: format!("shy[{}]", seg.len() + 1),
+                            });
                         }
                         for (_, link) in &mut hyperlink_stack {
                             link.text.push('\u{00AD}');
@@ -4724,30 +4746,24 @@ fn stream_paragraph(
                     }
                 } else if el.has_name(W_NS, "br") || el.has_name(W_NS, "cr") {
                     if is_page_break_element(&el) {
-                        let first_segment_empty = texts.len() == 1 && texts[0].trim().is_empty();
+                        if active_run_depth == 1
+                            && let Some(run) = active_run.as_mut()
+                            && !run.text_buf.is_empty()
+                            && let Some(seg) = run_segments.last_mut()
+                        {
+                            seg.push(RawRun {
+                                text: std::mem::take(&mut run.text_buf),
+                                r_style: run.r_style.clone(),
+                                direct_format: run.direct_format.clone(),
+                                source_suffix: format!("r[{}]", run.run_index),
+                            });
+                        }
+                        let first_segment_empty = run_segments.len() == 1
+                            && run_segments[0].iter().all(|r| r.text.trim().is_empty());
                         if first_segment_empty {
                             leading_page_break = true;
                         } else {
-                            texts.push(String::new());
-                        }
-                        if active_run_depth == 1
-                            && let Some(run) = active_run.as_mut()
-                        {
-                            if !run.text_buf.is_empty()
-                                && let Some(seg) = run_segments.last_mut()
-                            {
-                                seg.push(RawRun {
-                                    text: std::mem::take(&mut run.text_buf),
-                                    r_style: run.r_style.clone(),
-                                    direct_format: run.direct_format.clone(),
-                                    source_suffix: format!("r[{}]", run.run_index),
-                                });
-                            }
-                            let first_run_seg_empty = run_segments.len() == 1
-                                && run_segments[0].iter().all(|r| r.text.trim().is_empty());
-                            if !first_run_seg_empty {
-                                run_segments.push(Vec::new());
-                            }
+                            run_segments.push(Vec::new());
                         }
                     } else if complex_fields
                         .iter()
@@ -4757,13 +4773,17 @@ fn stream_paragraph(
                             buf.push('\n');
                         }
                     } else if !complex_fields_suppress_text(&complex_fields) {
-                        if let Some(last) = texts.last_mut() {
-                            last.push('\n');
-                        }
                         if active_run_depth == 1
                             && let Some(run) = active_run.as_mut()
                         {
                             run.text_buf.push('\n');
+                        } else if let Some(seg) = run_segments.last_mut() {
+                            seg.push(RawRun {
+                                text: "\n".to_owned(),
+                                r_style: None,
+                                direct_format: RunFormat::default(),
+                                source_suffix: format!("br[{}]", seg.len() + 1),
+                            });
                         }
                         for (_, link) in &mut hyperlink_stack {
                             link.text.push('\n');
@@ -4828,7 +4848,7 @@ fn stream_paragraph(
                         link.depth += 1;
                     }
                 }
-                tag_stack.push(el.name.local.to_owned());
+                tag_stack.push(el.name.local);
             }
         }
     }
@@ -4855,9 +4875,6 @@ fn stream_paragraph(
     if unclosed_field {
         for buf in complex_field_buffers {
             if !buf.is_empty() {
-                if let Some(last) = texts.last_mut() {
-                    last.push_str(&buf);
-                }
                 field_index += 1;
                 if let Some(seg) = run_segments.last_mut() {
                     seg.push(RawRun {
@@ -4872,16 +4889,13 @@ fn stream_paragraph(
     }
 
     let mut trailing_page_break = false;
-    if texts.len() > 1 && texts.last().is_some_and(|text| text.trim().is_empty()) {
-        texts.pop();
-        trailing_page_break = true;
-    }
     if run_segments.len() > 1
         && run_segments
             .last()
             .is_some_and(|segment| segment.iter().all(|run| run.text.trim().is_empty()))
     {
         run_segments.pop();
+        trailing_page_break = true;
     }
 
     let style_id = props.style_id;
@@ -4920,11 +4934,11 @@ fn stream_paragraph(
     }
 
     let unsupported: Vec<String> = unknown.into_iter().collect();
-    let segment_count = texts.len();
+    let segment_count = run_segments.len();
     let last_segment = segment_count.saturating_sub(1);
     let mut blocks = Vec::with_capacity(segment_count);
 
-    for (segment_index, text) in texts.into_iter().enumerate() {
+    for (segment_index, raw_runs) in run_segments.into_iter().enumerate() {
         *reading_order = reading_order.checked_add(1).ok_or_else(block_count_error)?;
         let source_path = if segment_index == 0 {
             base_path.to_owned()
@@ -4940,28 +4954,34 @@ fn stream_paragraph(
             flags.break_after = true;
         }
 
-        let inline_runs = run_segments
-            .get(segment_index)
-            .map(|raw_runs| {
-                raw_runs
-                    .iter()
-                    .map(|raw| {
-                        let mut format = base_run_format.clone();
-                        if let Some(r_style) = raw.r_style.as_deref()
-                            && let Some(resolved) = styles.get(r_style)
-                        {
-                            merge_run_format(&mut format, &resolved.run_format);
-                        }
-                        merge_run_format(&mut format, &raw.direct_format);
-                        InlineRun {
-                            text: raw.text.clone(),
-                            format,
-                            source: SourceSpan::new(format!("{base_path}/{}", raw.source_suffix)),
-                        }
-                    })
-                    .collect::<Vec<_>>()
+        let text = if raw_runs.len() == 1 {
+            raw_runs[0].text.clone()
+        } else {
+            let total_len = raw_runs.iter().map(|r| r.text.len()).sum();
+            let mut combined = String::with_capacity(total_len);
+            for raw in &raw_runs {
+                combined.push_str(&raw.text);
+            }
+            combined
+        };
+
+        let inline_runs = raw_runs
+            .into_iter()
+            .map(|raw| {
+                let mut format = base_run_format.clone();
+                if let Some(r_style) = raw.r_style.as_deref()
+                    && let Some(resolved) = styles.get(r_style)
+                {
+                    merge_run_format(&mut format, &resolved.run_format);
+                }
+                merge_run_format(&mut format, &raw.direct_format);
+                InlineRun {
+                    text: raw.text,
+                    format,
+                    source: SourceSpan::new(format!("{base_path}/{}", raw.source_suffix)),
+                }
             })
-            .unwrap_or_default();
+            .collect::<Vec<_>>();
 
         let (kind, prefix, content) = if let Some(level) = heading_level {
             (
@@ -5099,8 +5119,8 @@ fn warn_unsupported_run_content(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_table_at(
-    reader: &mut XmlReader<'_>,
+fn stream_table_at<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     source_path: String,
     source: &DocumentSource,
@@ -5847,8 +5867,8 @@ fn stream_table_at(
     ))
 }
 
-fn stream_table_grid_widths(
-    reader: &mut XmlReader<'_>,
+fn stream_table_grid_widths<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     rounded_measures: &mut usize,
 ) -> Result<Vec<f32>, DocsightError> {
@@ -5902,8 +5922,8 @@ fn stream_table_grid_widths(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_header_footer_once(
-    xml: &str,
+fn parse_header_footer_once<R: BufRead>(
+    reader: &mut XmlReader<R>,
     part: &str,
     owner_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
@@ -5919,7 +5939,6 @@ fn parse_header_footer_once(
     links: &mut Vec<Hyperlink>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<ParsedHeaderFooter, DocsightError> {
-    let mut reader = XmlReader::new(xml);
     let mut hstate = HeaderFieldState {
         fields: Vec::new(),
         cached_fields: BTreeSet::new(),
@@ -5959,7 +5978,7 @@ fn parse_header_footer_once(
 
     if !root_empty {
         stream_header_container(
-            &mut reader,
+            reader,
             part,
             owner_dir,
             rels,
@@ -5997,8 +6016,8 @@ fn parse_header_footer_once(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_header_container(
-    reader: &mut XmlReader<'_>,
+fn stream_header_container<R: BufRead>(
+    reader: &mut XmlReader<R>,
     part: &str,
     owner_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
@@ -6125,8 +6144,8 @@ fn stream_header_container(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_header_sdt(
-    reader: &mut XmlReader<'_>,
+fn stream_header_sdt<R: BufRead>(
+    reader: &mut XmlReader<R>,
     part: &str,
     owner_dir: &str,
     rels: &BTreeMap<String, (String, String)>,
@@ -6206,7 +6225,10 @@ fn stream_header_sdt(
     }
 }
 
-fn scan_for_data_binding(reader: &mut XmlReader<'_>, part: &str) -> Result<(), DocsightError> {
+fn scan_for_data_binding<R: BufRead>(
+    reader: &mut XmlReader<R>,
+    part: &str,
+) -> Result<(), DocsightError> {
     let mut depth = 1_usize;
     loop {
         match reader.next_event()? {
@@ -6242,8 +6264,8 @@ fn scan_for_data_binding(reader: &mut XmlReader<'_>, part: &str) -> Result<(), D
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_header_paragraph(
-    reader: &mut XmlReader<'_>,
+fn stream_header_paragraph<R: BufRead>(
+    reader: &mut XmlReader<R>,
     is_empty: bool,
     path: String,
     owner_dir: &str,
@@ -6264,9 +6286,9 @@ fn stream_header_paragraph(
     rounded_measures: &mut usize,
 ) -> Result<Block, DocsightError> {
     let mut props = ParagraphProps::default();
-    let mut tokens: Vec<(usize, RunFormat, String)> = Vec::new();
+    let mut tokens: Vec<(u64, RunFormat, String)> = Vec::new();
     let mut paragraph_text = String::new();
-    let mut active_run: Option<(usize, RunFormat, String)> = None;
+    let mut active_run: Option<(u64, RunFormat, String)> = None;
     let mut active_run_depth = 0_usize;
     let mut del_depth = 0_usize;
     let mut fld_skip_depth = 0_usize;
@@ -6310,7 +6332,7 @@ fn stream_header_paragraph(
                             if let Some((_, _, buf)) = active_run.as_mut() {
                                 buf.push_str(&chunk);
                             } else {
-                                tokens.push((0, RunFormat::default(), chunk.into_owned()));
+                                tokens.push((0, RunFormat::default(), chunk));
                             }
                         }
                     }
@@ -6442,7 +6464,7 @@ fn stream_header_paragraph(
             let mut started_run = false;
             if del_depth == 0 && fld_skip_depth == 0 {
                 let previous_len = paragraph_text.len();
-                match el.name.local {
+                match el.name.local.as_str() {
                     "r" if el.name.namespace.as_deref() == Some(W_NS) && active_run_depth == 0 => {
                         if !child_empty {
                             active_run = Some((el.start, RunFormat::default(), String::new()));
