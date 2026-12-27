@@ -301,3 +301,38 @@ fn docsight_sha256(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+#[test]
+fn streaming_proof_bundle_round_trip_never_materializes_pdf_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("docsight-stream-proof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let pdf_path = dir.join("sample.pdf");
+    std::fs::copy(fixture("sample_render.pdf"), &pdf_path)?;
+    let bundle_path = dir.join("proof.dse");
+    let source = DocumentSource::open_streaming(&pdf_path)?;
+    assert!(!source.is_materialized());
+    let request = RenderRequest {
+        target: RenderTarget::Page { page: 1 },
+        dpi: 36,
+    };
+    let prepared = PreparedDocument::open(&source, None)?;
+    let bundle =
+        create_proof_bundle_prepared(&prepared, &request, true, ArtifactLimits::default())?;
+    assert!(!source.is_materialized());
+    let written = bundle.write(&bundle_path)?;
+    assert!(!source.is_materialized());
+    let raw = std::fs::read(&bundle_path)?;
+    assert_eq!(written.bytes, raw.len() as u64);
+    assert_eq!(written.sha256, docsight_sha256(&raw));
+    let read = docsight_render::trace::read_proof_bundle(&bundle_path)?;
+    let verification = verify_proof_bundle(&read)?;
+    assert!(verification.valid);
+    assert!(verification.crop_verified);
+    assert_eq!(verification.bundle_sha256, written.sha256);
+    drop(read);
+    drop(source);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

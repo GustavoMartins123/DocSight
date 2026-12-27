@@ -8,7 +8,7 @@ use docsight_core::{ByteLru, DocsightError, Rect};
 pub const MIN_DPI: u16 = 36;
 pub const MAX_DPI: u16 = 600;
 pub const MAX_RASTER_PIXELS: u64 = 25_000_000;
-const MAX_FLATTENED_POINTS: usize = 1_000_000;
+pub const DEFAULT_BAND_HEIGHT: u32 = 256;
 const TILE_SIZE: i32 = 256;
 const GLYPH_CACHE_MAX_DPI: u16 = 300;
 const GLYPH_CACHE_MAX_PIXELS: usize = 65_536;
@@ -67,6 +67,286 @@ pub(crate) fn rasterize(
     )
 }
 
+pub(crate) struct PdfBandRasterizer<'a> {
+    commands: &'a [DisplayCommand],
+    text_runs: &'a [TextRun],
+    clip_arena: &'a ClipArena,
+    outline_arena: &'a OutlineArena,
+    width: u32,
+    height: u32,
+    canvas: Canvas,
+    #[cfg(test)]
+    seen_visible: Vec<bool>,
+}
+
+impl<'a> PdfBandRasterizer<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        commands: &'a [DisplayCommand],
+        text_runs: &'a [TextRun],
+        clip_arena: &'a ClipArena,
+        outline_arena: &'a OutlineArena,
+        page: Rect,
+        target: Rect,
+        dpi: u16,
+        max_raster_pixels: u64,
+        glyph_cache_bytes: usize,
+        initial_band_height: u32,
+    ) -> Result<Self, DocsightError> {
+        if dpi < MIN_DPI {
+            return Err(DocsightError::InvalidArgument {
+                message: format!("DPI must be at least {MIN_DPI}"),
+            });
+        }
+        if target.x0 < page.x0 || target.y0 < page.y0 || target.x1 > page.x1 || target.y1 > page.y1
+        {
+            return Err(DocsightError::InvalidArgument {
+                message: "crop rectangle must be fully inside the PDF page".to_owned(),
+            });
+        }
+        if initial_band_height == 0 {
+            return Err(DocsightError::InvalidArgument {
+                message: "raster band height must be at least 1 row".to_owned(),
+            });
+        }
+        let scale = f32::from(dpi) / 72.0;
+        let width = checked_dimension(target.width(), scale, "width")?;
+        let height = checked_dimension(target.height(), scale, "height")?;
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+        if pixels > max_raster_pixels {
+            return Err(raster_limit_with(max_raster_pixels));
+        }
+        let alloc_band_h = initial_band_height.min(height);
+        let band_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(alloc_band_h as usize))
+            .and_then(|count| count.checked_mul(3))
+            .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+        let mut band_pixels = Vec::new();
+        band_pixels
+            .try_reserve_exact(band_bytes)
+            .map_err(|_| raster_limit_with(max_raster_pixels))?;
+        band_pixels.resize(band_bytes, 255);
+        Ok(Self {
+            commands,
+            text_runs,
+            clip_arena,
+            outline_arena,
+            width,
+            height,
+            canvas: Canvas {
+                width,
+                band_y0: 0,
+                band_h: alloc_band_h,
+                pixels: band_pixels,
+                scale,
+                dpi,
+                offset_x: target.x0,
+                offset_y: target.y0,
+                fill_scratch: FillScratch::default(),
+                stroke_scratch: StrokeScratch::default(),
+                glyph_cache: GlyphBitmapCache::with_max_bytes(glyph_cache_bytes),
+                culled_commands: 0,
+            },
+            #[cfg(test)]
+            seen_visible: vec![false; commands.len()],
+        })
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn glyph_cache_bytes(&self) -> usize {
+        self.canvas.glyph_cache.current_bytes()
+    }
+
+    pub(crate) fn trim_caches_to_fraction(&mut self, retain_fraction: f64) -> usize {
+        self.canvas.glyph_cache.trim_to_fraction(retain_fraction)
+    }
+
+    pub(crate) fn render_band(&mut self, y0: u32, band_h: u32) -> Result<&[u8], DocsightError> {
+        if y0 >= self.height || band_h == 0 {
+            return Err(DocsightError::InvalidArgument {
+                message: "raster band falls outside image height".to_owned(),
+            });
+        }
+        let active_h = band_h.min(self.height - y0);
+        let byte_len = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| w.checked_mul(active_h as usize))
+            .and_then(|count| count.checked_mul(3))
+            .ok_or_else(|| raster_limit_with(u64::from(u32::MAX)))?;
+        if self.canvas.pixels.len() < byte_len {
+            let extra = byte_len.saturating_sub(self.canvas.pixels.len());
+            self.canvas
+                .pixels
+                .try_reserve_exact(extra)
+                .map_err(|_| raster_limit_with(u64::from(u32::MAX)))?;
+            self.canvas.pixels.resize(byte_len, 255);
+        }
+        self.canvas.pixels[..byte_len].fill(255);
+        self.canvas.band_y0 =
+            i32::try_from(y0).map_err(|_| raster_limit_with(u64::from(u32::MAX)))?;
+        self.canvas.band_h = active_h;
+        for (command_index, command) in self.commands.iter().enumerate() {
+            let before_culled = self.canvas.culled_commands;
+            match command {
+                DisplayCommand::Text(run_index) => {
+                    let run = self.text_runs.get(*run_index).ok_or_else(|| {
+                        DocsightError::BackendFailure {
+                            backend: "docsight-pdf".to_owned(),
+                            message: "text display command referenced an unknown text run"
+                                .to_owned(),
+                        }
+                    })?;
+                    self.canvas
+                        .draw_text(run, self.clip_arena, self.outline_arena)?;
+                }
+                DisplayCommand::Image {
+                    image,
+                    bbox,
+                    matrix,
+                    page_transform,
+                    fill_alpha,
+                    clips,
+                    ..
+                } => {
+                    let image = image
+                        .as_ref()
+                        .ok_or_else(|| DocsightError::BackendFailure {
+                            backend: "docsight-pdf".to_owned(),
+                            message: "image XObject was not decoded for rasterization".to_owned(),
+                        })?;
+                    if !self.canvas.rect_visible(bbox.x0, bbox.y0, bbox.x1, bbox.y1) {
+                        self.canvas.culled_commands += 1;
+                    } else {
+                        self.canvas.draw_image(
+                            image,
+                            *bbox,
+                            *matrix,
+                            *page_transform,
+                            *fill_alpha,
+                            clips,
+                            self.clip_arena,
+                        )?;
+                    }
+                }
+                DisplayCommand::Fill {
+                    path,
+                    paint,
+                    even_odd,
+                    clips,
+                    ..
+                } => {
+                    if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path)
+                        && !self.canvas.rect_visible(min_x, min_y, max_x, max_y)
+                    {
+                        self.canvas.culled_commands += 1;
+                    } else {
+                        self.canvas
+                            .fill_path(path, *paint, *even_odd, clips, self.clip_arena)?;
+                    }
+                }
+                DisplayCommand::Stroke {
+                    path,
+                    paint,
+                    style,
+                    clips,
+                    ..
+                } => {
+                    let mut culled = false;
+                    if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path) {
+                        let expansion = self.canvas.stroke_half_width(style)
+                            * style.miter_limit.max(1.5)
+                            + 1.0 / self.canvas.scale;
+                        if !self.canvas.rect_visible(
+                            min_x - expansion,
+                            min_y - expansion,
+                            max_x + expansion,
+                            max_y + expansion,
+                        ) {
+                            self.canvas.culled_commands += 1;
+                            culled = true;
+                        }
+                    }
+                    if !culled {
+                        self.canvas
+                            .stroke_path(path, *paint, style, clips, self.clip_arena)?;
+                    }
+                }
+            }
+            #[cfg(test)]
+            if self.canvas.culled_commands == before_culled {
+                self.seen_visible[command_index] = true;
+            }
+            #[cfg(not(test))]
+            let _ = (command_index, before_culled);
+        }
+        Ok(&self.canvas.pixels[..byte_len])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn culled_commands(&self) -> usize {
+        self.seen_visible
+            .iter()
+            .filter(|visible| !**visible)
+            .count()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_to_png_writer_with_budget<W: std::io::Write>(
+    commands: &[DisplayCommand],
+    text_runs: &[TextRun],
+    clip_arena: &ClipArena,
+    outline_arena: &OutlineArena,
+    page: Rect,
+    target: Rect,
+    dpi: u16,
+    max_raster_pixels: u64,
+    glyph_cache_bytes: usize,
+    band_height: u32,
+    writer: W,
+) -> Result<(u32, u32, W), DocsightError> {
+    let mut rasterizer = PdfBandRasterizer::new(
+        commands,
+        text_runs,
+        clip_arena,
+        outline_arena,
+        page,
+        target,
+        dpi,
+        max_raster_pixels,
+        glyph_cache_bytes,
+        band_height,
+    )?;
+    let width = rasterizer.width();
+    let height = rasterizer.height();
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+    let mut png_writer = docsight_core::PngStreamWriter::new_rgb(writer, width, height)?;
+    let mut y0 = 0_u32;
+    while y0 < height {
+        let active_h = band_height.min(height - y0);
+        let band = rasterizer.render_band(y0, active_h)?;
+        for row in band.chunks_exact(row_bytes) {
+            png_writer.write_row(row)?;
+        }
+        y0 += active_h;
+    }
+    let writer = png_writer.finish()?;
+    Ok((width, height, writer))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_with_budget(
     commands: &[DisplayCommand],
@@ -80,134 +360,63 @@ pub(crate) fn rasterize_with_budget(
     max_raster_pixels: u64,
     glyph_cache_bytes: usize,
 ) -> Result<Raster, DocsightError> {
-    if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
-        return Err(DocsightError::InvalidArgument {
-            message: format!("DPI must be between {MIN_DPI} and {MAX_DPI}"),
-        });
-    }
-    if target.x0 < page.x0 || target.y0 < page.y0 || target.x1 > page.x1 || target.y1 > page.y1 {
-        return Err(DocsightError::InvalidArgument {
-            message: "crop rectangle must be fully inside the PDF page".to_owned(),
-        });
-    }
-    let scale = f32::from(dpi) / 72.0;
-    let width = checked_dimension(target.width(), scale, "width")?;
-    let height = checked_dimension(target.height(), scale, "height")?;
-    let pixels = u64::from(width)
-        .checked_mul(u64::from(height))
-        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
-    if pixels > max_raster_pixels {
-        return Err(raster_limit_with(max_raster_pixels));
-    }
-    let pixel_count = usize::try_from(pixels).map_err(|_| raster_limit_with(max_raster_pixels))?;
-    let byte_len = pixel_count
-        .checked_mul(3)
-        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
-    let mut canvas = Canvas {
-        width,
-        height,
-        pixels: vec![255; byte_len],
-        scale,
+    let mut rasterizer = PdfBandRasterizer::new(
+        commands,
+        text_runs,
+        clip_arena,
+        outline_arena,
+        page,
+        target,
         dpi,
-        offset_x: target.x0,
-        offset_y: target.y0,
-        fill_scratch: FillScratch::default(),
-        stroke_scratch: StrokeScratch::default(),
-        glyph_cache: GlyphBitmapCache::with_max_bytes(glyph_cache_bytes),
-        culled_commands: 0,
+        max_raster_pixels,
+        glyph_cache_bytes,
+        DEFAULT_BAND_HEIGHT,
+    )?;
+    let width = rasterizer.width();
+    let height = rasterizer.height();
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+    let total_bytes = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| raster_limit_with(max_raster_pixels))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total_bytes)
+        .map_err(|_| raster_limit_with(max_raster_pixels))?;
+    let mut png_writer = if emit_png {
+        Some(docsight_core::PngStreamWriter::new_rgb(
+            Vec::new(),
+            width,
+            height,
+        )?)
+    } else {
+        None
     };
-    for command in commands {
-        match command {
-            DisplayCommand::Text(run_index) => {
-                let run =
-                    text_runs
-                        .get(*run_index)
-                        .ok_or_else(|| DocsightError::BackendFailure {
-                            backend: "docsight-pdf".to_owned(),
-                            message: "text display command referenced an unknown text run"
-                                .to_owned(),
-                        })?;
-                canvas.draw_text(run, clip_arena, outline_arena)?;
-            }
-            DisplayCommand::Image {
-                image,
-                bbox,
-                matrix,
-                page_transform,
-                fill_alpha,
-                clips,
-                ..
-            } => {
-                let image = image
-                    .as_ref()
-                    .ok_or_else(|| DocsightError::BackendFailure {
-                        backend: "docsight-pdf".to_owned(),
-                        message: "image XObject was not decoded for rasterization".to_owned(),
-                    })?;
-                if !canvas.rect_visible(bbox.x0, bbox.y0, bbox.x1, bbox.y1) {
-                    canvas.culled_commands += 1;
-                    continue;
-                }
-                canvas.draw_image(
-                    image,
-                    *bbox,
-                    *matrix,
-                    *page_transform,
-                    *fill_alpha,
-                    clips,
-                    clip_arena,
-                )?;
-            }
-            DisplayCommand::Fill {
-                path,
-                paint,
-                even_odd,
-                clips,
-                ..
-            } => {
-                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path)
-                    && !canvas.rect_visible(min_x, min_y, max_x, max_y)
-                {
-                    canvas.culled_commands += 1;
-                    continue;
-                }
-                canvas.fill_path(path, *paint, *even_odd, clips, clip_arena)?;
-            }
-            DisplayCommand::Stroke {
-                path,
-                paint,
-                style,
-                clips,
-                ..
-            } => {
-                if let Some((min_x, min_y, max_x, max_y)) = path_bounds(path) {
-                    let expansion =
-                        canvas.stroke_half_width(style) * style.miter_limit.max(1.5) + 1.0 / scale;
-                    if !canvas.rect_visible(
-                        min_x - expansion,
-                        min_y - expansion,
-                        max_x + expansion,
-                        max_y + expansion,
-                    ) {
-                        canvas.culled_commands += 1;
-                        continue;
-                    }
-                }
-                canvas.stroke_path(path, *paint, style, clips, clip_arena)?;
+    let mut y0 = 0_u32;
+    while y0 < height {
+        let active_h = DEFAULT_BAND_HEIGHT.min(height - y0);
+        let band = rasterizer.render_band(y0, active_h)?;
+        pixels.extend_from_slice(band);
+        if let Some(writer) = png_writer.as_mut() {
+            for row in band.chunks_exact(row_bytes) {
+                writer.write_row(row)?;
             }
         }
+        y0 += active_h;
     }
+    let png = match png_writer {
+        Some(writer) => writer.finish()?,
+        None => Vec::new(),
+    };
     Ok(Raster {
         width,
         height,
-        png: if emit_png {
-            docsight_core::encode_png(width, height, &canvas.pixels)?
-        } else {
-            Vec::new()
-        },
-        pixels: canvas.pixels,
+        png,
+        pixels,
         #[cfg(test)]
-        culled_commands: canvas.culled_commands,
+        culled_commands: rasterizer.culled_commands(),
     })
 }
 
@@ -377,6 +586,14 @@ impl GlyphBitmapCache {
             .saturating_add(std::mem::size_of::<GlyphBitmap>());
         self.lru.insert(key, bitmap, entry_bytes);
     }
+
+    fn current_bytes(&self) -> usize {
+        self.lru.current_bytes()
+    }
+
+    fn trim_to_fraction(&mut self, retain_fraction: f64) -> usize {
+        self.lru.trim_to_fraction(retain_fraction)
+    }
 }
 
 struct ScanEdge {
@@ -413,7 +630,8 @@ struct StrokeScratch {
 
 struct Canvas {
     width: u32,
-    height: u32,
+    band_y0: i32,
+    band_h: u32,
     pixels: Vec<u8>,
     scale: f32,
     dpi: u16,
@@ -426,6 +644,10 @@ struct Canvas {
 }
 
 impl Canvas {
+    fn band_y1(&self) -> i32 {
+        self.band_y0.saturating_add(self.band_h as i32)
+    }
+
     fn rect_visible(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
         if !min_x.is_finite()
             || !min_y.is_finite()
@@ -437,9 +659,9 @@ impl Canvas {
             return false;
         }
         let x0 = self.pixel_floor_x(min_x).max(0);
-        let y0 = self.pixel_floor_y(min_y).max(0);
+        let y0 = self.pixel_floor_y(min_y).max(self.band_y0);
         let x1 = self.pixel_ceil_x(max_x).min(self.width as i32);
-        let y1 = self.pixel_ceil_y(max_y).min(self.height as i32);
+        let y1 = self.pixel_ceil_y(max_y).min(self.band_y1());
         x1 > x0 && y1 > y0
     }
 
@@ -463,9 +685,9 @@ impl Canvas {
             return Ok(());
         }
         let px0 = self.pixel_floor_x(bbox.x0).max(0);
-        let py0 = self.pixel_floor_y(bbox.y0).max(0);
+        let py0 = self.pixel_floor_y(bbox.y0).max(self.band_y0);
         let px1 = self.pixel_ceil_x(bbox.x1).min(self.width as i32);
-        let py1 = self.pixel_ceil_y(bbox.y1).min(self.height as i32);
+        let py1 = self.pixel_ceil_y(bbox.y1).min(self.band_y1());
         if px0 >= px1 || py0 >= py1 {
             return Ok(());
         }
@@ -553,7 +775,7 @@ impl Canvas {
             let sy1 = ((sy_hi * img_h).ceil() as u32)
                 .max(sy0.saturating_add(1))
                 .min(image.height);
-            let row_base = py as usize * self.width as usize;
+            let row_base = (py - self.band_y0) as usize * self.width as usize;
             for px in tile_x0..tile_x1 {
                 let left_pdf = page_transform.public_to_pdf(Point {
                     x: px as f32 / self.scale + self.offset_x,
@@ -609,7 +831,7 @@ impl Canvas {
         tile_y1: i32,
     ) {
         for py in tile_y0..tile_y1 {
-            let row_base = py as usize * self.width as usize;
+            let row_base = (py - self.band_y0) as usize * self.width as usize;
             for px in tile_x0..tile_x1 {
                 let page_point =
                     sample_point_values(px, py, 0.5, 0.5, self.scale, self.offset_x, self.offset_y);
@@ -813,7 +1035,8 @@ impl Canvas {
                         blit_glyph_bitmap(
                             &mut self.pixels,
                             self.width,
-                            self.height,
+                            self.band_y0,
+                            self.band_h,
                             ix.saturating_add(bitmap.left),
                             iy.saturating_add(bitmap.top),
                             bitmap,
@@ -835,7 +1058,8 @@ impl Canvas {
                         blit_glyph_bitmap(
                             &mut self.pixels,
                             self.width,
-                            self.height,
+                            self.band_y0,
+                            self.band_h,
                             ix.saturating_add(bitmap.left),
                             iy.saturating_add(bitmap.top),
                             &bitmap,
@@ -1053,9 +1277,11 @@ impl Canvas {
             return;
         }
         let x0 = self.pixel_floor_x(min_x).clamp(0, self.width as i32);
-        let y0 = self.pixel_floor_y(min_y).clamp(0, self.height as i32);
+        let y0 = self
+            .pixel_floor_y(min_y)
+            .clamp(self.band_y0, self.band_y1());
         let x1 = self.pixel_ceil_x(max_x).clamp(0, self.width as i32);
-        let y1 = self.pixel_ceil_y(max_y).clamp(0, self.height as i32);
+        let y1 = self.pixel_ceil_y(max_y).clamp(self.band_y0, self.band_y1());
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -1141,7 +1367,7 @@ impl Canvas {
                         }
                     }
                 }
-                let row_offset = (y as usize * width_usize + x0 as usize) * 3;
+                let row_offset = ((y - self.band_y0) as usize * width_usize + x0 as usize) * 3;
                 let mut local_x0 = 0_usize;
                 while local_x0 < raster_width {
                     let chunk_len = (raster_width - local_x0).min(TILE_SIZE as usize);
@@ -1244,7 +1470,8 @@ impl Canvas {
                         }
                     }
                     if any_nonzero {
-                        let start = (y as usize * width_usize + tile_x0 as usize) * 3;
+                        let start =
+                            ((y - self.band_y0) as usize * width_usize + tile_x0 as usize) * 3;
                         blend_row_u8(
                             &mut self.pixels[start..start + chunk_len * 3],
                             paint.color,
@@ -1285,9 +1512,9 @@ impl Canvas {
         }
         let area = PixelArea {
             x0: self.pixel_floor_x(min_x - expansion).max(0),
-            y0: self.pixel_floor_y(min_y - expansion).max(0),
+            y0: self.pixel_floor_y(min_y - expansion).max(self.band_y0),
             x1: self.pixel_ceil_x(max_x + expansion).min(self.width as i32),
-            y1: self.pixel_ceil_y(max_y + expansion).min(self.height as i32),
+            y1: self.pixel_ceil_y(max_y + expansion).min(self.band_y1()),
         };
         (area.x1 > area.x0 && area.y1 > area.y0).then_some(area)
     }
@@ -1613,7 +1840,8 @@ fn rasterize_glyph_bitmap(
 fn blit_glyph_bitmap(
     pixels: &mut [u8],
     canvas_width: u32,
-    canvas_height: u32,
+    band_y0: i32,
+    band_h: u32,
     dest_x: i32,
     dest_y: i32,
     bitmap: &GlyphBitmap,
@@ -1629,13 +1857,14 @@ fn blit_glyph_bitmap(
         return;
     };
     let width_i64 = i64::from(canvas_width);
-    let height_i64 = i64::from(canvas_height);
+    let band_y0_i64 = i64::from(band_y0);
+    let band_y1_i64 = band_y0_i64.saturating_add(i64::from(band_h));
     let dest_x64 = i64::from(dest_x);
     let dest_y64 = i64::from(dest_y);
     let x0 = dest_x64.max(0);
-    let y0 = dest_y64.max(0);
+    let y0 = dest_y64.max(band_y0_i64);
     let x1 = dest_x64.saturating_add(i64::from(bw_i32)).min(width_i64);
-    let y1 = dest_y64.saturating_add(i64::from(bh_i32)).min(height_i64);
+    let y1 = dest_y64.saturating_add(i64::from(bh_i32)).min(band_y1_i64);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -1650,7 +1879,7 @@ fn blit_glyph_bitmap(
             continue;
         };
         let src_start = src_y * bitmap.width + skip_x;
-        let dst_start = (y as usize * canvas_w + x0 as usize) * 3;
+        let dst_start = ((y - band_y0_i64) as usize * canvas_w + x0 as usize) * 3;
         let mut offset = 0_usize;
         while offset < copy_w {
             let chunk = (copy_w - offset).min(TILE_SIZE as usize);
@@ -2258,13 +2487,13 @@ fn flatten_cubic(
     depth: u8,
     output: &mut Vec<Point>,
 ) -> Result<(), DocsightError> {
-    if output.len() >= MAX_FLATTENED_POINTS {
-        return Err(DocsightError::ResourceLimit {
-            resource: "rasterized PDF curve points".to_owned(),
-            limit: MAX_FLATTENED_POINTS as u64,
-        });
-    }
     if depth >= 16 || cubic_flatness(start, first, second, end) <= tolerance {
+        output
+            .try_reserve(1)
+            .map_err(|_| DocsightError::ResourceLimit {
+                resource: "rasterized PDF curve points".to_owned(),
+                limit: output.len().saturating_add(1) as u64,
+            })?;
         output.push(end);
         return Ok(());
     }
@@ -2371,7 +2600,8 @@ mod tests {
     ) -> Canvas {
         Canvas {
             width,
-            height,
+            band_y0: 0,
+            band_h: height,
             pixels: vec![255; (width * height * 3) as usize],
             scale,
             dpi: (scale * 72.0).round() as u16,
@@ -2700,7 +2930,8 @@ mod tests {
         blit_glyph_bitmap(
             &mut canvas.pixels,
             canvas.width,
-            canvas.height,
+            canvas.band_y0,
+            canvas.band_h,
             i32::MIN,
             i32::MIN,
             &bitmap,
@@ -2941,6 +3172,118 @@ mod tests {
                 "row={y}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn band_rasterizer_matches_full_canvas_and_bounds_stroke_scratch_mask()
+    -> Result<(), DocsightError> {
+        let page = Rect::new(0.0, 0.0, 120.0, 600.0)?;
+        let commands = vec![
+            DisplayCommand::Fill {
+                path: vec![
+                    PathSegment::Move(Point { x: 10.0, y: 20.0 }),
+                    PathSegment::Line(Point { x: 110.0, y: 250.0 }),
+                    PathSegment::Line(Point { x: 20.0, y: 580.0 }),
+                    PathSegment::Close,
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 30,
+                        green: 120,
+                        blue: 200,
+                    },
+                    alpha: 0.6,
+                },
+                even_odd: false,
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+            DisplayCommand::Stroke {
+                path: vec![
+                    PathSegment::Move(Point { x: 2.0, y: 2.0 }),
+                    PathSegment::Line(Point { x: 118.0, y: 598.0 }),
+                ],
+                paint: Paint {
+                    color: Color {
+                        red: 200,
+                        green: 30,
+                        blue: 40,
+                    },
+                    alpha: 1.0,
+                },
+                style: StrokeStyle {
+                    width: 4.0,
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    miter_limit: 4.0,
+                    dash: vec![],
+                    dash_phase: 0.0,
+                },
+                clips: Default::default(),
+                visual_issues: Vec::new(),
+            },
+        ];
+        let clip_arena = ClipArena::default();
+        let outline_arena = OutlineArena::default();
+        let mut full_rast = PdfBandRasterizer::new(
+            &commands,
+            &[],
+            &clip_arena,
+            &outline_arena,
+            page,
+            page,
+            72,
+            MAX_RASTER_PIXELS,
+            GLYPH_CACHE_MAX_BYTES,
+            600,
+        )?;
+        let full_pixels = full_rast.render_band(0, 600)?.to_vec();
+
+        let band_h = 64_u32;
+        let mut banded = PdfBandRasterizer::new(
+            &commands,
+            &[],
+            &clip_arena,
+            &outline_arena,
+            page,
+            page,
+            72,
+            MAX_RASTER_PIXELS,
+            GLYPH_CACHE_MAX_BYTES,
+            band_h,
+        )?;
+        let mut stitched = Vec::with_capacity(full_pixels.len());
+        let mut y0 = 0_u32;
+        while y0 < 600 {
+            let active_h = band_h.min(600 - y0);
+            let band = banded.render_band(y0, active_h)?;
+            stitched.extend_from_slice(band);
+            assert!(
+                banded.canvas.stroke_scratch.masks.len() <= (120 * band_h) as usize,
+                "stroke mask exceeded band area: {}",
+                banded.canvas.stroke_scratch.masks.len()
+            );
+            y0 += active_h;
+        }
+        assert_eq!(stitched, full_pixels);
+
+        let png_out = Vec::new();
+        let (w, h, png_out) = rasterize_to_png_writer_with_budget(
+            &commands,
+            &[],
+            &clip_arena,
+            &outline_arena,
+            page,
+            page,
+            72,
+            MAX_RASTER_PIXELS,
+            GLYPH_CACHE_MAX_BYTES,
+            band_h,
+            png_out,
+        )?;
+        assert_eq!((w, h), (120, 600));
+        assert_eq!(png_out, docsight_core::encode_png(120, 600, &full_pixels)?);
         Ok(())
     }
 }

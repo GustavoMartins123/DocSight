@@ -1,4 +1,3 @@
-use crate::filters::decode_stream;
 use crate::syntax::{ObjectRef, Value, malformed};
 use crate::{
     ObjectStore, PageRecord, decode_pdf_string_exact, decode_pdf_text_string, destination_name,
@@ -10,23 +9,18 @@ use docsight_core::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 
 const MAX_OUTLINE_DEPTH: usize = 64;
-const MAX_OUTLINE_NODES: usize = 10_000;
 const MAX_TREE_DEPTH: usize = 64;
-const MAX_TREE_ENTRIES: usize = 50_000;
-const MAX_TREE_NODES: usize = 50_000;
 const MAX_STRUCT_DEPTH: usize = 64;
-const MAX_STRUCT_NODES: usize = 50_000;
 const MAX_FORM_DEPTH: usize = 64;
-const MAX_FORM_FIELDS: usize = 10_000;
-const MAX_FORM_NODES: usize = 50_000;
 const MAX_ROLE_MAP_DEPTH: usize = 32;
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn parse_named_destinations(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>, DocsightError> {
     let mut dests = BTreeMap::new();
@@ -67,7 +61,7 @@ pub(crate) fn parse_named_destinations(
 }
 
 pub(crate) fn parse_outlines(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
     named_dests: &BTreeMap<String, Value>,
@@ -108,7 +102,7 @@ pub(crate) fn parse_outlines(
 }
 
 fn parse_outline_siblings(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     first: &Value,
     level: u32,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
@@ -138,12 +132,6 @@ fn parse_outline_siblings(
             return Err(malformed("cycle detected in PDF outlines"));
         }
         *node_count = node_count.saturating_add(1);
-        if *node_count > MAX_OUTLINE_NODES {
-            return Err(DocsightError::ResourceLimit {
-                resource: "PDF outline nodes".to_owned(),
-                limit: MAX_OUTLINE_NODES as u64,
-            });
-        }
         let dict = match store.resolve(&node_value)? {
             Value::Dict(dict) => dict,
             _ => return Err(malformed("PDF outline item must be a dictionary")),
@@ -187,7 +175,7 @@ fn parse_outline_siblings(
 }
 
 fn resolve_outline_destination(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
     named_dests: &BTreeMap<String, Value>,
@@ -211,7 +199,7 @@ fn resolve_outline_destination(
 }
 
 fn resolve_dest_value(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     value: &Value,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
     named_dests: &BTreeMap<String, Value>,
@@ -246,7 +234,7 @@ fn resolve_dest_value(
 }
 
 fn resolve_named_dest_page(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     value: &Value,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
 ) -> Result<Option<u32>, DocsightError> {
@@ -264,7 +252,7 @@ fn resolve_named_dest_page(
 }
 
 fn destination_page(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     values: &[Value],
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
 ) -> Option<u32> {
@@ -283,7 +271,7 @@ fn destination_page(
 }
 
 pub(crate) fn parse_page_labels(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
     page_count: u32,
 ) -> Result<Vec<PageLabelEntry>, DocsightError> {
@@ -333,7 +321,7 @@ pub(crate) fn parse_page_labels(
 }
 
 fn format_page_label(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     spec: &BTreeMap<String, Value>,
     offset: u32,
 ) -> Result<String, DocsightError> {
@@ -380,7 +368,7 @@ fn format_page_label(
 }
 
 pub(crate) fn parse_structure_tree(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
 ) -> Result<Vec<StructureNode>, DocsightError> {
@@ -432,7 +420,7 @@ pub(crate) fn parse_structure_tree(
 }
 
 fn parse_role_map(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     value: &Value,
 ) -> Result<BTreeMap<String, String>, DocsightError> {
     let dict = match store.resolve(value)? {
@@ -465,7 +453,7 @@ fn resolve_role(role: &str, role_map: &BTreeMap<String, String>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_structure_kids(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     kids_value: &Value,
     parent_page: Option<u32>,
     depth: usize,
@@ -500,15 +488,6 @@ fn collect_structure_kids(
                 return Err(malformed("cycle detected in PDF structure tree"));
             }
             *node_count = node_count.saturating_add(1);
-            if *node_count > MAX_STRUCT_NODES {
-                if let Some(reference) = kids_ref {
-                    active.remove(&reference);
-                }
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF structure tree nodes".to_owned(),
-                    limit: MAX_STRUCT_NODES as u64,
-                });
-            }
             for item in items {
                 collect_structure_item(
                     store,
@@ -523,9 +502,7 @@ fn collect_structure_kids(
                     mcids,
                 )?;
             }
-            if let Some(reference) = kids_ref {
-                active.remove(&reference);
-            }
+            let _ = kids_ref;
             Ok(())
         }
         Value::Dict(_) => collect_structure_item(
@@ -546,7 +523,7 @@ fn collect_structure_kids(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_structure_item(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     item: &Value,
     parent_page: Option<u32>,
     depth: usize,
@@ -599,15 +576,6 @@ fn collect_structure_item(
                 return Err(malformed("cycle detected in PDF structure tree"));
             }
             *node_count = node_count.saturating_add(1);
-            if *node_count > MAX_STRUCT_NODES {
-                if let Some(reference) = reference {
-                    active.remove(&reference);
-                }
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF structure tree nodes".to_owned(),
-                    limit: MAX_STRUCT_NODES as u64,
-                });
-            }
             let raw_role = match dict.get("S") {
                 Some(value) => match store.resolve(value)? {
                     Value::Name(name) => name,
@@ -639,9 +607,7 @@ fn collect_structure_item(
                     &mut node_mcids,
                 )?;
             }
-            if let Some(reference) = reference {
-                active.remove(&reference);
-            }
+            let _ = reference;
             children.push(StructureNode {
                 role,
                 origin: Origin::Structural,
@@ -661,15 +627,6 @@ fn collect_structure_item(
                 return Err(malformed("cycle detected in PDF structure tree"));
             }
             *node_count = node_count.saturating_add(1);
-            if *node_count > MAX_STRUCT_NODES {
-                if let Some(reference) = reference {
-                    active.remove(&reference);
-                }
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF structure tree nodes".to_owned(),
-                    limit: MAX_STRUCT_NODES as u64,
-                });
-            }
             for nested in items {
                 collect_structure_item(
                     store,
@@ -684,9 +641,7 @@ fn collect_structure_item(
                     mcids,
                 )?;
             }
-            if let Some(reference) = reference {
-                active.remove(&reference);
-            }
+            let _ = reference;
             Ok(())
         }
         _ => Err(malformed("PDF structure tree child has invalid type")),
@@ -710,7 +665,7 @@ struct FormCollector {
 }
 
 pub(crate) fn parse_form_fields(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
     pages: &[PageRecord],
     page_ref_to_number: &BTreeMap<ObjectRef, u32>,
@@ -784,12 +739,6 @@ pub(crate) fn parse_form_fields(
             if let Some(reference) = annot_ref {
                 collector.consumed_widgets.insert(reference);
             }
-            if collector.fields.len() >= MAX_FORM_FIELDS {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF form fields".to_owned(),
-                    limit: MAX_FORM_FIELDS as u64,
-                });
-            }
             let flags = optional_flags_field(store, &dict)?.unwrap_or(inherited.flags);
             let field_type = form_field_kind(&field_type_raw, flags)?;
             let value = optional_form_value(store, &dict, "V")?.or(inherited.value);
@@ -813,7 +762,7 @@ pub(crate) fn parse_form_fields(
 }
 
 fn inherit_parent_chain(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     widget: &BTreeMap<String, Value>,
 ) -> Result<InheritedFormState, DocsightError> {
     let mut chain = Vec::new();
@@ -866,7 +815,7 @@ fn inherit_parent_chain(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_form_node(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     value: &Value,
     inherited: InheritedFormState,
     depth: usize,
@@ -892,21 +841,9 @@ fn collect_form_node(
         return Err(malformed("cycle detected in PDF AcroForm fields"));
     }
     collector.node_count = collector.node_count.saturating_add(1);
-    if collector.node_count > MAX_FORM_NODES {
-        if let Some(reference) = reference {
-            collector.active.remove(&reference);
-        }
-        return Err(DocsightError::ResourceLimit {
-            resource: "PDF form field nodes".to_owned(),
-            limit: MAX_FORM_NODES as u64,
-        });
-    }
     let dict = match store.resolve(value)? {
         Value::Dict(dict) => dict,
         Value::Null => {
-            if let Some(reference) = reference {
-                collector.active.remove(&reference);
-            }
             return Ok(());
         }
         _ => return Err(malformed("PDF form field must be a dictionary")),
@@ -984,12 +921,6 @@ fn collect_form_node(
             }
         }
         if !child_field_found && let Some(ft_raw) = field_type_raw {
-            if collector.fields.len() >= MAX_FORM_FIELDS {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF form fields".to_owned(),
-                    limit: MAX_FORM_FIELDS as u64,
-                });
-            }
             let (page, bbox) = first_widget_placement.unwrap_or((None, None));
             collector.fields.push(FormField {
                 name,
@@ -1005,12 +936,6 @@ fn collect_form_node(
     } else if let Some(ft_raw) = field_type_raw {
         if let Some(reference) = reference {
             collector.consumed_widgets.insert(reference);
-        }
-        if collector.fields.len() >= MAX_FORM_FIELDS {
-            return Err(DocsightError::ResourceLimit {
-                resource: "PDF form fields".to_owned(),
-                limit: MAX_FORM_FIELDS as u64,
-            });
         }
         let page = widget_page(&dict, reference, page_ref_to_number, widget_to_page);
         let bbox = match page {
@@ -1029,9 +954,7 @@ fn collect_form_node(
         });
     }
 
-    if let Some(reference) = reference {
-        collector.active.remove(&reference);
-    }
+    let _ = reference;
     Ok(())
 }
 
@@ -1070,7 +993,7 @@ fn widget_page(
 }
 
 fn widget_bbox(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
     pages: &[PageRecord],
     page_num: u32,
@@ -1097,7 +1020,7 @@ fn join_field_name(prefix: Option<&str>, partial: Option<&str>) -> String {
 }
 
 pub(crate) fn parse_attachments(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     catalog: &BTreeMap<String, Value>,
     pages: &[PageRecord],
 ) -> Result<Vec<AttachmentRecord>, DocsightError> {
@@ -1161,7 +1084,7 @@ pub(crate) fn parse_attachments(
 }
 
 fn extract_attachment(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     spec_value: &Value,
     fallback_name: Option<&str>,
     seen_specs: &mut BTreeSet<ObjectRef>,
@@ -1204,9 +1127,29 @@ fn extract_attachment(
         },
         None => None,
     };
-    let decoded = decode_stream(&stream, store.bytes)?;
-    let size_bytes = decoded.len() as u64;
-    let sha256 = sha256_hex(&decoded);
+    let mut reader = store.open_decoded_stream_reader_unbounded(&stream)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; docsight_core::DEFAULT_IO_WINDOW_BYTES];
+    let mut size_bytes = 0_u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buf[..read]);
+                size_bytes = size_bytes
+                    .checked_add(read as u64)
+                    .ok_or_else(|| malformed("PDF attachment size overflows u64"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(crate::filters::unwrap_stream_io_error(
+                    error,
+                    "PDF attachment decode failed",
+                ));
+            }
+        }
+    }
+    let sha256 = sha256_digest_hex(hasher.finalize().into());
     Ok(Some(AttachmentRecord {
         name,
         description,
@@ -1217,7 +1160,7 @@ fn extract_attachment(
 }
 
 fn collect_name_tree(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     node_value: &Value,
     depth: usize,
     active: &mut BTreeSet<ObjectRef>,
@@ -1241,21 +1184,9 @@ fn collect_name_tree(
         return Err(malformed("cycle detected in PDF name tree"));
     }
     *node_count = node_count.saturating_add(1);
-    if *node_count > MAX_TREE_NODES {
-        if let Some(reference) = reference {
-            active.remove(&reference);
-        }
-        return Err(DocsightError::ResourceLimit {
-            resource: "PDF name tree nodes".to_owned(),
-            limit: MAX_TREE_NODES as u64,
-        });
-    }
     let dict = match store.resolve(node_value)? {
         Value::Dict(dict) => dict,
         Value::Null => {
-            if let Some(reference) = reference {
-                active.remove(&reference);
-            }
             return Ok(());
         }
         _ => return Err(malformed("PDF name tree node must be a dictionary")),
@@ -1269,12 +1200,6 @@ fn collect_name_tree(
             return Err(malformed("PDF name tree Names array must hold pairs"));
         }
         for pair in items.chunks_exact(2) {
-            if entries.len() >= MAX_TREE_ENTRIES {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF name tree entries".to_owned(),
-                    limit: MAX_TREE_ENTRIES as u64,
-                });
-            }
             let key = match store.resolve(&pair[0])? {
                 Value::String(bytes) => decode_pdf_string_exact(&bytes),
                 _ => return Err(malformed("PDF name tree key must be a string")),
@@ -1291,14 +1216,12 @@ fn collect_name_tree(
             collect_name_tree(store, kid, depth + 1, active, node_count, entries)?;
         }
     }
-    if let Some(reference) = reference {
-        active.remove(&reference);
-    }
+    let _ = reference;
     Ok(())
 }
 
 fn collect_number_tree(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     node_value: &Value,
     depth: usize,
     active: &mut BTreeSet<ObjectRef>,
@@ -1323,21 +1246,9 @@ fn collect_number_tree(
         return Err(malformed("cycle detected in PDF number tree"));
     }
     *node_count = node_count.saturating_add(1);
-    if *node_count > MAX_TREE_NODES {
-        if let Some(reference) = reference {
-            active.remove(&reference);
-        }
-        return Err(DocsightError::ResourceLimit {
-            resource: "PDF number tree nodes".to_owned(),
-            limit: MAX_TREE_NODES as u64,
-        });
-    }
     let dict = match store.resolve(node_value)? {
         Value::Dict(dict) => dict,
         Value::Null => {
-            if let Some(reference) = reference {
-                active.remove(&reference);
-            }
             return Ok(());
         }
         _ => return Err(malformed("PDF number tree node must be a dictionary")),
@@ -1352,12 +1263,6 @@ fn collect_number_tree(
         }
         for pair in items.chunks_exact(2) {
             *count = count.saturating_add(1);
-            if *count > MAX_TREE_ENTRIES {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "PDF number tree entries".to_owned(),
-                    limit: MAX_TREE_ENTRIES as u64,
-                });
-            }
             let key = match store.resolve(&pair[0])? {
                 Value::Int(val) if val >= 0 => {
                     u32::try_from(val).map_err(|_| malformed("PDF number tree key out of range"))?
@@ -1382,14 +1287,12 @@ fn collect_number_tree(
             collect_number_tree(store, kid, depth + 1, active, node_count, entries, count)?;
         }
     }
-    if let Some(reference) = reference {
-        active.remove(&reference);
-    }
+    let _ = reference;
     Ok(())
 }
 
 fn optional_text_field(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
     key: &str,
 ) -> Result<Option<String>, DocsightError> {
@@ -1404,7 +1307,7 @@ fn optional_text_field(
 }
 
 fn optional_name_field(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
     key: &str,
 ) -> Result<Option<String>, DocsightError> {
@@ -1419,7 +1322,7 @@ fn optional_name_field(
 }
 
 fn optional_flags_field(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
 ) -> Result<Option<u32>, DocsightError> {
     let Some(value) = dict.get("Ff") else {
@@ -1438,7 +1341,7 @@ fn optional_flags_field(
 }
 
 fn optional_form_value(
-    store: &ObjectStore<'_>,
+    store: &ObjectStore,
     dict: &BTreeMap<String, Value>,
     key: &str,
 ) -> Result<Option<String>, DocsightError> {
@@ -1477,8 +1380,7 @@ fn optional_form_value(
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+fn sha256_digest_hex(digest: [u8; 32]) -> String {
     let mut encoded = [0_u8; 64];
     for (idx, &byte) in digest.iter().enumerate() {
         encoded[idx * 2] = LOWER_HEX[usize::from(byte >> 4)];

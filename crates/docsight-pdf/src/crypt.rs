@@ -8,6 +8,7 @@ use md5::Md5;
 use rc4::{Rc4, StreamCipher};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 const PADDING: [u8; 32] = [
     0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
@@ -153,12 +154,35 @@ impl Decryptor {
         })
     }
 
-    pub fn decrypt_stream(
+    pub fn decrypt_stream_reader<'a, R: Read + 'a>(
         &self,
         reference: ObjectRef,
-        data: &[u8],
-    ) -> Result<Vec<u8>, DocsightError> {
-        self.decrypt(self.stream_cipher, reference, data)
+        reader: R,
+    ) -> Result<Box<dyn Read + 'a>, DocsightError> {
+        match self.stream_cipher {
+            Cipher::None => Ok(Box::new(reader)),
+            Cipher::Rc4 => {
+                let key = self.object_key(Cipher::Rc4, reference)?;
+                let rc4 = Rc4::new_from_slice(key.as_slice())
+                    .map_err(|_| malformed("RC4 key length is not supported"))?;
+                Ok(Box::new(Rc4Reader { inner: reader, rc4 }))
+            }
+            Cipher::Aes => {
+                let key = self.object_key(Cipher::Aes, reference)?;
+                let cipher = match key.len {
+                    16 => AesBlockCipher::Aes128(Box::new(
+                        aes::Aes128::new_from_slice(key.as_slice())
+                            .map_err(|_| malformed("AES-128 key length is not supported"))?,
+                    )),
+                    32 => AesBlockCipher::Aes256(Box::new(
+                        aes::Aes256::new_from_slice(key.as_slice())
+                            .map_err(|_| malformed("AES-256 key length is not supported"))?,
+                    )),
+                    _ => return Err(malformed("AES key length is not supported")),
+                };
+                Ok(Box::new(AesCbcReader::new(reader, cipher)))
+            }
+        }
     }
 
     pub fn decrypt_string(
@@ -576,6 +600,178 @@ fn encrypt_aes_cbc_no_padding_in_place(
     Ok(())
 }
 
+const AES_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+struct Rc4Reader<R: Read> {
+    inner: R,
+    rc4: Rc4,
+}
+
+impl<R: Read> Read for Rc4Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.rc4.apply_keystream(&mut buf[..count]);
+        }
+        Ok(count)
+    }
+}
+
+enum AesBlockCipher {
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
+}
+
+impl AesBlockCipher {
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let mut array = Array::from(*block);
+        match self {
+            Self::Aes128(cipher) => cipher.decrypt_block(&mut array),
+            Self::Aes256(cipher) => cipher.decrypt_block(&mut array),
+        }
+        *block = array.into();
+    }
+}
+
+struct AesCbcReader<R: Read> {
+    inner: R,
+    cipher: AesBlockCipher,
+    prev_ct: [u8; 16],
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    held_block: Option<[u8; 16]>,
+    iv_read: bool,
+    eof_reached: bool,
+}
+
+impl<R: Read> AesCbcReader<R> {
+    fn new(inner: R, cipher: AesBlockCipher) -> Self {
+        Self {
+            inner,
+            cipher,
+            prev_ct: [0_u8; 16],
+            in_buf: vec![0_u8; AES_STREAM_BUF_BYTES],
+            out_buf: Vec::new(),
+            out_pos: 0,
+            held_block: None,
+            iv_read: false,
+            eof_reached: false,
+        }
+    }
+
+    fn read_iv(&mut self) -> io::Result<()> {
+        let mut filled = 0_usize;
+        while filled < 16 {
+            match self.inner.read(&mut self.prev_ct[filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "AES encrypted data is shorter than its own IV",
+                    ));
+                }
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        self.iv_read = true;
+        Ok(())
+    }
+
+    fn refill(&mut self) -> io::Result<()> {
+        while self.out_pos >= self.out_buf.len() && !self.eof_reached {
+            if !self.iv_read {
+                self.read_iv()?;
+            }
+            let mut filled = 0_usize;
+            loop {
+                match self.inner.read(&mut self.in_buf[filled..]) {
+                    Ok(0) => {
+                        if filled == 0 {
+                            self.eof_reached = true;
+                            self.out_buf.clear();
+                            self.out_pos = 0;
+                            if let Some(last) = self.held_block.take() {
+                                let padding = usize::from(last[15]);
+                                if padding == 0 || padding > 16 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "AES decrypted data has invalid padding",
+                                    ));
+                                }
+                                let start = 16 - padding;
+                                if last[start..]
+                                    .iter()
+                                    .any(|byte| usize::from(*byte) != padding)
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "AES decrypted data has invalid padding",
+                                    ));
+                                }
+                                self.out_buf.extend_from_slice(&last[..start]);
+                            }
+                            return Ok(());
+                        }
+                        if !filled.is_multiple_of(16) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "AES encrypted data is not a multiple of the block size",
+                            ));
+                        }
+                        break;
+                    }
+                    Ok(read) => {
+                        filled += read;
+                        if filled.is_multiple_of(16) || filled == self.in_buf.len() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            if !filled.is_multiple_of(16) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "AES encrypted data is not a multiple of the block size",
+                ));
+            }
+            self.out_buf.clear();
+            self.out_pos = 0;
+            for chunk in self.in_buf[..filled].chunks_exact(16) {
+                let mut ct = [0_u8; 16];
+                ct.copy_from_slice(chunk);
+                let mut pt = ct;
+                self.cipher.decrypt_block(&mut pt);
+                for (byte, prev) in pt.iter_mut().zip(self.prev_ct.iter()) {
+                    *byte ^= *prev;
+                }
+                self.prev_ct = ct;
+                if let Some(previous_plain) = self.held_block.replace(pt) {
+                    self.out_buf.extend_from_slice(&previous_plain);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for AesCbcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.refill()?;
+        let available = &self.out_buf[self.out_pos..];
+        let count = available.len().min(buf.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.out_pos += count;
+        Ok(count)
+    }
+}
+
 fn strip_pkcs7(mut data: Vec<u8>) -> Result<Vec<u8>, DocsightError> {
     let Some(padding) = data.last().copied() else {
         return Ok(data);
@@ -792,5 +988,121 @@ mod tests {
                 "expected MalformedDocument for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn decrypt_stream_reader_matches_rc4_and_aes_with_single_byte_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Cipher, Decryptor, ObjectKey, encrypt_aes_cbc_no_padding_in_place};
+        use crate::syntax::ObjectRef;
+        use aes::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
+        use rc4::StreamCipher;
+        use std::io::{self, Read};
+
+        struct SingleByteReader<'a>(&'a [u8]);
+
+        impl Read for SingleByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+
+        let reference = ObjectRef {
+            number: 12,
+            generation: 1,
+        };
+        let plaintext: Vec<u8> = (0..1000_usize).map(|idx| (idx % 251) as u8).collect();
+        let base_16 = [0x2A_u8; 16];
+
+        let rc4_dec = Decryptor {
+            key: ObjectKey::from_slice(&base_16)?.bytes,
+            key_len: 16,
+            stream_cipher: Cipher::Rc4,
+            string_cipher: Cipher::Rc4,
+            revision: 3,
+        };
+        let mut rc4_ct = plaintext.clone();
+        let rc4_key = rc4_dec.object_key(Cipher::Rc4, reference)?;
+        let mut rc4 = rc4::Rc4::new_from_slice(rc4_key.as_slice())?;
+        rc4.apply_keystream(&mut rc4_ct);
+        let mut rc4_out = Vec::new();
+        rc4_dec
+            .decrypt_stream_reader(reference, SingleByteReader(&rc4_ct))?
+            .read_to_end(&mut rc4_out)?;
+        assert_eq!(rc4_out, plaintext);
+
+        let aes128_dec = Decryptor {
+            key: ObjectKey::from_slice(&base_16)?.bytes,
+            key_len: 16,
+            stream_cipher: Cipher::Aes,
+            string_cipher: Cipher::Aes,
+            revision: 4,
+        };
+        let aes128_key = aes128_dec.object_key(Cipher::Aes, reference)?;
+        let iv = [0x5A_u8; 16];
+        let mut aes128_blocks = plaintext.clone();
+        let pad = 16 - (aes128_blocks.len() % 16);
+        aes128_blocks.extend(std::iter::repeat_n(pad as u8, pad));
+        encrypt_aes_cbc_no_padding_in_place(aes128_key.as_slice(), &iv, &mut aes128_blocks)?;
+        let mut aes128_ct = iv.to_vec();
+        aes128_ct.extend_from_slice(&aes128_blocks);
+        let mut aes128_out = Vec::new();
+        aes128_dec
+            .decrypt_stream_reader(reference, SingleByteReader(&aes128_ct))?
+            .read_to_end(&mut aes128_out)?;
+        assert_eq!(aes128_out, plaintext);
+
+        let base_32 = [0x73_u8; 32];
+        let aes256_dec = Decryptor {
+            key: base_32,
+            key_len: 32,
+            stream_cipher: Cipher::Aes,
+            string_cipher: Cipher::Aes,
+            revision: 6,
+        };
+        let cipher256 = aes::Aes256::new_from_slice(&base_32)?;
+        let mut aes256_ct = iv.to_vec();
+        let mut prev = iv;
+        for chunk in aes128_blocks_for_test(&plaintext).chunks_exact(16) {
+            let mut block = [0_u8; 16];
+            for (dst, (p, c)) in block.iter_mut().zip(chunk.iter().zip(prev.iter())) {
+                *dst = p ^ c;
+            }
+            let mut arr = Array::from(block);
+            cipher256.encrypt_block(&mut arr);
+            prev.copy_from_slice(&arr);
+            aes256_ct.extend_from_slice(&arr);
+        }
+        let mut aes256_out = Vec::new();
+        aes256_dec
+            .decrypt_stream_reader(reference, SingleByteReader(&aes256_ct))?
+            .read_to_end(&mut aes256_out)?;
+        assert_eq!(aes256_out, plaintext);
+
+        let mut bad_blocks = vec![0x01_u8; 16];
+        bad_blocks[15] = 0x05;
+        encrypt_aes_cbc_no_padding_in_place(aes128_key.as_slice(), &iv, &mut bad_blocks)?;
+        let mut bad_ct = iv.to_vec();
+        bad_ct.extend_from_slice(&bad_blocks);
+        let mut bad_out = Vec::new();
+        assert!(
+            aes128_dec
+                .decrypt_stream_reader(reference, SingleByteReader(&bad_ct))?
+                .read_to_end(&mut bad_out)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn aes128_blocks_for_test(plaintext: &[u8]) -> Vec<u8> {
+        let mut out = plaintext.to_vec();
+        let pad = 16 - (out.len() % 16);
+        out.extend(std::iter::repeat_n(pad as u8, pad));
+        out
     }
 }

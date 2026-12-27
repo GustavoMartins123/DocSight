@@ -9,13 +9,15 @@ use docsight_core::{
     ResourceBudget, write_all,
 };
 use docsight_ingest::{ingest_docx_with_archive, ingest_docx_with_archive_and_budget};
-use docsight_pdf::{PdfDocument, RasterizedPage};
-use docx_raster::rasterize_docx_page;
+use docsight_pdf::{PdfDocument, PreparedPdfPage, RasterizedPage};
+use docx_raster::{DocxBandRasterizer, rasterize_docx_page, rasterize_docx_page_to_writer};
 pub use hit::*;
 use serde::Serialize;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RenderOutputMode {
@@ -45,25 +47,25 @@ struct PreparedSessionMetrics {
     png_encode_count: Cell<u64>,
 }
 
-pub(crate) struct PreparedDocx<'a> {
+pub(crate) struct PreparedDocx {
     laid_out: std::sync::Arc<docsight_layout::LaidOutDocument>,
-    archive: RefCell<Option<docsight_ooxml::DocxArchive<'a>>>,
+    archive: RefCell<Option<docsight_ooxml::DocxArchive>>,
     image_cache: RefCell<ByteLru<String, docsight_core::DecodedImage>>,
 }
 
-pub(crate) struct PreparedPdf<'a> {
-    pdf: PdfDocument<'a>,
+pub(crate) struct PreparedPdf {
+    pdf: PdfDocument,
     document: OnceCell<Document>,
 }
 
-enum PreparedInner<'a> {
-    Docx(Box<PreparedDocx<'a>>),
-    Pdf(Box<PreparedPdf<'a>>),
+enum PreparedInner {
+    Docx(Box<PreparedDocx>),
+    Pdf(Box<PreparedPdf>),
 }
 
 pub struct PreparedDocument<'a> {
     source: &'a DocumentSource,
-    inner: PreparedInner<'a>,
+    inner: PreparedInner,
     metrics: PreparedSessionMetrics,
     budget: ResourceBudget,
 }
@@ -102,7 +104,9 @@ impl<'a> PreparedDocument<'a> {
                     inner: PreparedInner::Docx(Box::new(PreparedDocx {
                         laid_out,
                         archive: RefCell::new(Some(archive)),
-                        image_cache: RefCell::new(ByteLru::new(budget.image_cache_bytes)),
+                        image_cache: RefCell::new(ByteLru::new(
+                            budget.image_cache_bytes.unwrap_or(usize::MAX),
+                        )),
                     })),
                     metrics: PreparedSessionMetrics {
                         ingest_count: Cell::new(1),
@@ -158,7 +162,9 @@ impl<'a> PreparedDocument<'a> {
             inner: PreparedInner::Docx(Box::new(PreparedDocx {
                 laid_out,
                 archive: RefCell::new(None),
-                image_cache: RefCell::new(ByteLru::new(budget.image_cache_bytes)),
+                image_cache: RefCell::new(ByteLru::new(
+                    budget.image_cache_bytes.unwrap_or(usize::MAX),
+                )),
             })),
             metrics: PreparedSessionMetrics::default(),
             budget: budget.clone(),
@@ -167,6 +173,42 @@ impl<'a> PreparedDocument<'a> {
 
     pub fn budget(&self) -> &ResourceBudget {
         &self.budget
+    }
+
+    pub fn with_memory_coordinator(
+        mut self,
+        coordinator: Arc<docsight_core::MemoryCoordinator>,
+    ) -> Self {
+        if let PreparedInner::Pdf(pdf) = self.inner {
+            let updated = pdf.pdf.with_memory_coordinator(coordinator);
+            self.inner = PreparedInner::Pdf(Box::new(PreparedPdf {
+                pdf: updated,
+                document: pdf.document,
+            }));
+        }
+        self
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        match &self.inner {
+            PreparedInner::Docx(docx) => docx
+                .image_cache
+                .borrow()
+                .current_bytes()
+                .saturating_add(docx.laid_out.fonts.cached_bytes()),
+            PreparedInner::Pdf(pdf) => pdf.pdf.cached_bytes(),
+        }
+    }
+
+    pub fn trim_caches_to_fraction(&self, retain_fraction: f64) -> usize {
+        match &self.inner {
+            PreparedInner::Docx(docx) => docx
+                .image_cache
+                .borrow_mut()
+                .trim_to_fraction(retain_fraction)
+                .saturating_add(docx.laid_out.fonts.trim_caches_to_fraction(retain_fraction)),
+            PreparedInner::Pdf(pdf) => pdf.pdf.trim_caches_to_fraction(retain_fraction),
+        }
     }
 
     pub fn docx_image_cache_stats(&self) -> Option<(usize, usize, u64)> {
@@ -246,14 +288,14 @@ impl<'a> PreparedDocument<'a> {
         }
     }
 
-    pub(crate) fn docx(&self) -> Option<&PreparedDocx<'a>> {
+    pub(crate) fn docx(&self) -> Option<&PreparedDocx> {
         match &self.inner {
             PreparedInner::Docx(docx) => Some(docx),
             PreparedInner::Pdf(_) => None,
         }
     }
 
-    pub(crate) fn pdf(&self) -> Option<&PdfDocument<'a>> {
+    pub(crate) fn pdf(&self) -> Option<&PdfDocument> {
         match &self.inner {
             PreparedInner::Docx(_) => None,
             PreparedInner::Pdf(pdf) => Some(&pdf.pdf),
@@ -279,7 +321,7 @@ impl<'a> PreparedDocument<'a> {
     }
 }
 
-impl PreparedDocx<'_> {
+impl PreparedDocx {
     pub(crate) fn laid_out(&self) -> &docsight_layout::LaidOutDocument {
         &self.laid_out
     }
@@ -358,7 +400,7 @@ impl RenderedImage {
         &self.png
     }
 
-    pub(crate) fn into_png(self) -> Vec<u8> {
+    pub fn into_png(self) -> Vec<u8> {
         self.png
     }
 
@@ -373,6 +415,338 @@ impl RenderedImage {
             });
         }
         write_all(path, &self.png)
+    }
+}
+
+pub const DEFAULT_BAND_HEIGHT: u32 = docsight_pdf::DEFAULT_RASTER_BAND_HEIGHT;
+
+enum PreparedBandInner<'a> {
+    Docx {
+        page: &'a docsight_layout::LaidOutPage,
+        images: std::cell::Ref<'a, ByteLru<String, docsight_core::DecodedImage>>,
+        bypassed: BTreeMap<String, docsight_core::DecodedImage>,
+        fonts: &'a docsight_fonts::FontBook,
+        dpi: u16,
+        crop: Option<Rect>,
+        max_raster_pixels: u64,
+    },
+    Pdf(PreparedPdfPage),
+}
+
+pub struct PreparedPageRender<'a> {
+    owner: &'a PreparedDocument<'a>,
+    metadata: RenderMetadata,
+    warnings: Vec<Diagnostic>,
+    inner: PreparedBandInner<'a>,
+}
+
+impl<'a> PreparedPageRender<'a> {
+    pub fn metadata(&self) -> &RenderMetadata {
+        &self.metadata
+    }
+
+    pub fn warnings(&self) -> &[Diagnostic] {
+        &self.warnings
+    }
+
+    pub fn into_warnings(self) -> Vec<Diagnostic> {
+        self.warnings
+    }
+
+    pub fn band_session(&'a self, band_height: u32) -> Result<PageBandSession<'a>, DocsightError> {
+        let session = match &self.inner {
+            PreparedBandInner::Docx {
+                page,
+                images,
+                bypassed,
+                fonts,
+                dpi,
+                crop,
+                max_raster_pixels,
+            } => PageBandSessionInner::Docx(DocxBandRasterizer::new(
+                page,
+                *dpi,
+                *crop,
+                images,
+                bypassed,
+                fonts,
+                *max_raster_pixels,
+                band_height,
+            )?),
+            PreparedBandInner::Pdf(page) => {
+                PageBandSessionInner::Pdf(Box::new(page.band_session(band_height)?))
+            }
+        };
+        self.owner.record_raster(RenderOutputMode::PixelsOnly);
+        Ok(PageBandSession(session))
+    }
+}
+
+enum PageBandSessionInner<'a> {
+    Docx(DocxBandRasterizer<'a>),
+    Pdf(Box<docsight_pdf::PdfBandSession<'a>>),
+}
+
+pub struct PageBandSession<'a>(PageBandSessionInner<'a>);
+
+impl PageBandSession<'_> {
+    pub fn width_px(&self) -> u32 {
+        match &self.0 {
+            PageBandSessionInner::Docx(raster) => raster.width(),
+            PageBandSessionInner::Pdf(raster) => raster.width_px(),
+        }
+    }
+
+    pub fn height_px(&self) -> u32 {
+        match &self.0 {
+            PageBandSessionInner::Docx(raster) => raster.height(),
+            PageBandSessionInner::Pdf(raster) => raster.height_px(),
+        }
+    }
+
+    pub fn render_band(&mut self, y0: u32, band_h: u32) -> Result<&[u8], DocsightError> {
+        match &mut self.0 {
+            PageBandSessionInner::Docx(raster) => raster.render_band(y0, band_h),
+            PageBandSessionInner::Pdf(raster) => raster.render_band(y0, band_h),
+        }
+    }
+}
+
+pub fn prepare_page_render<'a>(
+    prepared: &'a PreparedDocument<'a>,
+    request: &RenderRequest,
+) -> Result<PreparedPageRender<'a>, DocsightError> {
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => {
+            let (page, crop_box, warnings) = resolve_docx_target(docx, request)?;
+            let bypassed = {
+                let mut archive = docx.archive.borrow_mut();
+                let mut cache = docx.image_cache.borrow_mut();
+                ensure_page_images_decoded(
+                    prepared.source,
+                    &mut archive,
+                    page,
+                    &mut cache,
+                    &prepared.budget,
+                )?
+            };
+            let images = docx.image_cache.borrow();
+            let probe = DocxBandRasterizer::new(
+                page,
+                request.dpi,
+                crop_box,
+                &images,
+                &bypassed,
+                &docx.laid_out.fonts,
+                prepared.budget.max_raster_pixels.unwrap_or(u64::MAX),
+                1,
+            )?;
+            let metadata = RenderMetadata {
+                page: page.number,
+                dpi: request.dpi,
+                bbox: probe.target(),
+                width_px: probe.width(),
+                height_px: probe.height(),
+                media_type: "image/png",
+            };
+            drop(probe);
+            Ok(PreparedPageRender {
+                owner: prepared,
+                metadata,
+                warnings,
+                inner: PreparedBandInner::Docx {
+                    page,
+                    images,
+                    bypassed,
+                    fonts: &docx.laid_out.fonts,
+                    dpi: request.dpi,
+                    crop: crop_box,
+                    max_raster_pixels: prepared.budget.max_raster_pixels.unwrap_or(u64::MAX),
+                },
+            })
+        }
+        PreparedInner::Pdf(pdf) => {
+            let (page_num, bbox, extra_warning) = resolve_pdf_target(prepared, pdf, request)?;
+            let prepared_page = pdf.pdf.prepare_page_render(page_num, request.dpi, bbox)?;
+            let mut warnings = prepared_page.warnings().to_vec();
+            warnings.extend(extra_warning);
+            let metadata = RenderMetadata {
+                page: prepared_page.page(),
+                dpi: prepared_page.dpi(),
+                bbox: prepared_page.bbox(),
+                width_px: prepared_page.width_px(),
+                height_px: prepared_page.height_px(),
+                media_type: "image/png",
+            };
+            Ok(PreparedPageRender {
+                owner: prepared,
+                metadata,
+                warnings,
+                inner: PreparedBandInner::Pdf(prepared_page),
+            })
+        }
+    }
+}
+
+pub fn render_prepared_bands<F>(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    band_height: u32,
+    mut on_band: F,
+) -> Result<(RenderMetadata, Vec<Diagnostic>), DocsightError>
+where
+    F: FnMut(u32, u32, &[u8]) -> Result<(), DocsightError>,
+{
+    let page_render = prepare_page_render(prepared, request)?;
+    let metadata = page_render.metadata.clone();
+    let warnings = page_render.warnings.clone();
+    let mut session = page_render.band_session(band_height)?;
+    let height = session.height_px();
+    let mut y0 = 0_u32;
+    while y0 < height {
+        let active_h = band_height.min(height - y0);
+        let band = session.render_band(y0, active_h)?;
+        on_band(y0, active_h, band)?;
+        y0 += active_h;
+    }
+    Ok((metadata, warnings))
+}
+
+pub fn render_prepared_to_writer<W: Write>(
+    prepared: &PreparedDocument<'_>,
+    request: &RenderRequest,
+    writer: W,
+) -> Result<(RenderMetadata, Vec<Diagnostic>, W), DocsightError> {
+    match &prepared.inner {
+        PreparedInner::Docx(docx) => {
+            let (page, crop_box, warnings) = resolve_docx_target(docx, request)?;
+            let bypassed = {
+                let mut archive = docx.archive.borrow_mut();
+                let mut cache = docx.image_cache.borrow_mut();
+                ensure_page_images_decoded(
+                    prepared.source,
+                    &mut archive,
+                    page,
+                    &mut cache,
+                    &prepared.budget,
+                )?
+            };
+            let images = docx.image_cache.borrow();
+            let (metadata, warnings, writer) = rasterize_docx_page_to_writer(
+                page,
+                request.dpi,
+                crop_box,
+                warnings,
+                &images,
+                &bypassed,
+                &docx.laid_out.fonts,
+                prepared.budget.max_raster_pixels.unwrap_or(u64::MAX),
+                writer,
+            )?;
+            prepared.record_raster(RenderOutputMode::PngAndPixels);
+            Ok((metadata, warnings, writer))
+        }
+        PreparedInner::Pdf(pdf) => {
+            let (page_num, bbox, extra_warning) = resolve_pdf_target(prepared, pdf, request)?;
+            let (width_px, height_px, target_bbox, mut warnings, writer) = pdf
+                .pdf
+                .rasterize_to_png_writer(page_num, request.dpi, bbox, writer)?;
+            warnings.extend(extra_warning);
+            prepared.record_raster(RenderOutputMode::PngAndPixels);
+            Ok((
+                RenderMetadata {
+                    page: page_num,
+                    dpi: request.dpi,
+                    bbox: target_bbox,
+                    width_px,
+                    height_px,
+                    media_type: "image/png",
+                },
+                warnings,
+                writer,
+            ))
+        }
+    }
+}
+
+fn resolve_docx_target<'a>(
+    docx: &'a PreparedDocx,
+    request: &RenderRequest,
+) -> Result<
+    (
+        &'a docsight_layout::LaidOutPage,
+        Option<Rect>,
+        Vec<Diagnostic>,
+    ),
+    DocsightError,
+> {
+    let laid_out = &docx.laid_out;
+    let (page_num, crop_box, crop_object) = match &request.target {
+        RenderTarget::Page { page } => (*page, None, None),
+        RenderTarget::Region { page, bbox } => (*page, Some(*bbox), None),
+        RenderTarget::Object { id } => {
+            let (page, bbox) = object_crop_target(&laid_out.document, id)?;
+            (page, Some(bbox), Some(id.clone()))
+        }
+    };
+    let continuation_warning = crop_object
+        .as_deref()
+        .and_then(|id| continued_crop_warning(&laid_out.document, id, page_num));
+    let page = laid_out
+        .pages
+        .iter()
+        .find(|p| p.number == page_num)
+        .ok_or_else(|| DocsightError::ObjectNotFound {
+            object: format!("page {page_num}"),
+        })?;
+    let mut warnings = laid_out.document.warnings.clone();
+    warnings.extend(continuation_warning);
+    let crop_box = match (crop_box, crop_object) {
+        (Some(bbox), Some(object)) => {
+            let page_bbox = Rect::new(0.0, 0.0, page.width_pt, page.height_pt)?;
+            let (clipped, was_clipped) = clip_object_crop(page_bbox, bbox, &object)?;
+            if was_clipped {
+                warnings.push(clipped_crop_warning(&object, page_num));
+            }
+            Some(clipped)
+        }
+        (bbox, None) => bbox,
+        (None, Some(object)) => {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: format!("object {object} has no crop geometry"),
+            });
+        }
+    };
+    Ok((page, crop_box, warnings))
+}
+
+fn resolve_pdf_target(
+    prepared: &PreparedDocument<'_>,
+    pdf: &PreparedPdf,
+    request: &RenderRequest,
+) -> Result<(u32, Option<Rect>, Option<Diagnostic>), DocsightError> {
+    let document = &pdf.pdf;
+    match &request.target {
+        RenderTarget::Page { page } => Ok((*page, None, None)),
+        RenderTarget::Region { page, bbox } => Ok((*page, Some(*bbox), None)),
+        RenderTarget::Object { id } => {
+            if id.starts_with("span_") {
+                let (page, bbox) = document.locate_span(id)?;
+                Ok((page, Some(bbox), None))
+            } else {
+                let doc = prepared.document()?;
+                let (page, bbox) = object_crop_target(doc, id)?;
+                let page_record = doc
+                    .page(page)
+                    .ok_or_else(|| DocsightError::ObjectNotFound {
+                        object: format!("page {page}"),
+                    })?;
+                let page_bbox = Rect::new(0.0, 0.0, page_record.width_pt, page_record.height_pt)?;
+                let (clipped, was_clipped) = clip_object_crop(page_bbox, bbox, id)?;
+                let warning = was_clipped.then(|| clipped_crop_warning(id, page));
+                Ok((page, Some(clipped), warning))
+            }
+        }
     }
 }
 
@@ -419,7 +793,7 @@ pub fn render_docx(
 
 fn render_docx_prepared<'a>(
     prepared: &PreparedDocument<'a>,
-    docx: &PreparedDocx<'a>,
+    docx: &PreparedDocx,
     request: &RenderRequest,
     output_mode: RenderOutputMode,
 ) -> Result<RenderedImage, DocsightError> {
@@ -481,15 +855,15 @@ fn render_docx_prepared<'a>(
         &bypassed,
         &laid_out.fonts,
         output_mode,
-        prepared.budget.max_raster_pixels,
+        prepared.budget.max_raster_pixels.unwrap_or(u64::MAX),
     )?;
     prepared.record_raster(output_mode);
     Ok(rendered)
 }
 
-fn ensure_page_images_decoded<'a>(
-    source: &'a DocumentSource,
-    archive: &mut Option<docsight_ooxml::DocxArchive<'a>>,
+fn ensure_page_images_decoded(
+    source: &DocumentSource,
+    archive: &mut Option<docsight_ooxml::DocxArchive>,
     page: &docsight_layout::LaidOutPage,
     decoded: &mut ByteLru<String, docsight_core::DecodedImage>,
     budget: &ResourceBudget,
@@ -501,23 +875,54 @@ fn ensure_page_images_decoded<'a>(
         }
         let open_archive = match archive.as_mut() {
             Some(existing) => existing,
-            None => archive.insert(docsight_ooxml::DocxArchive::open_with_budget(
-                source.bytes(),
+            None => archive.insert(docsight_ooxml::DocxArchive::open_from_source(
+                Arc::clone(source.source()),
                 budget,
             )?),
         };
-        let bytes = open_archive
-            .read_media_part(&image.target)?
-            .ok_or_else(|| DocsightError::MalformedDocument {
+        let Some(mut reader) = open_archive.open_media_part(&image.target)? else {
+            return Err(DocsightError::MalformedDocument {
                 message: format!(
                     "image resource {} for object {} is absent",
                     image.target, image.object_id
                 ),
+            });
+        };
+        let mut prefix = [0_u8; 8];
+        let mut prefix_len = 0_usize;
+        while prefix_len < prefix.len() {
+            match std::io::Read::read(&mut reader, &mut prefix[prefix_len..]) {
+                Ok(0) => break,
+                Ok(read) => prefix_len += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(DocsightError::Io {
+                        path: std::path::PathBuf::from(&image.target),
+                        source,
+                    });
+                }
+            }
+        }
+        let head = &prefix[..prefix_len];
+        let data = if head.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+            let chained = std::io::Read::chain(std::io::Cursor::new(prefix), &mut reader);
+            let decoded = docsight_core::decode_png_reader_with_limits(
+                chained,
+                budget.max_raster_pixels,
+                None,
+            )?;
+            reader.finish()?;
+            decoded
+        } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+            let mut bytes = head.to_vec();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|source| {
+                DocsightError::Io {
+                    path: std::path::PathBuf::from(&image.target),
+                    source,
+                }
             })?;
-        let data = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-            docsight_core::decode_png(&bytes)?
-        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-            docsight_core::decode_jpeg(&bytes)?
+            reader.finish()?;
+            docsight_core::decode_jpeg_with_limit(&bytes, budget.max_raster_pixels)?
         } else {
             return Err(DocsightError::UnsupportedFeature {
                 feature: format!(
@@ -585,7 +990,7 @@ pub fn render_pdf_with_password(
 
 fn render_pdf_prepared(
     prepared: &PreparedDocument<'_>,
-    pdf: &PreparedPdf<'_>,
+    pdf: &PreparedPdf,
     request: &RenderRequest,
     output_mode: RenderOutputMode,
 ) -> Result<RenderedImage, DocsightError> {
@@ -706,16 +1111,6 @@ fn clipped_crop_warning(object: &str, page: u32) -> Diagnostic {
 }
 
 fn from_raster(raster: RasterizedPage) -> Result<RenderedImage, DocsightError> {
-    let png_bytes = u64::try_from(raster.png.len()).map_err(|_| DocsightError::ResourceLimit {
-        resource: "raster PNG bytes".to_owned(),
-        limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
-    })?;
-    if png_bytes > docsight_core::MAX_RASTER_OUTPUT_BYTES {
-        return Err(DocsightError::ResourceLimit {
-            resource: "raster PNG bytes".to_owned(),
-            limit: docsight_core::MAX_RASTER_OUTPUT_BYTES,
-        });
-    }
     Ok(RenderedImage {
         metadata: RenderMetadata {
             page: raster.page,

@@ -4,7 +4,7 @@ use crate::content::{OutlineArena, glyph_name_character, named_encoding_characte
 use crate::font::MAX_FONT_BYTES;
 use crate::font::{FontPoint, GlyphOutline, GlyphRef, glyph_outline_heap_bytes};
 use crate::syntax::Value;
-use docsight_core::DocsightError;
+use docsight_core::{ByteLru, DocsightError};
 use hayro_font::{Matrix, OutlineBuilder};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const MAX_POINTS: usize = 131_072;
-const MAX_CACHE: usize = 4096;
 
 #[derive(Clone, Debug)]
 enum Program {
@@ -28,7 +27,7 @@ pub(crate) struct PostScriptProgram {
     encoding: BTreeMap<u8, String>,
     widths: Option<[f32; 256]>,
     digest: String,
-    cache: RefCell<BTreeMap<u16, GlyphOutline>>,
+    cache: RefCell<ByteLru<u16, GlyphOutline>>,
 }
 
 fn malformed(message: impl Into<String>) -> DocsightError {
@@ -107,7 +106,7 @@ impl PostScriptProgram {
             encoding: names,
             widths,
             digest,
-            cache: RefCell::new(BTreeMap::new()),
+            cache: RefCell::new(ByteLru::new(usize::MAX)),
         })
     }
 
@@ -120,21 +119,17 @@ impl PostScriptProgram {
             Program::Type1(_) => 0,
             Program::Cff(table) => table.metadata_cache_size(),
         };
-        let cached_outlines = self
-            .cache
-            .borrow()
-            .values()
-            .fold(0_usize, |total, outline| {
-                total
-                    .saturating_add(std::mem::size_of::<(u16, GlyphOutline)>())
-                    .saturating_add(glyph_outline_heap_bytes(outline))
-            });
+        let cached_outlines = self.cache.borrow().current_bytes();
         self.data
             .len()
             .saturating_mul(4)
             .saturating_add(program_meta)
             .saturating_add(self.encoding.values().map(String::len).sum::<usize>())
             .saturating_add(cached_outlines)
+    }
+
+    pub(crate) fn trim_glyph_cache(&self, retain_fraction: f64) -> usize {
+        self.cache.borrow_mut().trim_to_fraction(retain_fraction)
     }
 
     pub(crate) fn characters(&self) -> [Option<char>; 256] {
@@ -185,7 +180,7 @@ impl PostScriptProgram {
     }
 
     fn glyph(&self, code: u16, cid: bool) -> Result<GlyphOutline, DocsightError> {
-        if let Some(outline) = self.cache.borrow().get(&code).cloned() {
+        if let Some(outline) = self.cache.borrow_mut().get(&code).cloned() {
             return Ok(outline);
         }
         let mut builder = Contours::new(self.matrix);
@@ -240,9 +235,12 @@ impl PostScriptProgram {
             advance,
             units_per_em: 1000.0,
         };
-        if self.cache.borrow().len() < MAX_CACHE {
-            self.cache.borrow_mut().insert(code, outline.clone());
-        }
+        let entry_bytes = std::mem::size_of::<(u16, GlyphOutline)>()
+            .saturating_add(glyph_outline_heap_bytes(&outline));
+        let _ = self
+            .cache
+            .borrow_mut()
+            .insert(code, outline.clone(), entry_bytes);
         Ok(outline)
     }
 }

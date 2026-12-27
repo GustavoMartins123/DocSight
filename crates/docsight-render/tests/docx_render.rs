@@ -119,13 +119,19 @@ fn renders_bounded_contact_sheet_deterministically() -> Result<(), Box<dyn std::
         ),
         Err(DocsightError::ObjectNotFound { .. })
     ));
+    let tight_budget = docsight_core::ResourceBudget {
+        max_contact_sheet_pages: Some(CONTACT_SHEET_MAX_PAGES),
+        ..docsight_core::ResourceBudget::default()
+    };
     assert!(matches!(
-        render_contact_sheet(
+        docsight_render::render_contact_sheet_with_password_and_budget(
             &source,
             &ContactSheetRequest {
                 pages: vec![1; CONTACT_SHEET_MAX_PAGES + 1],
                 dpi: 72,
             },
+            b"",
+            &tight_budget,
         ),
         Err(DocsightError::ResourceLimit { .. })
     ));

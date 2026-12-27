@@ -3,8 +3,6 @@ use docsight_core::{DocsightError, XmpMetadata};
 use std::collections::BTreeMap;
 
 const MAX_XMP_DEPTH: usize = 64;
-const MAX_XMP_ELEMENTS: usize = 10_000;
-const MAX_XMP_BYTES: usize = docsight_core::MAX_INSPECT_BYTES as usize;
 
 const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
@@ -35,12 +33,6 @@ enum FieldTarget {
 }
 
 pub(crate) fn parse_xmp(bytes: &[u8]) -> Result<Option<XmpMetadata>, DocsightError> {
-    if bytes.len() > MAX_XMP_BYTES {
-        return Err(DocsightError::ResourceLimit {
-            resource: "PDF XMP metadata bytes".to_owned(),
-            limit: MAX_XMP_BYTES as u64,
-        });
-    }
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let input = std::str::from_utf8(body)
         .map_err(|_| malformed("PDF XMP metadata stream is not valid UTF-8"))?;
@@ -49,7 +41,6 @@ pub(crate) fn parse_xmp(bytes: &[u8]) -> Result<Option<XmpMetadata>, DocsightErr
         input,
         cursor: 0,
         stack: Vec::new(),
-        element_count: 0,
         metadata: XmpMetadata::default(),
         active_field: None,
         title_candidates: Vec::new(),
@@ -99,7 +90,6 @@ struct XmpParser<'a> {
     input: &'a str,
     cursor: usize,
     stack: Vec<ElementFrame>,
-    element_count: usize,
     metadata: XmpMetadata,
     active_field: Option<(usize, FieldTarget, bool)>,
     title_candidates: Vec<(Option<String>, String)>,
@@ -225,13 +215,6 @@ impl<'a> XmpParser<'a> {
             return Err(DocsightError::ResourceLimit {
                 resource: "PDF XMP XML depth".to_owned(),
                 limit: MAX_XMP_DEPTH as u64,
-            });
-        }
-        self.element_count = self.element_count.saturating_add(1);
-        if self.element_count > MAX_XMP_ELEMENTS {
-            return Err(DocsightError::ResourceLimit {
-                resource: "PDF XMP XML elements".to_owned(),
-                limit: MAX_XMP_ELEMENTS as u64,
             });
         }
 
@@ -550,4 +533,26 @@ fn decode_entities(input: &str) -> Result<String, DocsightError> {
     }
     output.push_str(rest);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_xmp;
+    use docsight_core::DocsightError;
+
+    #[test]
+    fn parse_xmp_accepts_more_than_ten_thousand_elements() -> Result<(), DocsightError> {
+        let mut xml = String::from(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><rdf:Description><dc:subject><rdf:Bag>",
+        );
+        for index in 0..10_050_usize {
+            xml.push_str(&format!("<rdf:li>item-{index}</rdf:li>"));
+        }
+        xml.push_str("</rdf:Bag></dc:subject></rdf:Description></rdf:RDF>");
+        let parsed = parse_xmp(xml.as_bytes())?
+            .ok_or_else(|| crate::syntax::malformed("expected XMP metadata"))?;
+        assert_eq!(parsed.subjects.len(), 10_050);
+        Ok(())
+    }
 }

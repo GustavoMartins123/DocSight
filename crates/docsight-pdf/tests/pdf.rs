@@ -2192,8 +2192,8 @@ fn inline_dictionary_skips_percent_comments_with_closing_brackets()
 }
 
 #[test]
-fn hybrid_xref_stm_sections_count_against_section_limit() -> Result<(), Box<dyn std::error::Error>>
-{
+fn hybrid_xref_stm_sections_exceeding_sixty_four_open_successfully()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = b"%PDF-1.5\n".to_vec();
     let catalog_offset = bytes.len();
     bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -2245,11 +2245,8 @@ fn hybrid_xref_stm_sections_count_against_section_limit() -> Result<(), Box<dyn 
     let last_offset = prev_offset.ok_or("missing xref offset")?;
     bytes.extend_from_slice(format!("startxref\n{last_offset}\n%%EOF\n").as_bytes());
     let source = DocumentSource::from_bytes(bytes)?;
-    assert!(matches!(
-        PdfDocument::open(&source),
-        Err(DocsightError::ResourceLimit { resource, limit })
-            if resource == "PDF xref sections" && limit == 64
-    ));
+    let pdf = PdfDocument::open(&source)?;
+    assert_eq!(pdf.page_count(), 1);
     Ok(())
 }
 
@@ -2392,9 +2389,11 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
     let pdf_bytes = build_scanned_objstm_pdf(page_count, img_dim)?;
     let source = DocumentSource::from_bytes(pdf_bytes)?;
 
+    let image_cache_cap = 16 * 1024;
+    let objstm_cache_cap = 4 * 1024;
     let tight_budget = docsight_core::ResourceBudget {
-        image_cache_bytes: 16 * 1024,
-        object_stream_cache_bytes: 4 * 1024,
+        image_cache_bytes: Some(image_cache_cap),
+        object_stream_cache_bytes: Some(objstm_cache_cap),
         ..docsight_core::ResourceBudget::default()
     };
     let pdf = PdfDocument::open_with_budget(&source, &tight_budget)?;
@@ -2406,7 +2405,7 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
         "expected object stream evictions: {stats_after_ir:?}"
     );
     assert!(
-        stats_after_ir.object_stream_cache_bytes <= tight_budget.object_stream_cache_bytes,
+        stats_after_ir.object_stream_cache_bytes <= objstm_cache_cap,
         "object stream cache exceeded budget: {stats_after_ir:?}"
     );
 
@@ -2430,9 +2429,9 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
             sampled.push(rendered.pixels);
         }
         let (img_entries, img_bytes, _) = pdf.image_cache_stats();
-        assert!(img_bytes <= tight_budget.image_cache_bytes);
+        assert!(img_bytes <= image_cache_cap);
         let (_, objstm_bytes, _) = pdf.object_stream_cache_stats();
-        assert!(objstm_bytes <= tight_budget.object_stream_cache_bytes);
+        assert!(objstm_bytes <= objstm_cache_cap);
         let _ = img_entries;
     }
     let stats_after_render = pdf.stats();
@@ -2440,14 +2439,14 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
         stats_after_render.image_cache_evictions > 0,
         "expected image cache evictions: {stats_after_render:?}"
     );
-    assert!(stats_after_render.image_cache_bytes <= tight_budget.image_cache_bytes);
+    assert!(stats_after_render.image_cache_bytes <= image_cache_cap);
 
     let second_ir = pdf.to_document()?;
     assert_eq!(first_ir, second_ir);
     assert_eq!(sampled.len(), 3);
 
     let page_limit_fail = docsight_core::ResourceBudget {
-        max_pages: page_count - 1,
+        max_pages: Some(page_count - 1),
         ..docsight_core::ResourceBudget::default()
     };
     assert!(matches!(
@@ -2457,7 +2456,7 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
     ));
 
     let page_limit_exact = docsight_core::ResourceBudget {
-        max_pages: page_count,
+        max_pages: Some(page_count),
         ..docsight_core::ResourceBudget::default()
     };
     assert!(PdfDocument::open_with_budget(&source, &page_limit_exact).is_ok());
@@ -2465,7 +2464,7 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
     let total_objects =
         10_usize + (page_count as usize) * 3 + (page_count as usize).div_ceil(10) + 1;
     let obj_limit_fail = docsight_core::ResourceBudget {
-        max_objects: total_objects - 1,
+        max_objects: Some(total_objects - 1),
         ..docsight_core::ResourceBudget::default()
     };
     assert!(matches!(
@@ -2474,7 +2473,7 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
     ));
 
     let pixel_limit_exact = docsight_core::ResourceBudget {
-        max_raster_pixels: u64::from(img_dim * img_dim),
+        max_raster_pixels: Some(u64::from(img_dim * img_dim)),
         ..docsight_core::ResourceBudget::default()
     };
     let pixel_exact_pdf = PdfDocument::open_with_budget(&source, &pixel_limit_exact)?;
@@ -2485,7 +2484,7 @@ fn two_hundred_page_scanned_pdf_evicts_lru_caches_and_enforces_budgets()
     );
 
     let pixel_limit_fail = docsight_core::ResourceBudget {
-        max_raster_pixels: u64::from(img_dim * img_dim) - 1,
+        max_raster_pixels: Some(u64::from(img_dim * img_dim) - 1),
         ..docsight_core::ResourceBudget::default()
     };
     let pixel_fail_pdf = PdfDocument::open_with_budget(&source, &pixel_limit_fail)?;

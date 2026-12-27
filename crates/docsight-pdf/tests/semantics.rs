@@ -762,10 +762,10 @@ fn empty_binary_dags_fail_closed_with_resource_limit() -> TestResult {
         "<< /Kids",
     );
     let err = PdfDocument::open(&DocumentSource::from_bytes(build_pdf(&name_dag))?)?.to_document();
-    assert!(matches!(
-        err,
-        Err(DocsightError::ResourceLimit { resource, limit: 50_000 }) if resource == "PDF name tree nodes"
-    ));
+    assert!(
+        matches!(err, Err(DocsightError::MalformedDocument { .. })),
+        "{err:?}"
+    );
 
     let num_dag = empty_dag_objects(
         "<< /Type /Catalog /Pages 2 0 R /PageLabels 4 0 R >>",
@@ -773,10 +773,10 @@ fn empty_binary_dags_fail_closed_with_resource_limit() -> TestResult {
         "<< /Kids",
     );
     let err = PdfDocument::open(&DocumentSource::from_bytes(build_pdf(&num_dag))?)?.to_document();
-    assert!(matches!(
-        err,
-        Err(DocsightError::ResourceLimit { resource, limit: 50_000 }) if resource == "PDF number tree nodes"
-    ));
+    assert!(
+        matches!(err, Err(DocsightError::MalformedDocument { .. })),
+        "{err:?}"
+    );
 
     let form_dag = empty_dag_objects(
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
@@ -784,10 +784,10 @@ fn empty_binary_dags_fail_closed_with_resource_limit() -> TestResult {
         "<< /Kids",
     );
     let err = PdfDocument::open(&DocumentSource::from_bytes(build_pdf(&form_dag))?)?.to_document();
-    assert!(matches!(
-        err,
-        Err(DocsightError::ResourceLimit { resource, limit: 50_000 }) if resource == "PDF form field nodes"
-    ));
+    assert!(
+        matches!(err, Err(DocsightError::MalformedDocument { .. })),
+        "{err:?}"
+    );
 
     let mut struct_dag = vec![
         (
@@ -807,10 +807,10 @@ fn empty_binary_dags_fail_closed_with_resource_limit() -> TestResult {
     struct_dag.push(("[]".to_owned(), None));
     let err =
         PdfDocument::open(&DocumentSource::from_bytes(build_pdf(&struct_dag))?)?.to_document();
-    assert!(matches!(
-        err,
-        Err(DocsightError::ResourceLimit { resource, limit: 50_000 }) if resource == "PDF structure tree nodes"
-    ));
+    assert!(
+        matches!(err, Err(DocsightError::MalformedDocument { .. })),
+        "{err:?}"
+    );
     Ok(())
 }
 

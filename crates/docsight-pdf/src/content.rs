@@ -139,8 +139,6 @@ impl OutlineArena {
 pub const MAX_OPERATIONS: usize = 1_000_000;
 const MAX_CID_TO_GID_ENTRIES: usize = 65_536;
 const MAX_GRAPHICS_DEPTH: usize = 64;
-const MAX_PATH_SEGMENTS: usize = 100_000;
-const MAX_OPERANDS: usize = 100_000;
 const MAX_STRING_DEPTH: usize = 64;
 const MAX_DASH_ENTRIES: usize = 1_024;
 
@@ -622,6 +620,39 @@ impl FontCache {
         }
     }
 
+    pub(crate) fn current_bytes(&self) -> usize {
+        self.state.borrow().bytes
+    }
+
+    pub(crate) fn trim_to_fraction(&self, retain_fraction: f64) -> usize {
+        let fraction = if retain_fraction.is_nan() {
+            0.0
+        } else {
+            retain_fraction.clamp(0.0, 1.0)
+        };
+        let mut state = self.state.borrow_mut();
+        let mut freed = 0_usize;
+        for entry in state.entries.values() {
+            if let Some(outline) = &entry.font.outline {
+                freed = freed.saturating_add(outline.trim_glyph_cache(fraction));
+            }
+            if let FontDecoder::GlyphIdentity(program) = &entry.font.decoder {
+                freed = freed.saturating_add(program.trim_glyph_cache(fraction));
+            }
+        }
+        state.refresh_all_sizes();
+        let target_bytes = ((state.bytes as f64) * fraction).floor() as usize;
+        while state.bytes > target_bytes {
+            let Some((_, oldest_key)) = state.order.pop_first() else {
+                break;
+            };
+            if let Some(removed) = state.remove_key(&oldest_key) {
+                freed = freed.saturating_add(removed.bytes);
+            }
+        }
+        freed
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.state.borrow().entries.len()
@@ -774,7 +805,7 @@ pub(crate) struct ParsedContent {
     pub page_visual_issues: Vec<VisualIssue>,
 }
 
-pub(crate) const MAX_FORM_XOBJECT_DEPTH: usize = 12;
+pub(crate) const MAX_FORM_XOBJECT_DEPTH: usize = 64;
 
 pub(crate) enum ContentError {
     Parse(DocsightError),
@@ -872,22 +903,16 @@ fn parse_content_inner(
         };
         match token {
             ContentToken::Operand(value) => {
-                if operands.len() >= MAX_OPERANDS {
-                    return Err(DocsightError::ResourceLimit {
+                operands
+                    .try_reserve(1)
+                    .map_err(|_| DocsightError::ResourceLimit {
                         resource: "PDF content operands".to_owned(),
-                        limit: MAX_OPERANDS as u64,
-                    });
-                }
+                        limit: operands.len().saturating_add(1) as u64,
+                    })?;
                 operands.push(value);
             }
             ContentToken::Operator(operator, token_start, token_end) => {
-                operations += 1;
-                if operations > MAX_OPERATIONS {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "PDF content operations".to_owned(),
-                        limit: MAX_OPERATIONS as u64,
-                    });
-                }
+                operations = operations.checked_add(1).ok_or_else(operation_limit)?;
                 let anchor_offset = token_start as u64;
                 let anchor_length = (token_end - token_start) as u64;
                 error_location.operator = Some(operator.clone());
@@ -1599,9 +1624,6 @@ fn parse_content_inner(
                                 operations = operations
                                     .checked_add(nested.operations)
                                     .ok_or_else(operation_limit)?;
-                                if operations > MAX_OPERATIONS {
-                                    return Err(operation_limit());
-                                }
                                 let run_base = text_runs.len();
                                 commands.extend(nested.commands.into_iter().map(|command| {
                                     match command {
@@ -1663,12 +1685,6 @@ fn parse_content_inner(
                         });
                     }
                 }
-                if path.len() > MAX_PATH_SEGMENTS {
-                    return Err(DocsightError::ResourceLimit {
-                        resource: "PDF path segments".to_owned(),
-                        limit: MAX_PATH_SEGMENTS as u64,
-                    });
-                }
                 operands.clear();
             }
         }
@@ -1709,7 +1725,7 @@ fn parse_content_inner(
 fn operation_limit() -> DocsightError {
     DocsightError::ResourceLimit {
         resource: "PDF content operations".to_owned(),
-        limit: MAX_OPERATIONS as u64,
+        limit: usize::MAX as u64,
     }
 }
 
@@ -2516,13 +2532,13 @@ fn flatten_clip_cubic(
     depth: u8,
     output: &mut Vec<Point>,
 ) -> Result<(), DocsightError> {
-    if output.len() >= MAX_PATH_SEGMENTS {
-        return Err(DocsightError::ResourceLimit {
-            resource: "PDF clipping path segments".to_owned(),
-            limit: MAX_PATH_SEGMENTS as u64,
-        });
-    }
     if depth >= 12 || clip_cubic_flatness(start, first, second, end) <= 0.01 {
+        output
+            .try_reserve(1)
+            .map_err(|_| DocsightError::ResourceLimit {
+                resource: "PDF clipping path segments".to_owned(),
+                limit: output.len().saturating_add(1) as u64,
+            })?;
         output.push(end);
         return Ok(());
     }
@@ -2791,7 +2807,8 @@ impl<'a> ContentLexer<'a> {
 
     fn parse_hex_string(&mut self) -> Result<Vec<u8>, DocsightError> {
         self.cursor += 1;
-        let mut nibbles = Vec::new();
+        let mut result = Vec::new();
+        let mut pending: Option<u8> = None;
         loop {
             let byte = self
                 .take()
@@ -2799,15 +2816,17 @@ impl<'a> ContentLexer<'a> {
             match byte {
                 b'>' => break,
                 byte if is_space(byte) => {}
-                _ => nibbles.push(hex_digit(byte)?),
+                _ => {
+                    let nibble = hex_digit(byte)?;
+                    if let Some(high) = pending.take() {
+                        result.push((high << 4) | nibble);
+                    } else {
+                        pending = Some(nibble);
+                    }
+                }
             }
         }
-        let mut result = Vec::with_capacity(nibbles.len().div_ceil(2));
-        let mut pairs = nibbles.chunks_exact(2);
-        for pair in &mut pairs {
-            result.push(pair[0] << 4 | pair[1]);
-        }
-        if let [high] = pairs.remainder() {
+        if let Some(high) = pending {
             result.push(high << 4);
         }
         Ok(result)
@@ -4620,9 +4639,6 @@ fn win_ansi_character(byte: u8) -> Result<char, DocsightError> {
     })
 }
 
-const MAX_CMAP_MAPPINGS: usize = 65_536;
-const MAX_CMAP_TOKENS: usize = 262_144;
-
 #[derive(Clone, Debug)]
 enum CMapToken {
     Integer(usize),
@@ -4657,15 +4673,16 @@ impl ToUnicodeBuilder {
             return Err(malformed("ToUnicode source code has invalid width"));
         }
         let seen_key = ((code_len as u64) << 32) | u64::from(code);
-        if self.seen.len() >= MAX_CMAP_MAPPINGS && !self.seen.contains(&seen_key) {
-            return Err(DocsightError::ResourceLimit {
-                resource: "ToUnicode CMap mappings".to_owned(),
-                limit: MAX_CMAP_MAPPINGS as u64,
-            });
-        }
-        if !self.seen.insert(seen_key) {
+        if self.seen.contains(&seen_key) {
             return Err(malformed("ToUnicode CMap contains duplicate source codes"));
         }
+        self.seen
+            .try_reserve(1)
+            .map_err(|_| DocsightError::ResourceLimit {
+                resource: "ToUnicode CMap mappings".to_owned(),
+                limit: self.seen.len().saturating_add(1) as u64,
+            })?;
+        self.seen.insert(seen_key);
         let target_offset =
             u32::try_from(self.arena.len()).map_err(|_| DocsightError::ResourceLimit {
                 resource: "ToUnicode arena bytes".to_owned(),
@@ -4829,12 +4846,6 @@ fn tokenize_cmap(bytes: &[u8]) -> Result<Vec<CMapToken>, DocsightError> {
                 }
             }
         }
-        if tokens.len() > MAX_CMAP_TOKENS {
-            return Err(DocsightError::ResourceLimit {
-                resource: "ToUnicode CMap tokens".to_owned(),
-                limit: MAX_CMAP_TOKENS as u64,
-            });
-        }
     }
     Ok(tokens)
 }
@@ -4862,11 +4873,7 @@ fn hex_digit(byte: u8) -> Result<u8, DocsightError> {
 
 fn preceding_count(tokens: &[CMapToken], cursor: usize) -> Result<usize, DocsightError> {
     match cursor.checked_sub(1).and_then(|index| tokens.get(index)) {
-        Some(CMapToken::Integer(count)) if *count <= MAX_CMAP_MAPPINGS => Ok(*count),
-        Some(CMapToken::Integer(_)) => Err(DocsightError::ResourceLimit {
-            resource: "ToUnicode CMap mappings".to_owned(),
-            limit: MAX_CMAP_MAPPINGS as u64,
-        }),
+        Some(CMapToken::Integer(count)) => Ok(*count),
         _ => Err(malformed("ToUnicode mapping block has no valid count")),
     }
 }
@@ -4903,13 +4910,10 @@ fn cmap_code_range_bounds(start: &[u8], end: &[u8]) -> Result<(usize, u64, u64),
     if end_value < start_value {
         return Err(malformed("ToUnicode source range is descending"));
     }
-    let count = end_value - start_value + 1;
-    if count > MAX_CMAP_MAPPINGS as u64 {
-        return Err(DocsightError::ResourceLimit {
-            resource: "ToUnicode CMap mappings".to_owned(),
-            limit: MAX_CMAP_MAPPINGS as u64,
-        });
-    }
+    let _ = end_value
+        .checked_sub(start_value)
+        .and_then(|diff| diff.checked_add(1))
+        .ok_or_else(|| malformed("ToUnicode source range overflows 64 bits"))?;
     Ok((start.len(), start_value, end_value))
 }
 

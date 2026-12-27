@@ -1,7 +1,7 @@
 use crate::PreparedDocument;
 use docsight_core::{
     Block, BlockContent, BlockKind, DocsightError, Document, DocumentSource, ObjectId, OverlayKind,
-    Rect, SpatialEntryKind, SpatialSidecarIndex,
+    Rect, SpatialEntry, SpatialEntryKind, SpatialSidecarIndex, SpatialSidecarReader,
 };
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +148,11 @@ pub fn hit_test_document(
     hit_test_prepared(&prepared, page_number, query)
 }
 
+enum SpatialSource<'a> {
+    Index(&'a SpatialSidecarIndex),
+    Reader(&'a SpatialSidecarReader),
+}
+
 pub fn hit_test(
     document: &Document,
     page_number: u32,
@@ -163,14 +168,35 @@ pub fn hit_test_with_index(
     spatial_index: &SpatialSidecarIndex,
 ) -> Result<HitResult, DocsightError> {
     spatial_index.verify_document_sha256(&document.sha256)?;
-    hit_test_inner(document, page_number, query, Some(spatial_index))
+    hit_test_inner(
+        document,
+        page_number,
+        query,
+        Some(SpatialSource::Index(spatial_index)),
+    )
+}
+
+pub fn hit_test_with_reader(
+    document: &Document,
+    page_number: u32,
+    query: &HitQuery,
+    spatial_reader: &SpatialSidecarReader,
+) -> Result<HitResult, DocsightError> {
+    spatial_reader.verify_document_sha256(&document.sha256)?;
+    spatial_reader.verify_checksum()?;
+    hit_test_inner(
+        document,
+        page_number,
+        query,
+        Some(SpatialSource::Reader(spatial_reader)),
+    )
 }
 
 fn hit_test_inner(
     document: &Document,
     page_number: u32,
     query: &HitQuery,
-    spatial_index: Option<&SpatialSidecarIndex>,
+    spatial_source: Option<SpatialSource<'_>>,
 ) -> Result<HitResult, DocsightError> {
     if page_number == 0 {
         return Err(DocsightError::InvalidArgument {
@@ -191,15 +217,29 @@ fn hit_test_inner(
 
     let mut hits = Vec::new();
 
-    if let Some(spatial_index) = spatial_index {
+    if let Some(spatial_source) = spatial_source {
         let base_reading_order = document
             .blocks
             .iter()
             .map(|block| block.reading_order)
             .fold(0, u32::max);
-        let spatial_hits = match query {
-            HitQuery::Point(x, y) => spatial_index.query_point(page_number, *x, *y),
-            HitQuery::BBox(rect) => spatial_index.query_rect(page_number, *rect),
+        let spatial_hits: Vec<SpatialEntry> = match (spatial_source, query) {
+            (SpatialSource::Index(index), HitQuery::Point(x, y)) => index
+                .query_point(page_number, *x, *y)
+                .into_iter()
+                .cloned()
+                .collect(),
+            (SpatialSource::Index(index), HitQuery::BBox(rect)) => index
+                .query_rect(page_number, *rect)
+                .into_iter()
+                .cloned()
+                .collect(),
+            (SpatialSource::Reader(reader), HitQuery::Point(x, y)) => {
+                reader.query_point(page_number, *x, *y)?
+            }
+            (SpatialSource::Reader(reader), HitQuery::BBox(rect)) => {
+                reader.query_rect(page_number, *rect)?
+            }
         };
         for entry in spatial_hits {
             match entry.kind {

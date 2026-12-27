@@ -1,13 +1,11 @@
 use crate::content::OutlineArena;
-use docsight_core::{DocsightError, FxHashMap};
+use docsight_core::{ByteLru, DocsightError, FxHashMap};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 pub const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CMAP_ENTRIES: usize = 1_000_000;
 const MAX_GLYPH_DEPTH: usize = 16;
-const MAX_CACHED_GLYPHS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FontPoint {
@@ -162,7 +160,7 @@ fn insert_cmap_range(ranges: &mut Vec<CmapRange>, incoming: CmapRange) {
 
 #[derive(Clone, Debug)]
 pub(crate) enum FontProgram {
-    TrueType(TrueTypeProgram),
+    TrueType(Box<TrueTypeProgram>),
     PostScript(Box<crate::postscript::PostScriptProgram>),
 }
 
@@ -171,7 +169,8 @@ impl FontProgram {
         data: Vec<u8>,
         max_font_bytes: usize,
     ) -> Result<Self, DocsightError> {
-        TrueTypeProgram::parse_with_limit(data, max_font_bytes).map(Self::TrueType)
+        TrueTypeProgram::parse_with_limit(data, max_font_bytes)
+            .map(|program| Self::TrueType(Box::new(program)))
     }
 
     pub(crate) fn postscript_with_limit(
@@ -216,6 +215,13 @@ impl FontProgram {
         match self {
             Self::TrueType(program) => program.cache_size(),
             Self::PostScript(program) => program.cache_size(),
+        }
+    }
+
+    pub(crate) fn trim_glyph_cache(&self, retain_fraction: f64) -> usize {
+        match self {
+            Self::TrueType(program) => program.trim_glyph_cache(retain_fraction),
+            Self::PostScript(program) => program.trim_glyph_cache(retain_fraction),
         }
     }
 
@@ -273,7 +279,7 @@ pub(crate) struct TrueTypeProgram {
     code_cmap: CmapTable,
     code_first: bool,
     glyph_to_unicode: Vec<(u16, char)>,
-    glyph_cache: RefCell<FxHashMap<u16, GlyphOutline>>,
+    glyph_cache: RefCell<ByteLru<u16, GlyphOutline>>,
 }
 
 impl TrueTypeProgram {
@@ -378,7 +384,7 @@ impl TrueTypeProgram {
             glyf_offset: glyf,
             hmtx_offset: hmtx,
             glyph_to_unicode: invert_cmap(&cmap),
-            glyph_cache: RefCell::new(FxHashMap::default()),
+            glyph_cache: RefCell::new(ByteLru::new(usize::MAX)),
             cmap,
             code_cmap,
             code_first,
@@ -410,21 +416,19 @@ impl TrueTypeProgram {
                     .len()
                     .saturating_mul(std::mem::size_of::<(u16, char)>()),
             );
-        let cached_outlines = self
-            .glyph_cache
-            .borrow()
-            .values()
-            .fold(0_usize, |total, outline| {
-                total
-                    .saturating_add(std::mem::size_of::<(u16, GlyphOutline)>())
-                    .saturating_add(glyph_outline_heap_bytes(outline))
-            });
+        let cached_outlines = self.glyph_cache.borrow().current_bytes();
         self.data
             .len()
             .saturating_add(self.sha256.len())
             .saturating_add(self.loca.len().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(map_bytes)
             .saturating_add(cached_outlines)
+    }
+
+    pub(crate) fn trim_glyph_cache(&self, retain_fraction: f64) -> usize {
+        self.glyph_cache
+            .borrow_mut()
+            .trim_to_fraction(retain_fraction)
     }
 
     pub(crate) fn glyph_for_char(&self, character: char) -> Result<u16, DocsightError> {
@@ -443,7 +447,7 @@ impl TrueTypeProgram {
                 message: format!("TrueType glyph id {glyph_id} exceeds glyph count"),
             });
         }
-        if let Some(cached) = self.glyph_cache.borrow().get(&glyph_id).cloned() {
+        if let Some(cached) = self.glyph_cache.borrow_mut().get(&glyph_id).cloned() {
             return Ok(cached);
         }
         let advance = self.advance(glyph_id)?;
@@ -460,10 +464,12 @@ impl TrueTypeProgram {
             advance,
             units_per_em: f32::from(self.units_per_em),
         };
-        let mut cache = self.glyph_cache.borrow_mut();
-        if cache.len() < MAX_CACHED_GLYPHS {
-            cache.insert(glyph_id, outline.clone());
-        }
+        let entry_bytes = std::mem::size_of::<(u16, GlyphOutline)>()
+            .saturating_add(glyph_outline_heap_bytes(&outline));
+        let _ = self
+            .glyph_cache
+            .borrow_mut()
+            .insert(glyph_id, outline.clone(), entry_bytes);
         Ok(outline)
     }
 
@@ -879,12 +885,6 @@ fn parse_cmap0(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
 fn parse_cmap6(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
     let first = u32::from(u16_at(data, offset + 6)?);
     let count = usize::from(u16_at(data, offset + 8)?);
-    if count > MAX_CMAP_ENTRIES {
-        return Err(DocsightError::ResourceLimit {
-            resource: "TrueType cmap entries".to_owned(),
-            limit: MAX_CMAP_ENTRIES as u64,
-        });
-    }
     let end = offset
         .checked_add(10)
         .and_then(|value| {
@@ -927,7 +927,6 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
         return Err(malformed("TrueType cmap format 4 arrays are truncated"));
     }
     let mut raw_ranges = Vec::new();
-    let mut entry_count = 0_usize;
     for index in 0..segment_count {
         let start = u32::from(u16_at(data, start_codes + index * 2)?);
         let finish = u32::from(u16_at(data, end_codes + index * 2)?);
@@ -945,12 +944,9 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
             let before_wrap = (0x1_0000_u32 - first_glyph).min(span);
             if first_glyph == 0 {
                 if before_wrap > 1 {
-                    let count = (before_wrap - 1) as usize;
-                    entry_count = check_cmap_entry_count(entry_count, count)?;
                     push_range_coalesced(&mut raw_ranges, start + 1, start + before_wrap - 1, 1);
                 }
             } else {
-                entry_count = check_cmap_entry_count(entry_count, before_wrap as usize)?;
                 push_range_coalesced(
                     &mut raw_ranges,
                     start,
@@ -961,8 +957,6 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
             if before_wrap < span {
                 let remaining = span - before_wrap;
                 if remaining > 1 {
-                    let count = (remaining - 1) as usize;
-                    entry_count = check_cmap_entry_count(entry_count, count)?;
                     push_range_coalesced(&mut raw_ranges, start + before_wrap + 1, finish, 1);
                 }
             }
@@ -983,7 +977,6 @@ fn parse_cmap4(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> {
                     ((i32::from(glyph) + delta) & 0xffff) as u16
                 };
                 if mapped != 0 {
-                    entry_count = check_cmap_entry_count(entry_count, 1)?;
                     push_range_coalesced(&mut raw_ranges, code, code, mapped);
                 }
             }
@@ -1013,12 +1006,11 @@ fn parse_cmap12(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> 
         return Err(malformed("TrueType cmap format 12 is truncated"));
     }
     let mut raw_ranges = Vec::with_capacity(groups);
-    let mut entry_count = 0_usize;
     for index in 0..groups {
         let item = offset + 16 + index * 12;
         let start = u32_at(data, item)?;
         let finish = u32_at(data, item + 4)?;
-        if finish < start || finish - start > MAX_CMAP_ENTRIES as u32 {
+        if finish < start {
             return Err(malformed("TrueType cmap format 12 range is invalid"));
         }
         let glyph_start = u32_at(data, item + 8)?;
@@ -1040,8 +1032,6 @@ fn parse_cmap12(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> 
         }
         let max_allowed = u32::from(u16::MAX) - mapped_start;
         let effective_end = range_start + (finish - range_start).min(max_allowed);
-        let count = (effective_end - range_start + 1) as usize;
-        entry_count = check_cmap_entry_count(entry_count, count)?;
         push_range_coalesced(
             &mut raw_ranges,
             range_start,
@@ -1050,17 +1040,6 @@ fn parse_cmap12(data: &[u8], offset: usize) -> Result<CmapTable, DocsightError> 
         );
     }
     Ok(CmapTable::from_normalized_ranges(raw_ranges))
-}
-
-fn check_cmap_entry_count(current: usize, added: usize) -> Result<usize, DocsightError> {
-    let next = current.saturating_add(added);
-    if next > MAX_CMAP_ENTRIES {
-        return Err(DocsightError::ResourceLimit {
-            resource: "TrueType cmap entries".to_owned(),
-            limit: MAX_CMAP_ENTRIES as u64,
-        });
-    }
-    Ok(next)
 }
 
 fn simple_contours(

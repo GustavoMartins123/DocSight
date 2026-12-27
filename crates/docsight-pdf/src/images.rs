@@ -1,8 +1,7 @@
-use crate::raster::MAX_RASTER_PIXELS;
 use crate::syntax::{Value, malformed};
 use docsight_core::{DecodedImage, DocsightError};
+use std::io::{self, Read};
 
-pub(crate) const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_CHANNELS: usize = 4;
 
 #[derive(Clone, Debug)]
@@ -67,8 +66,9 @@ pub(crate) fn unsupported_image(feature: impl Into<String>) -> DocsightError {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn image_limit() -> DocsightError {
-    image_limit_with(MAX_RASTER_PIXELS)
+    image_limit_with(crate::raster::MAX_RASTER_PIXELS)
 }
 
 pub(crate) fn image_limit_with(limit: u64) -> DocsightError {
@@ -78,32 +78,28 @@ pub(crate) fn image_limit_with(limit: u64) -> DocsightError {
     }
 }
 
-pub(crate) fn check_dimensions(width: i64, height: i64) -> Result<(u32, u32), DocsightError> {
-    check_dimensions_with_limit(width, height, MAX_RASTER_PIXELS)
-}
-
 pub(crate) fn check_dimensions_with_limit(
     width: i64,
     height: i64,
-    max_raster_pixels: u64,
+    max_raster_pixels: Option<u64>,
 ) -> Result<(u32, u32), DocsightError> {
     if width <= 0 || height <= 0 {
         return Err(image_error("dimensions must be positive"));
     }
     let width = u32::try_from(width).map_err(|_| image_error("width is out of range"))?;
     let height = u32::try_from(height).map_err(|_| image_error("height is out of range"))?;
-    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-        return Err(image_limit_with(max_raster_pixels));
-    }
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
-        .ok_or_else(|| image_limit_with(max_raster_pixels))?;
-    if pixels > max_raster_pixels {
-        return Err(image_limit_with(max_raster_pixels));
+        .ok_or_else(|| image_limit_with(max_raster_pixels.unwrap_or(u64::MAX)))?;
+    if let Some(limit) = max_raster_pixels
+        && pixels > limit
+    {
+        return Err(image_limit_with(limit));
     }
     Ok((width, height))
 }
 
+#[cfg(test)]
 pub(crate) fn unpack_samples(
     data: &[u8],
     width: u32,
@@ -227,6 +223,7 @@ pub(crate) struct ColorKeyRange {
     pub max: u16,
 }
 
+#[cfg(test)]
 pub(crate) struct SampleRender<'a> {
     pub width: u32,
     pub height: u32,
@@ -238,6 +235,248 @@ pub(crate) struct SampleRender<'a> {
     pub color_key: Option<&'a [ColorKeyRange]>,
 }
 
+pub(crate) struct SampleStreamSpec<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub bits: u8,
+    pub space: &'a ImageColorSpace,
+    pub ranges: &'a [DecodeRange],
+    pub alpha: Option<&'a [u8]>,
+    pub color_key: Option<&'a [ColorKeyRange]>,
+    pub max_raster_pixels: u64,
+}
+
+pub(crate) fn decode_samples_to_rgba_streaming<R: Read>(
+    mut reader: R,
+    spec: SampleStreamSpec<'_>,
+) -> Result<Vec<u8>, DocsightError> {
+    let SampleStreamSpec {
+        width,
+        height,
+        bits,
+        space,
+        ranges,
+        alpha,
+        color_key,
+        max_raster_pixels,
+    } = spec;
+    let limit = || image_limit_with(max_raster_pixels);
+    let max_sample = sample_max(bits)?;
+    let components = space.components();
+    if components == 0 || components > MAX_CHANNELS {
+        return Err(image_error("component count is unsupported"));
+    }
+    if ranges.len() != components {
+        return Err(image_error("Decode ranges do not match the color space"));
+    }
+    let pixel_count_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(limit)?;
+    if pixel_count_u64 > max_raster_pixels {
+        return Err(limit());
+    }
+    let pixel_count = usize::try_from(pixel_count_u64).map_err(|_| limit())?;
+    let width_usize = usize::try_from(width).map_err(|_| limit())?;
+    if let Some(values) = alpha
+        && values.len() != pixel_count
+    {
+        return Err(image_error(
+            "alpha buffer does not match the image dimensions",
+        ));
+    }
+    if let Some(keys) = color_key
+        && keys.len() != components
+    {
+        return Err(image_error(
+            "Mask color-key ranges do not match the color space",
+        ));
+    }
+    let row_bits = width_usize
+        .checked_mul(components)
+        .and_then(|value| value.checked_mul(usize::from(bits)))
+        .ok_or_else(limit)?;
+    let row_bytes = row_bits.div_ceil(8);
+    let rgba_bytes = pixel_count.checked_mul(4).ok_or_else(limit)?;
+    let mut raw_row = vec![0_u8; row_bytes];
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_bytes).map_err(|_| limit())?;
+    let mut sample_buf = [0_u16; MAX_CHANNELS];
+    let mut mapped = [0.0_f32; MAX_CHANNELS];
+    let mut pixel_index = 0_usize;
+    for _ in 0..height {
+        read_exact_stream(&mut reader, &mut raw_row, "PDF image sample stream")?;
+        for x in 0..width_usize {
+            unpack_pixel_samples(
+                &raw_row,
+                x,
+                bits,
+                components,
+                max_sample,
+                &mut sample_buf[..components],
+            );
+            for ((value, sample), range) in mapped[..components]
+                .iter_mut()
+                .zip(&sample_buf[..components])
+                .zip(ranges)
+            {
+                *value = range.apply(*sample, max_sample);
+            }
+            let rgb = color_to_rgb(space, &mapped, max_raster_pixels)?;
+            let mut alpha_value = match alpha {
+                Some(values) => values.get(pixel_index).copied().ok_or_else(|| {
+                    image_error("alpha buffer does not match the image dimensions")
+                })?,
+                None => 255,
+            };
+            if let Some(keys) = color_key {
+                let keyed = sample_buf[..components]
+                    .iter()
+                    .zip(keys)
+                    .all(|(sample, range)| *sample >= range.min && *sample <= range.max);
+                if keyed {
+                    alpha_value = 0;
+                }
+            }
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha_value]);
+            pixel_index += 1;
+        }
+    }
+    let mut extra = [0_u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(image_error(
+                    "sample data has more bytes than declared dimensions",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(crate::filters::unwrap_stream_io_error(
+                    error,
+                    "PDF image sample stream",
+                ));
+            }
+        }
+    }
+    Ok(rgba)
+}
+
+pub(crate) fn decode_gray_samples_to_alpha_streaming<R: Read>(
+    mut reader: R,
+    width: u32,
+    height: u32,
+    bits: u8,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let limit = || image_limit_with(max_raster_pixels);
+    let max_sample = sample_max(bits)?;
+    let pixel_count_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(limit)?;
+    if pixel_count_u64 > max_raster_pixels {
+        return Err(limit());
+    }
+    let pixel_count = usize::try_from(pixel_count_u64).map_err(|_| limit())?;
+    let width_usize = usize::try_from(width).map_err(|_| limit())?;
+    let row_bits = width_usize
+        .checked_mul(usize::from(bits))
+        .ok_or_else(limit)?;
+    let row_bytes = row_bits.div_ceil(8);
+    let mut raw_row = vec![0_u8; row_bytes];
+    let mut alpha = Vec::new();
+    alpha.try_reserve_exact(pixel_count).map_err(|_| limit())?;
+    let mut sample_buf = [0_u16; 1];
+    for _ in 0..height {
+        read_exact_stream(&mut reader, &mut raw_row, "PDF soft mask sample stream")?;
+        for x in 0..width_usize {
+            unpack_pixel_samples(&raw_row, x, bits, 1, max_sample, &mut sample_buf);
+            alpha.push(to_byte(range.apply(sample_buf[0], max_sample)));
+        }
+    }
+    let mut extra = [0_u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(image_error(
+                    "sample data has more bytes than declared dimensions",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(crate::filters::unwrap_stream_io_error(
+                    error,
+                    "PDF soft mask sample stream",
+                ));
+            }
+        }
+    }
+    Ok(alpha)
+}
+
+fn read_exact_stream<R: Read>(
+    reader: &mut R,
+    dst: &mut [u8],
+    context: &str,
+) -> Result<(), DocsightError> {
+    let mut written = 0_usize;
+    while written < dst.len() {
+        match reader.read(&mut dst[written..]) {
+            Ok(0) => {
+                return Err(image_error(format!(
+                    "sample data is shorter than expected ({context})"
+                )));
+            }
+            Ok(read) => written += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(crate::filters::unwrap_stream_io_error(error, context)),
+        }
+    }
+    Ok(())
+}
+
+fn unpack_pixel_samples(
+    row: &[u8],
+    pixel_x: usize,
+    bits: u8,
+    components: usize,
+    max_sample: u16,
+    out: &mut [u16],
+) {
+    let base_index = pixel_x * components;
+    match bits {
+        8 => {
+            for (slot, &byte) in out
+                .iter_mut()
+                .zip(&row[base_index..base_index + components])
+            {
+                *slot = u16::from(byte);
+            }
+        }
+        16 => {
+            let start = base_index * 2;
+            for (slot, pair) in out
+                .iter_mut()
+                .zip(row[start..start + components * 2].chunks_exact(2))
+            {
+                *slot = u16::from_be_bytes([pair[0], pair[1]]);
+            }
+        }
+        _ => {
+            let bits_usize = usize::from(bits);
+            for (c, slot) in out.iter_mut().enumerate() {
+                let bit_offset = (base_index + c) * bits_usize;
+                let byte = row[bit_offset / 8];
+                let shift = 8 - bits_usize - (bit_offset % 8);
+                *slot = u16::from(byte >> shift) & max_sample;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn rgba_from_samples(request: SampleRender<'_>) -> Result<Vec<u8>, DocsightError> {
     let SampleRender {
         width,
@@ -284,7 +523,7 @@ pub(crate) fn rgba_from_samples(request: SampleRender<'_>) -> Result<Vec<u8>, Do
         for ((value, sample), range) in mapped.iter_mut().zip(chunk).zip(ranges) {
             *value = range.apply(*sample, max_sample);
         }
-        let rgb = color_to_rgb(space, &mapped)?;
+        let rgb = color_to_rgb(space, &mapped, crate::raster::MAX_RASTER_PIXELS)?;
         let mut alpha_value = match alpha {
             Some(values) => values
                 .get(pixel)
@@ -309,6 +548,7 @@ pub(crate) fn rgba_from_samples(request: SampleRender<'_>) -> Result<Vec<u8>, Do
 fn color_to_rgb(
     space: &ImageColorSpace,
     values: &[f32; MAX_CHANNELS],
+    max_raster_pixels: u64,
 ) -> Result<[u8; 3], DocsightError> {
     Ok(match space {
         ImageColorSpace::Gray => {
@@ -320,10 +560,12 @@ fn color_to_rgb(
         ImageColorSpace::Indexed { base, high, table } => {
             let index = values[0].round().clamp(0.0, f32::from(*high)) as usize;
             let base_components = base.components();
-            let offset = index.checked_mul(base_components).ok_or_else(image_limit)?;
+            let offset = index
+                .checked_mul(base_components)
+                .ok_or_else(|| image_limit_with(max_raster_pixels))?;
             let end = offset
                 .checked_add(base_components)
-                .ok_or_else(image_limit)?;
+                .ok_or_else(|| image_limit_with(max_raster_pixels))?;
             if end > table.len() {
                 return Err(image_error(
                     "Indexed palette is shorter than its high index",
@@ -333,7 +575,7 @@ fn color_to_rgb(
             for (value, sample) in base_values.iter_mut().zip(&table[offset..end]) {
                 *value = f32::from(*sample) / 255.0;
             }
-            color_to_rgb(base, &base_values)?
+            color_to_rgb(base, &base_values, max_raster_pixels)?
         }
         ImageColorSpace::CalGray { white, gamma } => {
             let linear = values[0].clamp(0.0, 1.0).powf(gamma.clamp(0.01, 100.0));
@@ -446,7 +688,9 @@ pub(crate) fn rgba_to_decoded(
 pub(crate) fn codec_to_rgba(
     image: &CodecImage,
     alpha: Option<&[u8]>,
+    max_raster_pixels: u64,
 ) -> Result<Vec<u8>, DocsightError> {
+    let limit = || image_limit_with(max_raster_pixels);
     let width = image.width;
     let height = image.height;
     let components = usize::from(image.components);
@@ -467,12 +711,12 @@ pub(crate) fn codec_to_rgba(
             "alpha buffer does not match the image dimensions",
         ));
     }
-    let mut rgba = Vec::with_capacity(
-        (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|value| value.checked_mul(4))
-            .ok_or_else(image_limit)?,
-    );
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|value| value.checked_mul(4))
+        .ok_or_else(limit)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_bytes).map_err(|_| limit())?;
     for (pixel, chunk) in image.data.chunks_exact(components).enumerate() {
         let rgb = match image.color {
             CodecColor::Gray => [chunk[0], chunk[0], chunk[0]],
@@ -498,12 +742,13 @@ pub(crate) fn codec_to_rgba(
     Ok(rgba)
 }
 
-pub(crate) fn decode_jpx(data: &[u8]) -> Result<CodecImage, DocsightError> {
+pub(crate) fn decode_jpx(data: &[u8], max_raster_pixels: u64) -> Result<CodecImage, DocsightError> {
+    let limit = || image_limit_with(max_raster_pixels);
     let image = hayro_jpeg2000::Image::new(data, &hayro_jpeg2000::DecodeSettings::default())
         .map_err(|error| image_error(format!("JPXDecode failed: {error}")))?;
     let width = image.width();
     let height = image.height();
-    check_dimensions(i64::from(width), i64::from(height))?;
+    check_dimensions_with_limit(i64::from(width), i64::from(height), Some(max_raster_pixels))?;
     let color = match image.color_space() {
         hayro_jpeg2000::ColorSpace::Gray => CodecColor::Gray,
         hayro_jpeg2000::ColorSpace::RGB => CodecColor::Rgb,
@@ -535,11 +780,11 @@ pub(crate) fn decode_jpx(data: &[u8]) -> Result<CodecImage, DocsightError> {
     let color_samples = (width as usize)
         .checked_mul(height as usize)
         .and_then(|count| count.checked_mul(channels))
-        .ok_or_else(image_limit)?;
+        .ok_or_else(limit)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|count| count.checked_mul(stride))
-        .ok_or_else(image_limit)?;
+        .ok_or_else(limit)?;
     if decoded_data.len() != expected {
         return Err(image_error(
             "JPXDecode sample count does not match the image dimensions",
@@ -568,12 +813,243 @@ pub(crate) fn decode_jpx(data: &[u8]) -> Result<CodecImage, DocsightError> {
     })
 }
 
+pub(crate) struct MonoRgbaParams<'a> {
+    pub ranges: &'a [DecodeRange],
+    pub alpha: Option<&'a [u8]>,
+    pub color_key: Option<&'a [ColorKeyRange]>,
+}
+
+struct FusedMonoRgbaDecoder<'a> {
+    palette: [[u8; 4]; 2],
+    alpha: Option<&'a [u8]>,
+    pixel_count: usize,
+    limit: usize,
+    max_raster_pixels: u64,
+    rgba: Vec<u8>,
+    overflow: bool,
+}
+
+impl<'a> FusedMonoRgbaDecoder<'a> {
+    fn new(
+        limit: usize,
+        max_raster_pixels: u64,
+        params: MonoRgbaParams<'a>,
+    ) -> Result<Self, DocsightError> {
+        if params.ranges.len() != 1 {
+            return Err(image_error("Decode ranges do not match the color space"));
+        }
+        if let Some(keys) = params.color_key
+            && keys.len() != 1
+        {
+            return Err(image_error(
+                "Mask color-key ranges do not match the color space",
+            ));
+        }
+        if let Some(values) = params.alpha
+            && values.len() != limit
+        {
+            return Err(image_error(
+                "alpha buffer does not match the image dimensions",
+            ));
+        }
+        let color_for = |sample: u16| -> [u8; 4] {
+            let value = to_byte(params.ranges[0].apply(sample, 1));
+            let keyed = params
+                .color_key
+                .is_some_and(|keys| sample >= keys[0].min && sample <= keys[0].max);
+            [value, value, value, if keyed { 0 } else { 255 }]
+        };
+        let rgba_bytes = limit
+            .checked_mul(4)
+            .ok_or_else(|| image_limit_with(max_raster_pixels))?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(rgba_bytes)
+            .map_err(|_| image_limit_with(max_raster_pixels))?;
+        Ok(Self {
+            palette: [color_for(0), color_for(1)],
+            alpha: params.alpha,
+            pixel_count: 0,
+            limit,
+            max_raster_pixels,
+            rgba,
+            overflow: false,
+        })
+    }
+
+    fn push(&mut self, white: bool, count: u64) {
+        if self.overflow {
+            return;
+        }
+        let Ok(current) = u64::try_from(self.pixel_count) else {
+            self.overflow = true;
+            return;
+        };
+        let Some(next) = current.checked_add(count) else {
+            self.overflow = true;
+            return;
+        };
+        if next > self.limit as u64 {
+            self.overflow = true;
+            return;
+        }
+        let Ok(add) = usize::try_from(count) else {
+            self.overflow = true;
+            return;
+        };
+        let base = self.palette[usize::from(white)];
+        match self.alpha {
+            None => {
+                for _ in 0..add {
+                    self.rgba.extend_from_slice(&base);
+                }
+            }
+            Some(mask) => {
+                for offset in 0..add {
+                    let a = if base[3] == 0 {
+                        0
+                    } else {
+                        mask[self.pixel_count + offset]
+                    };
+                    self.rgba.extend_from_slice(&[base[0], base[1], base[2], a]);
+                }
+            }
+        }
+        self.pixel_count += add;
+    }
+
+    fn finish(self, decoder_name: &str) -> Result<Vec<u8>, DocsightError> {
+        if self.overflow || self.pixel_count > self.limit {
+            return Err(image_limit_with(self.max_raster_pixels));
+        }
+        if self.pixel_count < self.limit {
+            return Err(image_error(format!(
+                "{decoder_name} produced fewer samples than the image declares"
+            )));
+        }
+        Ok(self.rgba)
+    }
+}
+
+impl hayro_jbig2::Decoder for FusedMonoRgbaDecoder<'_> {
+    fn push_pixel(&mut self, black: bool) {
+        self.push(!black, 1);
+    }
+
+    fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+        if let Some(count) = u64::from(chunk_count).checked_mul(8) {
+            self.push(!black, count);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn next_line(&mut self) {}
+}
+
+impl hayro_ccitt::Decoder for FusedMonoRgbaDecoder<'_> {
+    fn push_pixels(&mut self, white: bool, count: u32) {
+        self.push(white, u64::from(count));
+    }
+
+    fn next_line(&mut self) {}
+}
+
+struct FusedMonoAlphaDecoder {
+    lut: [u8; 2],
+    limit: usize,
+    max_raster_pixels: u64,
+    alpha: Vec<u8>,
+    overflow: bool,
+}
+
+impl FusedMonoAlphaDecoder {
+    fn new(
+        limit: usize,
+        max_raster_pixels: u64,
+        range: DecodeRange,
+    ) -> Result<Self, DocsightError> {
+        let mut alpha = Vec::new();
+        alpha
+            .try_reserve_exact(limit)
+            .map_err(|_| image_limit_with(max_raster_pixels))?;
+        Ok(Self {
+            lut: [to_byte(range.apply(0, 1)), to_byte(range.apply(1, 1))],
+            limit,
+            max_raster_pixels,
+            alpha,
+            overflow: false,
+        })
+    }
+
+    fn push(&mut self, white: bool, count: u64) {
+        if self.overflow {
+            return;
+        }
+        let Ok(current) = u64::try_from(self.alpha.len()) else {
+            self.overflow = true;
+            return;
+        };
+        let Some(next) = current.checked_add(count) else {
+            self.overflow = true;
+            return;
+        };
+        if next > self.limit as u64 {
+            self.overflow = true;
+            return;
+        }
+        let Ok(add) = usize::try_from(count) else {
+            self.overflow = true;
+            return;
+        };
+        let value = self.lut[usize::from(white)];
+        self.alpha.extend(std::iter::repeat_n(value, add));
+    }
+
+    fn finish(self, decoder_name: &str) -> Result<Vec<u8>, DocsightError> {
+        if self.overflow || self.alpha.len() > self.limit {
+            return Err(image_limit_with(self.max_raster_pixels));
+        }
+        if self.alpha.len() < self.limit {
+            return Err(image_error(format!(
+                "{decoder_name} produced fewer samples than the image declares"
+            )));
+        }
+        Ok(self.alpha)
+    }
+}
+
+impl hayro_jbig2::Decoder for FusedMonoAlphaDecoder {
+    fn push_pixel(&mut self, black: bool) {
+        self.push(!black, 1);
+    }
+
+    fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+        if let Some(count) = u64::from(chunk_count).checked_mul(8) {
+            self.push(!black, count);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn next_line(&mut self) {}
+}
+
+impl hayro_ccitt::Decoder for FusedMonoAlphaDecoder {
+    fn push_pixels(&mut self, white: bool, count: u32) {
+        self.push(white, u64::from(count));
+    }
+
+    fn next_line(&mut self) {}
+}
+
+#[cfg(test)]
 struct GrayCollector {
     pixels: Vec<u8>,
     limit: u64,
     overflow: bool,
 }
 
+#[cfg(test)]
 impl GrayCollector {
     fn new(limit: u64) -> Self {
         Self {
@@ -645,6 +1121,7 @@ impl GrayCollector {
     }
 }
 
+#[cfg(test)]
 impl hayro_jbig2::Decoder for GrayCollector {
     fn push_pixel(&mut self, black: bool) {
         if self.push(black, 1).is_err() {
@@ -668,17 +1145,18 @@ impl hayro_jbig2::Decoder for GrayCollector {
     fn next_line(&mut self) {}
 }
 
-fn parse_jbig2_header<'a>(
+pub(crate) fn parse_jbig2_header<'a>(
     data: &'a [u8],
     globals: Option<&'a [u8]>,
     declared_width: u32,
     declared_height: u32,
+    max_raster_pixels: u64,
 ) -> Result<(hayro_jbig2::Image<'a>, u32, u32), DocsightError> {
     let image = hayro_jbig2::Image::new_embedded(data, globals)
         .map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
     let width = image.width();
     let height = image.height();
-    check_dimensions(i64::from(width), i64::from(height))?;
+    check_dimensions_with_limit(i64::from(width), i64::from(height), Some(max_raster_pixels))?;
     if width != declared_width || height != declared_height {
         return Err(image_error(format!(
             "JBIG2Decode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
@@ -692,40 +1170,77 @@ pub(crate) fn check_jbig2_header(
     globals: Option<&[u8]>,
     declared_width: u32,
     declared_height: u32,
+    max_raster_pixels: u64,
 ) -> Result<(), DocsightError> {
-    let _ = parse_jbig2_header(data, globals, declared_width, declared_height)?;
+    let _ = parse_jbig2_header(
+        data,
+        globals,
+        declared_width,
+        declared_height,
+        max_raster_pixels,
+    )?;
     Ok(())
 }
 
-pub(crate) fn decode_jbig2(
+pub(crate) fn decode_jbig2_to_rgba(
     data: &[u8],
     globals: Option<&[u8]>,
     declared_width: u32,
     declared_height: u32,
-) -> Result<CodecImage, DocsightError> {
-    let (image, width, height) =
-        parse_jbig2_header(data, globals, declared_width, declared_height)?;
-    let limit = u64::from(width)
+    params: MonoRgbaParams<'_>,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let limit_err = || image_limit_with(max_raster_pixels);
+    let (image, width, height) = parse_jbig2_header(
+        data,
+        globals,
+        declared_width,
+        declared_height,
+        max_raster_pixels,
+    )?;
+    let limit_u64 = u64::from(width)
         .checked_mul(u64::from(height))
-        .ok_or_else(image_limit)?;
-    let _ = usize::try_from(limit).map_err(|_| image_limit())?;
-    let mut collector = GrayCollector::new(limit);
-    let decode_result = image.decode(&mut collector);
-    if collector.overflow {
-        return Err(image_limit());
+        .ok_or_else(limit_err)?;
+    let limit = usize::try_from(limit_u64).map_err(|_| limit_err())?;
+    let mut decoder = FusedMonoRgbaDecoder::new(limit, max_raster_pixels, params)?;
+    let decode_result = image.decode(&mut decoder);
+    if decoder.overflow {
+        return Err(limit_err());
     }
     decode_result.map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
-    let data = collector.finish("JBIG2Decode")?;
-    Ok(CodecImage {
-        width,
-        height,
-        components: 1,
-        data,
-        alpha: None,
-        color: CodecColor::Gray,
-    })
+    decoder.finish("JBIG2Decode")
 }
 
+pub(crate) fn decode_jbig2_alpha(
+    data: &[u8],
+    globals: Option<&[u8]>,
+    declared_width: u32,
+    declared_height: u32,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let limit_err = || image_limit_with(max_raster_pixels);
+    let (image, width, height) = parse_jbig2_header(
+        data,
+        globals,
+        declared_width,
+        declared_height,
+        max_raster_pixels,
+    )?;
+    let limit_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(limit_err)?;
+    let limit = usize::try_from(limit_u64).map_err(|_| limit_err())?;
+    let mut decoder = FusedMonoAlphaDecoder::new(limit, max_raster_pixels, range)?;
+    let decode_result = image.decode(&mut decoder);
+    if decoder.overflow {
+        return Err(limit_err());
+    }
+    decode_result.map_err(|error| image_error(format!("JBIG2Decode failed: {error}")))?;
+    decoder.finish("JBIG2Decode")
+}
+
+#[cfg(test)]
 impl hayro_ccitt::Decoder for GrayCollector {
     fn push_pixels(&mut self, white: bool, count: u32) {
         if self.push(!white, u64::from(count)).is_err() {
@@ -736,40 +1251,66 @@ impl hayro_ccitt::Decoder for GrayCollector {
     fn next_line(&mut self) {}
 }
 
-pub(crate) fn decode_ccitt(
+pub(crate) fn decode_ccitt_to_rgba(
     data: &[u8],
     settings: hayro_ccitt::DecodeSettings,
     declared_width: u32,
     declared_height: u32,
-) -> Result<CodecImage, DocsightError> {
+    params: MonoRgbaParams<'_>,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let limit_err = || image_limit_with(max_raster_pixels);
     let width = settings.columns;
     let height = settings.rows;
-    check_dimensions(i64::from(width), i64::from(height))?;
+    check_dimensions_with_limit(i64::from(width), i64::from(height), Some(max_raster_pixels))?;
     if width != declared_width || height != declared_height {
         return Err(image_error(format!(
             "CCITTFaxDecode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
         )));
     }
-    let limit = u64::from(width)
+    let limit_u64 = u64::from(width)
         .checked_mul(u64::from(height))
-        .ok_or_else(image_limit)?;
-    let _ = usize::try_from(limit).map_err(|_| image_limit())?;
-    let mut collector = GrayCollector::new(limit);
+        .ok_or_else(limit_err)?;
+    let limit = usize::try_from(limit_u64).map_err(|_| limit_err())?;
+    let mut decoder = FusedMonoRgbaDecoder::new(limit, max_raster_pixels, params)?;
     let mut context = hayro_ccitt::DecoderContext::new(settings);
-    let decode_result = hayro_ccitt::decode(data, &mut collector, &mut context);
-    if collector.overflow {
-        return Err(image_limit());
+    let decode_result = hayro_ccitt::decode(data, &mut decoder, &mut context);
+    if decoder.overflow {
+        return Err(limit_err());
     }
     decode_result.map_err(|error| image_error(format!("CCITTFaxDecode failed: {error}")))?;
-    let data = collector.finish("CCITTFaxDecode")?;
-    Ok(CodecImage {
-        width,
-        height,
-        components: 1,
-        data,
-        alpha: None,
-        color: CodecColor::Gray,
-    })
+    decoder.finish("CCITTFaxDecode")
+}
+
+pub(crate) fn decode_ccitt_alpha(
+    data: &[u8],
+    settings: hayro_ccitt::DecodeSettings,
+    declared_width: u32,
+    declared_height: u32,
+    range: DecodeRange,
+    max_raster_pixels: u64,
+) -> Result<Vec<u8>, DocsightError> {
+    let limit_err = || image_limit_with(max_raster_pixels);
+    let width = settings.columns;
+    let height = settings.rows;
+    check_dimensions_with_limit(i64::from(width), i64::from(height), Some(max_raster_pixels))?;
+    if width != declared_width || height != declared_height {
+        return Err(image_error(format!(
+            "CCITTFaxDecode decodes {width}x{height}, image declares {declared_width}x{declared_height}"
+        )));
+    }
+    let limit_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(limit_err)?;
+    let limit = usize::try_from(limit_u64).map_err(|_| limit_err())?;
+    let mut decoder = FusedMonoAlphaDecoder::new(limit, max_raster_pixels, range)?;
+    let mut context = hayro_ccitt::DecoderContext::new(settings);
+    let decode_result = hayro_ccitt::decode(data, &mut decoder, &mut context);
+    if decoder.overflow {
+        return Err(limit_err());
+    }
+    decode_result.map_err(|error| image_error(format!("CCITTFaxDecode failed: {error}")))?;
+    decoder.finish("CCITTFaxDecode")
 }
 
 #[cfg(test)]
@@ -794,12 +1335,12 @@ mod tests {
         };
         for alpha in [vec![], vec![0, 255]] {
             assert!(matches!(
-                codec_to_rgba(&image, Some(&alpha)),
+                codec_to_rgba(&image, Some(&alpha), crate::raster::MAX_RASTER_PIXELS),
                 Err(DocsightError::MalformedDocument { .. })
             ));
             image.alpha = Some(alpha);
             assert!(matches!(
-                codec_to_rgba(&image, None),
+                codec_to_rgba(&image, None, crate::raster::MAX_RASTER_PIXELS),
                 Err(DocsightError::MalformedDocument { .. })
             ));
             image.alpha = None;
@@ -1051,5 +1592,126 @@ mod tests {
             long.finish("CCITTFaxDecode"),
             Err(DocsightError::ResourceLimit { .. })
         ));
+    }
+
+    #[test]
+    fn fused_streaming_decoders_match_reference_and_respect_raised_pixel_limit()
+    -> Result<(), DocsightError> {
+        let cmyk_raw = vec![
+            0, 255, 255, 0, 255, 0, 255, 64, 10, 20, 30, 40, 0, 0, 0, 255,
+        ];
+        let cmyk_samples = super::unpack_samples(&cmyk_raw, 2, 2, 8, 4, 4)?;
+        let expected_cmyk = rgba_from_samples(SampleRender {
+            width: 2,
+            height: 2,
+            samples: &cmyk_samples,
+            bits: 8,
+            space: &ImageColorSpace::Cmyk,
+            ranges: &default_decode_ranges(4),
+            alpha: None,
+            color_key: None,
+        })?;
+        let actual_cmyk = super::decode_samples_to_rgba_streaming(
+            std::io::Cursor::new(&cmyk_raw),
+            super::SampleStreamSpec {
+                width: 2,
+                height: 2,
+                bits: 8,
+                space: &ImageColorSpace::Cmyk,
+                ranges: &default_decode_ranges(4),
+                alpha: None,
+                color_key: None,
+                max_raster_pixels: 4,
+            },
+        )?;
+        assert_eq!(actual_cmyk, expected_cmyk);
+
+        let gray_raw = vec![0b1010_0000_u8, 0b0101_0000_u8];
+        let gray_alpha = [10_u8, 20, 30, 40, 50, 60, 70, 80];
+        let gray_samples = super::unpack_samples(&gray_raw, 4, 2, 1, 1, 8)?;
+        let expected_gray = rgba_from_samples(SampleRender {
+            width: 4,
+            height: 2,
+            samples: &gray_samples,
+            bits: 1,
+            space: &ImageColorSpace::Gray,
+            ranges: &default_decode_ranges(1),
+            alpha: Some(&gray_alpha),
+            color_key: None,
+        })?;
+        let actual_gray = super::decode_samples_to_rgba_streaming(
+            std::io::Cursor::new(&gray_raw),
+            super::SampleStreamSpec {
+                width: 4,
+                height: 2,
+                bits: 1,
+                space: &ImageColorSpace::Gray,
+                ranges: &default_decode_ranges(1),
+                alpha: Some(&gray_alpha),
+                color_key: None,
+                max_raster_pixels: 8,
+            },
+        )?;
+        assert_eq!(actual_gray, expected_gray);
+
+        let alpha_out = super::decode_gray_samples_to_alpha_streaming(
+            std::io::Cursor::new(&[0b1100_0000_u8, 0b0011_0000_u8]),
+            4,
+            2,
+            1,
+            DecodeRange { min: 0.0, max: 1.0 },
+            8,
+        )?;
+        assert_eq!(alpha_out, vec![255, 255, 0, 0, 0, 0, 255, 255]);
+
+        let mono_ranges = default_decode_ranges(1);
+        let mut mono = super::FusedMonoRgbaDecoder::new(
+            4,
+            4,
+            super::MonoRgbaParams {
+                ranges: &mono_ranges,
+                alpha: Some(&[100, 150, 200, 250]),
+                color_key: Some(&[super::ColorKeyRange { min: 0, max: 0 }]),
+            },
+        )?;
+        CcittDecoder::push_pixels(&mut mono, false, 1);
+        CcittDecoder::push_pixels(&mut mono, true, 3);
+        let mono_rgba = mono.finish("CCITTFaxDecode")?;
+        assert_eq!(
+            mono_rgba,
+            vec![
+                0, 0, 0, 0, 255, 255, 255, 150, 255, 255, 255, 200, 255, 255, 255, 250,
+            ]
+        );
+
+        let raised = 30_000_000_u64;
+        assert_eq!(
+            super::check_dimensions_with_limit(6000, 5000, Some(raised))?,
+            (6000, 5000)
+        );
+        assert!(matches!(
+            super::decode_ccitt_to_rgba(
+                &[],
+                hayro_ccitt::DecodeSettings {
+                    columns: 6000,
+                    rows: 5000,
+                    end_of_block: true,
+                    end_of_line: false,
+                    rows_are_byte_aligned: false,
+                    encoding: hayro_ccitt::EncodingMode::Group4,
+                    invert_black: false,
+                },
+                6000,
+                5000,
+                super::MonoRgbaParams {
+                    ranges: &default_decode_ranges(1),
+                    alpha: None,
+                    color_key: None,
+                },
+                raised - 1,
+            ),
+            Err(DocsightError::ResourceLimit { limit, .. }) if limit == raised - 1
+        ));
+        Ok(())
     }
 }

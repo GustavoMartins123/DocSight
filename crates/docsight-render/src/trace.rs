@@ -1,10 +1,11 @@
 use crate::{
-    PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget, RenderedImage,
-    glyph_coverage_prepared, render_prepared,
+    PreparedDocument, RenderRequest, RenderTarget, glyph_coverage_prepared,
+    render_prepared_to_writer,
 };
 use docsight_core::{
-    BlockKind, Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat,
-    DocumentSource, EvidenceRecord, ObjectId, Rect, ResourceKind, compute_evidence, write_all,
+    BlockKind, ByteSource, DEFAULT_IO_WINDOW_BYTES, Diagnostic, DiagnosticSeverity, DocsightError,
+    Document, DocumentFormat, DocumentSource, EvidenceRecord, FileByteSource, ObjectId, Rect,
+    ResourceKind, SliceSource, anonymous_temp_file, compute_evidence, write_file_atomic,
 };
 use docsight_layout::LaidOutPage;
 use docsight_pdf::{
@@ -14,59 +15,18 @@ use docsight_pdf::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const TRACE_SCHEMA: &str = "docsight.trace/v2";
 const PROOF_BUNDLE_SCHEMA: &str = "docsight.proof-bundle/v2";
-const MAX_ARTIFACT_MANIFEST_BYTES: u64 = 1_048_576;
-const MAX_ARTIFACT_CROP_BYTES: u64 = docsight_core::MAX_RASTER_OUTPUT_BYTES;
-const MAX_ARCHIVE_OVERHEAD_BYTES: u64 = 4_096;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ArtifactLimits {
-    pub max_document_bytes: u64,
-}
-
-impl Default for ArtifactLimits {
-    fn default() -> Self {
-        Self {
-            max_document_bytes: docsight_core::MAX_INSPECT_BYTES,
-        }
-    }
-}
-
-fn checked_limit(value: u64, additions: &[u64], resource: &str) -> Result<u64, DocsightError> {
-    additions.iter().try_fold(value, |total, addition| {
-        total
-            .checked_add(*addition)
-            .ok_or_else(|| DocsightError::ResourceLimit {
-                resource: resource.to_owned(),
-                limit: u64::MAX,
-            })
-    })
-}
-
-fn trace_archive_limit(limits: ArtifactLimits) -> Result<u64, DocsightError> {
-    checked_limit(
-        limits.max_document_bytes,
-        &[MAX_ARTIFACT_MANIFEST_BYTES, MAX_ARCHIVE_OVERHEAD_BYTES],
-        "trace archive byte limit",
-    )
-}
-
-fn proof_archive_limit(limits: ArtifactLimits) -> Result<u64, DocsightError> {
-    checked_limit(
-        limits.max_document_bytes,
-        &[
-            MAX_ARTIFACT_MANIFEST_BYTES,
-            MAX_ARTIFACT_CROP_BYTES,
-            MAX_ARCHIVE_OVERHEAD_BYTES,
-        ],
-        "proof archive byte limit",
-    )
+    pub max_document_bytes: Option<u64>,
 }
 
 fn validate_document_size(
@@ -74,10 +34,12 @@ fn validate_document_size(
     limits: ArtifactLimits,
     resource: &str,
 ) -> Result<(), DocsightError> {
-    if actual > limits.max_document_bytes {
+    if let Some(limit) = limits.max_document_bytes
+        && actual > limit
+    {
         return Err(DocsightError::ResourceLimit {
             resource: resource.to_owned(),
-            limit: limits.max_document_bytes,
+            limit,
         });
     }
     Ok(())
@@ -335,10 +297,188 @@ pub struct TraceManifest {
     pub warnings: Vec<Diagnostic>,
 }
 
+#[derive(Clone)]
+enum SourceData {
+    Bytes {
+        bytes: Vec<u8>,
+        sha256: String,
+    },
+    Stream {
+        source: Arc<dyn ByteSource>,
+        sha256: String,
+        len: u64,
+    },
+}
+
+impl SourceData {
+    fn from_document_source(source: &DocumentSource) -> Self {
+        Self::Stream {
+            source: Arc::clone(source.source()),
+            sha256: source.sha256().to_owned(),
+            len: source.size_bytes(),
+        }
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let sha256 = sha256_hex(&bytes);
+        Self::Bytes { bytes, sha256 }
+    }
+
+    fn from_file(file: File, sha256: String, len: u64) -> Self {
+        Self::Stream {
+            source: Arc::new(FileByteSource::from_shared_file(Arc::new(file), len, None)),
+            sha256,
+            len,
+        }
+    }
+
+    fn stream_equals(&self, other: &Self) -> Result<bool, DocsightError> {
+        if self.len() != other.len() || self.sha256() != other.sha256() {
+            return Ok(false);
+        }
+        let total = self.len();
+        let mut left_buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+        let mut right_buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+        let mut offset = 0_u64;
+        while offset < total {
+            let take = usize::try_from((total - offset).min(left_buf.len() as u64))
+                .map_err(|_| artifact_read_error(std::io::Error::other("chunk exceeds usize")))?;
+            let left = self.read_exact_window(offset, &mut left_buf[..take])?;
+            let right = other.read_exact_window(offset, &mut right_buf[..take])?;
+            if left != right {
+                return Ok(false);
+            }
+            offset =
+                offset
+                    .checked_add(take as u64)
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "artifact source bytes".to_owned(),
+                        limit: u64::MAX,
+                    })?;
+        }
+        Ok(true)
+    }
+
+    fn read_exact_window<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a mut [u8],
+    ) -> Result<&'a [u8], DocsightError> {
+        match self {
+            Self::Bytes { bytes, .. } => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    artifact_read_error(std::io::Error::other("offset exceeds usize"))
+                })?;
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    artifact_read_error(std::io::Error::other("range exceeds usize"))
+                })?;
+                bytes
+                    .get(start..end)
+                    .ok_or_else(|| DocsightError::MalformedDocument {
+                        message: "artifact source ended before declared length".to_owned(),
+                    })
+            }
+            Self::Stream { source, .. } => {
+                let mut filled = 0_usize;
+                while filled < buf.len() {
+                    let pos = offset.checked_add(filled as u64).ok_or_else(|| {
+                        DocsightError::ResourceLimit {
+                            resource: "artifact source bytes".to_owned(),
+                            limit: u64::MAX,
+                        }
+                    })?;
+                    match source.read_at(pos, &mut buf[filled..]) {
+                        Ok(0) => {
+                            return Err(DocsightError::MalformedDocument {
+                                message: "artifact source ended before declared length".to_owned(),
+                            });
+                        }
+                        Ok(read) => filled += read,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(artifact_read_error(error)),
+                    }
+                }
+                Ok(&buf[..filled])
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes { bytes, .. } => bytes.len() as u64,
+            Self::Stream { len, .. } => *len,
+        }
+    }
+
+    fn sha256(&self) -> &str {
+        match self {
+            Self::Bytes { sha256, .. } | Self::Stream { sha256, .. } => sha256,
+        }
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> Result<(), DocsightError> {
+        match self {
+            Self::Bytes { bytes, .. } => writer.write_all(bytes).map_err(artifact_write_error),
+            Self::Stream { source, len, .. } => {
+                let mut buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+                let mut offset = 0_u64;
+                while offset < *len {
+                    let take = usize::try_from((*len - offset).min(buf.len() as u64))
+                        .map_err(|_| artifact_write_error("chunk size exceeds usize"))?;
+                    match source.read_at(offset, &mut buf[..take]) {
+                        Ok(0) => {
+                            return Err(DocsightError::MalformedDocument {
+                                message: "artifact source ended before declared length".to_owned(),
+                            });
+                        }
+                        Ok(read) => {
+                            writer
+                                .write_all(&buf[..read])
+                                .map_err(artifact_write_error)?;
+                            offset = offset.checked_add(read as u64).ok_or_else(|| {
+                                DocsightError::ResourceLimit {
+                                    resource: "artifact source bytes".to_owned(),
+                                    limit: u64::MAX,
+                                }
+                            })?;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(artifact_read_error(error)),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn to_document_source(&self) -> Result<DocumentSource, DocsightError> {
+        match self {
+            Self::Bytes { bytes, .. } => DocumentSource::from_bytes(bytes.clone()),
+            Self::Stream { source, .. } => DocumentSource::from_byte_source(Arc::clone(source)),
+        }
+    }
+}
+
+impl std::fmt::Debug for SourceData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SourceData")
+            .field("len", &self.len())
+            .field("sha256", &self.sha256())
+            .finish()
+    }
+}
+
+impl PartialEq for SourceData {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.sha256() == other.sha256()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceArtifact {
     pub manifest: TraceManifest,
-    source_bytes: Vec<u8>,
+    source_data: SourceData,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -377,8 +517,8 @@ pub struct ProofBundleManifest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofBundle {
     pub manifest: ProofBundleManifest,
-    source_bytes: Vec<u8>,
-    crop_png: Option<Vec<u8>>,
+    source_data: SourceData,
+    crop_png: Option<SourceData>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -404,10 +544,10 @@ pub fn record_trace_prepared(
     request: &RenderRequest,
     limits: ArtifactLimits,
 ) -> Result<TraceArtifact, DocsightError> {
-    let (manifest, _) = record_trace_prepared_manifest(prepared, request, limits)?;
+    let (manifest, _) = record_trace_prepared_manifest(prepared, request, limits, false)?;
     Ok(TraceArtifact {
         manifest,
-        source_bytes: prepared.source().bytes().to_vec(),
+        source_data: SourceData::from_document_source(prepared.source()),
     })
 }
 
@@ -426,29 +566,43 @@ fn record_trace_prepared_manifest(
     prepared: &PreparedDocument<'_>,
     request: &RenderRequest,
     limits: ArtifactLimits,
-) -> Result<(TraceManifest, RenderedImage), DocsightError> {
+    capture_crop: bool,
+) -> Result<(TraceManifest, Option<SourceData>), DocsightError> {
     let source = prepared.source();
     validate_document_size(source.size_bytes(), limits, "trace source bytes")?;
-    let rendered = render_prepared(prepared, request, RenderOutputMode::PngAndPixels)?;
+    let (metadata, rendered_warnings, raster_sha256, raster_bytes, crop_data) = if capture_crop {
+        let temp = anonymous_temp_file()?;
+        let writer = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, TeeHashingWriter::new(temp));
+        let (metadata, rendered_warnings, writer) =
+            render_prepared_to_writer(prepared, request, writer)?;
+        let tee = writer.into_inner().map_err(artifact_write_error)?;
+        let (file, sha256, bytes) = tee.finish()?;
+        let crop_data = SourceData::from_file(file, sha256.clone(), bytes);
+        (metadata, rendered_warnings, sha256, bytes, Some(crop_data))
+    } else {
+        let (metadata, rendered_warnings, hasher) =
+            render_prepared_to_writer(prepared, request, HashingWriter::new())?;
+        let (sha256, bytes) = hasher.finish();
+        (metadata, rendered_warnings, sha256, bytes, None)
+    };
     let selector = TraceSelector::from_render_target(&request.target);
     let target = TraceTarget {
         selector,
-        page: rendered.metadata.page,
-        bbox: rendered.metadata.bbox,
-        dpi: rendered.metadata.dpi,
+        page: metadata.page,
+        bbox: metadata.bbox,
+        dpi: metadata.dpi,
     };
-    let material = trace_material_prepared(prepared, rendered.metadata.page)?;
+    let material = trace_material_prepared(prepared, metadata.page)?;
     let mut warnings = material.document().warnings.clone();
-    for warning in &rendered.warnings {
+    for warning in &rendered_warnings {
         if !warnings.contains(warning) {
             warnings.push(warning.clone());
         }
     }
-    let (glyph_runs, operations, decision_coverage) =
-        material.trace_operations(rendered.metadata.page);
-    let page_bbox = material.page_bbox(rendered.metadata.page)?;
+    let (glyph_runs, operations, decision_coverage) = material.trace_operations(metadata.page);
+    let page_bbox = material.page_bbox(metadata.page)?;
     let mut display_list = TraceDisplayList {
-        page: rendered.metadata.page,
+        page: metadata.page,
         page_bbox,
         operations,
         sha256: String::new(),
@@ -467,11 +621,10 @@ fn record_trace_prepared_manifest(
                 "replay verifies the available normalized decisions and raster fingerprint only"
                     .to_owned(),
             object: None,
-            page: Some(rendered.metadata.page),
+            page: Some(metadata.page),
             occurrences: None,
         });
     }
-    let raster_bytes = checked_len(rendered.png().len(), "raster artifact bytes")?;
     let manifest = TraceManifest {
         schema: TRACE_SCHEMA.to_owned(),
         source: TraceSource {
@@ -485,22 +638,22 @@ fn record_trace_prepared_manifest(
         decision_coverage,
         resources: trace_resources(&material, source)?,
         glyph_runs,
-        table_sizing: material.trace_table_sizing(rendered.metadata.page),
-        pagination: material.trace_pagination(rendered.metadata.page),
+        table_sizing: material.trace_table_sizing(metadata.page),
+        pagination: material.trace_pagination(metadata.page),
         display_list,
         raster: TraceRaster {
-            page: rendered.metadata.page,
-            dpi: rendered.metadata.dpi,
-            bbox: rendered.metadata.bbox,
-            width_px: rendered.metadata.width_px,
-            height_px: rendered.metadata.height_px,
-            media_type: rendered.metadata.media_type.to_owned(),
-            sha256: sha256_hex(rendered.png()),
+            page: metadata.page,
+            dpi: metadata.dpi,
+            bbox: metadata.bbox,
+            width_px: metadata.width_px,
+            height_px: metadata.height_px,
+            media_type: metadata.media_type.to_owned(),
+            sha256: raster_sha256,
             bytes: raster_bytes,
         },
         warnings,
     };
-    Ok((manifest, rendered))
+    Ok((manifest, crop_data))
 }
 
 pub fn create_proof_bundle(
@@ -527,7 +680,7 @@ pub fn create_proof_bundle_prepared(
         build_proof_bundle_prepared_parts(prepared, request, include_crop, limits)?;
     Ok(ProofBundle {
         manifest,
-        source_bytes: prepared.source().bytes().to_vec(),
+        source_data: SourceData::from_document_source(prepared.source()),
         crop_png,
     })
 }
@@ -568,8 +721,9 @@ fn build_proof_bundle_prepared_parts(
     request: &RenderRequest,
     include_crop: bool,
     limits: ArtifactLimits,
-) -> Result<(ProofBundleManifest, Option<Vec<u8>>), DocsightError> {
-    let (trace_manifest, rendered) = record_trace_prepared_manifest(prepared, request, limits)?;
+) -> Result<(ProofBundleManifest, Option<SourceData>), DocsightError> {
+    let (trace_manifest, captured_crop) =
+        record_trace_prepared_manifest(prepared, request, limits, include_crop)?;
     let document = prepared.document()?;
     let glyph_coverage = glyph_coverage_prepared(prepared)?;
     let evidence = selected_evidence(
@@ -580,15 +734,16 @@ fn build_proof_bundle_prepared_parts(
         glyph_coverage,
     )?;
     let (crop_png, crop) = if include_crop {
-        let crop_sha = trace_manifest.raster.sha256.clone();
-        let crop_bytes = trace_manifest.raster.bytes;
-        let png = rendered.into_png();
+        let crop_data = captured_crop.ok_or_else(|| DocsightError::BackendFailure {
+            backend: "proof bundle".to_owned(),
+            message: "expected captured crop artifact".to_owned(),
+        })?;
         let crop = ProofCrop {
-            sha256: crop_sha,
-            bytes: crop_bytes,
+            sha256: trace_manifest.raster.sha256.clone(),
+            bytes: trace_manifest.raster.bytes,
             media_type: "image/png".to_owned(),
         };
-        (Some(png), Some(crop))
+        (Some(crop_data), Some(crop))
     } else {
         (None, None)
     };
@@ -611,9 +766,69 @@ pub fn read_trace_with_limits(
     path: &Path,
     limits: ArtifactLimits,
 ) -> Result<TraceArtifact, DocsightError> {
-    let maximum = trace_archive_limit(limits)?;
-    let bytes = read_artifact(path, maximum, "trace artifact")?;
-    TraceArtifact::from_bytes_with_limits(&bytes, limits)
+    let (file, file_len) = open_bounded_archive_file(path, None, "trace artifact")?;
+    let file_arc = Arc::new(file);
+    let mut archive = ZipArchive::new(BufReader::new(Arc::clone(&file_arc))).map_err(|error| {
+        DocsightError::MalformedDocument {
+            message: format!("artifact ZIP is invalid: {error}"),
+        }
+    })?;
+    if archive.len() != 2 {
+        return Err(DocsightError::MalformedDocument {
+            message: "artifact entry count is invalid".to_owned(),
+        });
+    }
+    let manifest_bytes = read_zip_entry_bounded(&mut archive, 0, "manifest.json", None)?;
+    let manifest: TraceManifest = deserialize_manifest(&manifest_bytes, "trace")?;
+    validate_trace_manifest(&manifest)?;
+    let source_meta = inspect_zip_entry(&mut archive, 1, "source.bin", limits.max_document_bytes)?;
+    let expected_len = canonical_stored_zip_len(&[
+        ("manifest.json", manifest_bytes.len() as u64),
+        ("source.bin", source_meta.size),
+    ])?;
+    if file_len != expected_len {
+        return Err(DocsightError::VerificationFailed {
+            message: "trace archive is not canonical".to_owned(),
+        });
+    }
+    if source_meta.size != manifest.source.bytes {
+        return Err(DocsightError::VerificationFailed {
+            message: "trace source length disagrees with manifest".to_owned(),
+        });
+    }
+    let file_source: Arc<dyn ByteSource> = Arc::new(FileByteSource::from_shared_file(
+        file_arc,
+        file_len,
+        Some(path.to_path_buf()),
+    ));
+    let slice: Arc<dyn ByteSource> = Arc::new(
+        SliceSource::new(file_source, source_meta.data_start, source_meta.size).map_err(|_| {
+            DocsightError::MalformedDocument {
+                message: "trace source entry extends beyond archive".to_owned(),
+            }
+        })?,
+    );
+    let source_sha256 = slice.stream_sha256_hex().map_err(artifact_read_error)?;
+    if source_sha256 != manifest.source.document_sha256 {
+        return Err(DocsightError::VerificationFailed {
+            message: "trace source SHA-256 disagrees with manifest".to_owned(),
+        });
+    }
+    let artifact = TraceArtifact {
+        manifest,
+        source_data: SourceData::Stream {
+            source: slice,
+            sha256: source_sha256,
+            len: source_meta.size,
+        },
+    };
+    let manifest_canonical = canonical_json(&artifact.manifest)?;
+    if manifest_canonical != manifest_bytes {
+        return Err(DocsightError::VerificationFailed {
+            message: "trace archive is not canonical".to_owned(),
+        });
+    }
+    Ok(artifact)
 }
 
 pub fn read_proof_bundle(path: &Path) -> Result<ProofBundle, DocsightError> {
@@ -624,9 +839,114 @@ pub fn read_proof_bundle_with_limits(
     path: &Path,
     limits: ArtifactLimits,
 ) -> Result<ProofBundle, DocsightError> {
-    let maximum = proof_archive_limit(limits)?;
-    let bytes = read_artifact(path, maximum, "proof bundle")?;
-    ProofBundle::from_bytes_with_limits(&bytes, limits)
+    let (file, file_len) = open_bounded_archive_file(path, None, "proof bundle")?;
+    let file_arc = Arc::new(file);
+    let mut archive = ZipArchive::new(BufReader::new(Arc::clone(&file_arc))).map_err(|error| {
+        DocsightError::MalformedDocument {
+            message: format!("artifact ZIP is invalid: {error}"),
+        }
+    })?;
+    let entry_count = archive.len();
+    if entry_count != 2 && entry_count != 3 {
+        return Err(DocsightError::MalformedDocument {
+            message: "proof bundle must contain manifest.json, source.bin and optional crop.png"
+                .to_owned(),
+        });
+    }
+    let manifest_bytes = read_zip_entry_bounded(&mut archive, 0, "manifest.json", None)?;
+    let manifest: ProofBundleManifest = deserialize_manifest(&manifest_bytes, "proof bundle")?;
+    validate_proof_manifest(&manifest)?;
+    let source_meta = inspect_zip_entry(&mut archive, 1, "source.bin", limits.max_document_bytes)?;
+    let crop_meta = if entry_count == 3 {
+        Some(inspect_zip_entry(&mut archive, 2, "crop.png", None)?)
+    } else {
+        None
+    };
+    if manifest.crop.is_some() != crop_meta.is_some() {
+        return Err(DocsightError::MalformedDocument {
+            message: "proof crop manifest and artifact entry disagree".to_owned(),
+        });
+    }
+    let mut expected_entries = vec![
+        ("manifest.json", manifest_bytes.len() as u64),
+        ("source.bin", source_meta.size),
+    ];
+    if let Some(meta) = &crop_meta {
+        expected_entries.push(("crop.png", meta.size));
+    }
+    let expected_len = canonical_stored_zip_len(&expected_entries)?;
+    if file_len != expected_len {
+        return Err(DocsightError::VerificationFailed {
+            message: "proof bundle archive is not canonical".to_owned(),
+        });
+    }
+    if source_meta.size != manifest.trace.source.bytes {
+        return Err(DocsightError::VerificationFailed {
+            message: "proof source length disagrees with manifest".to_owned(),
+        });
+    }
+    let file_source: Arc<dyn ByteSource> = Arc::new(FileByteSource::from_shared_file(
+        file_arc,
+        file_len,
+        Some(path.to_path_buf()),
+    ));
+    let slice: Arc<dyn ByteSource> = Arc::new(
+        SliceSource::new(
+            Arc::clone(&file_source),
+            source_meta.data_start,
+            source_meta.size,
+        )
+        .map_err(|_| DocsightError::MalformedDocument {
+            message: "proof source entry extends beyond archive".to_owned(),
+        })?,
+    );
+    let source_sha256 = slice.stream_sha256_hex().map_err(artifact_read_error)?;
+    if source_sha256 != manifest.trace.source.document_sha256 {
+        return Err(DocsightError::VerificationFailed {
+            message: "proof source SHA-256 disagrees with manifest".to_owned(),
+        });
+    }
+    let crop_png = if let Some(meta) = crop_meta {
+        let crop_slice: Arc<dyn ByteSource> = Arc::new(
+            SliceSource::new(file_source, meta.data_start, meta.size).map_err(|_| {
+                DocsightError::MalformedDocument {
+                    message: "proof crop entry extends beyond archive".to_owned(),
+                }
+            })?,
+        );
+        let crop_sha256 = crop_slice
+            .stream_sha256_hex()
+            .map_err(artifact_read_error)?;
+        if let Some(declared) = &manifest.crop
+            && (declared.bytes != meta.size || declared.sha256 != crop_sha256)
+        {
+            return Err(DocsightError::VerificationFailed {
+                message: "proof crop disagrees with manifest".to_owned(),
+            });
+        }
+        Some(SourceData::Stream {
+            source: crop_slice,
+            sha256: crop_sha256,
+            len: meta.size,
+        })
+    } else {
+        None
+    };
+    let bundle = ProofBundle {
+        manifest,
+        source_data: SourceData::Stream {
+            source: slice,
+            sha256: source_sha256,
+            len: source_meta.size,
+        },
+        crop_png,
+    };
+    if canonical_json(&bundle.manifest)? != manifest_bytes {
+        return Err(DocsightError::VerificationFailed {
+            message: "proof bundle archive is not canonical".to_owned(),
+        });
+    }
+    Ok(bundle)
 }
 
 pub fn verify_trace(trace: &TraceArtifact) -> Result<ReplayVerification, DocsightError> {
@@ -644,18 +964,26 @@ pub fn verify_trace_prepared(
             message: "prepared document does not match trace source digest".to_owned(),
         });
     }
-    let (reproduced_manifest, _) =
-        record_trace_prepared_manifest(prepared, &trace.manifest.target.to_request(), limits)?;
+    let (reproduced_manifest, _) = record_trace_prepared_manifest(
+        prepared,
+        &trace.manifest.target.to_request(),
+        limits,
+        false,
+    )?;
     if trace.manifest != reproduced_manifest {
         return Err(DocsightError::VerificationFailed {
             message: "trace manifest differs from deterministic replay".to_owned(),
         });
     }
-    let trace_bytes = trace.to_bytes_with_limits(limits)?;
+    let manifest_bytes = trace.prepare_archive(limits)?;
+    let trace_sha256 = digest_archive_streaming(&[
+        ArchiveEntry::Bytes("manifest.json", &manifest_bytes),
+        ArchiveEntry::Source("source.bin", &trace.source_data),
+    ])?;
     Ok(ReplayVerification {
         schema: TRACE_SCHEMA,
         valid: true,
-        trace_sha256: sha256_hex(&trace_bytes),
+        trace_sha256,
         document_sha256: trace.manifest.source.document_sha256.clone(),
         display_list_sha256: trace.manifest.display_list.sha256.clone(),
         raster_sha256: trace.manifest.raster.sha256.clone(),
@@ -668,7 +996,7 @@ pub fn verify_trace_with_password(
     limits: ArtifactLimits,
 ) -> Result<ReplayVerification, DocsightError> {
     validate_trace_manifest(&trace.manifest)?;
-    let source = DocumentSource::from_bytes(trace.source_bytes.clone())?;
+    let source = trace.source_data.to_document_source()?;
     let prepared = PreparedDocument::open_with_password(&source, password)?;
     verify_trace_prepared(trace, &prepared, limits)
 }
@@ -699,16 +1027,29 @@ pub fn verify_proof_bundle_prepared(
             message: "proof bundle manifest differs from deterministic verification".to_owned(),
         });
     }
-    if bundle.crop_png != reproduced_crop {
+    let crops_match = match (&bundle.crop_png, &reproduced_crop) {
+        (Some(left), Some(right)) => left.stream_equals(right)?,
+        (None, None) => true,
+        _ => false,
+    };
+    if !crops_match {
         return Err(DocsightError::VerificationFailed {
             message: "proof bundle crop differs from deterministic verification".to_owned(),
         });
     }
-    let bundle_bytes = bundle.to_bytes_with_limits(limits)?;
+    let manifest_bytes = bundle.prepare_archive(limits)?;
+    let mut entries = vec![
+        ArchiveEntry::Bytes("manifest.json", &manifest_bytes),
+        ArchiveEntry::Source("source.bin", &bundle.source_data),
+    ];
+    if let Some(crop) = &bundle.crop_png {
+        entries.push(ArchiveEntry::Source("crop.png", crop));
+    }
+    let bundle_sha256 = digest_archive_streaming(&entries)?;
     Ok(ProofVerification {
         schema: PROOF_BUNDLE_SCHEMA,
         valid: true,
-        bundle_sha256: sha256_hex(&bundle_bytes),
+        bundle_sha256,
         document_sha256: bundle.manifest.trace.source.document_sha256.clone(),
         evidence_count: bundle.manifest.evidence.len(),
         trace_verified: true,
@@ -737,14 +1078,14 @@ pub fn verify_proof_bundle_with_password_and_budget(
 ) -> Result<ProofVerification, DocsightError> {
     budget.validate()?;
     validate_proof_manifest(&bundle.manifest)?;
-    let source = DocumentSource::from_bytes(bundle.source_bytes.clone())?;
+    let source = bundle.source_data.to_document_source()?;
     let prepared = PreparedDocument::open_with_password_and_budget(&source, password, budget)?;
     verify_proof_bundle_prepared(bundle, &prepared, limits)
 }
 
 impl TraceArtifact {
     pub fn document_source(&self) -> Result<DocumentSource, DocsightError> {
-        DocumentSource::from_bytes(self.source_bytes.clone())
+        self.source_data.to_document_source()
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, DocsightError> {
@@ -752,30 +1093,22 @@ impl TraceArtifact {
     }
 
     pub fn to_bytes_with_limits(&self, limits: ArtifactLimits) -> Result<Vec<u8>, DocsightError> {
+        let manifest = self.prepare_archive(limits)?;
+        let cursor = encode_archive_stream(
+            Cursor::new(Vec::new()),
+            &[
+                ArchiveEntry::Bytes("manifest.json", &manifest),
+                ArchiveEntry::Source("source.bin", &self.source_data),
+            ],
+        )?;
+        Ok(cursor.into_inner())
+    }
+
+    fn prepare_archive(&self, limits: ArtifactLimits) -> Result<Vec<u8>, DocsightError> {
         validate_trace_manifest(&self.manifest)?;
-        let source_bytes = checked_len(self.source_bytes.len(), "trace source bytes")?;
+        let source_bytes = self.source_data.len();
         validate_document_size(source_bytes, limits, "trace source bytes")?;
-        let manifest = canonical_json(&self.manifest)?;
-        let manifest_bytes = checked_len(manifest.len(), "trace manifest bytes")?;
-        if manifest_bytes > MAX_ARTIFACT_MANIFEST_BYTES {
-            return Err(DocsightError::ResourceLimit {
-                resource: "trace manifest bytes".to_owned(),
-                limit: MAX_ARTIFACT_MANIFEST_BYTES,
-            });
-        }
-        let bytes = encode_archive(&[
-            ("manifest.json", manifest.as_slice()),
-            ("source.bin", self.source_bytes.as_slice()),
-        ])?;
-        let archive_bytes = checked_len(bytes.len(), "trace artifact bytes")?;
-        let maximum = trace_archive_limit(limits)?;
-        if archive_bytes > maximum {
-            return Err(DocsightError::ResourceLimit {
-                resource: "trace artifact bytes".to_owned(),
-                limit: maximum,
-            });
-        }
-        Ok(bytes)
+        canonical_json(&self.manifest)
     }
 
     pub fn write(&self, path: &Path) -> Result<ArtifactWriteResult, DocsightError> {
@@ -787,12 +1120,35 @@ impl TraceArtifact {
         path: &Path,
         limits: ArtifactLimits,
     ) -> Result<ArtifactWriteResult, DocsightError> {
-        let bytes = self.to_bytes_with_limits(limits)?;
-        write_all(path, &bytes)?;
-        Ok(ArtifactWriteResult {
-            sha256: sha256_hex(&bytes),
-            bytes: checked_len(bytes.len(), "trace artifact bytes")?,
-        })
+        let manifest = self.prepare_archive(limits)?;
+        write_archive_streaming(
+            path,
+            None,
+            "trace artifact bytes",
+            &[
+                ArchiveEntry::Bytes("manifest.json", &manifest),
+                ArchiveEntry::Source("source.bin", &self.source_data),
+            ],
+        )
+    }
+
+    pub fn write_to_file_with_limits(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        limits: ArtifactLimits,
+    ) -> Result<ArtifactWriteResult, DocsightError> {
+        let manifest = self.prepare_archive(limits)?;
+        write_archive_to_file(
+            file,
+            path,
+            None,
+            "trace artifact bytes",
+            &[
+                ArchiveEntry::Bytes("manifest.json", &manifest),
+                ArchiveEntry::Source("source.bin", &self.source_data),
+            ],
+        )
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DocsightError> {
@@ -803,22 +1159,31 @@ impl TraceArtifact {
         bytes: &[u8],
         limits: ArtifactLimits,
     ) -> Result<Self, DocsightError> {
-        let archive_bytes = checked_len(bytes.len(), "trace artifact bytes")?;
-        let maximum = trace_archive_limit(limits)?;
-        if archive_bytes > maximum {
-            return Err(DocsightError::ResourceLimit {
-                resource: "trace artifact bytes".to_owned(),
-                limit: maximum,
-            });
-        }
-        let entries = decode_archive(bytes, &["manifest.json", "source.bin"])?;
-        let manifest: TraceManifest = deserialize_manifest(&entries[0], "trace")?;
+        let mut entries = decode_archive(bytes, &["manifest.json", "source.bin"])?;
+        let source_vec = entries
+            .pop()
+            .ok_or_else(|| DocsightError::MalformedDocument {
+                message: "artifact entry count is invalid".to_owned(),
+            })?;
+        let manifest_vec = entries
+            .pop()
+            .ok_or_else(|| DocsightError::MalformedDocument {
+                message: "artifact entry count is invalid".to_owned(),
+            })?;
+        validate_document_size(source_vec.len() as u64, limits, "trace source bytes")?;
+        let manifest: TraceManifest = deserialize_manifest(&manifest_vec, "trace")?;
         let artifact = Self {
             manifest,
-            source_bytes: entries[1].clone(),
+            source_data: SourceData::from_bytes(source_vec),
         };
-        validate_trace_manifest(&artifact.manifest)?;
-        if artifact.to_bytes_with_limits(limits)? != bytes {
+        let manifest_bytes = artifact.prepare_archive(limits)?;
+        if !archive_matches_bytes_streaming(
+            &[
+                ArchiveEntry::Bytes("manifest.json", &manifest_bytes),
+                ArchiveEntry::Source("source.bin", &artifact.source_data),
+            ],
+            bytes,
+        )? {
             return Err(DocsightError::VerificationFailed {
                 message: "trace archive is not canonical".to_owned(),
             });
@@ -829,49 +1194,31 @@ impl TraceArtifact {
 
 impl ProofBundle {
     pub fn document_source(&self) -> Result<DocumentSource, DocsightError> {
-        DocumentSource::from_bytes(self.source_bytes.clone())
+        self.source_data.to_document_source()
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, DocsightError> {
         self.to_bytes_with_limits(ArtifactLimits::default())
     }
 
-    pub fn to_bytes_with_limits(&self, limits: ArtifactLimits) -> Result<Vec<u8>, DocsightError> {
+    fn prepare_archive(&self, limits: ArtifactLimits) -> Result<Vec<u8>, DocsightError> {
         validate_proof_manifest(&self.manifest)?;
-        let source_bytes = checked_len(self.source_bytes.len(), "proof source bytes")?;
+        let source_bytes = self.source_data.len();
         validate_document_size(source_bytes, limits, "proof source bytes")?;
-        let manifest = canonical_json(&self.manifest)?;
-        let manifest_bytes = checked_len(manifest.len(), "proof manifest bytes")?;
-        if manifest_bytes > MAX_ARTIFACT_MANIFEST_BYTES {
-            return Err(DocsightError::ResourceLimit {
-                resource: "proof manifest bytes".to_owned(),
-                limit: MAX_ARTIFACT_MANIFEST_BYTES,
-            });
-        }
+        canonical_json(&self.manifest)
+    }
+
+    pub fn to_bytes_with_limits(&self, limits: ArtifactLimits) -> Result<Vec<u8>, DocsightError> {
+        let manifest = self.prepare_archive(limits)?;
         let mut entries = vec![
-            ("manifest.json", manifest.as_slice()),
-            ("source.bin", self.source_bytes.as_slice()),
+            ArchiveEntry::Bytes("manifest.json", &manifest),
+            ArchiveEntry::Source("source.bin", &self.source_data),
         ];
         if let Some(crop) = &self.crop_png {
-            let crop_bytes = checked_len(crop.len(), "proof crop bytes")?;
-            if crop_bytes > MAX_ARTIFACT_CROP_BYTES {
-                return Err(DocsightError::ResourceLimit {
-                    resource: "proof crop bytes".to_owned(),
-                    limit: MAX_ARTIFACT_CROP_BYTES,
-                });
-            }
-            entries.push(("crop.png", crop.as_slice()));
+            entries.push(ArchiveEntry::Source("crop.png", crop));
         }
-        let bytes = encode_archive(&entries)?;
-        let archive_bytes = checked_len(bytes.len(), "proof bundle bytes")?;
-        let maximum = proof_archive_limit(limits)?;
-        if archive_bytes > maximum {
-            return Err(DocsightError::ResourceLimit {
-                resource: "proof bundle bytes".to_owned(),
-                limit: maximum,
-            });
-        }
-        Ok(bytes)
+        let cursor = encode_archive_stream(Cursor::new(Vec::new()), &entries)?;
+        Ok(cursor.into_inner())
     }
 
     pub fn write(&self, path: &Path) -> Result<ArtifactWriteResult, DocsightError> {
@@ -883,12 +1230,32 @@ impl ProofBundle {
         path: &Path,
         limits: ArtifactLimits,
     ) -> Result<ArtifactWriteResult, DocsightError> {
-        let bytes = self.to_bytes_with_limits(limits)?;
-        write_all(path, &bytes)?;
-        Ok(ArtifactWriteResult {
-            sha256: sha256_hex(&bytes),
-            bytes: checked_len(bytes.len(), "proof bundle bytes")?,
-        })
+        let manifest = self.prepare_archive(limits)?;
+        let mut entries = vec![
+            ArchiveEntry::Bytes("manifest.json", &manifest),
+            ArchiveEntry::Source("source.bin", &self.source_data),
+        ];
+        if let Some(crop) = &self.crop_png {
+            entries.push(ArchiveEntry::Source("crop.png", crop));
+        }
+        write_archive_streaming(path, None, "proof bundle bytes", &entries)
+    }
+
+    pub fn write_to_file_with_limits(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        limits: ArtifactLimits,
+    ) -> Result<ArtifactWriteResult, DocsightError> {
+        let manifest = self.prepare_archive(limits)?;
+        let mut entries = vec![
+            ArchiveEntry::Bytes("manifest.json", &manifest),
+            ArchiveEntry::Source("source.bin", &self.source_data),
+        ];
+        if let Some(crop) = &self.crop_png {
+            entries.push(ArchiveEntry::Source("crop.png", crop));
+        }
+        write_archive_to_file(file, path, None, "proof bundle bytes", &entries)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DocsightError> {
@@ -899,14 +1266,6 @@ impl ProofBundle {
         bytes: &[u8],
         limits: ArtifactLimits,
     ) -> Result<Self, DocsightError> {
-        let archive_bytes = checked_len(bytes.len(), "proof bundle bytes")?;
-        let maximum = proof_archive_limit(limits)?;
-        if archive_bytes > maximum {
-            return Err(DocsightError::ResourceLimit {
-                resource: "proof bundle bytes".to_owned(),
-                limit: maximum,
-            });
-        }
         let entries = decode_archive_flexible(bytes)?;
         if entries.len() != 2 && entries.len() != 3 {
             return Err(DocsightError::MalformedDocument {
@@ -927,24 +1286,32 @@ impl ProofBundle {
                 });
             }
         }
+        validate_document_size(entries[1].1.len() as u64, limits, "proof source bytes")?;
         let manifest: ProofBundleManifest = deserialize_manifest(&entries[0].1, "proof bundle")?;
         let crop_png = if entries.len() == 3 {
-            Some(entries[2].1.clone())
+            Some(SourceData::from_bytes(entries[2].1.clone()))
         } else {
             None
         };
         let bundle = Self {
             manifest,
-            source_bytes: entries[1].1.clone(),
+            source_data: SourceData::from_bytes(entries[1].1.clone()),
             crop_png,
         };
-        validate_proof_manifest(&bundle.manifest)?;
         if bundle.manifest.crop.is_some() != bundle.crop_png.is_some() {
             return Err(DocsightError::MalformedDocument {
                 message: "proof crop manifest and artifact entry disagree".to_owned(),
             });
         }
-        if bundle.to_bytes_with_limits(limits)? != bytes {
+        let manifest_bytes = bundle.prepare_archive(limits)?;
+        let mut archive_entries = vec![
+            ArchiveEntry::Bytes("manifest.json", &manifest_bytes),
+            ArchiveEntry::Source("source.bin", &bundle.source_data),
+        ];
+        if let Some(crop) = &bundle.crop_png {
+            archive_entries.push(ArchiveEntry::Source("crop.png", crop));
+        }
+        if !archive_matches_bytes_streaming(&archive_entries, bytes)? {
             return Err(DocsightError::VerificationFailed {
                 message: "proof bundle archive is not canonical".to_owned(),
             });
@@ -1561,22 +1928,34 @@ struct UnhashedDisplayList<'a> {
 
 struct HashingWriter {
     hasher: Sha256,
+    bytes: u64,
 }
 
 impl HashingWriter {
     fn new() -> Self {
         Self {
             hasher: Sha256::new(),
+            bytes: 0,
         }
     }
 
+    fn finish(self) -> (String, u64) {
+        (format_sha256_hex(self.hasher.finalize().into()), self.bytes)
+    }
+
     fn finalize_hex(self) -> String {
-        format_sha256_hex(self.hasher.finalize().into())
+        self.finish().0
     }
 }
 
 impl std::io::Write for HashingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.checked_add(buf.len() as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "artifact byte count overflowed u64",
+            )
+        })?;
         self.hasher.update(buf);
         Ok(buf.len())
     }
@@ -1584,6 +1963,111 @@ impl std::io::Write for HashingWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+struct TeeHashingWriter {
+    file: File,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl TeeHashingWriter {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(mut self) -> Result<(File, String, u64), DocsightError> {
+        self.file.flush().map_err(artifact_write_error)?;
+        Ok((
+            self.file,
+            format_sha256_hex(self.hasher.finalize().into()),
+            self.bytes,
+        ))
+    }
+}
+
+impl Write for TeeHashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.bytes = self.bytes.checked_add(written as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "artifact byte count overflowed u64",
+            )
+        })?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn digest_archive_streaming(entries: &[ArchiveEntry<'_>]) -> Result<String, DocsightError> {
+    let mut file = anonymous_temp_file()?;
+    {
+        let mut buffered = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut file);
+        buffered = encode_archive_stream(buffered, entries)?;
+        buffered.flush().map_err(artifact_write_error)?;
+    }
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(artifact_read_error)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(artifact_read_error(error)),
+        }
+    }
+    Ok(format_sha256_hex(hasher.finalize().into()))
+}
+
+fn archive_matches_bytes_streaming(
+    entries: &[ArchiveEntry<'_>],
+    expected: &[u8],
+) -> Result<bool, DocsightError> {
+    let mut file = anonymous_temp_file()?;
+    {
+        let mut buffered = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut file);
+        buffered = encode_archive_stream(buffered, entries)?;
+        buffered.flush().map_err(artifact_write_error)?;
+    }
+    let len = file.metadata().map_err(artifact_read_error)?.len();
+    if len != expected.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(artifact_read_error)?;
+    let mut buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+    let mut offset = 0_usize;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                let end = offset
+                    .checked_add(read)
+                    .ok_or_else(|| DocsightError::ResourceLimit {
+                        resource: "artifact archive size".to_owned(),
+                        limit: usize::MAX as u64,
+                    })?;
+                if expected.get(offset..end) != Some(&buf[..read]) {
+                    return Ok(false);
+                }
+                offset = end;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(artifact_read_error(error)),
+        }
+    }
+    Ok(offset == expected.len())
 }
 
 fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, DocsightError> {
@@ -1606,31 +2090,261 @@ fn deserialize_manifest<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     artifact: &str,
 ) -> Result<T, DocsightError> {
-    if bytes.len() as u64 > MAX_ARTIFACT_MANIFEST_BYTES {
-        return Err(DocsightError::ResourceLimit {
-            resource: format!("{artifact} manifest bytes"),
-            limit: MAX_ARTIFACT_MANIFEST_BYTES,
-        });
-    }
     serde_json::from_slice(bytes).map_err(|error| DocsightError::MalformedDocument {
         message: format!("{artifact} manifest is invalid: {error}"),
     })
 }
 
-fn encode_archive(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, DocsightError> {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ZipWriter::new(cursor);
+enum ArchiveEntry<'a> {
+    Bytes(&'a str, &'a [u8]),
+    Source(&'a str, &'a SourceData),
+}
+
+fn encode_archive_stream<W: Write + Seek>(
+    writer: W,
+    entries: &[ArchiveEntry<'_>],
+) -> Result<W, DocsightError> {
+    let mut zip_writer = ZipWriter::new(writer);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
         .last_modified_time(zip::DateTime::default());
-    for (name, bytes) in entries {
-        writer
-            .start_file(*name, options)
-            .map_err(artifact_write_error)?;
-        std::io::Write::write_all(&mut writer, bytes).map_err(artifact_write_error)?;
+    for entry in entries {
+        match entry {
+            ArchiveEntry::Bytes(name, bytes) => {
+                zip_writer
+                    .start_file(*name, options)
+                    .map_err(artifact_write_error)?;
+                zip_writer.write_all(bytes).map_err(artifact_write_error)?;
+            }
+            ArchiveEntry::Source(name, source) => {
+                zip_writer
+                    .start_file(*name, options)
+                    .map_err(artifact_write_error)?;
+                source.write_to(&mut zip_writer)?;
+            }
+        }
     }
-    let cursor = writer.finish().map_err(artifact_write_error)?;
-    Ok(cursor.into_inner())
+    zip_writer.finish().map_err(artifact_write_error)
+}
+
+fn write_archive_streaming(
+    path: &Path,
+    maximum: Option<u64>,
+    resource: &str,
+    entries: &[ArchiveEntry<'_>],
+) -> Result<ArtifactWriteResult, DocsightError> {
+    write_file_atomic(path, |file| {
+        write_archive_to_file(file, path, maximum, resource, entries)
+    })
+}
+
+fn write_archive_to_file(
+    file: &mut std::fs::File,
+    path: &Path,
+    maximum: Option<u64>,
+    resource: &str,
+    entries: &[ArchiveEntry<'_>],
+) -> Result<ArtifactWriteResult, DocsightError> {
+    {
+        let mut buffered = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut *file);
+        buffered = encode_archive_stream(buffered, entries)?;
+        buffered.flush().map_err(artifact_write_error)?;
+    }
+    let bytes = file
+        .metadata()
+        .map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if let Some(limit) = maximum
+        && bytes > limit
+    {
+        return Err(DocsightError::ResourceLimit {
+            resource: resource.to_owned(),
+            limit,
+        });
+    }
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; DEFAULT_IO_WINDOW_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(ArtifactWriteResult { sha256, bytes })
+}
+
+struct ZipEntryMeta {
+    data_start: u64,
+    size: u64,
+}
+
+fn open_bounded_archive_file(
+    path: &Path,
+    limit: Option<u64>,
+    resource: &str,
+) -> Result<(File, u64), DocsightError> {
+    let file = File::open(path).map_err(|source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if let Some(limit) = limit
+        && file_len > limit
+    {
+        return Err(DocsightError::ResourceLimit {
+            resource: resource.to_owned(),
+            limit,
+        });
+    }
+    Ok((file, file_len))
+}
+
+fn inspect_zip_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    expected_name: &str,
+    limit: Option<u64>,
+) -> Result<ZipEntryMeta, DocsightError> {
+    let file = archive
+        .by_index(index)
+        .map_err(|error| DocsightError::MalformedDocument {
+            message: format!("artifact entry is invalid: {error}"),
+        })?;
+    if file.name() != expected_name {
+        return Err(DocsightError::MalformedDocument {
+            message: "artifact entries are not canonical".to_owned(),
+        });
+    }
+    if file.compression() != CompressionMethod::Stored || limit.is_some_and(|cap| file.size() > cap)
+    {
+        return Err(DocsightError::ResourceLimit {
+            resource: format!("artifact entry {expected_name}"),
+            limit: limit.unwrap_or(u64::MAX),
+        });
+    }
+    Ok(ZipEntryMeta {
+        data_start: file.data_start(),
+        size: file.size(),
+    })
+}
+
+fn read_zip_entry_bounded<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    expected_name: &str,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, DocsightError> {
+    let mut file = archive
+        .by_index(index)
+        .map_err(|error| DocsightError::MalformedDocument {
+            message: format!("artifact entry is invalid: {error}"),
+        })?;
+    if file.name() != expected_name {
+        return Err(DocsightError::MalformedDocument {
+            message: "artifact entries are not canonical".to_owned(),
+        });
+    }
+    if file.compression() != CompressionMethod::Stored || limit.is_some_and(|cap| file.size() > cap)
+    {
+        return Err(DocsightError::ResourceLimit {
+            resource: format!("artifact entry {expected_name}"),
+            limit: limit.unwrap_or(u64::MAX),
+        });
+    }
+    let expected_size = file.size();
+    let mut entry = Vec::new();
+    file.read_to_end(&mut entry).map_err(artifact_read_error)?;
+    if entry.len() as u64 != expected_size {
+        return Err(DocsightError::MalformedDocument {
+            message: "artifact entry size is inconsistent".to_owned(),
+        });
+    }
+    Ok(entry)
+}
+
+fn canonical_stored_zip_len(entries: &[(&str, u64)]) -> Result<u64, DocsightError> {
+    let overflow_err = || DocsightError::ResourceLimit {
+        resource: "artifact archive size".to_owned(),
+        limit: u64::MAX,
+    };
+    let u32_max = u64::from(u32::MAX);
+    let mut data_offset = 0_u64;
+    let mut central_len = 0_u64;
+    for (name, size) in entries {
+        let name_len = name.len() as u64;
+        let large_size = *size >= u32_max;
+        let large_offset = data_offset >= u32_max;
+        let local_zip64 = if large_size { 20_u64 } else { 0_u64 };
+        let mut central_zip64_payload = 0_u64;
+        if large_size {
+            central_zip64_payload = central_zip64_payload
+                .checked_add(16)
+                .ok_or_else(overflow_err)?;
+        }
+        if large_offset {
+            central_zip64_payload = central_zip64_payload
+                .checked_add(8)
+                .ok_or_else(overflow_err)?;
+        }
+        let central_zip64 = if central_zip64_payload > 0 {
+            4_u64
+                .checked_add(central_zip64_payload)
+                .ok_or_else(overflow_err)?
+        } else {
+            0_u64
+        };
+        let local_header = 30_u64
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(local_zip64))
+            .ok_or_else(overflow_err)?;
+        let central_header = 46_u64
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(central_zip64))
+            .ok_or_else(overflow_err)?;
+        data_offset = data_offset
+            .checked_add(local_header)
+            .and_then(|v| v.checked_add(*size))
+            .ok_or_else(overflow_err)?;
+        central_len = central_len
+            .checked_add(central_header)
+            .ok_or_else(overflow_err)?;
+    }
+    let eocd_zip64 = if data_offset >= u32_max || central_len >= u32_max {
+        76_u64
+    } else {
+        0_u64
+    };
+    data_offset
+        .checked_add(central_len)
+        .and_then(|v| v.checked_add(eocd_zip64))
+        .and_then(|v| v.checked_add(22))
+        .ok_or_else(overflow_err)
 }
 
 fn decode_archive(bytes: &[u8], expected: &[&str]) -> Result<Vec<Vec<u8>>, DocsightError> {
@@ -1674,20 +2388,15 @@ fn decode_archive_flexible(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Docsi
                     message: format!("artifact entry is invalid: {error}"),
                 })?;
         let name = file.name().to_owned();
-        let limit = match name.as_str() {
-            "manifest.json" => MAX_ARTIFACT_MANIFEST_BYTES,
-            "source.bin" => docsight_core::MAX_INSPECT_BYTES,
-            "crop.png" => MAX_ARTIFACT_CROP_BYTES,
-            _ => {
-                return Err(DocsightError::MalformedDocument {
-                    message: "artifact contains an unsupported entry".to_owned(),
-                });
-            }
-        };
-        if file.compression() != CompressionMethod::Stored || file.size() > limit {
+        if !matches!(name.as_str(), "manifest.json" | "source.bin" | "crop.png") {
+            return Err(DocsightError::MalformedDocument {
+                message: "artifact contains an unsupported entry".to_owned(),
+            });
+        }
+        if file.compression() != CompressionMethod::Stored {
             return Err(DocsightError::ResourceLimit {
                 resource: format!("artifact entry {name}"),
-                limit,
+                limit: 0,
             });
         }
         let mut entry = Vec::new();
@@ -1700,34 +2409,6 @@ fn decode_archive_flexible(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Docsi
         entries.push((name, entry));
     }
     Ok(entries)
-}
-
-fn read_artifact(path: &Path, limit: u64, resource: &str) -> Result<Vec<u8>, DocsightError> {
-    let file = File::open(path).map_err(|source| DocsightError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let read_limit = limit
-        .checked_add(1)
-        .ok_or_else(|| DocsightError::ResourceLimit {
-            resource: resource.to_owned(),
-            limit,
-        })?;
-    let mut reader = file.take(read_limit);
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|source| DocsightError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if checked_len(bytes.len(), resource)? > limit {
-        return Err(DocsightError::ResourceLimit {
-            resource: resource.to_owned(),
-            limit,
-        });
-    }
-    Ok(bytes)
 }
 
 fn artifact_write_error(error: impl std::fmt::Display) -> DocsightError {
@@ -1743,6 +2424,7 @@ fn artifact_read_error(error: std::io::Error) -> DocsightError {
     }
 }
 
+#[allow(dead_code)]
 fn checked_len(length: usize, resource: &str) -> Result<u64, DocsightError> {
     u64::try_from(length).map_err(|_| DocsightError::ResourceLimit {
         resource: resource.to_owned(),

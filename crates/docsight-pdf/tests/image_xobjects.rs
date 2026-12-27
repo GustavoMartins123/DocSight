@@ -814,17 +814,31 @@ fn valid_ccitt_group4_image_decodes_pixels_deterministically() -> Result<(), Doc
 fn adversarial_jbig2_and_ccitt_fixtures_return_resource_limit() -> Result<(), DocsightError> {
     let fixtures_dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/adversarial");
+    let budget = docsight_core::ResourceBudget {
+        max_raster_pixels: Some(25_000_000),
+        ..docsight_core::ResourceBudget::default()
+    };
     for name in [
         "jbig2_oversized_dimensions.pdf",
         "ccitt_oversized_dimensions.pdf",
     ] {
         let path = fixtures_dir.join(name);
         let source = DocumentSource::open(&path)?;
-        let document = PdfDocument::open(&source)?;
-        let result = document.rasterize(1, 72, None);
+        let default_doc = PdfDocument::open(&source)?;
+        let default_result = default_doc.rasterize(1, 72, None);
         assert!(
-            matches!(result, Err(DocsightError::ResourceLimit { .. })),
-            "{name}: got {result:?}"
+            matches!(
+                default_result,
+                Err(DocsightError::MalformedDocument { .. })
+                    | Err(DocsightError::ResourceLimit { .. })
+            ),
+            "{name} default: got {default_result:?}"
+        );
+        let bounded_doc = PdfDocument::open_with_budget(&source, &budget)?;
+        let bounded_result = bounded_doc.rasterize(1, 72, None);
+        assert!(
+            matches!(bounded_result, Err(DocsightError::ResourceLimit { .. })),
+            "{name} bounded: got {bounded_result:?}"
         );
     }
     Ok(())
