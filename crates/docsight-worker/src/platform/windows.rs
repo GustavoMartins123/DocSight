@@ -54,10 +54,8 @@ const CONTAINER_NAME_PREFIX: &str = "DocSight.Sandbox";
 const ACCESS_CONTROL_LOCK_NAME: &str = r"Local\DocSight.Sandbox.AccessControl";
 const ACCESS_CONTROL_LOCK_TIMEOUT_MS: u32 = 30_000;
 const HUNDRED_NANOSECONDS_PER_SECOND: u64 = 10_000_000;
-const REQUIRED_JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_PROCESS_MEMORY
-    | JOB_OBJECT_LIMIT_PROCESS_TIME
-    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-    | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+const REQUIRED_JOB_LIMITS: u32 =
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const WRITE_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 const BINARY_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 const DIRECTORY_INHERITANCE: u32 = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
@@ -86,21 +84,37 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsRepo
         )));
     }
     let job = query_job_limits()?;
-    let expected_cpu = policy
-        .cpu_timeout_secs
-        .saturating_mul(HUNDRED_NANOSECONDS_PER_SECOND);
+    let memory_enforced = match policy.max_memory_bytes {
+        Some(limit) => {
+            job.limit_flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
+                && job.memory_limit >= 1
+                && job.memory_limit <= limit
+        }
+        None => false,
+    };
+    let cpu_enforced = match policy.cpu_timeout_secs {
+        Some(secs) => {
+            let expected_cpu = secs.saturating_mul(HUNDRED_NANOSECONDS_PER_SECOND);
+            job.limit_flags & JOB_OBJECT_LIMIT_PROCESS_TIME != 0
+                && job.cpu_limit >= 1
+                && job.cpu_limit <= expected_cpu
+        }
+        None => false,
+    };
     let report = SandboxLimitsReport {
-        memory_enforced: job.memory_limit >= 1 && job.memory_limit <= policy.max_memory_bytes,
-        cpu_enforced: job.cpu_limit >= 1 && job.cpu_limit <= expected_cpu,
+        memory_enforced,
+        cpu_enforced,
         network_isolated: true,
         filesystem_isolated: true,
     };
     if job.limit_flags & REQUIRED_JOB_LIMITS != REQUIRED_JOB_LIMITS {
         return Err(sandbox_failure(
-            "the isolated worker job object does not enforce memory, CPU, and process limits",
+            "the isolated worker job object does not enforce required process limits",
         ));
     }
-    if !report.memory_enforced || !report.cpu_enforced {
+    if (policy.max_memory_bytes.is_some() && !report.memory_enforced)
+        || (policy.cpu_timeout_secs.is_some() && !report.cpu_enforced)
+    {
         return Err(sandbox_failure(
             "the isolated worker job object limits do not match the requested sandbox policy",
         ));
@@ -571,6 +585,12 @@ impl IsolatedChild {
         Ok(u64::try_from(limits.PeakProcessMemoryUsed).ok())
     }
 
+    pub fn live_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        Ok(super::pressure::process_handle_rss_bytes(
+            self.process.raw(),
+        ))
+    }
+
     pub fn terminate(&mut self) -> Result<(), DocsightError> {
         if unsafe { TerminateProcess(self.process.raw(), 1) } == 0 {
             let error = last_error();
@@ -822,17 +842,21 @@ fn create_job(policy: &SandboxPolicy) -> Result<OwnedHandle, DocsightError> {
     }
     let job = OwnedHandle::new(job);
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags =
-        REQUIRED_JOB_LIMITS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    let mut flags = REQUIRED_JOB_LIMITS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    limits.BasicLimitInformation.PerProcessUserTimeLimit = i64::try_from(
-        policy
-            .cpu_timeout_secs
-            .saturating_mul(HUNDRED_NANOSECONDS_PER_SECOND),
-    )
-    .map_err(|_| sandbox_failure("the sandbox CPU timeout exceeds the platform range"))?;
-    limits.ProcessMemoryLimit = usize::try_from(policy.max_memory_bytes)
-        .map_err(|_| sandbox_failure("the sandbox memory limit exceeds the platform range"))?;
+    if let Some(secs) = policy.cpu_timeout_secs {
+        flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+        limits.BasicLimitInformation.PerProcessUserTimeLimit =
+            i64::try_from(secs.saturating_mul(HUNDRED_NANOSECONDS_PER_SECOND)).map_err(|_| {
+                sandbox_failure("the sandbox CPU timeout exceeds the platform range")
+            })?;
+    }
+    if let Some(mem_bytes) = policy.max_memory_bytes {
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = usize::try_from(mem_bytes)
+            .map_err(|_| sandbox_failure("the sandbox memory limit exceeds the platform range"))?;
+    }
+    limits.BasicLimitInformation.LimitFlags = flags;
     let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
         .map_err(|_| sandbox_failure("the job object limit structure is too large"))?;
     if unsafe {

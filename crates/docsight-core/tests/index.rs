@@ -1,9 +1,13 @@
 use docsight_core::{
-    Block, BlockContent, BlockKind, CellFormat, Document, DocumentFormat, DocumentMetadata,
-    FigureBlock, Hyperlink, IrVersion, LayoutFlags, ObjectId, Overlay, OverlayKind, Page,
-    ParagraphBlock, ParagraphFormat, Rect, SearchSidecarIndex, SourceSpan, SpatialEntry,
-    SpatialEntryKind, SpatialSidecarIndex, TableBlock, TableCell, TrackedChanges,
+    Block, BlockContent, BlockKind, ByteSource, CellFormat, Document, DocumentFormat,
+    DocumentMetadata, FigureBlock, FileByteSource, Hyperlink, IrVersion, LayoutFlags, ObjectId,
+    Overlay, OverlayKind, Page, ParagraphBlock, ParagraphFormat, Rect, SearchSidecarIndex,
+    SearchSidecarReader, SourceSpan, SpatialEntry, SpatialEntryKind, SpatialSidecarIndex,
+    SpatialSidecarReader, TableBlock, TableCell, TrackedChanges,
 };
+use std::io::BufWriter;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -428,5 +432,190 @@ fn spatial_rtree_inclusive_handles_zero_area_and_touching_edges() -> TestResult 
     assert!(index.query_rect(2, touch_rect).is_empty());
     let inclusive = index.query_rect_inclusive(2, touch_rect);
     assert!(inclusive.iter().any(|entry| entry.object_id == zero_id));
+    Ok(())
+}
+
+struct CountingByteSource {
+    inner: FileByteSource,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl ByteSource for CountingByteSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read_at(offset, buf)?;
+        self.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+#[test]
+fn windowed_sidecar_readers_match_in_memory_queries_and_detect_tampering() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let document = sample_document()?;
+
+    let search = SearchSidecarIndex::build(&document)?;
+    let search_path = dir.path().join("doc.search.bin");
+    {
+        let mut writer = BufWriter::new(std::fs::File::create(&search_path)?);
+        search.write_to(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+    }
+    let search_bytes_len = std::fs::metadata(&search_path)?.len();
+    let search_counter = Arc::new(AtomicU64::new(0));
+    let search_source: Arc<dyn ByteSource> = Arc::new(CountingByteSource {
+        inner: FileByteSource::open(&search_path)?,
+        bytes_read: Arc::clone(&search_counter),
+    });
+    let search_reader = SearchSidecarReader::open(Arc::clone(&search_source))?;
+    search_reader.verify_document_sha256(&document.sha256)?;
+    assert!(
+        search_reader
+            .verify_document_sha256(&"b".repeat(64))
+            .is_err()
+    );
+    assert!(search_reader.entry_count() > 0);
+    for idx in 0..search_reader.entry_count() {
+        let entry = search_reader.read_entry(idx)?;
+        assert!(entry.page_start <= entry.page_end);
+    }
+    assert!(
+        search_reader
+            .read_entry(search_reader.entry_count())
+            .is_err()
+    );
+    assert_eq!(
+        search_reader.query_token("margin")?,
+        search.query_token("margin")
+    );
+    assert_eq!(
+        search_reader.query_token("missing")?,
+        search.query_token("missing")
+    );
+    assert_eq!(
+        search_reader.candidate_indices_for_literal("ab")?,
+        search.candidate_indices_for_literal("ab")
+    );
+    assert_eq!(
+        search_reader.candidate_indices_for_literal("CAF\u{00e9}")?,
+        search.candidate_indices_for_literal("CAF\u{00e9}")
+    );
+    assert_eq!(
+        search_reader.candidate_indices_for_literal("absent_token_xyz")?,
+        search.candidate_indices_for_literal("absent_token_xyz")
+    );
+
+    let query_counter = Arc::new(AtomicU64::new(0));
+    let query_search_source: Arc<dyn ByteSource> = Arc::new(CountingByteSource {
+        inner: FileByteSource::open(&search_path)?,
+        bytes_read: Arc::clone(&query_counter),
+    });
+    let query_search_reader = SearchSidecarReader::open(query_search_source)?;
+    let _ = query_search_reader.query_token("margin")?;
+    assert!(
+        query_counter.load(Ordering::Relaxed) < search_bytes_len,
+        "windowed token query should read less than the full sidecar file"
+    );
+    search_reader.verify_checksum()?;
+    assert_eq!(search_reader.materialize()?, search);
+
+    let mut search_tampered = std::fs::read(&search_path)?;
+    let search_last = search_tampered.len() - 1;
+    search_tampered[search_last] ^= 0x01;
+    let search_tampered_path = dir.path().join("doc.search.bad.bin");
+    std::fs::write(&search_tampered_path, search_tampered)?;
+    let bad_search_reader =
+        SearchSidecarReader::open(Arc::new(FileByteSource::open(&search_tampered_path)?))?;
+    assert!(bad_search_reader.verify_checksum().is_err());
+
+    let spatial = SpatialSidecarIndex::build(&document)?;
+    let spatial_path = dir.path().join("doc.spatial.bin");
+    {
+        let mut writer = BufWriter::new(std::fs::File::create(&spatial_path)?);
+        spatial.write_to(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+    }
+    let spatial_bytes_len = std::fs::metadata(&spatial_path)?.len();
+    let spatial_counter = Arc::new(AtomicU64::new(0));
+    let spatial_source: Arc<dyn ByteSource> = Arc::new(CountingByteSource {
+        inner: FileByteSource::open(&spatial_path)?,
+        bytes_read: Arc::clone(&spatial_counter),
+    });
+    let spatial_reader = SpatialSidecarReader::open(spatial_source)?;
+    spatial_reader.verify_document_sha256(&document.sha256)?;
+    assert_eq!(spatial_reader.page_count(), spatial.page_count());
+    for page in [1_u32, 2_u32, 99_u32] {
+        assert_eq!(spatial_reader.page_bounds(page)?, spatial.page_bounds(page));
+        let expected_pt: Vec<SpatialEntry> = spatial
+            .query_point(page, 25.0, 35.0)
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(spatial_reader.query_point(page, 25.0, 35.0)?, expected_pt);
+        let rect = Rect::new(40.0, 290.0, 360.0, 690.0)?;
+        let expected_rect: Vec<SpatialEntry> = spatial
+            .query_rect(page, rect)
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(spatial_reader.query_rect(page, rect)?, expected_rect);
+        let expected_inc: Vec<SpatialEntry> = spatial
+            .query_rect_inclusive(page, rect)
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            spatial_reader.query_rect_inclusive(page, rect)?,
+            expected_inc
+        );
+        let expected_near: Vec<SpatialEntry> =
+            spatial.nearest(page, rect).into_iter().copied().collect();
+        assert_eq!(spatial_reader.nearest(page, rect)?, expected_near);
+    }
+    let spatial_query_counter = Arc::new(AtomicU64::new(0));
+    let spatial_query_reader = SpatialSidecarReader::open(Arc::new(CountingByteSource {
+        inner: FileByteSource::open(&spatial_path)?,
+        bytes_read: Arc::clone(&spatial_query_counter),
+    }))?;
+    let _ = spatial_query_reader.query_point(1, 25.0, 35.0)?;
+    assert!(
+        spatial_query_counter.load(Ordering::Relaxed) < spatial_bytes_len,
+        "windowed spatial query should read less than the full sidecar file"
+    );
+    spatial_reader.verify_checksum()?;
+    assert_eq!(spatial_reader.materialize()?, spatial);
+
+    let mut empty_doc = sample_document()?;
+    empty_doc.blocks.clear();
+    empty_doc.pages.clear();
+    empty_doc.links.clear();
+    let empty_search = SearchSidecarIndex::build(&empty_doc)?;
+    let empty_search_path = dir.path().join("empty.search.bin");
+    {
+        let mut writer = BufWriter::new(std::fs::File::create(&empty_search_path)?);
+        empty_search.write_to(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+    }
+    let empty_search_reader =
+        SearchSidecarReader::open(Arc::new(FileByteSource::open(&empty_search_path)?))?;
+    empty_search_reader.verify_checksum()?;
+    assert_eq!(empty_search_reader.materialize()?, empty_search);
+    assert!(empty_search_reader.query_token("anything")?.is_empty());
+
+    let empty_spatial = SpatialSidecarIndex::build(&empty_doc)?;
+    let empty_spatial_path = dir.path().join("empty.spatial.bin");
+    {
+        let mut writer = BufWriter::new(std::fs::File::create(&empty_spatial_path)?);
+        empty_spatial.write_to(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+    }
+    let empty_spatial_reader =
+        SpatialSidecarReader::open(Arc::new(FileByteSource::open(&empty_spatial_path)?))?;
+    empty_spatial_reader.verify_checksum()?;
+    assert_eq!(empty_spatial_reader.materialize()?, empty_spatial);
+    assert!(empty_spatial_reader.query_point(1, 10.0, 10.0)?.is_empty());
     Ok(())
 }

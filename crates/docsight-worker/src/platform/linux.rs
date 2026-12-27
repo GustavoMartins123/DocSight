@@ -12,13 +12,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsReport, DocsightError> {
-    let report = SandboxLimitsReport {
-        memory_enforced: apply_address_space_limit(policy.max_memory_bytes),
-        cpu_enforced: apply_cpu_limit(policy),
-        network_isolated: false,
-        filesystem_isolated: false,
+    let memory_enforced = match policy.max_memory_bytes {
+        Some(limit) => apply_address_space_limit(limit),
+        None => false,
     };
-    if !report.memory_enforced || !report.cpu_enforced {
+    let cpu_enforced = match policy.cpu_timeout_secs {
+        Some(secs) => apply_cpu_limit(secs),
+        None => false,
+    };
+    if (policy.max_memory_bytes.is_some() && !memory_enforced)
+        || (policy.cpu_timeout_secs.is_some() && !cpu_enforced)
+    {
         return Err(sandbox_failure(
             "failed to enforce memory or CPU limits before sandbox installation",
         ));
@@ -27,9 +31,10 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsRepo
     install_filesystem_filter()?;
     install_seccomp_filter()?;
     Ok(SandboxLimitsReport {
+        memory_enforced,
+        cpu_enforced,
         network_isolated: true,
         filesystem_isolated: true,
-        ..report
     })
 }
 

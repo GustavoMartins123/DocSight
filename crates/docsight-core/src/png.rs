@@ -1,13 +1,274 @@
 use crate::DocsightError;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-const CHANNELS: usize = 3;
 const DEFLATE_LEVEL: u32 = 6;
+const IDAT_CHUNK_BYTES: usize = 128 * 1024;
+const DEFLATE_INPUT_BYTES: usize = 64 * 1024;
+const SKIP_SCRATCH_BYTES: usize = 8 * 1024;
 
-pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, DocsightError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PngColorType {
+    Rgb,
+    Rgba,
+}
+
+impl PngColorType {
+    fn channels(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Rgb => 2,
+            Self::Rgba => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PngInfo {
+    pub width: u32,
+    pub height: u32,
+    pub color_type: u8,
+}
+
+struct IdatChunkWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> IdatChunkWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+        }
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        write_chunk_io(&mut self.inner, b"IDAT", &self.buf)?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish_idat(mut self) -> Result<W, DocsightError> {
+        self.flush_chunk().map_err(png_write_error)?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for IdatChunkWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let space = IDAT_CHUNK_BYTES.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_chunk()?;
+                continue;
+            }
+            if self.buf.is_empty() && remaining.len() >= IDAT_CHUNK_BYTES {
+                let take = IDAT_CHUNK_BYTES;
+                write_chunk_io(&mut self.inner, b"IDAT", &remaining[..take])?;
+                remaining = &remaining[take..];
+                continue;
+            }
+            let take = remaining.len().min(space);
+            if self.buf.capacity() == 0 {
+                self.buf
+                    .try_reserve(IDAT_CHUNK_BYTES.min(remaining.len().max(256)))
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "PNG IDAT buffer allocation failed",
+                        )
+                    })?;
+            }
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() == IDAT_CHUNK_BYTES {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub struct PngStreamWriter<W: Write> {
+    height: u32,
+    channels: usize,
+    row_bytes: usize,
+    rows_written: u32,
+    previous: Vec<u8>,
+    filtered: Vec<u8>,
+    input_buf: Vec<u8>,
+    encoder: flate2::write::ZlibEncoder<IdatChunkWriter<W>>,
+}
+
+impl<W: Write> PngStreamWriter<W> {
+    pub fn new_rgb(writer: W, width: u32, height: u32) -> Result<Self, DocsightError> {
+        Self::new(writer, width, height, PngColorType::Rgb)
+    }
+
+    pub fn new_rgba(writer: W, width: u32, height: u32) -> Result<Self, DocsightError> {
+        Self::new(writer, width, height, PngColorType::Rgba)
+    }
+
+    pub fn new(
+        mut writer: W,
+        width: u32,
+        height: u32,
+        color_type: PngColorType,
+    ) -> Result<Self, DocsightError> {
+        if width == 0 || height == 0 {
+            return Err(DocsightError::InvalidArgument {
+                message: "PNG dimensions must be positive".to_owned(),
+            });
+        }
+        let channels = color_type.channels();
+        let pixel_width = usize::try_from(width).map_err(|_| png_limit())?;
+        let row_bytes = pixel_width.checked_mul(channels).ok_or_else(png_limit)?;
+        let filtered_len = row_bytes.checked_add(1).ok_or_else(png_limit)?;
+        let mut previous = Vec::new();
+        previous
+            .try_reserve_exact(row_bytes)
+            .map_err(|_| png_limit())?;
+        previous.resize(row_bytes, 0);
+        let mut filtered = Vec::new();
+        filtered
+            .try_reserve_exact(filtered_len)
+            .map_err(|_| png_limit())?;
+        let mut input_buf = Vec::new();
+        input_buf
+            .try_reserve_exact(DEFLATE_INPUT_BYTES)
+            .map_err(|_| png_limit())?;
+        writer.write_all(&SIGNATURE).map_err(png_write_error)?;
+        let mut header = [0_u8; 13];
+        header[0..4].copy_from_slice(&width.to_be_bytes());
+        header[4..8].copy_from_slice(&height.to_be_bytes());
+        header[8..13].copy_from_slice(&[8, color_type.code(), 0, 0, 0]);
+        write_chunk_io(&mut writer, b"IHDR", &header).map_err(png_write_error)?;
+        let encoder = flate2::write::ZlibEncoder::new(
+            IdatChunkWriter::new(writer),
+            flate2::Compression::new(DEFLATE_LEVEL),
+        );
+        Ok(Self {
+            height,
+            channels,
+            row_bytes,
+            rows_written: 0,
+            previous,
+            filtered,
+            input_buf,
+            encoder,
+        })
+    }
+
+    pub fn write_row(&mut self, row: &[u8]) -> Result<(), DocsightError> {
+        if self.rows_written >= self.height {
+            return Err(DocsightError::InvalidArgument {
+                message: "PNG received more rows than declared height".to_owned(),
+            });
+        }
+        if row.len() != self.row_bytes {
+            return Err(DocsightError::InvalidArgument {
+                message: "PNG row buffer does not match declared width".to_owned(),
+            });
+        }
+        let best = select_best_filter(row, &self.previous, self.channels);
+        self.filtered.clear();
+        self.filtered.push(best);
+        filter_row(best, row, &self.previous, self.channels, &mut self.filtered);
+        let mut remaining = self.filtered.as_slice();
+        while !remaining.is_empty() {
+            let space = DEFLATE_INPUT_BYTES.saturating_sub(self.input_buf.len());
+            if space == 0 {
+                self.encoder
+                    .write_all(&self.input_buf)
+                    .map_err(png_write_error)?;
+                self.input_buf.clear();
+                continue;
+            }
+            if self.input_buf.is_empty() && remaining.len() >= DEFLATE_INPUT_BYTES {
+                self.encoder
+                    .write_all(&remaining[..DEFLATE_INPUT_BYTES])
+                    .map_err(png_write_error)?;
+                remaining = &remaining[DEFLATE_INPUT_BYTES..];
+                continue;
+            }
+            let take = remaining.len().min(space);
+            self.input_buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.input_buf.len() == DEFLATE_INPUT_BYTES {
+                self.encoder
+                    .write_all(&self.input_buf)
+                    .map_err(png_write_error)?;
+                self.input_buf.clear();
+            }
+        }
+        self.previous.copy_from_slice(row);
+        self.rows_written += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W, DocsightError> {
+        if self.rows_written != self.height {
+            return Err(DocsightError::InvalidArgument {
+                message: "PNG finished before all declared rows were written".to_owned(),
+            });
+        }
+        if !self.input_buf.is_empty() {
+            self.encoder
+                .write_all(&self.input_buf)
+                .map_err(png_write_error)?;
+            self.input_buf.clear();
+        }
+        let idat_writer = self.encoder.finish().map_err(png_write_error)?;
+        let mut writer = idat_writer.finish_idat()?;
+        write_chunk_io(&mut writer, b"IEND", &[]).map_err(png_write_error)?;
+        writer.flush().map_err(png_write_error)?;
+        Ok(writer)
+    }
+}
+
+pub fn encode_png_to<W: Write>(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    writer: W,
+) -> Result<W, DocsightError> {
+    encode_png_color_to(width, height, pixels, PngColorType::Rgb, writer)
+}
+
+pub fn encode_png_rgba_to<W: Write>(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    writer: W,
+) -> Result<W, DocsightError> {
+    encode_png_color_to(width, height, pixels, PngColorType::Rgba, writer)
+}
+
+fn encode_png_color_to<W: Write>(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    color_type: PngColorType,
+    writer: W,
+) -> Result<W, DocsightError> {
+    let channels = color_type.channels();
     let pixel_width = usize::try_from(width).map_err(|_| png_limit())?;
-    let row_bytes = pixel_width.checked_mul(CHANNELS).ok_or_else(png_limit)?;
+    let row_bytes = pixel_width.checked_mul(channels).ok_or_else(png_limit)?;
     let expected = row_bytes
         .checked_mul(height as usize)
         .ok_or_else(png_limit)?;
@@ -16,30 +277,20 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, Doc
             message: "PNG pixel buffer does not match the declared dimensions".to_owned(),
         });
     }
-    let mut raw = Vec::with_capacity(expected.saturating_add(height as usize));
-    let mut previous = vec![0_u8; row_bytes];
+    let mut stream = PngStreamWriter::new(writer, width, height, color_type)?;
     for row in pixels.chunks_exact(row_bytes) {
-        let best = select_best_filter(row, &previous);
-        raw.push(best);
-        filter_row(best, row, &previous, &mut raw);
-        previous.copy_from_slice(row);
+        stream.write_row(row)?;
     }
-    let compressed = deflate(&raw)?;
-    let mut png = Vec::with_capacity(SIGNATURE.len() + 25 + 12 + compressed.len() + 12);
-    png.extend_from_slice(&SIGNATURE);
-    let mut header = [0_u8; 13];
-    header[0..4].copy_from_slice(&width.to_be_bytes());
-    header[4..8].copy_from_slice(&height.to_be_bytes());
-    header[8..13].copy_from_slice(&[8, 2, 0, 0, 0]);
-    append_chunk(&mut png, b"IHDR", &header)?;
-    append_chunk(&mut png, b"IDAT", &compressed)?;
-    append_chunk(&mut png, b"IEND", &[])?;
-    Ok(png)
+    stream.finish()
 }
 
-fn select_best_filter(row: &[u8], previous: &[u8]) -> u8 {
+pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, DocsightError> {
+    encode_png_to(width, height, pixels, Vec::new())
+}
+
+fn select_best_filter(row: &[u8], previous: &[u8], channels: usize) -> u8 {
     let mut scores = [0_u64; 5];
-    let head = CHANNELS.min(row.len());
+    let head = channels.min(row.len());
     for index in 0..head {
         let byte = row[index];
         let upper = previous[index];
@@ -53,9 +304,9 @@ fn select_best_filter(row: &[u8], previous: &[u8]) -> u8 {
     }
     for index in head..row.len() {
         let byte = row[index];
-        let left = row[index - CHANNELS];
+        let left = row[index - channels];
         let upper = previous[index];
-        let upper_left = previous[index - CHANNELS];
+        let upper_left = previous[index - channels];
         let average = ((u16::from(left) + u16::from(upper)) / 2) as u8;
         let predicted = paeth(left, upper, upper_left);
         scores[0] += abs_signed_byte(byte);
@@ -79,13 +330,13 @@ fn abs_signed_byte(byte: u8) -> u64 {
     u64::from((byte as i8 as i16).unsigned_abs())
 }
 
-fn filter_row(filter: u8, row: &[u8], previous: &[u8], output: &mut Vec<u8>) {
-    let head = CHANNELS.min(row.len());
+fn filter_row(filter: u8, row: &[u8], previous: &[u8], channels: usize, output: &mut Vec<u8>) {
+    let head = channels.min(row.len());
     match filter {
         1 => {
             output.extend_from_slice(&row[..head]);
             for index in head..row.len() {
-                output.push(row[index].wrapping_sub(row[index - CHANNELS]));
+                output.push(row[index].wrapping_sub(row[index - channels]));
             }
         }
         2 => {
@@ -98,7 +349,7 @@ fn filter_row(filter: u8, row: &[u8], previous: &[u8], output: &mut Vec<u8>) {
                 output.push(row[index].wrapping_sub(previous[index] / 2));
             }
             for index in head..row.len() {
-                let left = row[index - CHANNELS];
+                let left = row[index - channels];
                 let average = ((u16::from(left) + u16::from(previous[index])) / 2) as u8;
                 output.push(row[index].wrapping_sub(average));
             }
@@ -108,9 +359,9 @@ fn filter_row(filter: u8, row: &[u8], previous: &[u8], output: &mut Vec<u8>) {
                 output.push(row[index].wrapping_sub(paeth(0, previous[index], 0)));
             }
             for index in head..row.len() {
-                let left = row[index - CHANNELS];
+                let left = row[index - channels];
                 let upper = previous[index];
-                let upper_left = previous[index - CHANNELS];
+                let upper_left = previous[index - channels];
                 output.push(row[index].wrapping_sub(paeth(left, upper, upper_left)));
             }
         }
@@ -135,18 +386,37 @@ fn paeth(left: u8, upper: u8, upper_left: u8) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn deflate(bytes: &[u8]) -> Result<Vec<u8>, DocsightError> {
     let mut encoder =
         flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(DEFLATE_LEVEL));
     encoder
         .write_all(bytes)
         .and_then(|()| encoder.finish())
-        .map_err(|error| DocsightError::BackendFailure {
-            backend: "deflate".to_owned(),
-            message: error.to_string(),
-        })
+        .map_err(png_write_error)
 }
 
+fn png_write_error(error: std::io::Error) -> DocsightError {
+    DocsightError::BackendFailure {
+        backend: "deflate".to_owned(),
+        message: error.to_string(),
+    }
+}
+
+fn write_chunk_io<W: Write>(output: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    let length = u32::try_from(data.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PNG chunk exceeds u32 byte length",
+        )
+    })?;
+    output.write_all(&length.to_be_bytes())?;
+    output.write_all(kind)?;
+    output.write_all(data)?;
+    output.write_all(&chunk_crc32(kind, data).to_be_bytes())
+}
+
+#[cfg(test)]
 fn append_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), DocsightError> {
     let length = u32::try_from(data.len()).map_err(|_| png_limit())?;
     output.extend_from_slice(&length.to_be_bytes());
@@ -171,7 +441,6 @@ fn png_limit() -> DocsightError {
 }
 
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
-const MAX_IMAGE_RAW_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedImage {
@@ -202,64 +471,116 @@ struct ImageHeader {
     channels: usize,
     row_bytes: usize,
     rgba_row_bytes: usize,
-    rgba_bytes: usize,
 }
 
-struct PngChunk<'a> {
-    kind: &'a [u8],
-    data: &'a [u8],
-    next_cursor: usize,
+fn read_exact_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut offset = 0_usize;
+    while offset < buf.len() {
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            Ok(read) => offset += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
-fn read_chunk<'a>(bytes: &'a [u8], cursor: usize) -> Result<PngChunk<'a>, DocsightError> {
-    let header_end = cursor
-        .checked_add(8)
-        .ok_or_else(|| malformed_image("chunk header overflows the image"))?;
-    if header_end > bytes.len() {
-        return Err(malformed_image("truncated PNG chunk header"));
+struct StreamChunkHeader {
+    length: u32,
+    kind: [u8; 4],
+}
+
+fn read_chunk_header<R: Read>(reader: &mut R) -> Result<Option<StreamChunkHeader>, DocsightError> {
+    let mut header = [0_u8; 8];
+    let mut filled = 0_usize;
+    while filled < header.len() {
+        match reader.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => return Err(malformed_image("truncated PNG chunk header")),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(malformed_image(format!(
+                    "failed to read PNG chunk header: {error}"
+                )));
+            }
+        }
     }
-    let length = usize::try_from(u32::from_be_bytes([
-        bytes[cursor],
-        bytes[cursor + 1],
-        bytes[cursor + 2],
-        bytes[cursor + 3],
-    ]))
-    .map_err(|_| malformed_image("chunk length overflows the image"))?;
-    let kind = &bytes[cursor + 4..header_end];
-    let data_end = header_end
-        .checked_add(length)
-        .ok_or_else(|| malformed_image("chunk length overflows the image"))?;
-    let next_cursor = data_end
-        .checked_add(4)
-        .ok_or_else(|| malformed_image("chunk CRC overflows the image"))?;
-    if next_cursor > bytes.len() {
-        return Err(malformed_image("truncated PNG chunk data"));
-    }
-    let data = &bytes[header_end..data_end];
-    let expected_crc = u32::from_be_bytes([
-        bytes[data_end],
-        bytes[data_end + 1],
-        bytes[data_end + 2],
-        bytes[data_end + 3],
-    ]);
-    if chunk_crc32(kind, data) != expected_crc {
+    let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let _ =
+        usize::try_from(length).map_err(|_| malformed_image("chunk length overflows the image"))?;
+    let kind = [header[4], header[5], header[6], header[7]];
+    Ok(Some(StreamChunkHeader { length, kind }))
+}
+
+fn read_expected_crc<R: Read>(
+    reader: &mut R,
+    hasher: crc32fast::Hasher,
+) -> Result<(), DocsightError> {
+    let mut crc_bytes = [0_u8; 4];
+    read_exact_retry(reader, &mut crc_bytes)
+        .map_err(|_| malformed_image("truncated PNG chunk data"))?;
+    let expected = u32::from_be_bytes(crc_bytes);
+    if hasher.finalize() != expected {
         return Err(malformed_image("PNG chunk CRC mismatch"));
     }
-    Ok(PngChunk {
-        kind,
-        data,
-        next_cursor,
-    })
+    Ok(())
 }
 
-fn parse_ihdr(chunk: &PngChunk<'_>) -> Result<ImageHeader, DocsightError> {
-    if chunk.kind != b"IHDR" {
+fn read_bounded_chunk_data<R: Read>(
+    reader: &mut R,
+    header: &StreamChunkHeader,
+    max_len: usize,
+) -> Result<Vec<u8>, DocsightError> {
+    let len = usize::try_from(header.length)
+        .map_err(|_| malformed_image("chunk length overflows the image"))?;
+    if len > max_len {
+        return Err(malformed_image("PNG metadata chunk exceeds valid size"));
+    }
+    let mut data = vec![0_u8; len];
+    read_exact_retry(reader, &mut data).map_err(|_| malformed_image("truncated PNG chunk data"))?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&header.kind);
+    hasher.update(&data);
+    read_expected_crc(reader, hasher)?;
+    Ok(data)
+}
+
+fn skip_chunk_data<R: Read>(
+    reader: &mut R,
+    header: &StreamChunkHeader,
+) -> Result<(), DocsightError> {
+    let mut remaining = header.length;
+    let mut scratch = [0_u8; SKIP_SCRATCH_BYTES];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&header.kind);
+    while remaining > 0 {
+        let want = (remaining as usize).min(scratch.len());
+        let read = match reader.read(&mut scratch[..want]) {
+            Ok(0) => return Err(malformed_image("truncated PNG chunk data")),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(malformed_image("truncated PNG chunk data")),
+        };
+        hasher.update(&scratch[..read]);
+        remaining -= read as u32;
+    }
+    read_expected_crc(reader, hasher)
+}
+
+fn parse_ihdr_data(
+    kind: &[u8; 4],
+    data: &[u8],
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+) -> Result<ImageHeader, DocsightError> {
+    if kind != b"IHDR" {
         return Err(malformed_image("PNG must start with an IHDR chunk"));
     }
-    if chunk.data.len() != 13 {
+    if data.len() != 13 {
         return Err(malformed_image("IHDR chunk has an invalid length"));
     }
-    let data = chunk.data;
     let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     let bit_depth = data[8];
@@ -270,8 +591,13 @@ fn parse_ihdr(chunk: &PngChunk<'_>) -> Result<ImageHeader, DocsightError> {
     if width == 0 || height == 0 {
         return Err(malformed_image("PNG declares a zero dimension"));
     }
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err(image_limit("PNG pixels", MAX_IMAGE_PIXELS));
+    let total_pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(png_limit)?;
+    if let Some(limit) = max_pixels
+        && total_pixels > limit
+    {
+        return Err(image_limit("PNG pixels", limit));
     }
     if compression != 0 {
         return Err(malformed_image("unsupported PNG compression method"));
@@ -304,15 +630,18 @@ fn parse_ihdr(chunk: &PngChunk<'_>) -> Result<ImageHeader, DocsightError> {
     let width_usize = usize::try_from(width).map_err(|_| png_limit())?;
     let height_usize = usize::try_from(height).map_err(|_| png_limit())?;
     let row_bytes = width_usize.checked_mul(channels).ok_or_else(png_limit)?;
-    let expected_raw_bytes = row_bytes
-        .checked_add(1)
-        .and_then(|stride| stride.checked_mul(height_usize))
+    let expected_raw_bytes = u64::try_from(row_bytes)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .and_then(|stride| stride.checked_mul(u64::from(height)))
         .ok_or_else(png_limit)?;
-    if expected_raw_bytes as u64 > MAX_IMAGE_RAW_BYTES {
-        return Err(image_limit("PNG decoded bytes", MAX_IMAGE_RAW_BYTES));
+    if let Some(limit) = max_raw_bytes
+        && expected_raw_bytes > limit
+    {
+        return Err(image_limit("PNG decoded bytes", limit));
     }
     let rgba_row_bytes = width_usize.checked_mul(4).ok_or_else(png_limit)?;
-    let rgba_bytes = rgba_row_bytes
+    let _ = rgba_row_bytes
         .checked_mul(height_usize)
         .ok_or_else(png_limit)?;
     Ok(ImageHeader {
@@ -322,80 +651,112 @@ fn parse_ihdr(chunk: &PngChunk<'_>) -> Result<ImageHeader, DocsightError> {
         channels,
         row_bytes,
         rgba_row_bytes,
-        rgba_bytes,
     })
 }
 
-struct IdatChainReader<'a> {
-    bytes: &'a [u8],
-    cursor: usize,
-    current: &'a [u8],
+struct IdatChainStreamReader<R: Read> {
+    reader: R,
+    remaining_in_chunk: u32,
+    chunk_crc: crc32fast::Hasher,
     total_idat_bytes: u64,
+    max_compressed_bytes: Option<u64>,
     idat_done: bool,
     ended: bool,
     error: Option<DocsightError>,
 }
 
-impl<'a> IdatChainReader<'a> {
-    fn new(bytes: &'a [u8], first_idat: PngChunk<'a>) -> Result<Self, DocsightError> {
-        let initial_bytes = u64::try_from(first_idat.data.len()).map_err(|_| png_limit())?;
-        if initial_bytes > MAX_IMAGE_RAW_BYTES {
-            return Err(image_limit("PNG compressed bytes", MAX_IMAGE_RAW_BYTES));
+impl<R: Read> IdatChainStreamReader<R> {
+    fn new(
+        reader: R,
+        first_idat: StreamChunkHeader,
+        max_compressed_bytes: Option<u64>,
+    ) -> Result<Self, DocsightError> {
+        let initial_bytes = u64::from(first_idat.length);
+        if let Some(limit) = max_compressed_bytes
+            && initial_bytes > limit
+        {
+            return Err(image_limit("PNG compressed bytes", limit));
         }
+        let mut chunk_crc = crc32fast::Hasher::new();
+        chunk_crc.update(&first_idat.kind);
         Ok(Self {
-            bytes,
-            cursor: first_idat.next_cursor,
-            current: first_idat.data,
+            reader,
+            remaining_in_chunk: first_idat.length,
+            chunk_crc,
             total_idat_bytes: initial_bytes,
+            max_compressed_bytes,
             idat_done: false,
             ended: false,
             error: None,
         })
     }
 
-    fn add_idat_bytes(&mut self, len: usize) -> Result<(), DocsightError> {
-        let len_u64 = u64::try_from(len).map_err(|_| png_limit())?;
+    fn add_idat_bytes(&mut self, len: u32) -> Result<(), DocsightError> {
         let next = self
             .total_idat_bytes
-            .checked_add(len_u64)
-            .ok_or_else(|| image_limit("PNG compressed bytes", MAX_IMAGE_RAW_BYTES))?;
-        if next > MAX_IMAGE_RAW_BYTES {
-            return Err(image_limit("PNG compressed bytes", MAX_IMAGE_RAW_BYTES));
+            .checked_add(u64::from(len))
+            .ok_or_else(png_limit)?;
+        if let Some(limit) = self.max_compressed_bytes
+            && next > limit
+        {
+            return Err(image_limit("PNG compressed bytes", limit));
         }
         self.total_idat_bytes = next;
         Ok(())
+    }
+
+    fn drain_current_chunk(&mut self) -> Result<(), DocsightError> {
+        let mut scratch = [0_u8; SKIP_SCRATCH_BYTES];
+        while self.remaining_in_chunk > 0 {
+            let want = (self.remaining_in_chunk as usize).min(scratch.len());
+            let read = match self.reader.read(&mut scratch[..want]) {
+                Ok(0) => return Err(malformed_image("truncated PNG chunk data")),
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(malformed_image("truncated PNG chunk data")),
+            };
+            self.chunk_crc.update(&scratch[..read]);
+            self.remaining_in_chunk -= read as u32;
+        }
+        let hasher = std::mem::take(&mut self.chunk_crc);
+        read_expected_crc(&mut self.reader, hasher)
     }
 
     fn finish_chunks(mut self, consumed_zlib_bytes: u64) -> Result<(), DocsightError> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
+        if !self.idat_done && !self.ended {
+            self.drain_current_chunk()?;
+        }
         while !self.ended {
-            if self.cursor >= self.bytes.len() {
-                return Err(malformed_image("PNG has no IEND chunk"));
-            }
-            let chunk = read_chunk(self.bytes, self.cursor)?;
-            match chunk.kind {
+            let header = read_chunk_header(&mut self.reader)?
+                .ok_or_else(|| malformed_image("PNG has no IEND chunk"))?;
+            match &header.kind {
                 b"IDAT" => {
                     if self.idat_done {
                         return Err(malformed_image("IDAT chunks are not consecutive"));
                     }
-                    self.add_idat_bytes(chunk.data.len())?;
+                    self.add_idat_bytes(header.length)?;
+                    skip_chunk_data(&mut self.reader, &header)?;
                 }
                 b"IEND" => {
-                    if !chunk.data.is_empty() {
+                    if header.length != 0 {
                         return Err(malformed_image("IEND chunk must be empty"));
                     }
+                    let mut hasher = crc32fast::Hasher::new();
+                    hasher.update(&header.kind);
+                    read_expected_crc(&mut self.reader, hasher)?;
                     self.ended = true;
                 }
                 b"IHDR" | b"PLTE" | b"tRNS" => {
                     return Err(malformed_image("unexpected chunk after IDAT"));
                 }
                 _ => {
+                    skip_chunk_data(&mut self.reader, &header)?;
                     self.idat_done = true;
                 }
             }
-            self.cursor = chunk.next_cursor;
         }
         if consumed_zlib_bytes != self.total_idat_bytes {
             return Err(malformed_image(
@@ -406,39 +767,51 @@ impl<'a> IdatChainReader<'a> {
     }
 }
 
-impl Read for IdatChainReader<'_> {
+impl<R: Read> Read for IdatChainStreamReader<R> {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
         }
-        while self.current.is_empty() {
+        while self.remaining_in_chunk == 0 {
             if self.idat_done || self.ended {
                 return Ok(0);
             }
-            if self.cursor >= self.bytes.len() {
-                self.error = Some(malformed_image("PNG has no IEND chunk"));
-                return Err(std::io::Error::other("missing PNG IEND chunk"));
+            let hasher = std::mem::take(&mut self.chunk_crc);
+            if let Err(error) = read_expected_crc(&mut self.reader, hasher) {
+                self.error = Some(error);
+                return Err(std::io::Error::other("invalid PNG IDAT chunk CRC"));
             }
-            let chunk = match read_chunk(self.bytes, self.cursor) {
-                Ok(chunk) => chunk,
+            let header = match read_chunk_header(&mut self.reader) {
+                Ok(Some(header)) => header,
+                Ok(None) => {
+                    self.error = Some(malformed_image("PNG has no IEND chunk"));
+                    return Err(std::io::Error::other("missing PNG IEND chunk"));
+                }
                 Err(error) => {
                     self.error = Some(error);
                     return Err(std::io::Error::other("invalid PNG chunk"));
                 }
             };
-            self.cursor = chunk.next_cursor;
-            match chunk.kind {
+            match &header.kind {
                 b"IDAT" => {
-                    if let Err(error) = self.add_idat_bytes(chunk.data.len()) {
+                    if let Err(error) = self.add_idat_bytes(header.length) {
                         self.error = Some(error);
                         return Err(std::io::Error::other("PNG compressed bytes limit exceeded"));
                     }
-                    self.current = chunk.data;
+                    self.chunk_crc = crc32fast::Hasher::new();
+                    self.chunk_crc.update(&header.kind);
+                    self.remaining_in_chunk = header.length;
                 }
                 b"IEND" => {
-                    if !chunk.data.is_empty() {
+                    if header.length != 0 {
                         self.error = Some(malformed_image("IEND chunk must be empty"));
                         return Err(std::io::Error::other("invalid PNG IEND chunk"));
+                    }
+                    let mut iend_hasher = crc32fast::Hasher::new();
+                    iend_hasher.update(&header.kind);
+                    if let Err(error) = read_expected_crc(&mut self.reader, iend_hasher) {
+                        self.error = Some(error);
+                        return Err(std::io::Error::other("invalid PNG IEND chunk CRC"));
                     }
                     self.idat_done = true;
                     self.ended = true;
@@ -449,37 +822,87 @@ impl Read for IdatChainReader<'_> {
                     return Err(std::io::Error::other("unexpected PNG chunk after IDAT"));
                 }
                 _ => {
+                    if let Err(error) = skip_chunk_data(&mut self.reader, &header) {
+                        self.error = Some(error);
+                        return Err(std::io::Error::other("invalid PNG ancillary chunk"));
+                    }
                     self.idat_done = true;
                     return Ok(0);
                 }
             }
         }
-        let count = output.len().min(self.current.len());
-        output[..count].copy_from_slice(&self.current[..count]);
-        self.current = &self.current[count..];
-        Ok(count)
+        let want = output.len().min(self.remaining_in_chunk as usize);
+        loop {
+            match self.reader.read(&mut output[..want]) {
+                Ok(0) => {
+                    self.error = Some(malformed_image("truncated PNG chunk data"));
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                Ok(read) => {
+                    self.chunk_crc.update(&output[..read]);
+                    self.remaining_in_chunk -= read as u32;
+                    return Ok(read);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
-pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
-    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
+pub fn decode_png_rows<R: Read, F>(reader: R, on_row: F) -> Result<PngInfo, DocsightError>
+where
+    F: FnMut(u32, &[u8]) -> Result<(), DocsightError>,
+{
+    decode_png_rows_with_limits(reader, None, None, on_row)
+}
+
+pub fn decode_png_rows_with_limits<R: Read, F>(
+    reader: R,
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+    on_row: F,
+) -> Result<PngInfo, DocsightError>
+where
+    F: FnMut(u32, &[u8]) -> Result<(), DocsightError>,
+{
+    decode_png_rows_impl(reader, max_pixels, max_raw_bytes, |_| Ok(()), on_row)
+}
+
+fn decode_png_rows_impl<R: Read, H, F>(
+    mut reader: R,
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+    on_header: H,
+    mut on_row: F,
+) -> Result<PngInfo, DocsightError>
+where
+    H: FnOnce(&PngInfo) -> Result<(), DocsightError>,
+    F: FnMut(u32, &[u8]) -> Result<(), DocsightError>,
+{
+    let mut signature = [0_u8; 8];
+    read_exact_retry(&mut reader, &mut signature)
+        .map_err(|_| malformed_image("data does not start with a PNG signature"))?;
+    if signature != SIGNATURE {
         return Err(malformed_image("data does not start with a PNG signature"));
     }
-    let first_chunk = read_chunk(bytes, 8)?;
-    let header = parse_ihdr(&first_chunk)?;
+    let first_header = read_chunk_header(&mut reader)?
+        .ok_or_else(|| malformed_image("truncated PNG chunk header"))?;
+    if &first_header.kind != b"IHDR" {
+        return Err(malformed_image("PNG must start with an IHDR chunk"));
+    }
+    let ihdr_data = read_bounded_chunk_data(&mut reader, &first_header, 13)?;
+    let header = parse_ihdr_data(&first_header.kind, &ihdr_data, max_pixels, max_raw_bytes)?;
 
-    let mut cursor = first_chunk.next_cursor;
     let mut palette: Vec<[u8; 3]> = Vec::new();
-    let mut transparency = Transparency::None;
+    let mut transparency_bytes: Vec<u8> = Vec::new();
+    let mut transparency_kind = TransparencyKind::None;
     let mut seen_plte = false;
     let mut seen_trns = false;
     let first_idat = loop {
-        if cursor >= bytes.len() {
-            return Err(malformed_image("PNG has no IDAT chunk"));
-        }
-        let chunk = read_chunk(bytes, cursor)?;
-        cursor = chunk.next_cursor;
-        match chunk.kind {
+        let chunk = read_chunk_header(&mut reader)?
+            .ok_or_else(|| malformed_image("PNG has no IDAT chunk"))?;
+        match &chunk.kind {
             b"IHDR" => return Err(malformed_image("duplicate IHDR chunk")),
             b"PLTE" => {
                 if seen_plte {
@@ -491,16 +914,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
                 if header.color_type == 0 || header.color_type == 4 {
                     return Err(malformed_image("PLTE chunk is invalid for grayscale PNG"));
                 }
-                if chunk.data.is_empty()
-                    || chunk.data.len() > 256 * 3
-                    || !chunk.data.len().is_multiple_of(3)
-                {
+                let data = read_bounded_chunk_data(&mut reader, &chunk, 256 * 3)?;
+                if data.is_empty() || !data.len().is_multiple_of(3) {
                     return Err(malformed_image(
                         "PLTE chunk length is not a valid palette size",
                     ));
                 }
-                palette = chunk
-                    .data
+                palette = data
                     .chunks_exact(3)
                     .map(|rgb| [rgb[0], rgb[1], rgb[2]])
                     .collect();
@@ -510,40 +930,45 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
                 if seen_trns {
                     return Err(malformed_image("duplicate tRNS chunk"));
                 }
-                transparency = match header.color_type {
+                match header.color_type {
                     0 => {
-                        if chunk.data.len() != 2 {
+                        let data = read_bounded_chunk_data(&mut reader, &chunk, 2)?;
+                        if data.len() != 2 {
                             return Err(malformed_image("grayscale tRNS chunk must be 2 bytes"));
                         }
-                        Transparency::GrayKey(u16::from_be_bytes([chunk.data[0], chunk.data[1]]))
+                        transparency_kind =
+                            TransparencyKind::GrayKey(u16::from_be_bytes([data[0], data[1]]));
                     }
                     2 => {
-                        if chunk.data.len() != 6 {
+                        let data = read_bounded_chunk_data(&mut reader, &chunk, 6)?;
+                        if data.len() != 6 {
                             return Err(malformed_image("RGB tRNS chunk must be 6 bytes"));
                         }
-                        Transparency::RgbKey([
-                            u16::from_be_bytes([chunk.data[0], chunk.data[1]]),
-                            u16::from_be_bytes([chunk.data[2], chunk.data[3]]),
-                            u16::from_be_bytes([chunk.data[4], chunk.data[5]]),
-                        ])
+                        transparency_kind = TransparencyKind::RgbKey([
+                            u16::from_be_bytes([data[0], data[1]]),
+                            u16::from_be_bytes([data[2], data[3]]),
+                            u16::from_be_bytes([data[4], data[5]]),
+                        ]);
                     }
                     3 => {
-                        if !seen_plte || chunk.data.len() > palette.len() {
+                        let data = read_bounded_chunk_data(&mut reader, &chunk, palette.len())?;
+                        if !seen_plte || data.len() > palette.len() {
                             return Err(malformed_image("tRNS chunk does not match palette"));
                         }
-                        Transparency::Palette(chunk.data)
+                        transparency_bytes = data;
+                        transparency_kind = TransparencyKind::Palette;
                     }
                     _ => {
                         return Err(malformed_image(
                             "tRNS chunk is invalid for PNG with alpha channel",
                         ));
                     }
-                };
+                }
                 seen_trns = true;
             }
             b"IDAT" => break chunk,
             b"IEND" => return Err(malformed_image("PNG has no IDAT chunk")),
-            _ => {}
+            _ => skip_chunk_data(&mut reader, &chunk)?,
         }
     };
 
@@ -551,15 +976,40 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
         return Err(malformed_image("indexed PNG has no palette"));
     }
 
-    let height = usize::try_from(header.height).map_err(|_| png_limit())?;
-    let idat_reader = IdatChainReader::new(bytes, first_idat)?;
-    let mut decoder = flate2::read::ZlibDecoder::new(idat_reader);
-    let mut previous = vec![0_u8; header.row_bytes];
-    let mut current = vec![0_u8; header.row_bytes];
-    let mut filter = [0_u8; 1];
-    let mut rgba = Vec::new();
+    let transparency = match transparency_kind {
+        TransparencyKind::None => Transparency::None,
+        TransparencyKind::Palette => Transparency::Palette(&transparency_bytes),
+        TransparencyKind::GrayKey(key) => Transparency::GrayKey(key),
+        TransparencyKind::RgbKey(keys) => Transparency::RgbKey(keys),
+    };
 
-    for row in 0..height {
+    let info = PngInfo {
+        width: header.width,
+        height: header.height,
+        color_type: header.color_type,
+    };
+    on_header(&info)?;
+    let max_compressed_bytes =
+        max_raw_bytes.map(|limit| limit.saturating_add((limit / 16_383).saturating_mul(5) + 64));
+    let idat_reader = IdatChainStreamReader::new(reader, first_idat, max_compressed_bytes)?;
+    let mut decoder = flate2::read::ZlibDecoder::new(idat_reader);
+    let mut previous = Vec::new();
+    previous
+        .try_reserve_exact(header.row_bytes)
+        .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+    previous.resize(header.row_bytes, 0);
+    let mut current = Vec::new();
+    current
+        .try_reserve_exact(header.row_bytes)
+        .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+    current.resize(header.row_bytes, 0);
+    let mut rgba_row = Vec::new();
+    rgba_row
+        .try_reserve_exact(header.rgba_row_bytes)
+        .map_err(|_| image_limit("PNG row bytes", header.rgba_row_bytes as u64))?;
+    let mut filter = [0_u8; 1];
+
+    for row in 0..header.height {
         if let Err(error) = decoder.read_exact(&mut filter) {
             return Err(decoder_error(decoder.get_mut(), &error));
         }
@@ -567,22 +1017,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
             return Err(decoder_error(decoder.get_mut(), &error));
         }
         unfilter_row(filter[0], &mut current, &previous, header.channels)?;
+        rgba_row.clear();
         expand_row(
             &current,
             header.color_type,
             header.channels,
             &palette,
             transparency,
-            &mut rgba,
+            &mut rgba_row,
         )?;
-        if row == 0 && height > 1 {
-            let remaining = header
-                .rgba_bytes
-                .checked_sub(header.rgba_row_bytes)
-                .ok_or_else(png_limit)?;
-            rgba.try_reserve_exact(remaining)
-                .map_err(|_| image_limit("PNG decoded bytes", header.rgba_bytes as u64))?;
-        }
+        on_row(row, &rgba_row)?;
         std::mem::swap(&mut previous, &mut current);
     }
 
@@ -599,14 +1043,72 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
     let consumed = decoder.total_in();
     decoder.into_inner().finish_chunks(consumed)?;
 
-    Ok(DecodedImage {
+    Ok(PngInfo {
         width: header.width,
         height: header.height,
+        color_type: header.color_type,
+    })
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, DocsightError> {
+    decode_png_with_limits(bytes, None, None)
+}
+
+pub fn decode_png_with_limits(
+    bytes: &[u8],
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+) -> Result<DecodedImage, DocsightError> {
+    decode_png_reader_with_limits(Cursor::new(bytes), max_pixels, max_raw_bytes)
+}
+
+pub fn decode_png_reader_with_limits<R: Read>(
+    reader: R,
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+) -> Result<DecodedImage, DocsightError> {
+    let mut rgba = Vec::new();
+    let planned_remaining = std::cell::Cell::new(0_usize);
+    let info = decode_png_rows_impl(
+        reader,
+        max_pixels,
+        max_raw_bytes,
+        |header| {
+            let row_bytes = usize::try_from(header.width)
+                .ok()
+                .and_then(|width| width.checked_mul(4))
+                .ok_or_else(png_limit)?;
+            let total = row_bytes
+                .checked_mul(usize::try_from(header.height).map_err(|_| png_limit())?)
+                .ok_or_else(png_limit)?;
+            planned_remaining.set(total.checked_sub(row_bytes).ok_or_else(png_limit)?);
+            Ok(())
+        },
+        |row, row_rgba| {
+            rgba.extend_from_slice(row_rgba);
+            let remaining = planned_remaining.get();
+            if row == 0 && remaining > 0 {
+                rgba.try_reserve_exact(remaining).map_err(|_| {
+                    image_limit(
+                        "PNG decoded bytes",
+                        (row_rgba.len().saturating_add(remaining)) as u64,
+                    )
+                })?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(DecodedImage {
+        width: info.width,
+        height: info.height,
         rgba,
     })
 }
 
-fn decoder_error(reader: &mut IdatChainReader<'_>, error: &std::io::Error) -> DocsightError {
+fn decoder_error<R: Read>(
+    reader: &mut IdatChainStreamReader<R>,
+    error: &std::io::Error,
+) -> DocsightError {
     reader
         .error
         .take()
@@ -663,6 +1165,14 @@ fn unfilter_row(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TransparencyKind {
+    None,
+    Palette,
+    GrayKey(u16),
+    RgbKey([u16; 3]),
 }
 
 #[derive(Clone, Copy)]
@@ -942,12 +1452,12 @@ mod tests {
     {
         let bytes = std::fs::read(fixture_path("png_oversized_ihdr_bomb.png"))?;
         assert!(matches!(
-            super::decode_png(&bytes),
+            super::decode_png_with_limits(&bytes, Some(super::MAX_IMAGE_PIXELS), None),
             Err(crate::DocsightError::ResourceLimit { .. })
         ));
         let truncated = &bytes[..bytes.len() - 12];
         assert!(matches!(
-            super::decode_png(truncated),
+            super::decode_png_with_limits(truncated, Some(super::MAX_IMAGE_PIXELS), None),
             Err(crate::DocsightError::ResourceLimit { .. })
         ));
         Ok(())
@@ -1297,6 +1807,167 @@ mod tests {
                 );
             }
         }
+        assert_eq!(decoded_rgba.pixel(0, 0).map(|p| p[3]), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn stream_writer_and_row_decoder_round_trip_rgb_rgba_odd_wide_and_multi_idat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (width, height) in [(1_u32, 1_u32), (17, 13), (333, 5)] {
+            let rgb: Vec<u8> = (0..(width * height) as usize)
+                .flat_map(|i| {
+                    [
+                        (i.wrapping_mul(37) % 256) as u8,
+                        (i.wrapping_mul(91) % 256) as u8,
+                        (i.wrapping_mul(17) % 256) as u8,
+                    ]
+                })
+                .collect();
+            let mut stream_out = Vec::new();
+            let mut writer = super::PngStreamWriter::new_rgb(&mut stream_out, width, height)?;
+            for row in rgb.chunks_exact(width as usize * 3) {
+                writer.write_row(row)?;
+            }
+            writer.finish()?;
+            assert_eq!(stream_out, encode_png(width, height, &rgb)?);
+
+            let mut decoded_rows = Vec::new();
+            let info = super::decode_png_rows(std::io::Cursor::new(&stream_out), |y, row| {
+                decoded_rows.push((y, row.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(
+                (info.width, info.height, info.color_type),
+                (width, height, 2)
+            );
+            let full = super::decode_png(&stream_out)?;
+            assert_eq!(decoded_rows.len(), height as usize);
+            for (y, row) in decoded_rows {
+                let start = y as usize * width as usize * 4;
+                assert_eq!(
+                    row.as_slice(),
+                    &full.rgba[start..start + width as usize * 4]
+                );
+            }
+
+            let rgba: Vec<u8> = (0..(width * height) as usize)
+                .flat_map(|i| {
+                    [
+                        (i.wrapping_mul(29) % 256) as u8,
+                        (i.wrapping_mul(53) % 256) as u8,
+                        (i.wrapping_mul(71) % 256) as u8,
+                        (i.wrapping_mul(19) % 256) as u8,
+                    ]
+                })
+                .collect();
+            let rgba_png = super::encode_png_rgba_to(width, height, &rgba, Vec::new())?;
+            let decoded_rgba = super::decode_png(&rgba_png)?;
+            assert_eq!(decoded_rgba.rgba, rgba);
+            let mut streamed_rgba = Vec::with_capacity(rgba.len());
+            super::decode_png_rows(std::io::Cursor::new(&rgba_png), |_, row| {
+                streamed_rgba.extend_from_slice(row);
+                Ok(())
+            })?;
+            assert_eq!(streamed_rgba, rgba);
+        }
+
+        let wide = 256_u32;
+        let tall = 200_u32;
+        let mut state = 0x9e37_79b9_u32;
+        let mut noisy = Vec::with_capacity((wide * tall * 3) as usize);
+        for _ in 0..(wide * tall * 3) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            noisy.push((state & 0xff) as u8);
+        }
+        let multi_png = encode_png(wide, tall, &noisy)?;
+        let mut idat_count = 0_usize;
+        let mut total_idat_bytes = 0_usize;
+        let mut cursor = 8_usize;
+        while cursor < multi_png.len() {
+            let len = u32::from_be_bytes([
+                multi_png[cursor],
+                multi_png[cursor + 1],
+                multi_png[cursor + 2],
+                multi_png[cursor + 3],
+            ]) as usize;
+            let kind = &multi_png[cursor + 4..cursor + 8];
+            if kind == b"IDAT" {
+                assert!(len <= super::IDAT_CHUNK_BYTES);
+                total_idat_bytes += len;
+                idat_count += 1;
+            }
+            if kind == b"IEND" {
+                break;
+            }
+            cursor += 12 + len;
+        }
+        assert!(total_idat_bytes > super::IDAT_CHUNK_BYTES);
+        assert!(idat_count > 1);
+        let mut streamed_noisy = Vec::with_capacity(noisy.len());
+        super::decode_png_rows(std::io::Cursor::new(&multi_png), |_, row| {
+            for pixel in row.chunks_exact(4) {
+                streamed_noisy.extend_from_slice(&pixel[..3]);
+            }
+            Ok(())
+        })?;
+        assert_eq!(streamed_noisy, noisy);
+
+        let mut short_writer = super::PngStreamWriter::new_rgb(Vec::new(), 2, 2)?;
+        short_writer.write_row(&[0; 6])?;
+        assert!(short_writer.finish().is_err());
+
+        let mut extra_writer = super::PngStreamWriter::new_rgb(Vec::new(), 1, 1)?;
+        extra_writer.write_row(&[0; 3])?;
+        assert!(extra_writer.write_row(&[0; 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_png_rows_allows_tight_raw_limit_and_rejects_oversized_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tiny = encode_png(1, 1, &[12, 34, 56])?;
+        let mut pixels = Vec::new();
+        let info = super::decode_png_rows_with_limits(
+            std::io::Cursor::new(&tiny),
+            Some(1),
+            Some(4),
+            |_, row| {
+                pixels.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!((info.width, info.height, info.color_type), (1, 1, 2));
+        assert_eq!(pixels, vec![12, 34, 56, 255]);
+
+        assert!(matches!(
+            super::decode_png_rows_with_limits(
+                std::io::Cursor::new(&tiny),
+                Some(1),
+                Some(3),
+                |_, _| Ok(()),
+            ),
+            Err(crate::DocsightError::ResourceLimit { limit: 3, .. })
+        ));
+
+        let mut oversized_idat = vec![0_u8; 69];
+        oversized_idat[0] = 0x78;
+        let mut bad_png = Vec::new();
+        bad_png.extend_from_slice(&super::SIGNATURE);
+        super::append_chunk(&mut bad_png, b"IHDR", &build_ihdr(1, 1, 8, 2))?;
+        super::append_chunk(&mut bad_png, b"IDAT", &oversized_idat)?;
+        super::append_chunk(&mut bad_png, b"IEND", &[])?;
+        assert!(matches!(
+            super::decode_png_rows_with_limits(
+                std::io::Cursor::new(&bad_png),
+                Some(1),
+                Some(4),
+                |_, _| Ok(()),
+            ),
+            Err(crate::DocsightError::ResourceLimit { limit: 68, .. })
+        ));
         Ok(())
     }
 }

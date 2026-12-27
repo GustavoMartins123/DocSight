@@ -1,5 +1,7 @@
 mod platform;
 
+pub use platform::{OsPressureProbe, process_rss_bytes};
+
 use docsight_core::{DocsightError, ResourceBudget};
 use platform::{ProcessExit, SpawnRequest, worker_failure};
 use serde::{Deserialize, Serialize};
@@ -21,13 +23,11 @@ pub(crate) const WORKER_BACKEND: &str = "worker";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
-    pub max_memory_bytes: u64,
-    /// CPU time the operating system lets the worker consume before terminating it.
-    pub cpu_timeout_secs: u64,
-    /// Elapsed time after which the parent stops a worker that is blocked rather than computing.
-    pub wall_timeout_secs: u64,
+    pub max_memory_bytes: Option<u64>,
+    pub cpu_timeout_secs: Option<u64>,
+    pub wall_timeout_secs: Option<u64>,
     pub isolated_temp_dir: bool,
-    pub max_output_bytes: u64,
+    pub max_output_bytes: Option<u64>,
 }
 
 impl SandboxPolicy {
@@ -165,6 +165,10 @@ impl IsolatedSession {
         self.child.peak_memory_bytes()
     }
 
+    pub fn live_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        self.child.live_memory_bytes()
+    }
+
     pub fn wipe_temp_dir(&self) -> Result<(), DocsightError> {
         let Some(temp_dir) = self.temp_dir() else {
             return Ok(());
@@ -199,18 +203,26 @@ impl IsolatedSession {
         finish_with_cleanup(terminated, cleanup)
     }
 
-    pub fn wait_and_cleanup(mut self, timeout: Duration) -> Result<u8, DocsightError> {
+    pub fn wait_and_cleanup(mut self, timeout: Option<Duration>) -> Result<u8, DocsightError> {
         self.stdin.take();
         self.stdout.take();
         self.stderr.take();
-        let result = match self.child.wait_timeout(timeout) {
+        let wait_result = match timeout {
+            Some(duration) => self.child.wait_timeout(duration),
+            None => loop {
+                match self.child.wait_timeout(Duration::from_secs(60)) {
+                    Ok(Some(exit)) => break Ok(Some(exit)),
+                    Ok(None) => continue,
+                    Err(error) => break Err(error),
+                }
+            },
+        };
+        let result = match wait_result {
             Ok(Some(exit)) => map_process_exit(exit, &self.policy, self.oom_before),
             Ok(None) => {
                 let terminated = self.child.terminate();
-                let timeout_error = worker_failure(format!(
-                    "isolated worker exceeded its wall-clock limit of {} seconds",
-                    self.policy.wall_timeout_secs
-                ));
+                let timeout_error =
+                    worker_failure(wall_timeout_message(self.policy.wall_timeout_secs));
                 match terminated {
                     Ok(()) => Err(timeout_error),
                     Err(error) => Err(worker_failure(format!("{timeout_error}; {error}"))),
@@ -434,7 +446,7 @@ pub fn run_in_sandbox_with_env(
         }
     };
 
-    let timeout = Duration::from_secs(policy.wall_timeout_secs);
+    let timeout = policy.wall_timeout_secs.map(Duration::from_secs);
     let start = Instant::now();
     let exit = wait_for_sandbox_child(
         &mut child,
@@ -572,26 +584,30 @@ pub fn run_in_sandbox_streaming_with_env(
     };
     drop(event_sender);
 
-    let timeout = Duration::from_secs(policy.wall_timeout_secs);
+    let timeout = policy.wall_timeout_secs.map(Duration::from_secs);
     let start = Instant::now();
     let mut failure = None;
     let mut open_streams = 2_usize;
     while open_streams > 0 && failure.is_none() {
-        let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
-            terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-            return Err(worker_failure(format!(
-                "isolated worker exceeded its wall-clock limit of {} seconds",
-                policy.wall_timeout_secs
-            )));
+        let recv_result = match timeout {
+            Some(total) => {
+                let Some(remaining) = total.checked_sub(start.elapsed()) else {
+                    terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+                    return Err(worker_failure(wall_timeout_message(
+                        policy.wall_timeout_secs,
+                    )));
+                };
+                if remaining.is_zero() {
+                    terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
+                    return Err(worker_failure(wall_timeout_message(
+                        policy.wall_timeout_secs,
+                    )));
+                }
+                events.recv_timeout(remaining)
+            }
+            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        if remaining.is_zero() {
-            terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-            return Err(worker_failure(format!(
-                "isolated worker exceeded its wall-clock limit of {} seconds",
-                policy.wall_timeout_secs
-            )));
-        }
-        match events.recv_timeout(remaining) {
+        match recv_result {
             Ok(RelayEvent::Ended) => {
                 open_streams = open_streams.saturating_sub(1);
             }
@@ -603,9 +619,8 @@ pub fn run_in_sandbox_streaming_with_env(
             }
             Err(RecvTimeoutError::Timeout) => {
                 terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-                return Err(worker_failure(format!(
-                    "isolated worker exceeded its wall-clock limit of {} seconds",
-                    policy.wall_timeout_secs
+                return Err(worker_failure(wall_timeout_message(
+                    policy.wall_timeout_secs,
                 )));
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -617,16 +632,25 @@ pub fn run_in_sandbox_streaming_with_env(
         terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
         return Err(stream_failure_to_error(failure, policy));
     }
-    let remaining = timeout
-        .checked_sub(start.elapsed())
-        .unwrap_or(Duration::ZERO);
-    let exit = match child.wait_timeout(remaining) {
+    let exit_result = match timeout {
+        Some(total) => {
+            let remaining = total.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+            child.wait_timeout(remaining)
+        }
+        None => loop {
+            match child.wait_timeout(Duration::from_secs(60)) {
+                Ok(Some(exit)) => break Ok(Some(exit)),
+                Ok(None) => continue,
+                Err(error) => break Err(error),
+            }
+        },
+    };
+    let exit = match exit_result {
         Ok(Some(exit)) => exit,
         Ok(None) => {
             terminate_and_join_relays(child, stdout_reader, stderr_reader)?;
-            return Err(worker_failure(format!(
-                "isolated worker exceeded its wall-clock limit of {} seconds",
-                policy.wall_timeout_secs
+            return Err(worker_failure(wall_timeout_message(
+                policy.wall_timeout_secs,
             )));
         }
         Err(error) => {
@@ -663,61 +687,80 @@ pub fn run_in_sandbox_streaming_with_env(
     finish_with_cleanup(result, cleanup)
 }
 
+fn wall_timeout_message(secs: Option<u64>) -> String {
+    match secs {
+        Some(limit) => format!("isolated worker exceeded its wall-clock limit of {limit} seconds"),
+        None => "isolated worker exceeded its wall-clock limit".to_owned(),
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn wait_for_sandbox_child(
     child: &mut platform::IsolatedChild,
     _done_receiver: &std::sync::mpsc::Receiver<()>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     _start: Instant,
-    wall_timeout_secs: u64,
+    wall_timeout_secs: Option<u64>,
 ) -> Result<ProcessExit, DocsightError> {
-    child.wait_timeout(timeout)?.ok_or_else(|| {
-        worker_failure(format!(
-            "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
-        ))
-    })
+    match timeout {
+        Some(limit) => child
+            .wait_timeout(limit)?
+            .ok_or_else(|| worker_failure(wall_timeout_message(wall_timeout_secs))),
+        None => loop {
+            if let Some(exit) = child.wait_timeout(Duration::from_secs(60))? {
+                return Ok(exit);
+            }
+        },
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn wait_for_sandbox_child(
     child: &mut platform::IsolatedChild,
     done_receiver: &std::sync::mpsc::Receiver<()>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     start: Instant,
-    wall_timeout_secs: u64,
+    wall_timeout_secs: Option<u64>,
 ) -> Result<ProcessExit, DocsightError> {
     let mut open_streams = 2_usize;
     while open_streams > 0 {
-        let remaining = timeout
-            .checked_sub(start.elapsed())
-            .unwrap_or(Duration::ZERO);
-        if remaining.is_zero() {
-            return Err(worker_failure(format!(
-                "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
-            )));
-        }
-        match done_receiver.recv_timeout(remaining) {
+        let recv_result = match timeout {
+            Some(total) => {
+                let remaining = total.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    return Err(worker_failure(wall_timeout_message(wall_timeout_secs)));
+                }
+                done_receiver.recv_timeout(remaining)
+            }
+            None => done_receiver
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match recv_result {
             Ok(()) => {
                 open_streams = open_streams.saturating_sub(1);
             }
             Err(RecvTimeoutError::Timeout) => {
-                return Err(worker_failure(format!(
-                    "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
-                )));
+                return Err(worker_failure(wall_timeout_message(wall_timeout_secs)));
             }
             Err(RecvTimeoutError::Disconnected) => {
                 open_streams = 0;
             }
         }
     }
-    let remaining = timeout
-        .checked_sub(start.elapsed())
-        .unwrap_or(Duration::ZERO);
-    child.wait_timeout(remaining)?.ok_or_else(|| {
-        worker_failure(format!(
-            "isolated worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
-        ))
-    })
+    match timeout {
+        Some(total) => {
+            let remaining = total.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+            child
+                .wait_timeout(remaining)?
+                .ok_or_else(|| worker_failure(wall_timeout_message(wall_timeout_secs)))
+        }
+        None => loop {
+            if let Some(exit) = child.wait_timeout(Duration::from_secs(60))? {
+                return Ok(exit);
+            }
+        },
+    }
 }
 
 enum RelayEvent {
@@ -733,7 +776,7 @@ enum StreamFailure {
 
 fn stream_failure_to_error(failure: StreamFailure, policy: &SandboxPolicy) -> DocsightError {
     match failure {
-        StreamFailure::LimitExceeded => output_limit(policy.max_output_bytes),
+        StreamFailure::LimitExceeded => output_limit(policy.max_output_bytes.unwrap_or(u64::MAX)),
         StreamFailure::IoError(stream, error) => DocsightError::Io {
             path: PathBuf::from(format!("<sandbox-{stream}>")),
             source: error,
@@ -745,7 +788,7 @@ fn spawn_relay_reader<R, W>(
     mut reader: R,
     writer: W,
     budget: Arc<AtomicU64>,
-    limit: u64,
+    limit: Option<u64>,
     events: SyncSender<RelayEvent>,
     counter: Arc<AtomicU64>,
     stream: &'static str,
@@ -779,17 +822,21 @@ where
                 }
                 let read_u64 = u64::try_from(read)
                     .map_err(|_| io::Error::other("isolated output chunk length is unsupported"))?;
-                let accepted = budget
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                        current
-                            .checked_add(read_u64)
-                            .filter(|total| *total <= limit)
-                    })
-                    .is_ok();
-                if !accepted {
-                    let _ = buffered.flush();
-                    let _ = events.send(RelayEvent::LimitExceeded);
-                    return Ok(());
+                if let Some(limit) = limit {
+                    let accepted = budget
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                            current
+                                .checked_add(read_u64)
+                                .filter(|total| *total <= limit)
+                        })
+                        .is_ok();
+                    if !accepted {
+                        let _ = buffered.flush();
+                        let _ = events.send(RelayEvent::LimitExceeded);
+                        return Ok(());
+                    }
+                } else {
+                    let _ = budget.fetch_add(read_u64, Ordering::AcqRel);
                 }
                 let chunk = &buffer[..read];
                 let write_result = buffered.write_all(chunk).and_then(|()| {
@@ -867,18 +914,19 @@ fn collect_output(
     policy: &SandboxPolicy,
     oom_before: Option<u64>,
 ) -> Result<WorkerOutput, DocsightError> {
-    if stdout.exceeded || stderr.exceeded {
-        return Err(output_limit(policy.max_output_bytes));
-    }
-    let total_output = stdout
-        .bytes
-        .len()
-        .checked_add(stderr.bytes.len())
-        .ok_or_else(|| output_limit(policy.max_output_bytes))?;
-    let total_output =
-        u64::try_from(total_output).map_err(|_| output_limit(policy.max_output_bytes))?;
-    if total_output > policy.max_output_bytes {
-        return Err(output_limit(policy.max_output_bytes));
+    if let Some(limit) = policy.max_output_bytes {
+        if stdout.exceeded || stderr.exceeded {
+            return Err(output_limit(limit));
+        }
+        let total_output = stdout
+            .bytes
+            .len()
+            .checked_add(stderr.bytes.len())
+            .ok_or_else(|| output_limit(limit))?;
+        let total_output = u64::try_from(total_output).map_err(|_| output_limit(limit))?;
+        if total_output > limit {
+            return Err(output_limit(limit));
+        }
     }
 
     let exit_code = map_process_exit(exit, policy, oom_before)?;
@@ -903,19 +951,20 @@ const UNIX_SIGXCPU: i32 = 24;
 #[cfg(any(unix, test))]
 fn classify_unix_signal(signal: i32, policy: &SandboxPolicy, oom_killed: bool) -> DocsightError {
     if signal == UNIX_SIGXCPU {
+        let limit = policy.cpu_timeout_secs.unwrap_or(0);
         return DocsightError::ResourceLimit {
-            resource: format!(
-                "isolated worker CPU time limit of {} seconds",
-                policy.cpu_timeout_secs
-            ),
-            limit: policy.cpu_timeout_secs,
+            resource: match policy.cpu_timeout_secs {
+                Some(secs) => format!("isolated worker CPU time limit of {secs} seconds"),
+                None => "isolated worker CPU time limit".to_owned(),
+            },
+            limit,
         };
     }
     if signal == UNIX_SIGKILL {
-        if oom_killed {
+        if oom_killed && let Some(limit) = policy.max_memory_bytes {
             return DocsightError::ResourceLimit {
                 resource: "isolated worker memory limit".to_owned(),
-                limit: policy.max_memory_bytes,
+                limit,
             };
         }
         return worker_failure(format!(
@@ -1014,10 +1063,11 @@ const WINDOWS_JOB_QUOTA_EXIT_CODE: i64 = 1816;
 
 #[cfg(target_os = "windows")]
 fn cpu_limit(policy: &SandboxPolicy) -> DocsightError {
-    worker_failure(format!(
-        "isolated worker exceeded its CPU time limit of {} seconds",
-        policy.cpu_timeout_secs
-    ))
+    let message = match policy.cpu_timeout_secs {
+        Some(secs) => format!("isolated worker exceeded its CPU time limit of {secs} seconds"),
+        None => "isolated worker exceeded its CPU time limit".to_owned(),
+    };
+    worker_failure(message)
 }
 
 fn output_limit(limit: u64) -> DocsightError {
@@ -1114,14 +1164,18 @@ struct BoundedPipeOutput {
 
 fn spawn_pipe_reader<R>(
     mut reader: R,
-    limit: u64,
+    limit: Option<u64>,
     done: SyncSender<()>,
 ) -> Result<JoinHandle<io::Result<BoundedPipeOutput>>, DocsightError>
 where
     R: Read + Send + 'static,
 {
-    let storage_limit =
-        usize::try_from(limit.saturating_add(1)).map_err(|_| output_limit(limit))?;
+    let storage_limit = match limit {
+        Some(limit) => {
+            Some(usize::try_from(limit.saturating_add(1)).map_err(|_| output_limit(limit))?)
+        }
+        None => None,
+    };
     Ok(std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let mut total = 0u64;
@@ -1143,16 +1197,21 @@ where
             total = total
                 .checked_add(read_u64)
                 .ok_or_else(|| io::Error::other("worker pipe output length overflowed"))?;
-            if bytes.len() < storage_limit {
-                let remaining = storage_limit - bytes.len();
-                let keep = remaining.min(read);
-                bytes.extend_from_slice(&buffer[..keep]);
+            match storage_limit {
+                Some(cap) => {
+                    if bytes.len() < cap {
+                        let remaining = cap - bytes.len();
+                        let keep = remaining.min(read);
+                        bytes.extend_from_slice(&buffer[..keep]);
+                    }
+                }
+                None => bytes.extend_from_slice(&buffer[..read]),
             }
         }
         let _ = done.send(());
         Ok(BoundedPipeOutput {
             bytes,
-            exceeded: total > limit,
+            exceeded: limit.is_some_and(|cap| total > cap),
         })
     }))
 }
@@ -1270,7 +1329,7 @@ mod tests {
             io::Cursor::new(b"abc".to_vec()),
             sink,
             budget,
-            10,
+            Some(10),
             sender,
             count,
             "stdout",
@@ -1295,7 +1354,7 @@ mod tests {
                 state: Arc::clone(&state),
             },
             Arc::new(AtomicU64::new(0)),
-            10,
+            Some(10),
             sender,
             Arc::new(AtomicU64::new(0)),
             "stdout",
@@ -1324,7 +1383,7 @@ mod tests {
             io::Cursor::new(b"ab".to_vec()),
             BufferSink(Arc::new(std::sync::Mutex::new(Vec::new()))),
             Arc::clone(&budget),
-            3,
+            Some(3),
             sender.clone(),
             Arc::new(AtomicU64::new(0)),
             "stdout",
@@ -1334,7 +1393,7 @@ mod tests {
             io::Cursor::new(b"cd".to_vec()),
             BufferSink(Arc::new(std::sync::Mutex::new(Vec::new()))),
             Arc::clone(&budget),
-            3,
+            Some(3),
             sender,
             Arc::new(AtomicU64::new(0)),
             "stderr",
@@ -1379,7 +1438,7 @@ mod tests {
                 writes: Arc::clone(&writes),
             },
             Arc::new(AtomicU64::new(0)),
-            64 * 1024,
+            Some(64 * 1024),
             sender,
             Arc::new(AtomicU64::new(0)),
             "stdout",
@@ -1412,7 +1471,7 @@ mod tests {
             io::Cursor::new(b"abc".to_vec()),
             FailingSink,
             Arc::new(AtomicU64::new(0)),
-            10,
+            Some(10),
             sender,
             Arc::new(AtomicU64::new(0)),
             "stdout",
@@ -1498,7 +1557,7 @@ mod tests {
     #[test]
     fn maps_windows_job_quota_exit_code_to_cpu_limit() -> Result<(), Box<dyn std::error::Error>> {
         let policy = SandboxPolicy {
-            cpu_timeout_secs: 7,
+            cpu_timeout_secs: Some(7),
             ..SandboxPolicy::default()
         };
         let mapped = map_process_exit(
@@ -1517,8 +1576,8 @@ mod tests {
     #[test]
     fn classifies_unix_signals_accurately() {
         let policy = SandboxPolicy {
-            max_memory_bytes: 256 * 1024 * 1024,
-            cpu_timeout_secs: 5,
+            max_memory_bytes: Some(256 * 1024 * 1024),
+            cpu_timeout_secs: Some(5),
             ..SandboxPolicy::default()
         };
 
@@ -1533,7 +1592,7 @@ mod tests {
         let oom = classify_unix_signal(UNIX_SIGKILL, &policy, true);
         assert!(matches!(
             oom,
-            DocsightError::ResourceLimit { limit, .. } if limit == policy.max_memory_bytes
+            DocsightError::ResourceLimit { limit, .. } if Some(limit) == policy.max_memory_bytes
         ));
         assert_eq!(oom.exit_code(), 13);
         assert!(oom.to_string().contains("memory limit"));

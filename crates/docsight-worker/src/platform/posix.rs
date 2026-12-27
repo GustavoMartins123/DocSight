@@ -5,10 +5,10 @@ use crate::SandboxPolicy;
 use docsight_core::DocsightError;
 use std::process::{Command, Stdio};
 
-pub fn apply_cpu_limit(policy: &SandboxPolicy) -> bool {
-    let cpu_hard = policy.cpu_timeout_secs.saturating_add(5);
+pub fn apply_cpu_limit(secs: u64) -> bool {
+    let cpu_hard = secs.saturating_add(5);
     let cpu_limit = libc::rlimit {
-        rlim_cur: policy.cpu_timeout_secs as libc::rlim_t,
+        rlim_cur: secs as libc::rlim_t,
         rlim_max: cpu_hard as libc::rlim_t,
     };
     unsafe { libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit) == 0 }
@@ -121,6 +121,10 @@ impl IsolatedChild {
 
     pub fn peak_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
         Ok(None)
+    }
+
+    pub fn live_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        Ok(super::pressure::process_rss_bytes(self.child.id()))
     }
 
     pub fn terminate(&mut self) -> Result<(), DocsightError> {

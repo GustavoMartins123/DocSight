@@ -6,6 +6,9 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod posix;
 
+mod pressure;
+pub use pressure::{OsPressureProbe, process_rss_bytes};
+
 #[cfg(any(target_os = "linux", test))]
 mod seccomp_policy;
 

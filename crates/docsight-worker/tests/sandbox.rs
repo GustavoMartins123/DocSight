@@ -86,7 +86,7 @@ fn reads_outside_the_allowlist_are_denied() -> Result<(), Box<dyn std::error::Er
 fn cpu_budget_terminates_busy_worker() -> Result<(), Box<dyn std::error::Error>> {
     let worker = Path::new(env!("CARGO_BIN_EXE_docsight-worker"));
     let policy = SandboxPolicy {
-        cpu_timeout_secs: 1,
+        cpu_timeout_secs: Some(1),
         ..SandboxPolicy::default()
     };
     let start = Instant::now();
@@ -145,8 +145,8 @@ fn sleeping_worker(
 #[test]
 fn waiting_does_not_count_against_the_cpu_budget() -> Result<(), Box<dyn std::error::Error>> {
     let policy = SandboxPolicy {
-        cpu_timeout_secs: 1,
-        wall_timeout_secs: 20,
+        cpu_timeout_secs: Some(1),
+        wall_timeout_secs: Some(20),
         ..SandboxPolicy::default()
     };
     let output = sleeping_worker(&policy, 2_500)?;
@@ -157,8 +157,8 @@ fn waiting_does_not_count_against_the_cpu_budget() -> Result<(), Box<dyn std::er
 #[test]
 fn a_blocked_worker_is_stopped_at_the_wall_clock_limit() -> Result<(), Box<dyn std::error::Error>> {
     let policy = SandboxPolicy {
-        cpu_timeout_secs: 30,
-        wall_timeout_secs: 1,
+        cpu_timeout_secs: Some(30),
+        wall_timeout_secs: Some(1),
         ..SandboxPolicy::default()
     };
     let start = Instant::now();

@@ -3,13 +3,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use tempfile::{Builder, NamedTempFile};
 
 pub const SANDBOX_ARTIFACT_STAGE_ENV: &str = "DOCSIGHT_SANDBOX_ARTIFACT_STAGE";
-const STAGE_MANIFEST_FILE: &str = "manifest.json";
-const STAGE_MANIFEST_LIMIT: u64 = 1_048_576;
+const STAGE_MANIFEST_FILE: &str = "manifest.ndjson";
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "windows")]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -145,6 +144,116 @@ pub fn write_all(path: &Path, bytes: &[u8]) -> Result<(), DocsightError> {
     publish_file(path, bytes)
 }
 
+pub fn write_file_atomic<F, T>(path: &Path, write_fn: F) -> Result<T, DocsightError>
+where
+    F: FnOnce(&mut File) -> Result<T, DocsightError>,
+{
+    if let Some(stage) = staging_directory() {
+        let destination = destination_text(path)?;
+        let mut temporary = Builder::new()
+            .prefix("artifact-")
+            .tempfile_in(&stage)
+            .map_err(|source| DocsightError::Io {
+                path: stage.clone(),
+                source,
+            })?;
+        let result = write_fn(temporary.as_file_mut())?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|source| DocsightError::Io {
+                path: temporary.path().to_path_buf(),
+                source,
+            })?;
+        let temp_path = temporary.path().to_path_buf();
+        let (sha256, len) = stream_file_sha256(temporary.as_file_mut(), &temp_path)?;
+        let staged_path = temporary
+            .keep()
+            .map_err(|error| DocsightError::Io {
+                path: stage.clone(),
+                source: error.error,
+            })?
+            .1;
+        let staged = staged_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_artifact("staged artifact has no name".to_owned()))?
+            .to_owned();
+        append_manifest(
+            &stage,
+            StagedArtifact::File {
+                file: StagedFile {
+                    destination,
+                    staged,
+                    sha256,
+                    bytes: len,
+                },
+            },
+        )?;
+        return Ok(result);
+    }
+    validate_artifact_paths(&[], &[path])?;
+    let target = prospective_output_path(path)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid_artifact("artifact output has no parent directory".to_owned()))?;
+    let mut temporary = Builder::new()
+        .prefix(".docsight-stage-")
+        .tempfile_in(parent)
+        .map_err(|source| DocsightError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    let result = write_fn(temporary.as_file_mut())?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|source| DocsightError::Io {
+            path: temporary.path().to_path_buf(),
+            source,
+        })?;
+    persist_verified_file(path, &target, temporary)?;
+    Ok(result)
+}
+
+fn stream_file_sha256(file: &mut File, path: &Path) -> Result<(String, u64), DocsightError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| DocsightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total = 0_u64;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        let read_u64 = u64::try_from(read).map_err(|_| {
+            invalid_artifact(
+                "staged artifact byte length is outside the supported range".to_owned(),
+            )
+        })?;
+        total = total.checked_add(read_u64).ok_or_else(|| {
+            invalid_artifact(
+                "staged artifact byte length is outside the supported range".to_owned(),
+            )
+        })?;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((format_hex(&hasher.finalize()), total))
+}
+
 fn publish_file(path: &Path, bytes: &[u8]) -> Result<(), DocsightError> {
     validate_artifact_paths(&[], &[path])?;
     let target = prospective_output_path(path)?;
@@ -169,6 +278,52 @@ fn persist_verified_file(
             source: error.error,
         })?;
     Ok(())
+}
+
+pub fn anonymous_temp_file() -> Result<File, DocsightError> {
+    tempfile::tempfile().map_err(|source| DocsightError::Io {
+        path: PathBuf::from("<temp-file>"),
+        source,
+    })
+}
+
+pub fn write_file_group_atomic(entries: Vec<(&Path, NamedTempFile)>) -> Result<(), DocsightError> {
+    let stage = staging_directory();
+    write_file_group_atomic_in(entries, stage.as_deref(), None)
+}
+
+fn write_file_group_atomic_in(
+    entries: Vec<(&Path, NamedTempFile)>,
+    stage: Option<&Path>,
+    fail_publish_at: Option<usize>,
+) -> Result<(), DocsightError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(stage) = stage {
+        let mut files = Vec::with_capacity(entries.len());
+        for (path, temp) in entries {
+            files.push(stage_tempfile_entry(stage, path, temp)?);
+        }
+        return append_manifest(stage, StagedArtifact::Group { files });
+    }
+    let outputs = entries.iter().map(|(path, _)| *path).collect::<Vec<_>>();
+    validate_artifact_paths(&[], &outputs)?;
+
+    let mut staged = Vec::with_capacity(entries.len());
+    let mut targets = Vec::with_capacity(entries.len());
+    let mut originals = Vec::with_capacity(entries.len());
+    for (path, temp) in entries {
+        let target = prospective_output_path(path)?;
+        let parent = target.parent().ok_or_else(|| {
+            invalid_artifact("artifact output has no parent directory".to_owned())
+        })?;
+        staged.push(prepare_tempfile_in_parent(parent, temp)?);
+        targets.push(target);
+        originals.push(path.to_path_buf());
+    }
+
+    publish_staged_group(originals, targets, staged, fail_publish_at)
 }
 
 pub fn write_all_group(entries: &[(&Path, &[u8])]) -> Result<(), DocsightError> {
@@ -281,6 +436,90 @@ pub fn write_directory_atomic(
     publish_directory(path, files)
 }
 
+pub fn write_directory_atomic_with<F, T>(path: &Path, write_fn: F) -> Result<T, DocsightError>
+where
+    F: FnOnce(&Path) -> Result<(T, Vec<String>), DocsightError>,
+{
+    if let Some(stage) = staging_directory() {
+        let destination = destination_text(path)?;
+        let staging = Builder::new()
+            .prefix("dir-")
+            .tempdir_in(&stage)
+            .map_err(|source| DocsightError::Io {
+                path: stage.clone(),
+                source,
+            })?;
+        let (value, members) = write_fn(staging.path())?;
+        for name in &members {
+            validate_member_name(name)?;
+        }
+        let staging_path = staging.keep();
+        let staged = staging_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_artifact("staged directory has no name".to_owned()))?
+            .to_owned();
+        append_manifest(
+            &stage,
+            StagedArtifact::Directory {
+                destination,
+                staged,
+                members,
+            },
+        )?;
+        return Ok(value);
+    }
+    validate_new_artifact_directory(path)?;
+    let target = prospective_output_path(path)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid_artifact("artifact output directory has no parent".to_owned()))?;
+    let staging = Builder::new()
+        .prefix(".docsight-artifacts-")
+        .tempdir_in(parent)
+        .map_err(|source| DocsightError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    let (value, members) = write_fn(staging.path())?;
+    for name in &members {
+        validate_member_name(name)?;
+    }
+    let staging_path = staging.keep();
+    if let Err(error) = validate_output_parent(path) {
+        return Err(cleanup_staged_directory(staging_path, error));
+    }
+    if let Err(source) = fs::symlink_metadata(&target) {
+        if source.kind() != io::ErrorKind::NotFound {
+            return Err(cleanup_staged_directory(
+                staging_path,
+                DocsightError::Io {
+                    path: target,
+                    source,
+                },
+            ));
+        }
+    } else {
+        return Err(cleanup_staged_directory(
+            staging_path,
+            invalid_artifact(format!(
+                "artifact output directory already exists: {}",
+                target.display()
+            )),
+        ));
+    }
+    if let Err(source) = fs::rename(&staging_path, &target) {
+        return Err(cleanup_staged_directory(
+            staging_path,
+            DocsightError::Io {
+                path: target,
+                source,
+            },
+        ));
+    }
+    Ok(value)
+}
+
 fn publish_directory(path: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), DocsightError> {
     validate_new_artifact_directory(path)?;
     let target = prospective_output_path(path)?;
@@ -361,58 +600,55 @@ fn publish_directory(path: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(
 }
 
 pub fn publish_staged_artifacts(stage: &Path, allowed: &[String]) -> Result<(), DocsightError> {
-    for entry in read_manifest(stage)? {
-        match entry {
-            StagedArtifact::File { file } => {
+    for_each_manifest_entry(stage, |entry| match entry {
+        StagedArtifact::File { file } => {
+            ensure_allowed_destination(&file.destination, allowed)?;
+            let destination = Path::new(&file.destination);
+            validate_artifact_paths(&[], &[destination])?;
+            let target = prospective_output_path(destination)?;
+            let parent = target.parent().ok_or_else(|| {
+                invalid_artifact("artifact output has no parent directory".to_owned())
+            })?;
+            let temporary = stream_and_verify_staged_file(stage, &file, parent)?;
+            persist_verified_file(destination, &target, temporary)
+        }
+        StagedArtifact::Group { files } => {
+            if files.is_empty() {
+                return Ok(());
+            }
+            let originals = files
+                .iter()
+                .map(|file| PathBuf::from(&file.destination))
+                .collect::<Vec<_>>();
+            for file in &files {
                 ensure_allowed_destination(&file.destination, allowed)?;
-                let destination = Path::new(&file.destination);
-                validate_artifact_paths(&[], &[destination])?;
-                let target = prospective_output_path(destination)?;
+            }
+            let output_refs = originals.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            validate_artifact_paths(&[], &output_refs)?;
+
+            let mut targets = Vec::with_capacity(files.len());
+            let mut staged = Vec::with_capacity(files.len());
+            for (original, file) in originals.iter().zip(&files) {
+                let target = prospective_output_path(original)?;
                 let parent = target.parent().ok_or_else(|| {
                     invalid_artifact("artifact output has no parent directory".to_owned())
                 })?;
-                let temporary = stream_and_verify_staged_file(stage, &file, parent)?;
-                persist_verified_file(destination, &target, temporary)?;
+                staged.push(stream_and_verify_staged_file(stage, file, parent)?);
+                targets.push(target);
             }
-            StagedArtifact::Group { files } => {
-                if files.is_empty() {
-                    continue;
-                }
-                let originals = files
-                    .iter()
-                    .map(|file| PathBuf::from(&file.destination))
-                    .collect::<Vec<_>>();
-                for file in &files {
-                    ensure_allowed_destination(&file.destination, allowed)?;
-                }
-                let output_refs = originals.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-                validate_artifact_paths(&[], &output_refs)?;
-
-                let mut targets = Vec::with_capacity(files.len());
-                let mut staged = Vec::with_capacity(files.len());
-                for (original, file) in originals.iter().zip(&files) {
-                    let target = prospective_output_path(original)?;
-                    let parent = target.parent().ok_or_else(|| {
-                        invalid_artifact("artifact output has no parent directory".to_owned())
-                    })?;
-                    staged.push(stream_and_verify_staged_file(stage, file, parent)?);
-                    targets.push(target);
-                }
-                publish_staged_group(originals, targets, staged, None)?;
-            }
-            StagedArtifact::Directory {
-                destination,
-                staged,
-                members,
-            } => {
-                ensure_allowed_destination(&destination, allowed)?;
-                validate_member_name(&staged)?;
-                let destination_path = Path::new(&destination);
-                publish_staged_directory(stage, &staged, &members, destination_path)?;
-            }
+            publish_staged_group(originals, targets, staged, None)
         }
-    }
-    Ok(())
+        StagedArtifact::Directory {
+            destination,
+            staged,
+            members,
+        } => {
+            ensure_allowed_destination(&destination, allowed)?;
+            validate_member_name(&staged)?;
+            let destination_path = Path::new(&destination);
+            publish_staged_directory(stage, &staged, &members, destination_path)
+        }
+    })
 }
 
 fn publish_staged_directory(
@@ -636,65 +872,275 @@ fn stage_blob(stage: &Path, bytes: &[u8]) -> Result<(String, String, u64), Docsi
     Ok((staged, crate::sha256_hex(bytes), len))
 }
 
-fn append_manifest(stage: &Path, entry: StagedArtifact) -> Result<(), DocsightError> {
-    let mut entries = read_manifest(stage)?;
-    entries.push(entry);
-    let bytes = serde_json::to_vec(&entries).map_err(|error| DocsightError::BackendFailure {
-        backend: "docsight-artifacts".to_owned(),
-        message: error.to_string(),
-    })?;
-    let manifest = stage.join(STAGE_MANIFEST_FILE);
-    let mut temporary = Builder::new()
-        .prefix("manifest-")
-        .tempfile_in(stage)
+fn stage_tempfile_entry(
+    stage: &Path,
+    destination: &Path,
+    mut temp: NamedTempFile,
+) -> Result<StagedFile, DocsightError> {
+    let destination = destination_text(destination)?;
+    let same_dir = is_same_parent_dir(temp.path(), stage)?;
+    let (staged_path, sha256, len) = if same_dir {
+        temp.as_file()
+            .sync_all()
+            .map_err(|source| DocsightError::Io {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+        let temp_path = temp.path().to_path_buf();
+        let (sha256, len) = stream_file_sha256(temp.as_file_mut(), &temp_path)?;
+        let staged_path = temp
+            .keep()
+            .map_err(|error| DocsightError::Io {
+                path: stage.to_path_buf(),
+                source: error.error,
+            })?
+            .1;
+        (staged_path, sha256, len)
+    } else {
+        let mut staged = Builder::new()
+            .prefix("artifact-")
+            .tempfile_in(stage)
+            .map_err(|source| DocsightError::Io {
+                path: stage.to_path_buf(),
+                source,
+            })?;
+        let temp_path = temp.path().to_path_buf();
+        let staged_file_path = staged.path().to_path_buf();
+        let (sha256, len) = copy_and_hash_file(
+            temp.as_file_mut(),
+            staged.as_file_mut(),
+            &temp_path,
+            &staged_file_path,
+        )?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|source| DocsightError::Io {
+                path: staged.path().to_path_buf(),
+                source,
+            })?;
+        let staged_path = staged
+            .keep()
+            .map_err(|error| DocsightError::Io {
+                path: stage.to_path_buf(),
+                source: error.error,
+            })?
+            .1;
+        (staged_path, sha256, len)
+    };
+    let staged = staged_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid_artifact("staged artifact has no name".to_owned()))?
+        .to_owned();
+    Ok(StagedFile {
+        destination,
+        staged,
+        sha256,
+        bytes: len,
+    })
+}
+
+fn prepare_tempfile_in_parent(
+    parent: &Path,
+    mut temp: NamedTempFile,
+) -> Result<NamedTempFile, DocsightError> {
+    if is_same_parent_dir(temp.path(), parent)? {
+        temp.as_file()
+            .sync_all()
+            .map_err(|source| DocsightError::Io {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+        return Ok(temp);
+    }
+    let mut staged = Builder::new()
+        .prefix(".docsight-stage-")
+        .tempfile_in(parent)
         .map_err(|source| DocsightError::Io {
-            path: stage.to_path_buf(),
+            path: parent.to_path_buf(),
             source,
         })?;
-    temporary
-        .write_all(&bytes)
+    let source_path = temp.path().to_path_buf();
+    let dest_path = staged.path().to_path_buf();
+    temp.as_file_mut()
+        .seek(SeekFrom::Start(0))
         .map_err(|source| DocsightError::Io {
-            path: temporary.path().to_path_buf(),
+            path: source_path.clone(),
             source,
         })?;
-    temporary
+    let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    copy_with_buffer(
+        temp.as_file_mut(),
+        staged.as_file_mut(),
+        &mut buffer,
+        &source_path,
+        &dest_path,
+    )?;
+    staged
         .as_file()
         .sync_all()
         .map_err(|source| DocsightError::Io {
-            path: temporary.path().to_path_buf(),
+            path: dest_path,
             source,
         })?;
-    temporary
-        .persist(&manifest)
-        .map_err(|error| DocsightError::Io {
-            path: manifest.clone(),
-            source: error.error,
+    Ok(staged)
+}
+
+fn is_same_parent_dir(file_path: &Path, target_dir: &Path) -> Result<bool, DocsightError> {
+    let Some(parent) = file_path.parent() else {
+        return Ok(false);
+    };
+    same_file::is_same_file(parent, target_dir).map_err(|source| DocsightError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })
+}
+
+fn copy_and_hash_file(
+    source: &mut File,
+    destination: &mut File,
+    source_path: &Path,
+    destination_path: &Path,
+) -> Result<(String, u64), DocsightError> {
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| DocsightError::Io {
+            path: source_path.to_path_buf(),
+            source,
         })?;
+    let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total = 0_u64;
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(DocsightError::Io {
+                    path: source_path.to_path_buf(),
+                    source: error,
+                });
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        let read_u64 = u64::try_from(read).map_err(|_| {
+            invalid_artifact(
+                "staged artifact byte length is outside the supported range".to_owned(),
+            )
+        })?;
+        total = total.checked_add(read_u64).ok_or_else(|| {
+            invalid_artifact(
+                "staged artifact byte length is outside the supported range".to_owned(),
+            )
+        })?;
+        hasher.update(&buffer[..read]);
+        destination
+            .write_all(&buffer[..read])
+            .map_err(|error| DocsightError::Io {
+                path: destination_path.to_path_buf(),
+                source: error,
+            })?;
+    }
+    Ok((format_hex(&hasher.finalize()), total))
+}
+
+fn append_manifest(stage: &Path, entry: StagedArtifact) -> Result<(), DocsightError> {
+    let mut line = serde_json::to_vec(&entry).map_err(|error| DocsightError::BackendFailure {
+        backend: "docsight-artifacts".to_owned(),
+        message: error.to_string(),
+    })?;
+    line.push(b'\n');
+    let manifest = stage.join(STAGE_MANIFEST_FILE);
+    let mut file = open_manifest_append(&manifest)?;
+    file.write_all(&line).map_err(|source| DocsightError::Io {
+        path: manifest.clone(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| DocsightError::Io {
+        path: manifest,
+        source,
+    })?;
     Ok(())
 }
 
-fn read_manifest(stage: &Path) -> Result<Vec<StagedArtifact>, DocsightError> {
+fn open_manifest_append(path: &Path) -> Result<File, DocsightError> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(invalid_artifact(format!(
+                "sandbox artifact manifest must not be a symbolic link: {}",
+                path.display()
+            )));
+        }
+        Err(source) => {
+            return Err(DocsightError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let metadata = file.metadata().map_err(|source| DocsightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    reject_symlink_or_reparse(path, &metadata)?;
+    if !metadata.is_file() {
+        return Err(invalid_artifact(format!(
+            "sandbox artifact manifest must be a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn for_each_manifest_entry<F>(stage: &Path, mut handle: F) -> Result<(), DocsightError>
+where
+    F: FnMut(StagedArtifact) -> Result<(), DocsightError>,
+{
     let manifest = stage.join(STAGE_MANIFEST_FILE);
     let file = match open_regular_nofollow_optional(&manifest)? {
         Some(file) => file,
-        None => return Ok(Vec::new()),
+        None => return Ok(()),
     };
-    let mut text = String::new();
-    file.take(STAGE_MANIFEST_LIMIT.saturating_add(1))
-        .read_to_string(&mut text)
-        .map_err(|source| DocsightError::Io {
-            path: manifest.clone(),
-            source,
-        })?;
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > STAGE_MANIFEST_LIMIT {
-        return Err(DocsightError::ResourceLimit {
-            resource: "sandbox artifact manifest bytes".to_owned(),
-            limit: STAGE_MANIFEST_LIMIT,
-        });
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|source| DocsightError::Io {
+                path: manifest.clone(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: StagedArtifact =
+            serde_json::from_str(&line).map_err(|error| DocsightError::VerificationFailed {
+                message: format!("sandbox artifact manifest is invalid: {error}"),
+            })?;
+        handle(entry)?;
     }
-    serde_json::from_str(&text).map_err(|error| DocsightError::VerificationFailed {
-        message: format!("sandbox artifact manifest is invalid: {error}"),
-    })
+    Ok(())
 }
 
 fn stream_and_verify_staged_file(
@@ -1357,6 +1803,97 @@ mod tests {
             Err(DocsightError::InvalidArgument { .. })
         ));
         assert!(!real_dir.join("child.bin").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ndjson_manifest_over_one_megabyte_streams_and_publishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let stage = directory.path().join("stage");
+        fs::create_dir(&stage)?;
+        let payload = b"ok";
+        let target_file = directory.path().join("short.bin");
+        let entry = stage_file_entry(&stage, &target_file, payload)?;
+        let manifest_path = stage.join(STAGE_MANIFEST_FILE);
+        let mut manifest = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest_path)?;
+        let line = serde_json::to_string(&StagedArtifact::File { file: entry })?;
+        let mut written = 0_u64;
+        while written <= 1_048_576 {
+            writeln!(manifest, "{line}")?;
+            written = written.saturating_add(line.len() as u64 + 1);
+        }
+        manifest.sync_all()?;
+        drop(manifest);
+
+        assert!(fs::metadata(&manifest_path)?.len() > 1_048_576);
+        publish_staged_artifacts(&stage, &[destination_text(&target_file)?])?;
+        assert_eq!(fs::read(&target_file)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn write_file_group_atomic_rolls_back_and_stages_single_group_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.png");
+        let second = directory.path().join("second.trace");
+        fs::write(&first, b"orig-1")?;
+        fs::write(&second, b"orig-2")?;
+
+        let mut temp_first = Builder::new().tempfile_in(directory.path())?;
+        temp_first.write_all(b"new-1")?;
+        let mut temp_second = Builder::new().tempfile_in(directory.path())?;
+        temp_second.write_all(b"new-2")?;
+
+        let error = write_file_group_atomic_in(
+            vec![(&first, temp_first), (&second, temp_second)],
+            None,
+            Some(1),
+        );
+        assert!(matches!(error, Err(DocsightError::Io { .. })));
+        assert_eq!(fs::read(&first)?, b"orig-1");
+        assert_eq!(fs::read(&second)?, b"orig-2");
+        let leftover = fs::read_dir(directory.path())?
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".docsight-")
+            })
+            .count();
+        assert_eq!(leftover, 0);
+
+        let stage = directory.path().join("stage");
+        fs::create_dir(&stage)?;
+        let out_first = directory.path().join("staged-first.png");
+        let out_second = directory.path().join("staged-second.trace");
+        let mut staged_first = Builder::new().tempfile_in(&stage)?;
+        staged_first.write_all(b"staged-1")?;
+        let mut staged_second = Builder::new().tempfile_in(&stage)?;
+        staged_second.write_all(b"staged-2")?;
+        write_file_group_atomic_in(
+            vec![(&out_first, staged_first), (&out_second, staged_second)],
+            Some(&stage),
+            None,
+        )?;
+        let manifest_text = fs::read_to_string(stage.join(STAGE_MANIFEST_FILE))?;
+        let lines: Vec<&str> = manifest_text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"kind\":\"group\""));
+        publish_staged_artifacts(
+            &stage,
+            &[
+                destination_text(&out_first)?,
+                destination_text(&out_second)?,
+            ],
+        )?;
+        assert_eq!(fs::read(&out_first)?, b"staged-1");
+        assert_eq!(fs::read(&out_second)?, b"staged-2");
         Ok(())
     }
 }

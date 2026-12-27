@@ -57,9 +57,17 @@ unsafe extern "C" {
 }
 
 pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsReport, DocsightError> {
-    let memory_enforced = arm_memory_watchdog(policy)?;
-    let cpu_enforced = apply_cpu_limit(policy);
-    if !memory_enforced || !cpu_enforced {
+    let memory_enforced = match policy.max_memory_bytes {
+        Some(limit) => arm_memory_watchdog(limit)?,
+        None => false,
+    };
+    let cpu_enforced = match policy.cpu_timeout_secs {
+        Some(secs) => apply_cpu_limit(secs),
+        None => false,
+    };
+    if (policy.max_memory_bytes.is_some() && !memory_enforced)
+        || (policy.cpu_timeout_secs.is_some() && !cpu_enforced)
+    {
         return Err(sandbox_failure(
             "failed to enforce memory or CPU limits before sandbox installation",
         ));
@@ -74,9 +82,8 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsRepo
     })
 }
 
-fn arm_memory_watchdog(policy: &SandboxPolicy) -> Result<bool, DocsightError> {
+fn arm_memory_watchdog(limit: u64) -> Result<bool, DocsightError> {
     physical_footprint()?;
-    let limit = policy.max_memory_bytes;
     Ok(std::thread::Builder::new()
         .name("docsight-sandbox-memory-watchdog".to_owned())
         .spawn(move || {
@@ -92,15 +99,15 @@ fn arm_memory_watchdog(policy: &SandboxPolicy) -> Result<bool, DocsightError> {
 }
 
 fn physical_footprint() -> Result<u64, DocsightError> {
+    physical_footprint_for_pid(std::process::id())
+}
+
+pub(super) fn physical_footprint_for_pid(pid: u32) -> Result<u64, DocsightError> {
+    let raw_pid = i32::try_from(pid)
+        .map_err(|_| sandbox_failure("process identifier exceeds platform range"))?;
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let mut buffer = &mut info as *mut libc::rusage_info_v4 as libc::rusage_info_t;
-    let status = unsafe {
-        libc::proc_pid_rusage(
-            std::process::id() as libc::c_int,
-            libc::RUSAGE_INFO_V4,
-            &mut buffer,
-        )
-    };
+    let status = unsafe { libc::proc_pid_rusage(raw_pid, libc::RUSAGE_INFO_V4, &mut buffer) };
     if status != 0 {
         return Err(sandbox_failure(format!(
             "failed to measure the sandboxed worker memory footprint: {}",

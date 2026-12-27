@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
-use docsight_core::{Diagnostic, DocsightError, DocumentFormat, DocumentSource};
-use docsight_ingest::ingest as load_doc;
-use docsight_render::{RenderRequest, RenderTarget, render_document};
+use docsight_core::{
+    Diagnostic, DocsightError, DocumentFormat, DocumentSource, ResourceBudget, write_file_atomic,
+};
+use docsight_ingest::ingest_with_password_and_budget;
+use docsight_render::{PreparedDocument, RenderRequest, RenderTarget, render_prepared_to_writer};
 use serde::Serialize;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -246,10 +248,11 @@ fn write_access_denied(_error: &io::Error) -> bool {
 }
 
 fn execute_worker(cli: &WorkerCli) -> Result<(), DocsightError> {
+    let budget = ResourceBudget::from_env()?.unwrap_or_default();
     match &cli.command {
         WorkerCommand::Inspect { path } => {
-            let source = DocumentSource::open(path)?;
-            let doc = load_doc(&source)?;
+            let source = DocumentSource::open_with_optional_limit(path, budget.max_document_bytes)?;
+            let doc = ingest_with_password_and_budget(&source, b"", &budget)?;
             let format_str = match source.format() {
                 DocumentFormat::Docx => "docx",
                 DocumentFormat::Pdf => "pdf",
@@ -288,8 +291,8 @@ fn execute_worker(cli: &WorkerCli) -> Result<(), DocsightError> {
             Ok(())
         }
         WorkerCommand::Text { path } => {
-            let source = DocumentSource::open(path)?;
-            let doc = load_doc(&source)?;
+            let source = DocumentSource::open_with_optional_limit(path, budget.max_document_bytes)?;
+            let doc = ingest_with_password_and_budget(&source, b"", &budget)?;
             let mut out = io::stdout().lock();
             for block in &doc.blocks {
                 let t = block.text();
@@ -301,8 +304,8 @@ fn execute_worker(cli: &WorkerCli) -> Result<(), DocsightError> {
             Ok(())
         }
         WorkerCommand::Outline { path } => {
-            let source = DocumentSource::open(path)?;
-            let doc = load_doc(&source)?;
+            let source = DocumentSource::open_with_optional_limit(path, budget.max_document_bytes)?;
+            let doc = ingest_with_password_and_budget(&source, b"", &budget)?;
             let mut out = io::stdout().lock();
             for (block, h) in doc.headings() {
                 let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
@@ -316,13 +319,20 @@ fn execute_worker(cli: &WorkerCli) -> Result<(), DocsightError> {
             dpi,
             out,
         } => {
-            let source = DocumentSource::open(path)?;
+            let source = DocumentSource::open_with_optional_limit(path, budget.max_document_bytes)?;
+            let prepared = PreparedDocument::open_with_password_and_budget(&source, b"", &budget)?;
             let req = RenderRequest {
                 target: RenderTarget::Page { page: *page },
                 dpi: *dpi,
             };
-            let img = render_document(&source, &req)?;
-            img.write(out)?;
+            write_file_atomic(out, |file| {
+                let writer = BufWriter::with_capacity(64 * 1024, file);
+                let (_, _, mut writer) = render_prepared_to_writer(&prepared, &req, writer)?;
+                writer.flush().map_err(|source| DocsightError::Io {
+                    path: out.clone(),
+                    source,
+                })
+            })?;
             writeln!(io::stdout(), "Rendered page {} to {}", page, out.display())
                 .map_err(stdout_err)?;
             Ok(())

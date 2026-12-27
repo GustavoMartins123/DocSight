@@ -51,6 +51,10 @@ impl IsolatedChild {
         match self.never {}
     }
 
+    pub fn live_memory_bytes(&self) -> Result<Option<u64>, DocsightError> {
+        match self.never {}
+    }
+
     pub fn terminate(&mut self) -> Result<(), DocsightError> {
         match self.never {}
     }
