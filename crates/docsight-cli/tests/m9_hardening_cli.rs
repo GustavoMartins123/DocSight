@@ -433,11 +433,11 @@ fn sandbox_memory_limit_kills_worker_as_backend_failure() -> Result<(), Box<dyn 
 {
     let worker_exe = find_worker_binary()?;
     let policy = SandboxPolicy {
-        max_memory_bytes: 256 * 1024 * 1024,
-        cpu_timeout_secs: 30,
-        wall_timeout_secs: 120,
+        max_memory_bytes: Some(256 * 1024 * 1024),
+        cpu_timeout_secs: Some(30),
+        wall_timeout_secs: Some(120),
         isolated_temp_dir: false,
-        max_output_bytes: 64 * 1024 * 1024,
+        max_output_bytes: Some(64 * 1024 * 1024),
     };
     let res = docsight_worker::run_in_sandbox_with_env(
         Some(&worker_exe),
@@ -482,7 +482,7 @@ fn sandbox_output_limit_drains_worker_without_deadlock() -> Result<(), Box<dyn s
     assert!(baseline.status.success());
     assert!(baseline.stdout.len() > 65_536);
     let policy = SandboxPolicy {
-        max_output_bytes: 1024,
+        max_output_bytes: Some(1024),
         ..SandboxPolicy::default()
     };
     let start = Instant::now();
@@ -973,6 +973,42 @@ fn two_page_pdf() -> Vec<u8> {
     bytes
 }
 
+fn n_page_pdf(page_count: u32) -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0_usize];
+    let kids = (0..page_count)
+        .map(|index| format!("{} 0 R", index + 3))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let catalog = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned();
+    let pages = format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n");
+    offsets.push(bytes.len());
+    bytes.extend_from_slice(catalog.as_bytes());
+    offsets.push(bytes.len());
+    bytes.extend_from_slice(pages.as_bytes());
+    for index in 0..page_count {
+        let obj_num = index + 3;
+        offsets.push(bytes.len());
+        let obj = format!(
+            "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n"
+        );
+        bytes.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for offset in &offsets[1..] {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
 #[test]
 fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
@@ -1006,11 +1042,28 @@ fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std
     let docx_str = docx_path.to_str().ok_or("docx path")?;
     let font_dir_str = font_dir.to_str().ok_or("font dir")?;
 
-    let default_font_fail = docsight()
+    let default_font_ok = docsight()
         .args(["--agent", "--font-dir", font_dir_str, "inspect", docx_str])
         .output()?;
-    assert_eq!(default_font_fail.status.code(), Some(13));
-    assert!(String::from_utf8_lossy(&default_font_fail.stderr).contains("RESOURCE_LIMIT"));
+    assert!(
+        default_font_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_font_ok.stderr)
+    );
+
+    let explicit_font_fail = docsight()
+        .args([
+            "--agent",
+            "--font-dir",
+            font_dir_str,
+            "--max-font-bytes",
+            "16777216",
+            "inspect",
+            docx_str,
+        ])
+        .output()?;
+    assert_eq!(explicit_font_fail.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&explicit_font_fail.stderr).contains("RESOURCE_LIMIT"));
 
     let below_font_fail = docsight()
         .args([
@@ -1110,6 +1163,9 @@ fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std
         .output()?;
     assert_eq!(corrupt_env.status.code(), Some(2));
 
+    let many_pdf = temp.path().join("sixty_five_pages.pdf");
+    std::fs::write(&many_pdf, n_page_pdf(65))?;
+    let many_pdf_str = many_pdf.to_str().ok_or("many pdf path")?;
     let contact_pages = (1..=65)
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
@@ -1120,14 +1176,43 @@ fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std
         .args([
             "--agent",
             "contact-sheet",
-            pdf_str,
+            many_pdf_str,
             "--pages",
             &contact_pages,
             "--out",
             contact_out_str,
         ])
         .output()?;
-    assert_eq!(default_sheet.status.code(), Some(2));
+    assert!(
+        default_sheet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_sheet.stderr)
+    );
+    let default_sheet_json: serde_json::Value = serde_json::from_slice(&default_sheet.stdout)?;
+    assert_eq!(
+        default_sheet_json["result"]["pages"]
+            .as_array()
+            .map(Vec::len),
+        Some(65)
+    );
+    assert!(default_sheet_json["result"]["limits"]["max_pages"].is_null());
+
+    let bounded_sheet_fail = docsight()
+        .env(
+            docsight_core::RESOURCE_BUDGET_ENV,
+            r#"{"max_contact_sheet_pages": 64}"#,
+        )
+        .args([
+            "--agent",
+            "contact-sheet",
+            many_pdf_str,
+            "--pages",
+            &contact_pages,
+            "--out",
+            contact_out_str,
+        ])
+        .output()?;
+    assert_eq!(bounded_sheet_fail.status.code(), Some(2));
 
     let expanded_sheet = docsight()
         .env(
@@ -1137,17 +1222,16 @@ fn cli_resource_budget_flags_and_sandbox_propagation() -> Result<(), Box<dyn std
         .args([
             "--agent",
             "contact-sheet",
-            pdf_str,
+            many_pdf_str,
             "--pages",
             &contact_pages,
             "--out",
             contact_out_str,
         ])
         .output()?;
-    assert_ne!(
-        expanded_sheet.status.code(),
-        Some(2),
-        "expected parser to honor max_contact_sheet_pages: {}",
+    assert!(
+        expanded_sheet.status.success(),
+        "{}",
         String::from_utf8_lossy(&expanded_sheet.stderr)
     );
     Ok(())

@@ -1,18 +1,18 @@
 use crate::{emit_warnings, output_serialization_error, stdout_error};
 use docsight_cache::{
     CacheClearReport, CacheConfig, CacheKey, CachePruneReport, CacheStats, CacheVerifyReport,
-    DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DocumentCache, EngineIdentity, EntryLookup,
-    EntryProducer, Lookup, QuarantineRecord, SidecarLookup, cached_executable_sha256, decode_entry,
-    encode_entry,
+    DocumentCache, EngineIdentity, EntryLookup, EntryProducer, Lookup, QuarantineRecord,
+    SidecarLookup, cached_executable_sha256, decode_entry_from_reader, encode_entry_to_file,
 };
 use docsight_core::{
-    Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
-    SearchSidecarIndex, SpatialSidecarIndex,
+    DEFAULT_IO_WINDOW_BYTES, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource,
+    ResourceBudget, SearchSidecarReader, SpatialSidecarReader,
 };
 use serde::Serialize;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) const CACHE_HANDOFF_ENV: &str = "DOCSIGHT_CACHE_HANDOFF_DIR";
 pub(crate) const CACHE_LAYOUT: &str = "docsight.cache/v1";
@@ -40,13 +40,12 @@ const HANDOFF_RESULT_FILE: &str = "result.dscz";
 const HANDOFF_REJECTED_FILE: &str = "rejected";
 const HANDOFF_PARTIAL_FILE: &str = "result.partial";
 const MAX_HANDOFF_KEY_BYTES: u64 = 64 * 1024;
-const MAX_HANDOFF_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CacheSettings {
     pub(crate) directory: PathBuf,
-    pub(crate) max_bytes: u64,
-    pub(crate) max_entries: u64,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) max_entries: Option<u64>,
 }
 
 impl CacheSettings {
@@ -57,8 +56,8 @@ impl CacheSettings {
     ) -> Self {
         Self {
             directory: directory.to_path_buf(),
-            max_bytes: max_bytes.map_or(DEFAULT_CACHE_MAX_BYTES, |bytes| bytes as u64),
-            max_entries: max_entries.unwrap_or(DEFAULT_CACHE_MAX_ENTRIES),
+            max_bytes: max_bytes.map(|bytes| bytes as u64),
+            max_entries,
         }
     }
 
@@ -71,7 +70,11 @@ impl CacheSettings {
     }
 
     fn open(&self, executable: &Path) -> Result<DocumentCache, DocsightError> {
-        DocumentCache::open(&self.config(), engine_identity(executable)?)
+        DocumentCache::open_with_pressure_probe(
+            &self.config(),
+            engine_identity(executable)?,
+            Arc::new(docsight_worker::OsPressureProbe::new()),
+        )
     }
 }
 
@@ -85,7 +88,7 @@ pub(crate) struct DocumentLoader<'a> {
     password: &'a [u8],
     cache: Option<LoaderCache>,
     reporting: Reporting,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: ResourceBudget,
 }
 
@@ -99,7 +102,7 @@ impl<'a> DocumentLoader<'a> {
         password: &'a [u8],
         settings: Option<&CacheSettings>,
         reporting: Reporting,
-        max_document_bytes: u64,
+        max_document_bytes: Option<u64>,
     ) -> Result<Self, DocsightError> {
         let handoff = std::env::var_os(CACHE_HANDOFF_ENV);
         let cache = match (handoff, settings) {
@@ -143,15 +146,11 @@ impl<'a> DocumentLoader<'a> {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<DocumentSource, DocsightError> {
-        DocumentSource::open_with_limit(path, self.max_document_bytes)
+        DocumentSource::open_with_optional_limit(path, self.max_document_bytes)
     }
 
     pub(crate) fn password(&self) -> &'a [u8] {
         self.password
-    }
-
-    pub(crate) fn max_document_bytes(&self) -> u64 {
-        self.max_document_bytes
     }
 
     pub(crate) fn load(&self, source: &DocumentSource) -> Result<Document, DocsightError> {
@@ -164,49 +163,49 @@ impl<'a> DocumentLoader<'a> {
             )
         })?;
         match source.format() {
-            DocumentFormat::Docx => {
-                Ok(docsight_layout::layout_docx_with_budget(document, &self.budget)?.document)
-            }
+            DocumentFormat::Docx => Ok(std::sync::Arc::unwrap_or_clone(
+                docsight_layout::layout_docx_with_budget(document, &self.budget)?.document,
+            )),
             DocumentFormat::Pdf => Ok(document),
         }
     }
 
-    pub(crate) fn load_with_search_index(
+    pub(crate) fn load_with_search_reader(
         &self,
         source: &DocumentSource,
-    ) -> Result<(Document, Option<SearchSidecarIndex>), DocsightError> {
+    ) -> Result<(Document, Option<SearchSidecarReader>), DocsightError> {
         let document = self.load(source)?;
-        let index = if source.format() == DocumentFormat::Pdf {
-            self.load_search_sidecar(source)?
+        let reader = if source.format() == DocumentFormat::Pdf {
+            self.load_search_sidecar_reader(source)?
         } else {
             None
         };
-        Ok((document, index))
+        Ok((document, reader))
     }
 
-    pub(crate) fn load_with_spatial_index(
+    pub(crate) fn load_with_spatial_reader(
         &self,
         source: &DocumentSource,
-    ) -> Result<(Document, Option<SpatialSidecarIndex>), DocsightError> {
+    ) -> Result<(Document, Option<SpatialSidecarReader>), DocsightError> {
         let document = self.load(source)?;
-        let index = if source.format() == DocumentFormat::Pdf {
-            self.load_spatial_sidecar(source)?
+        let reader = if source.format() == DocumentFormat::Pdf {
+            self.load_spatial_sidecar_reader(source)?
         } else {
             None
         };
-        Ok((document, index))
+        Ok((document, reader))
     }
 
-    fn load_search_sidecar(
+    fn load_search_sidecar_reader(
         &self,
         source: &DocumentSource,
-    ) -> Result<Option<SearchSidecarIndex>, DocsightError> {
+    ) -> Result<Option<SearchSidecarReader>, DocsightError> {
         let Some(LoaderCache::Store(cache)) = &self.cache else {
             return Ok(None);
         };
         let key = cache.key_for(source);
-        match cache.get_search_index(&key)? {
-            SidecarLookup::Hit(index) => Ok(Some(index)),
+        match cache.get_search_reader(&key)? {
+            SidecarLookup::Hit(reader) => Ok(Some(reader)),
             SidecarLookup::Miss => Ok(None),
             SidecarLookup::Quarantined(record) => {
                 warn_sidecar_quarantined(&record, "search", self.reporting)?;
@@ -215,16 +214,16 @@ impl<'a> DocumentLoader<'a> {
         }
     }
 
-    fn load_spatial_sidecar(
+    fn load_spatial_sidecar_reader(
         &self,
         source: &DocumentSource,
-    ) -> Result<Option<SpatialSidecarIndex>, DocsightError> {
+    ) -> Result<Option<SpatialSidecarReader>, DocsightError> {
         let Some(LoaderCache::Store(cache)) = &self.cache else {
             return Ok(None);
         };
         let key = cache.key_for(source);
-        match cache.get_spatial_index(&key)? {
-            SidecarLookup::Hit(index) => Ok(Some(index)),
+        match cache.get_spatial_reader(&key)? {
+            SidecarLookup::Hit(reader) => Ok(Some(reader)),
             SidecarLookup::Miss => Ok(None),
             SidecarLookup::Quarantined(record) => {
                 warn_sidecar_quarantined(&record, "spatial", self.reporting)?;
@@ -275,7 +274,7 @@ impl<'a> DocumentLoader<'a> {
 pub(crate) fn request_scoped_loader<'a>(
     password: &'a [u8],
     reporting: Reporting,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
 ) -> DocumentLoader<'a> {
     DocumentLoader {
         password,
@@ -319,10 +318,20 @@ impl HandoffChild {
             return ingest();
         }
         let entry = self.directory.join(HANDOFF_ENTRY_FILE);
-        if let Some(bytes) = read_bounded(&entry, MAX_HANDOFF_ENTRY_BYTES)? {
-            match decode_entry(&bytes, &self.key) {
-                Ok(document) => return Ok(document),
-                Err(_) => write_new(&self.directory.join(HANDOFF_REJECTED_FILE), &[])?,
+        match File::open(&entry) {
+            Ok(file) => {
+                let reader = BufReader::with_capacity(DEFAULT_IO_WINDOW_BYTES, file);
+                match decode_entry_from_reader(reader, &self.key) {
+                    Ok(document) => return Ok(document),
+                    Err(_) => write_new(&self.directory.join(HANDOFF_REJECTED_FILE), &[])?,
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DocsightError::Io {
+                    path: entry,
+                    source,
+                });
             }
         }
         let document = ingest()?;
@@ -331,16 +340,19 @@ impl HandoffChild {
     }
 
     fn write_result(&self, document: &Document) -> Result<(), DocsightError> {
-        let bytes = encode_entry(&self.key, document, EntryProducer::SandboxWorker)?;
         let partial = self.directory.join(HANDOFF_PARTIAL_FILE);
-        let io_error = |source| DocsightError::Io {
-            path: partial.clone(),
+        let target = self.directory.join(HANDOFF_RESULT_FILE);
+        let _ = encode_entry_to_file(
+            &self.key,
+            document,
+            EntryProducer::SandboxWorker,
+            &self.directory,
+            &partial,
+        )?;
+        std::fs::rename(&partial, &target).map_err(|source| DocsightError::Io {
+            path: target,
             source,
-        };
-        let mut file = create_write_only(&partial).map_err(io_error)?;
-        file.write_all(&bytes).map_err(io_error)?;
-        drop(file);
-        std::fs::rename(&partial, self.directory.join(HANDOFF_RESULT_FILE)).map_err(io_error)
+        })
     }
 }
 
@@ -358,9 +370,9 @@ impl SandboxCacheHandoff {
         document: &Path,
         executable: &Path,
         reporting: Reporting,
-        max_document_bytes: u64,
+        max_document_bytes: Option<u64>,
     ) -> Result<Option<Self>, DocsightError> {
-        let source = DocumentSource::open_with_limit(document, max_document_bytes)?;
+        let source = DocumentSource::open_with_optional_limit(document, max_document_bytes)?;
         let cache = settings.open(executable)?;
         let key = cache.key_for(&source);
         let directory = tempfile::Builder::new()
@@ -372,17 +384,15 @@ impl SandboxCacheHandoff {
             })?;
         let key_bytes = serde_json::to_vec(&key).map_err(output_serialization_error)?;
         write_new(&directory.path().join(HANDOFF_KEY_FILE), &key_bytes)?;
-        let hit = match cache.get_entry(&key)? {
-            EntryLookup::Hit(entry) => {
-                write_new(&directory.path().join(HANDOFF_ENTRY_FILE), &entry)?;
-                true
-            }
-            EntryLookup::Miss => false,
-            EntryLookup::Quarantined(record) => {
-                warn_quarantined(&record, reporting)?;
-                false
-            }
-        };
+        let hit =
+            match cache.copy_entry_to_file(&key, &directory.path().join(HANDOFF_ENTRY_FILE))? {
+                EntryLookup::Hit(_) => true,
+                EntryLookup::Miss => false,
+                EntryLookup::Quarantined(record) => {
+                    warn_quarantined(&record, reporting)?;
+                    false
+                }
+            };
         Ok(Some(Self {
             cache,
             key,
@@ -422,11 +432,18 @@ impl SandboxCacheHandoff {
             }
         }
         let result = self.directory.path().join(HANDOFF_RESULT_FILE);
-        let limit = self.cache.max_bytes();
-        let Some(bytes) = read_bounded(&result, limit)? else {
+        if !result.exists() {
             return Ok(());
-        };
-        if bytes.len() as u64 > limit {
+        }
+        if let Some(limit) = self.cache.max_bytes()
+            && std::fs::symlink_metadata(&result)
+                .map_err(|source| DocsightError::Io {
+                    path: result.clone(),
+                    source,
+                })?
+                .len()
+                > limit
+        {
             return Ok(());
         }
         if engine_identity(&self.executable)? != *self.cache.engine() {
@@ -443,7 +460,7 @@ impl SandboxCacheHandoff {
                 reporting.json_errors,
             );
         }
-        match self.cache.accept_entry_bytes(&self.key, &bytes)? {
+        match self.cache.accept_entry_file(&self.key, &result)? {
             Ok(_) => Ok(()),
             Err(record) => warn_quarantined(&record, reporting),
         }
@@ -650,8 +667,18 @@ pub(crate) fn cache_command(
         ("quarantined_files", stats.quarantined_files.to_string()),
         ("quarantined_bytes", stats.quarantined_bytes.to_string()),
         ("temporary_files", stats.temporary_files.to_string()),
-        ("max_bytes", stats.max_bytes.to_string()),
-        ("max_entries", stats.max_entries.to_string()),
+        (
+            "max_bytes",
+            stats
+                .max_bytes
+                .map_or_else(|| "pressure".to_owned(), |v| v.to_string()),
+        ),
+        (
+            "max_entries",
+            stats
+                .max_entries
+                .map_or_else(|| "pressure".to_owned(), |v| v.to_string()),
+        ),
     ]);
     for (label, value) in rows {
         writeln!(writer, "{label:<26} {value}").map_err(stdout_error)?;
@@ -743,6 +770,12 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, DocsightErro
             path: path.to_path_buf(),
             source,
         })?;
+    if bytes.len() as u64 > limit {
+        return Err(DocsightError::ResourceLimit {
+            resource: format!("cache file bytes ({})", path.display()),
+            limit,
+        });
+    }
     Ok(Some(bytes))
 }
 

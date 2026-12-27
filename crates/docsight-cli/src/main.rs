@@ -15,16 +15,16 @@ use docsight_agent::{
 use docsight_core::{
     BlockContent, CoverageStatus, Diagnostic, DiagnosticSeverity, DocsightError, Document,
     DocumentFormat, DocumentSource, EvidenceRecord, ObjectId, PageFidelity, Rect, compute_coverage,
-    compute_evidence, document_capabilities, write_all, write_all_group, write_directory_atomic,
+    compute_evidence, document_capabilities,
 };
 use docsight_diff::{
     DiffDocumentIdentity, DiffOptions, DiffSummary, VisualDiff,
-    diff_documents_with_passwords_and_budget,
+    diff_documents_with_passwords_budget_and_dir,
 };
 use docsight_pdf::{ENGINE_NAME, PdfDocument};
 use docsight_render::{
-    ContactSheetRequest, HitQuery, PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget,
-    render_contact_sheet_with_password_and_budget, render_prepared,
+    ContactSheetRequest, HitQuery, PreparedDocument, RenderRequest, RenderTarget,
+    contact_sheet_prepared_to_writer, render_prepared_to_writer,
     trace::{
         ArtifactLimits, ProofVerification, TraceDecisionCoverage, TraceTarget,
         create_proof_bundle_with_password_and_budget, read_proof_bundle_with_limits,
@@ -36,20 +36,20 @@ use docsight_search::{
     FindMode, FindObjectKind, FindRequest, FindResult, PageRange, PeekResult, ResolveCandidate,
     ResolveReason, ResolveResult, ResolveStatus, SemanticKind, SemanticObject, SemanticViewport,
     SpatialQueryResult, TextMatch, ViewportObject, ViewportRole, context_neighborhood,
-    execute_spatial_query, execute_spatial_query_with_index, find_streaming_with_limit,
-    find_summary_with_index_with_limit, find_summary_with_limit, find_with_index_and_limit,
-    find_with_index_streaming_with_limit, find_with_limit, focus_object, focus_pages,
+    execute_spatial_query, execute_spatial_query_with_reader, find_streaming_with_limit,
+    find_summary_with_limit, find_summary_with_reader_with_limit, find_with_limit,
+    find_with_reader_and_limit, find_with_reader_streaming_with_limit, focus_object, focus_pages,
     overview as document_overview, peek_object, peek_pages, peek_section,
     resolve as resolve_descriptor,
 };
 use docsight_tables::{
-    table_has_non_whitespace_text, table_to_json, table_to_tsv_string, write_table_csv,
+    table_has_non_whitespace_text, table_json, table_to_tsv_string, write_table_csv,
     write_table_html, write_table_markdown, write_table_tsv,
 };
 use serde::Serialize;
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -225,7 +225,7 @@ struct Cli {
         global = true,
         value_name = "BYTES",
         value_parser = parse_byte_budget,
-        help = "Maximum total cache entry bytes, such as 64mb (default 256mb)"
+        help = "Maximum total cache entry bytes, such as 64mb (defaults to OS disk pressure)"
     )]
     cache_max_bytes: Option<usize>,
 
@@ -233,7 +233,7 @@ struct Cli {
         long,
         global = true,
         value_name = "COUNT",
-        help = "Maximum number of cache entries (default 4096)"
+        help = "Maximum number of cache entries (defaults to OS disk pressure)"
     )]
     cache_max_entries: Option<u64>,
 
@@ -250,34 +250,32 @@ struct Cli {
 }
 
 impl Cli {
-    fn max_document_bytes(&self) -> u64 {
-        self.max_document_bytes
-            .map(|b| b as u64)
-            .unwrap_or(docsight_core::MAX_INSPECT_BYTES)
+    fn max_document_bytes(&self) -> Option<u64> {
+        self.max_document_bytes.map(|b| b as u64)
     }
 
     fn resource_budget(&self) -> Result<docsight_core::ResourceBudget, DocsightError> {
         let mut budget = docsight_core::ResourceBudget::from_env()?.unwrap_or_default();
         if let Some(bytes) = self.max_document_bytes {
-            budget.max_document_bytes = bytes as u64;
+            budget.max_document_bytes = Some(bytes as u64);
         }
         if let Some(bytes) = self.max_memory {
-            budget.max_memory_bytes = bytes;
+            budget.max_memory_bytes = Some(bytes);
         }
         if let Some(secs) = self.max_cpu_secs {
-            budget.max_cpu_secs = secs;
+            budget.max_cpu_secs = Some(secs);
         }
         if let Some(secs) = self.max_wall_secs {
-            budget.max_wall_secs = secs;
+            budget.max_wall_secs = Some(secs);
         }
         if let Some(bytes) = self.max_output_bytes {
-            budget.max_output_bytes = bytes;
+            budget.max_output_bytes = Some(bytes);
         }
         if let Some(bytes) = self.max_font_bytes {
-            budget.max_font_bytes = bytes;
+            budget.max_font_bytes = Some(bytes);
         }
         if let Some(pages) = self.max_pages {
-            budget.max_pages = pages;
+            budget.max_pages = Some(pages);
         }
         budget.validate()?;
         Ok(budget)
@@ -1057,8 +1055,8 @@ struct AgentCacheCapability {
     maintenance_command: &'static str,
     maintenance_actions: &'static [&'static str],
     key_components: &'static [&'static str],
-    default_max_bytes: u64,
-    default_max_entries: u64,
+    default_max_bytes: Option<u64>,
+    default_max_entries: Option<u64>,
     write_mode: &'static str,
     invalid_entry_behavior: &'static str,
     sandbox_behavior: &'static str,
@@ -1689,45 +1687,13 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
         }
     };
     environment.push((docsight_core::RESOURCE_BUDGET_ENV.to_owned(), budget_json));
-    if cli.ndjson && artifact_handoff.is_none() {
-        match docsight_worker::run_in_sandbox_streaming_with_env(
-            Some(&exe),
-            &sandbox_policy,
-            &raw_args,
-            &environment,
-            io::stdout(),
-            io::stderr(),
-        ) {
-            Ok(output) => {
-                if output.exit_code == 0
-                    && let Some(handoff) = handoff
-                    && let Err(error) = handoff.commit(cli.reporting())
-                {
-                    let exit_code = error.exit_code();
-                    if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                        .is_err()
-                    {
-                        return ExitCode::from(40);
-                    }
-                    return ExitCode::from(exit_code);
-                }
-                return ExitCode::from(output.exit_code);
-            }
-            Err(error) => {
-                let exit_code = error.exit_code();
-                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err()
-                {
-                    return ExitCode::from(40);
-                }
-                return ExitCode::from(exit_code);
-            }
-        }
-    }
-    match docsight_worker::run_in_sandbox_with_env(
+    match docsight_worker::run_in_sandbox_streaming_with_env(
         Some(&exe),
         &sandbox_policy,
         &raw_args,
         &environment,
+        io::stdout(),
+        io::stderr(),
     ) {
         Ok(output) => {
             if let Some(handoff) = handoff
@@ -1753,11 +1719,6 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
                     return ExitCode::from(40);
                 }
                 return ExitCode::from(exit_code);
-            }
-            if io::stdout().write_all(&output.stdout).is_err()
-                || io::stderr().write_all(&output.stderr).is_err()
-            {
-                return ExitCode::from(40);
             }
             ExitCode::from(output.exit_code)
         }
@@ -2672,8 +2633,8 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             maintenance_command: "cache",
             maintenance_actions: cache::CACHE_MAINTENANCE_ACTIONS,
             key_components: cache::CACHE_KEY_COMPONENTS,
-            default_max_bytes: docsight_cache::DEFAULT_CACHE_MAX_BYTES,
-            default_max_entries: docsight_cache::DEFAULT_CACHE_MAX_ENTRIES,
+            default_max_bytes: None,
+            default_max_entries: None,
             write_mode: "atomic_no_clobber",
             invalid_entry_behavior: "quarantine_and_reparse",
             sandbox_behavior: "parent_process_owns_cache",
@@ -3156,8 +3117,7 @@ fn inspect(
             1,
         )?;
         writer.write_meta(&(&source).into())?;
-        let val = serde_json::to_value(&result).map_err(output_serialization_error)?;
-        writer.write_item("inspect", &val)?;
+        writer.write_serializable_item("inspect", &result)?;
         writer.write_warnings(&warnings)?;
         writer.finish()?;
         return Ok(());
@@ -3339,8 +3299,7 @@ fn outline(
         )?;
         writer.write_meta(&(&source).into())?;
         for heading in &headings {
-            let val = serde_json::to_value(heading).map_err(output_serialization_error)?;
-            if !writer.write_item("heading", &val)? {
+            if !writer.write_serializable_item("heading", heading)? {
                 break;
             }
         }
@@ -3475,16 +3434,14 @@ fn page_command(args: PageCommandArgs<'_>) -> Result<(), DocsightError> {
         }
         let mut items_truncated = false;
         for span in &spans {
-            let value = serde_json::to_value(span).map_err(output_serialization_error)?;
-            if !writer.write_item("span", &value)? {
+            if !writer.write_serializable_item("span", span)? {
                 items_truncated = true;
                 break;
             }
         }
         if !items_truncated {
             for overlay in &overlays {
-                let value = serde_json::to_value(overlay).map_err(output_serialization_error)?;
-                if !writer.write_item("overlay", &value)? {
+                if !writer.write_serializable_item("overlay", overlay)? {
                     break;
                 }
             }
@@ -3840,8 +3797,7 @@ fn tables(
         )?;
         writer.write_meta(&(&source).into())?;
         for tbl in &tables {
-            let val = serde_json::to_value(tbl).map_err(output_serialization_error)?;
-            if !writer.write_item("table", &val)? {
+            if !writer.write_serializable_item("table", tbl)? {
                 break;
             }
         }
@@ -3952,25 +3908,16 @@ fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
             &source,
             "table",
             "table",
-            &table_to_json(target, json_semantic_only)?,
+            &table_json(target, json_semantic_only),
             &document.warnings,
             args.limits,
         );
     }
 
-    if args.json {
+    if args.json || args.format == TableFormat::Json {
         return write_single_json(
             &source,
-            &table_to_json(target, json_semantic_only)?,
-            document.warnings.clone(),
-            args.limits,
-        );
-    }
-
-    if args.format == TableFormat::Json {
-        return write_single_json(
-            &source,
-            &table_to_json(target, json_semantic_only)?,
+            &table_json(target, json_semantic_only),
             document.warnings.clone(),
             args.limits,
         );
@@ -3997,6 +3944,75 @@ fn table(args: TableCommandArgs<'_>) -> Result<(), DocsightError> {
     emit_warnings(&document.warnings, args.quiet, args.json_errors)
 }
 
+pub(crate) struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: sha2::Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<(W, String, u64)> {
+        self.inner.flush()?;
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok((self.inner, hex, self.bytes))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes = self.bytes.checked_add(written as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact byte count overflowed u64",
+            )
+        })?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn create_stage_tempfile(target: &Path) -> Result<tempfile::NamedTempFile, DocsightError> {
+    let stage = std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let parent = match stage.as_deref() {
+        Some(dir) => dir,
+        None => target
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    };
+    tempfile::Builder::new()
+        .prefix(".docsight-render-")
+        .tempfile_in(parent)
+        .map_err(|source| DocsightError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })
+}
+
+fn commit_staged_file(target: &Path, temp: tempfile::NamedTempFile) -> Result<(), DocsightError> {
+    docsight_core::artifacts::write_file_group_atomic(vec![(target, temp)])
+}
+
 struct RenderCommandArgs<'a> {
     path: &'a PathBuf,
     password: &'a [u8],
@@ -4010,19 +4026,31 @@ struct RenderCommandArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
 }
 
 fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
-    let source = DocumentSource::open_with_limit(args.path, args.max_document_bytes)?;
+    let source = DocumentSource::open_with_optional_limit(args.path, args.max_document_bytes)?;
     let request = RenderRequest {
         target: args.target,
         dpi: args.dpi,
     };
     let prepared =
         PreparedDocument::open_with_password_and_budget(&source, args.password, args.budget)?;
-    let rendered = render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels)?;
+    let png_temp = create_stage_tempfile(args.out)?;
+    let png_writer = HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, png_temp));
+    let (metadata, warnings, png_writer) =
+        render_prepared_to_writer(&prepared, &request, png_writer)?;
+    let (png_buf, png_sha256, png_bytes) =
+        png_writer.finish().map_err(|source| DocsightError::Io {
+            path: args.out.to_path_buf(),
+            source,
+        })?;
+    let png_temp = png_buf.into_inner().map_err(|err| DocsightError::Io {
+        path: args.out.to_path_buf(),
+        source: err.into_error(),
+    })?;
     let trace = args
         .trace
         .map(|path| {
@@ -4033,12 +4061,20 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
                     max_document_bytes: args.max_document_bytes,
                 },
             )?;
-            if trace.manifest.raster.sha256 != digest_bytes(rendered.png()) {
+            if trace.manifest.raster.sha256 != png_sha256 {
                 return Err(DocsightError::VerificationFailed {
                     message: "rendered PNG does not match its deterministic trace".to_owned(),
                 });
             }
-            let trace_bytes = trace.to_bytes()?;
+            let mut trace_temp = create_stage_tempfile(path)?;
+            let temp_path = trace_temp.path().to_path_buf();
+            let written = trace.write_to_file_with_limits(
+                trace_temp.as_file_mut(),
+                &temp_path,
+                ArtifactLimits {
+                    max_document_bytes: args.max_document_bytes,
+                },
+            )?;
             let output_path = path
                 .to_str()
                 .ok_or_else(|| DocsightError::InvalidArgument {
@@ -4047,13 +4083,8 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
                 .to_owned();
             let output = TraceOutput {
                 output_path,
-                output_sha256: digest_bytes(&trace_bytes),
-                output_bytes: u64::try_from(trace_bytes.len()).map_err(|_| {
-                    DocsightError::ResourceLimit {
-                        resource: "trace artifact bytes".to_owned(),
-                        limit: u64::MAX,
-                    }
-                })?,
+                output_sha256: written.sha256,
+                output_bytes: written.bytes,
                 trace_schema: trace.manifest.schema.clone(),
                 target: trace.manifest.target.clone(),
                 display_list_sha256: trace.manifest.display_list.sha256.clone(),
@@ -4065,24 +4096,24 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
                 pagination_decision_count: trace.manifest.pagination.len(),
                 display_operation_count: trace.manifest.display_list.operations.len(),
             };
-            Ok((path, trace_bytes, output))
+            Ok((path, trace_temp, output))
         })
         .transpose()?;
     if !args.ndjson && !args.json {
-        commit_render_artifacts(args.out, rendered.png(), trace.as_ref())?;
+        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
         let stdout = io::stdout();
         let mut writer = stdout.lock();
         writeln!(
             writer,
             "Rendered page {} at {} DPI to {} ({}x{} px)",
-            rendered.metadata.page,
-            rendered.metadata.dpi,
+            metadata.page,
+            metadata.dpi,
             args.out.display(),
-            rendered.metadata.width_px,
-            rendered.metadata.height_px
+            metadata.width_px,
+            metadata.height_px
         )
         .map_err(stdout_error)?;
-        return emit_warnings(&rendered.warnings, args.quiet, args.json_errors);
+        return emit_warnings(&warnings, args.quiet, args.json_errors);
     }
     #[derive(Serialize)]
     struct RenderResult {
@@ -4105,49 +4136,47 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
             message: "output path must be valid UTF-8 for agent output".to_owned(),
         })?
         .to_owned();
-    let output_sha256 = digest_bytes(rendered.png());
-    let output_bytes =
-        u64::try_from(rendered.png().len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "rendered artifact bytes".to_owned(),
-            limit: u64::MAX,
-        })?;
     let result = RenderResult {
-        page: rendered.metadata.page,
-        dpi: rendered.metadata.dpi,
-        bbox: rendered.metadata.bbox,
-        width_px: rendered.metadata.width_px,
-        height_px: rendered.metadata.height_px,
-        media_type: rendered.metadata.media_type,
+        page: metadata.page,
+        dpi: metadata.dpi,
+        bbox: metadata.bbox,
+        width_px: metadata.width_px,
+        height_px: metadata.height_px,
+        media_type: metadata.media_type,
         output_path,
-        output_sha256,
-        output_bytes,
+        output_sha256: png_sha256,
+        output_bytes: png_bytes,
         trace: trace.as_ref().map(|(_, _, output)| output.clone()),
     };
-    let output = if args.ndjson {
-        build_single_ndjson(
+    if args.ndjson {
+        let mut spool = spool_single_ndjson(
             &source,
             args.command,
             args.command,
             &result,
-            &rendered.warnings,
+            &warnings,
             args.limits,
-        )?
+        )?;
+        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
+        copy_file_to_stdout(&mut spool)
     } else {
-        build_single_json(&source, &result, rendered.warnings.clone(), args.limits)?
-    };
-    commit_render_artifacts(args.out, rendered.png(), trace.as_ref())?;
-    write_stdout_bytes(&output)
+        let output = build_single_json(&source, &result, warnings, args.limits)?;
+        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
+        write_stdout_bytes(&output)
+    }
 }
 
-fn commit_render_artifacts(
+fn commit_staged_render_artifacts(
     output: &Path,
-    png: &[u8],
-    trace: Option<&(&Path, Vec<u8>, TraceOutput)>,
+    png: tempfile::NamedTempFile,
+    trace: Option<(&Path, tempfile::NamedTempFile)>,
 ) -> Result<(), DocsightError> {
-    if let Some((trace_path, trace_bytes, _)) = trace {
-        write_all_group(&[(output, png), (trace_path, trace_bytes.as_slice())])
-    } else {
-        write_all(output, png)
+    match trace {
+        Some((trace_path, trace_temp)) => docsight_core::artifacts::write_file_group_atomic(vec![
+            (output, png),
+            (trace_path, trace_temp),
+        ]),
+        None => commit_staged_file(output, png),
     }
 }
 
@@ -4180,21 +4209,34 @@ struct ContactSheetCommandArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
 }
 
 fn contact_sheet(args: ContactSheetCommandArgs<'_>) -> Result<(), DocsightError> {
-    let source = DocumentSource::open_with_limit(args.path, args.max_document_bytes)?;
-    let sheet = render_contact_sheet_with_password_and_budget(
-        &source,
+    let source = DocumentSource::open_with_optional_limit(args.path, args.max_document_bytes)?;
+    let prepared =
+        PreparedDocument::open_with_password_and_budget(&source, args.password, args.budget)?;
+    let sheet_temp = create_stage_tempfile(args.out)?;
+    let sheet_writer = HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, sheet_temp));
+    let (metadata, warnings, sheet_writer) = contact_sheet_prepared_to_writer(
+        &prepared,
         &ContactSheetRequest {
             pages: args.pages,
             dpi: args.dpi,
         },
-        args.password,
-        args.budget,
+        args.budget.max_contact_sheet_pages,
+        sheet_writer,
     )?;
+    let (sheet_buf, output_sha256, output_bytes) =
+        sheet_writer.finish().map_err(|source| DocsightError::Io {
+            path: args.out.to_path_buf(),
+            source,
+        })?;
+    let sheet_temp = sheet_buf.into_inner().map_err(|err| DocsightError::Io {
+        path: args.out.to_path_buf(),
+        source: err.into_error(),
+    })?;
     let output_path = args
         .out
         .to_str()
@@ -4202,29 +4244,24 @@ fn contact_sheet(args: ContactSheetCommandArgs<'_>) -> Result<(), DocsightError>
             message: "output path must be valid UTF-8 for agent output".to_owned(),
         })?
         .to_owned();
-    let output_bytes =
-        u64::try_from(sheet.png().len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "contact sheet artifact bytes".to_owned(),
-            limit: u64::MAX,
-        })?;
     let result = ContactSheetResult {
-        pages: sheet.metadata.pages.clone(),
-        labels: sheet.metadata.labels.clone(),
-        limits: sheet.metadata.limits,
-        dpi: sheet.metadata.dpi,
-        columns: sheet.metadata.columns,
-        rows: sheet.metadata.rows,
-        width_px: sheet.metadata.width_px,
-        height_px: sheet.metadata.height_px,
-        thumbnail_max_width_px: sheet.metadata.thumbnail_max_width_px,
-        thumbnail_max_height_px: sheet.metadata.thumbnail_max_height_px,
-        media_type: sheet.metadata.media_type,
+        pages: metadata.pages.clone(),
+        labels: metadata.labels.clone(),
+        limits: metadata.limits,
+        dpi: metadata.dpi,
+        columns: metadata.columns,
+        rows: metadata.rows,
+        width_px: metadata.width_px,
+        height_px: metadata.height_px,
+        thumbnail_max_width_px: metadata.thumbnail_max_width_px,
+        thumbnail_max_height_px: metadata.thumbnail_max_height_px,
+        media_type: metadata.media_type,
         output_path,
-        output_sha256: digest_bytes(sheet.png()),
+        output_sha256,
         output_bytes,
     };
     if !args.ndjson && !args.json {
-        sheet.write(args.out)?;
+        commit_staged_file(args.out, sheet_temp)?;
         let stdout = io::stdout();
         let mut writer = stdout.lock();
         writeln!(
@@ -4242,22 +4279,24 @@ fn contact_sheet(args: ContactSheetCommandArgs<'_>) -> Result<(), DocsightError>
             result.height_px
         )
         .map_err(stdout_error)?;
-        return emit_warnings(&sheet.warnings, args.quiet, args.json_errors);
+        return emit_warnings(&warnings, args.quiet, args.json_errors);
     }
-    let output = if args.ndjson {
-        build_single_ndjson(
+    if args.ndjson {
+        let mut spool = spool_single_ndjson(
             &source,
             "contact-sheet",
             "contact-sheet",
             &result,
-            &sheet.warnings,
+            &warnings,
             args.limits,
-        )?
+        )?;
+        commit_staged_file(args.out, sheet_temp)?;
+        copy_file_to_stdout(&mut spool)
     } else {
-        build_single_json(&source, &result, sheet.warnings.clone(), args.limits)?
-    };
-    sheet.write(args.out)?;
-    write_stdout_bytes(&output)
+        let output = build_single_json(&source, &result, warnings, args.limits)?;
+        commit_staged_file(args.out, sheet_temp)?;
+        write_stdout_bytes(&output)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -4291,7 +4330,7 @@ struct BundleArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
 }
 
@@ -4312,30 +4351,26 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
             });
         }
     };
-    let source = DocumentSource::open_with_limit(args.path, args.max_document_bytes)?;
+    let source = DocumentSource::open_with_optional_limit(args.path, args.max_document_bytes)?;
     let request = RenderRequest {
         target,
         dpi: args.dpi,
+    };
+    let artifact_limits = ArtifactLimits {
+        max_document_bytes: args.max_document_bytes,
     };
     let proof = create_proof_bundle_with_password_and_budget(
         &source,
         &request,
         args.include_crop,
         args.password,
-        ArtifactLimits {
-            max_document_bytes: args.max_document_bytes,
-        },
+        artifact_limits,
         args.budget,
     )?;
-    let proof_bytes = proof.to_bytes_with_limits(ArtifactLimits {
-        max_document_bytes: args.max_document_bytes,
-    })?;
-    let output_sha256 = digest_bytes(&proof_bytes);
-    let output_bytes =
-        u64::try_from(proof_bytes.len()).map_err(|_| DocsightError::ResourceLimit {
-            resource: "proof bundle bytes".to_owned(),
-            limit: u64::MAX,
-        })?;
+    let mut bundle_temp = create_stage_tempfile(args.out)?;
+    let temp_path = bundle_temp.path().to_path_buf();
+    let written =
+        proof.write_to_file_with_limits(bundle_temp.as_file_mut(), &temp_path, artifact_limits)?;
     let output_path = args
         .out
         .to_str()
@@ -4356,8 +4391,8 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
     }
     let result = BundleResult {
         output_path,
-        output_sha256,
-        output_bytes,
+        output_sha256: written.sha256,
+        output_bytes: written.bytes,
         target: proof.manifest.trace.target.clone(),
         evidence_count: proof.manifest.evidence.len(),
         crop_included: proof.manifest.crop.is_some(),
@@ -4365,7 +4400,7 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
         trace_raster_sha256: proof.manifest.trace.raster.sha256.clone(),
     };
     if !args.ndjson && !args.json {
-        write_all(args.out, &proof_bytes)?;
+        commit_staged_file(args.out, bundle_temp)?;
         let stdout = io::stdout();
         let mut writer = stdout.lock();
         writeln!(
@@ -4379,25 +4414,27 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
         writeln!(writer, "  Crop included:    {}", result.crop_included).map_err(stdout_error)?;
         return emit_warnings(&proof.manifest.trace.warnings, args.quiet, args.json_errors);
     }
-    let output = if args.ndjson {
-        build_single_ndjson(
+    if args.ndjson {
+        let mut spool = spool_single_ndjson(
             &source,
             "bundle",
             "bundle",
             &result,
             &proof.manifest.trace.warnings,
             args.limits,
-        )?
+        )?;
+        commit_staged_file(args.out, bundle_temp)?;
+        copy_file_to_stdout(&mut spool)
     } else {
-        build_single_json(
+        let output = build_single_json(
             &source,
             &result,
             proof.manifest.trace.warnings.clone(),
             args.limits,
-        )?
-    };
-    write_all(args.out, &proof_bytes)?;
-    write_stdout_bytes(&output)
+        )?;
+        commit_staged_file(args.out, bundle_temp)?;
+        write_stdout_bytes(&output)
+    }
 }
 
 struct ReplayArgs<'a> {
@@ -4409,7 +4446,7 @@ struct ReplayArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
 }
 
 fn replay(args: ReplayArgs<'_>) -> Result<(), DocsightError> {
@@ -4508,7 +4545,7 @@ struct VerifyArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
 }
 
@@ -4590,8 +4627,7 @@ fn images(
         )?;
         writer.write_meta(&(&source).into())?;
         for img in &images {
-            let val = serde_json::to_value(img).map_err(output_serialization_error)?;
-            if !writer.write_item("image", &val)? {
+            if !writer.write_serializable_item("image", img)? {
                 break;
             }
         }
@@ -4673,8 +4709,7 @@ fn links(
         )?;
         writer.write_meta(&(&source).into())?;
         for link in &links {
-            let val = serde_json::to_value(link).map_err(output_serialization_error)?;
-            if !writer.write_item("link", &val)? {
+            if !writer.write_serializable_item("link", link)? {
                 break;
             }
         }
@@ -4756,32 +4791,56 @@ fn write_single_ndjson<T: Serialize>(
     warnings: &[Diagnostic],
     limits: &QueryLimits,
 ) -> Result<(), DocsightError> {
-    let bytes = build_single_ndjson(source, command, item_type, result, warnings, limits)?;
-    write_stdout_bytes(&bytes)
-}
-
-fn build_single_ndjson<T: Serialize>(
-    source: &DocumentSource,
-    command: &str,
-    item_type: &str,
-    result: &T,
-    warnings: &[Diagnostic],
-    limits: &QueryLimits,
-) -> Result<Vec<u8>, DocsightError> {
-    let mut bytes = Vec::new();
+    let stdout = io::stdout();
     let mut writer = NdjsonWriter::new(
-        &mut bytes,
+        stdout.lock(),
         limits.clone(),
         command.to_owned(),
         source.sha256().to_owned(),
         1,
     )?;
     writer.write_meta(&source.into())?;
-    let value = serde_json::to_value(result).map_err(output_serialization_error)?;
-    writer.write_item(item_type, &value)?;
+    writer.write_serializable_item(item_type, result)?;
     writer.write_warnings(warnings)?;
     writer.finish()?;
-    Ok(bytes)
+    Ok(())
+}
+
+fn spool_single_ndjson<T: Serialize>(
+    source: &DocumentSource,
+    command: &str,
+    item_type: &str,
+    result: &T,
+    warnings: &[Diagnostic],
+    limits: &QueryLimits,
+) -> Result<std::fs::File, DocsightError> {
+    let mut file = docsight_core::artifacts::anonymous_temp_file()?;
+    {
+        let mut writer = NdjsonWriter::new(
+            io::BufWriter::with_capacity(64 * 1024, &mut file),
+            limits.clone(),
+            command.to_owned(),
+            source.sha256().to_owned(),
+            1,
+        )?;
+        writer.write_meta(&source.into())?;
+        writer.write_serializable_item(item_type, result)?;
+        writer.write_warnings(warnings)?;
+        writer.finish()?;
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<ndjson-spool>"),
+            source,
+        })?;
+    Ok(file)
+}
+
+fn copy_file_to_stdout(file: &mut std::fs::File) -> Result<(), DocsightError> {
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    io::copy(file, &mut writer).map_err(stdout_error)?;
+    writer.flush().map_err(stdout_error)
 }
 
 fn write_envelope_mode<T: Serialize>(
@@ -4812,7 +4871,7 @@ fn emit_warnings(
     }
     let stderr = io::stderr();
     let mut writer = stderr.lock();
-    for warning in &docsight_agent::consolidate_warnings(warnings.to_vec()) {
+    for warning in &docsight_agent::consolidate_warnings(warnings) {
         if json_errors {
             let val = serde_json::json!({
                 "schema": docsight_agent::AGENT_SCHEMA,
@@ -4952,7 +5011,10 @@ pub(crate) fn parse_page_range(raw: &str) -> Result<PageRange, String> {
     PageRange::new(start, end).map_err(|error| error.to_string())
 }
 
-pub(crate) fn parse_contact_sheet_pages(raw: &str, max_pages: usize) -> Result<Vec<u32>, String> {
+pub(crate) fn parse_contact_sheet_pages(
+    raw: &str,
+    max_pages: Option<usize>,
+) -> Result<Vec<u32>, String> {
     let mut pages = Vec::new();
     for item in raw.split(',') {
         let item = item.trim();
@@ -4983,8 +5045,10 @@ pub(crate) fn parse_contact_sheet_pages(raw: &str, max_pages: usize) -> Result<V
         let next_count = current_count
             .checked_add(count)
             .ok_or_else(|| "contact sheet page selection is too large".to_owned())?;
-        if next_count > max_pages as u64 {
-            return Err(format!("contact sheet accepts at most {max_pages} pages"));
+        if let Some(limit) = max_pages
+            && next_count > limit as u64
+        {
+            return Err(format!("contact sheet accepts at most {limit} pages"));
         }
         for page in start..=end {
             pages.push(page);
@@ -5168,7 +5232,7 @@ struct FindNdjsonSummary {
 
 fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
-    let (document, search_index) = args.loader.load_with_search_index(&source)?;
+    let (document, search_reader) = args.loader.load_with_search_reader(&source)?;
     let request = FindRequest {
         pattern: args.pattern.to_owned(),
         mode: if args.regex {
@@ -5186,9 +5250,9 @@ fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
 
     if args.ndjson {
         let max_matches = args.loader.budget().max_find_matches;
-        let summary = match search_index.as_ref() {
-            Some(index) => {
-                find_summary_with_index_with_limit(&document, &request, index, max_matches)?
+        let summary = match search_reader.as_ref() {
+            Some(reader) => {
+                find_summary_with_reader_with_limit(&document, &request, reader, max_matches)?
             }
             None => find_summary_with_limit(&document, &request, max_matches)?,
         };
@@ -5226,12 +5290,12 @@ fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
             skip_matches
         };
         let on_match = |matched| writer.write_serializable_item("find.match", &matched);
-        match search_index.as_ref() {
-            Some(index) => {
-                find_with_index_streaming_with_limit(
+        match search_reader.as_ref() {
+            Some(reader) => {
+                find_with_reader_streaming_with_limit(
                     &document,
                     &request,
-                    index,
+                    reader,
                     skip_matches,
                     max_matches,
                     on_match,
@@ -5252,9 +5316,9 @@ fn find_command(args: FindArgs<'_>) -> Result<(), DocsightError> {
         return Ok(());
     }
 
-    let bounded_matches = Some(args.loader.budget().bounded_find_matches());
-    let result = match search_index.as_ref() {
-        Some(index) => find_with_index_and_limit(&document, &request, index, bounded_matches)?,
+    let bounded_matches = args.loader.budget().bounded_find_matches();
+    let result = match search_reader.as_ref() {
+        Some(reader) => find_with_reader_and_limit(&document, &request, reader, bounded_matches)?,
         None => find_with_limit(&document, &request, bounded_matches)?,
     };
     let warnings = document.warnings;
@@ -5334,9 +5398,9 @@ struct QueryArgs<'a> {
 
 fn query(args: QueryArgs<'_>) -> Result<(), DocsightError> {
     let source = args.loader.open_source(args.path)?;
-    let (document, spatial_index) = args.loader.load_with_spatial_index(&source)?;
-    let execution = match spatial_index.as_ref() {
-        Some(index) => execute_spatial_query_with_index(&document, args.expression, index)?,
+    let (document, spatial_reader) = args.loader.load_with_spatial_reader(&source)?;
+    let execution = match spatial_reader.as_ref() {
+        Some(reader) => execute_spatial_query_with_reader(&document, args.expression, reader)?,
         None => execute_spatial_query(&document, args.expression)?,
     };
     let mut warnings = document.warnings;
@@ -5355,23 +5419,19 @@ fn query(args: QueryArgs<'_>) -> Result<(), DocsightError> {
             1 + result.matches.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(QueryNdjsonSummary {
+        let summary = QueryNdjsonSummary {
             query: result.query.clone(),
             total_matches: result.total_matches,
             geometry_unavailable_objects: result.geometry_unavailable_objects,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("query.summary", &summary)? {
+        };
+        if !writer.write_serializable_item("query.summary", &summary)? {
             writer.write_warnings(&warnings)?;
             writer.finish()?;
             return Ok(());
         }
-        {
-            for item in &result.matches {
-                let item = serde_json::to_value(item).map_err(output_serialization_error)?;
-                if !writer.write_item("query.match", &item)? {
-                    break;
-                }
+        for item in &result.matches {
+            if !writer.write_serializable_item("query.match", item)? {
+                break;
             }
         }
         writer.write_warnings(&warnings)?;
@@ -5458,24 +5518,20 @@ fn overview(args: OverviewArgs<'_>) -> Result<(), DocsightError> {
             1 + result.landmarks.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(OverviewNdjsonSummary {
+        let summary = OverviewNdjsonSummary {
             format: result.format,
             page_count: result.page_count,
             counts: result.counts.clone(),
             total_landmarks: result.total_landmarks,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("overview.summary", &summary)? {
+        };
+        if !writer.write_serializable_item("overview.summary", &summary)? {
             writer.write_warnings(&document.warnings)?;
             writer.finish()?;
             return Ok(());
         }
-        {
-            for landmark in &result.landmarks {
-                let item = serde_json::to_value(landmark).map_err(output_serialization_error)?;
-                if !writer.write_item("overview.landmark", &item)? {
-                    break;
-                }
+        for landmark in &result.landmarks {
+            if !writer.write_serializable_item("overview.landmark", landmark)? {
+                break;
             }
         }
         writer.write_warnings(&document.warnings)?;
@@ -5585,27 +5641,26 @@ fn focus(args: FocusArgs<'_>) -> Result<(), DocsightError> {
             1 + result.objects.len() + result.visual_references.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(FocusNdjsonSummary {
+        let summary = FocusNdjsonSummary {
             target: result.target.clone(),
             scope_pages: result.scope_pages.clone(),
             total_objects: result.total_objects,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("focus.summary", &summary)? {
+        };
+        if !writer.write_serializable_item("focus.summary", &summary)? {
             writer.write_warnings(&document.warnings)?;
             writer.finish()?;
             return Ok(());
         }
-        {
-            for item in &result.objects {
-                let item = serde_json::to_value(item).map_err(output_serialization_error)?;
-                if !writer.write_item("focus.object", &item)? {
-                    break;
-                }
+        let mut focus_truncated = false;
+        for item in &result.objects {
+            if !writer.write_serializable_item("focus.object", item)? {
+                focus_truncated = true;
+                break;
             }
+        }
+        if !focus_truncated {
             for item in &result.visual_references {
-                let item = serde_json::to_value(item).map_err(output_serialization_error)?;
-                if !writer.write_item("focus.visual_reference", &item)? {
+                if !writer.write_serializable_item("focus.visual_reference", item)? {
                     break;
                 }
             }
@@ -5728,20 +5783,18 @@ fn peek(args: PeekArgs<'_>) -> Result<(), DocsightError> {
             1 + result.objects.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(PeekNdjsonSummary {
+        let summary = PeekNdjsonSummary {
             target: result.target.clone(),
             scope_pages: result.scope_pages.clone(),
             total_objects: result.total_objects,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("peek.summary", &summary)? {
+        };
+        if !writer.write_serializable_item("peek.summary", &summary)? {
             writer.write_warnings(&document.warnings)?;
             writer.finish()?;
             return Ok(());
         }
         for object in &result.objects {
-            let value = serde_json::to_value(object).map_err(output_serialization_error)?;
-            if !writer.write_item("peek.object", &value)? {
+            if !writer.write_serializable_item("peek.object", object)? {
                 break;
             }
         }
@@ -5825,20 +5878,18 @@ fn resolve(args: ResolveArgs<'_>) -> Result<(), DocsightError> {
             1 + result.candidates.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(ResolveNdjsonSummary {
+        let summary = ResolveNdjsonSummary {
             query: result.query.clone(),
             status: result.status,
             total_candidates: result.total_candidates,
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("resolve.summary", &summary)? {
+        };
+        if !writer.write_serializable_item("resolve.summary", &summary)? {
             writer.write_warnings(&document.warnings)?;
             writer.finish()?;
             return Ok(());
         }
         for candidate in &result.candidates {
-            let value = serde_json::to_value(candidate).map_err(output_serialization_error)?;
-            if !writer.write_item("resolve.candidate", &value)? {
+            if !writer.write_serializable_item("resolve.candidate", candidate)? {
                 break;
             }
         }
@@ -6043,22 +6094,20 @@ fn context(args: ContextArgs<'_>) -> Result<(), DocsightError> {
             1 + result.candidates.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let summary = serde_json::to_value(ContextResult {
+        let summary = ContextResult {
             status: result.status,
             selection: result.selection.clone(),
             context: result.context.clone(),
             total_candidates: result.total_candidates,
             candidates: Vec::new(),
-        })
-        .map_err(output_serialization_error)?;
-        if !writer.write_item("context", &summary)? {
+        };
+        if !writer.write_serializable_item("context", &summary)? {
             writer.write_warnings(&warnings)?;
             writer.finish()?;
             return Ok(());
         }
         for candidate in &result.candidates {
-            let value = serde_json::to_value(candidate).map_err(output_serialization_error)?;
-            if !writer.write_item("context.candidate", &value)? {
+            if !writer.write_serializable_item("context.candidate", candidate)? {
                 break;
             }
         }
@@ -6351,7 +6400,7 @@ struct DiffCommandArgs<'a> {
     limits: &'a QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
 }
 
@@ -6399,19 +6448,19 @@ impl<'a> From<&'a VisualDiff> for DiffNdjsonVisualSummary<'a> {
 }
 
 fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
-    let source_before = DocumentSource::open_with_limit(args.before, args.max_document_bytes)?;
-    let source_after = DocumentSource::open_with_limit(args.after, args.max_document_bytes)?;
-    let mut diff_result = diff_documents_with_passwords_and_budget(
+    let source_before =
+        DocumentSource::open_with_optional_limit(args.before, args.max_document_bytes)?;
+    let source_after =
+        DocumentSource::open_with_optional_limit(args.after, args.max_document_bytes)?;
+    let diff_result = diff_documents_with_passwords_budget_and_dir(
         &source_before,
         &source_after,
         &args.options,
         args.password_before,
         args.password_after,
         args.budget,
+        args.out_dir,
     )?;
-    let visual_files = args
-        .out_dir
-        .map(|_| take_visual_diff_files(&mut diff_result));
 
     if args.ndjson {
         let visual_items = match &diff_result.visual {
@@ -6452,39 +6501,40 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
             expected_items,
         )?;
         writer.write_meta(&(&source_after).into())?;
-        let summary_val = serde_json::to_value(DiffNdjsonSummary {
+        let summary_record = DiffNdjsonSummary {
             summary: &diff_result.summary,
             before_document: &diff_result.before_document,
             after_document: &diff_result.after_document,
-        })
-        .map_err(output_serialization_error)?;
-        writer.write_item("diff.summary", &summary_val)?;
+        };
+        writer.write_serializable_item("diff.summary", &summary_record)?;
+        let mut truncated = false;
         if let Some(visual) = &diff_result.visual {
-            let visual_summary = serde_json::to_value(DiffNdjsonVisualSummary::from(visual))
-                .map_err(output_serialization_error)?;
-            writer.write_item("diff.visual", &visual_summary)?;
+            let visual_summary = DiffNdjsonVisualSummary::from(visual);
+            writer.write_serializable_item("diff.visual", &visual_summary)?;
             for page in &visual.page_diffs {
-                let page_value = serde_json::to_value(page).map_err(output_serialization_error)?;
-                if !writer.write_item("diff.visual.page", &page_value)? {
+                if !writer.write_serializable_item("diff.visual.page", page)? {
+                    truncated = true;
                     break;
                 }
             }
         }
-        for record in &diff_result.semantic.lineage {
-            let record_val = serde_json::to_value(record).map_err(output_serialization_error)?;
-            if !writer.write_item("diff.lineage", &record_val)? {
-                break;
+        if !truncated {
+            for record in &diff_result.semantic.lineage {
+                if !writer.write_serializable_item("diff.lineage", record)? {
+                    truncated = true;
+                    break;
+                }
             }
         }
-        for record in &diff_result.semantic.records {
-            let record_val = serde_json::to_value(record).map_err(output_serialization_error)?;
-            if !writer.write_item("diff.semantic", &record_val)? {
-                break;
+        if !truncated {
+            for record in &diff_result.semantic.records {
+                if !writer.write_serializable_item("diff.semantic", record)? {
+                    break;
+                }
             }
         }
         writer.write_warnings(&diff_result.warnings)?;
         writer.finish()?;
-        publish_visual_diff(args.out_dir, visual_files.as_ref())?;
         return Ok(());
     }
 
@@ -6495,11 +6545,9 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
             diff_result.warnings.clone(),
             args.limits,
         )?;
-        publish_visual_diff(args.out_dir, visual_files.as_ref())?;
         return write_stdout_bytes(&output);
     }
 
-    publish_visual_diff(args.out_dir, visual_files.as_ref())?;
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     writeln!(writer, "{}", diff_result.summary.format_summary()).map_err(stdout_error)?;
@@ -6535,33 +6583,6 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
     emit_warnings(&diff_result.warnings, args.quiet, args.json_errors)
 }
 
-fn take_visual_diff_files(
-    result: &mut docsight_diff::DocumentDiffResult,
-) -> BTreeMap<String, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    if let Some(visual) = result.visual.as_mut() {
-        for page in &mut visual.page_diffs {
-            if let Some(bytes) = page.diff_png.take()
-                && let Some(artifact) = page.artifact.as_ref()
-            {
-                files.insert(artifact.relative_path.clone(), bytes);
-            }
-        }
-    }
-    files
-}
-
-fn publish_visual_diff(
-    out_dir: Option<&Path>,
-    files: Option<&BTreeMap<String, Vec<u8>>>,
-) -> Result<(), DocsightError> {
-    match (out_dir, files) {
-        (Some(out_dir), Some(files)) => write_directory_atomic(out_dir, files),
-        (Some(out_dir), None) => write_directory_atomic(out_dir, &BTreeMap::new()),
-        (None, _) => Ok(()),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct FingerprintRecord {
     file_sha256: String,
@@ -6581,9 +6602,9 @@ fn fingerprint(
     limits: &QueryLimits,
     quiet: bool,
     json_errors: bool,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
 ) -> Result<(), DocsightError> {
-    let source = DocumentSource::open_with_limit(path, max_document_bytes)?;
+    let source = DocumentSource::open_with_optional_limit(path, max_document_bytes)?;
     let fingerprint = reproduction_fingerprint(&source)?;
     let record = FingerprintRecord {
         file_sha256: source.sha256().to_owned(),
@@ -6652,10 +6673,10 @@ fn object_evidence(
         loader.budget(),
     )?;
     let render_fingerprint =
-        match render_prepared(&prepared, &request, RenderOutputMode::PngAndPixels) {
-            Ok(rendered) => {
-                warnings.extend(rendered.warnings.iter().cloned());
-                Some(digest_bytes(rendered.png()))
+        match render_prepared_to_writer(&prepared, &request, HashingWriter::new(io::sink())) {
+            Ok((_, rendered_warnings, hasher)) => {
+                warnings.extend(rendered_warnings);
+                hasher.finish().ok().map(|(_, hex, _)| hex)
             }
             Err(error) => {
                 let error_code = error.diagnostic().code;
@@ -6684,7 +6705,7 @@ fn object_evidence(
     Ok(ObjectEvidence {
         source,
         record,
-        warnings: docsight_agent::consolidate_warnings(warnings),
+        warnings: docsight_agent::consolidate_warnings(&warnings),
     })
 }
 
@@ -6808,12 +6829,9 @@ fn coverage(args: CoverageArgs<'_>) -> Result<(), DocsightError> {
             1 + report.pages.len(),
         )?;
         writer.write_meta(&(&source).into())?;
-        let global_val =
-            serde_json::to_value(&report.global).map_err(output_serialization_error)?;
-        writer.write_item("coverage.global", &global_val)?;
+        writer.write_serializable_item("coverage.global", &report.global)?;
         for page_cov in &report.pages {
-            let page_val = serde_json::to_value(page_cov).map_err(output_serialization_error)?;
-            if !writer.write_item("coverage.page", &page_val)? {
+            if !writer.write_serializable_item("coverage.page", page_cov)? {
                 break;
             }
         }
@@ -6956,9 +6974,9 @@ fn hit(args: HitArgs<'_>) -> Result<(), DocsightError> {
     };
 
     let source = args.loader.open_source(args.path)?;
-    let (doc, spatial_index) = args.loader.load_with_spatial_index(&source)?;
-    let result = match spatial_index.as_ref() {
-        Some(index) => docsight_render::hit_test_with_index(&doc, args.page, &query, index)?,
+    let (doc, spatial_reader) = args.loader.load_with_spatial_reader(&source)?;
+    let result = match spatial_reader.as_ref() {
+        Some(reader) => docsight_render::hit_test_with_reader(&doc, args.page, &query, reader)?,
         None => docsight_render::hit_test(&doc, args.page, &query)?,
     };
 

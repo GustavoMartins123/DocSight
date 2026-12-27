@@ -14,16 +14,18 @@ use docsight_core::{
 use docsight_render::HitQuery;
 use docsight_search::{FindMode, FindRequest, PageRange, SemanticKind, execute_spatial_query};
 use docsight_tables::{
-    table_to_csv, table_to_html, table_to_json, table_to_markdown, table_to_tsv,
+    write_table_csv, write_table_html, write_table_json, write_table_markdown, write_table_tsv,
 };
-use ipc::{FrameLimits, WorkerReply, WorkerRequest, WorkerResponseHeader, WorkerStats};
+use ipc::{FrameLimits, WorkerReplyHeader, WorkerRequest, WorkerResponseHeader, WorkerStats};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use session_cache::{SessionCache, SessionCacheKey};
+use sha2::Digest;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,10 +66,37 @@ struct JsonRpcResponse {
     error: Option<JsonRpcError>,
 }
 
+enum ToolValue {
+    Json(Value),
+    Raw(Box<RawValue>),
+}
+
+struct StagedArtifact {
+    file: tempfile::NamedTempFile,
+    len: u64,
+    sha256: String,
+}
+
 struct ToolOutput {
-    value: Value,
+    value: ToolValue,
     diagnostics: Vec<Diagnostic>,
-    artifact: Option<Vec<u8>>,
+    artifact: Option<StagedArtifact>,
+}
+
+struct CapturedStderr {
+    file: Option<tempfile::NamedTempFile>,
+    sha256: String,
+    truncated: bool,
+    capture_error: Option<DocsightError>,
+}
+
+fn empty_captured_stderr() -> CapturedStderr {
+    CapturedStderr {
+        file: None,
+        sha256: crate::digest_bytes(b""),
+        truncated: false,
+        capture_error: None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -98,20 +127,38 @@ struct WorkerAffinity {
     executable: PathBuf,
 }
 
+struct ReceivePlan {
+    limits: FrameLimits,
+    write_root: Option<PathBuf>,
+    wants_inline: bool,
+}
+
+struct ReceivedArtifact {
+    staged_file: Option<tempfile::NamedTempFile>,
+    inline_bytes: Option<Vec<u8>>,
+}
+
+struct ReceivedReply {
+    reply: WorkerReplyHeader,
+    artifact: ReceivedArtifact,
+}
+
 struct WarmWorker {
     affinity: WorkerAffinity,
     session: docsight_worker::IsolatedSession,
     write_tx: SyncSender<(Vec<u8>, FrameLimits)>,
     write_done_rx: mpsc::Receiver<Result<(), DocsightError>>,
-    req_tx: SyncSender<FrameLimits>,
-    reply_rx: mpsc::Receiver<Result<WorkerReply, DocsightError>>,
+    req_tx: SyncSender<ReceivePlan>,
+    reply_rx: mpsc::Receiver<Result<ReceivedReply, DocsightError>>,
     tx_thread: Option<JoinHandle<()>>,
     rx_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+    stderr_thread: Option<JoinHandle<CapturedStderr>>,
 }
 
 impl WarmWorker {
-    fn terminate_and_collect_stderr(mut self) -> (Vec<u8>, Result<Option<u8>, DocsightError>) {
+    fn terminate_and_collect_stderr(
+        mut self,
+    ) -> (CapturedStderr, Result<Option<u8>, DocsightError>) {
         drop(self.write_tx);
         drop(self.req_tx);
         let exit_result = self.session.terminate_with_exit_status();
@@ -125,21 +172,24 @@ impl WarmWorker {
                 .join()
                 .map_err(|_| worker_io_panic("isolated MCP reply reader panicked"))
         });
-        let (stderr, stderr_err) = match self.stderr_thread.take() {
+        let (mut stderr, stderr_err) = match self.stderr_thread.take() {
             Some(handle) => match handle.join() {
-                Ok(bytes) => (bytes, None),
+                Ok(captured) => (captured, None),
                 Err(_) => (
-                    Vec::new(),
+                    empty_captured_stderr(),
                     Some(worker_io_panic("isolated MCP stderr reader panicked")),
                 ),
             },
-            None => (Vec::new(), None),
+            None => (empty_captured_stderr(), None),
         };
         let mut combined = exit_result;
         for join_result in [tx_join, rx_join].into_iter().flatten() {
             if let Err(join_err) = join_result {
                 combined = combine_exit_error(combined, join_err);
             }
+        }
+        if let Some(err) = stderr.capture_error.take() {
+            combined = combine_exit_error(combined, err);
         }
         if let Some(err) = stderr_err {
             combined = combine_exit_error(combined, err);
@@ -152,7 +202,7 @@ impl WarmWorker {
         drop(self.req_tx);
         let wait_result = self
             .session
-            .wait_and_cleanup(WORKER_GRACEFUL_SHUTDOWN_TIMEOUT)
+            .wait_and_cleanup(Some(WORKER_GRACEFUL_SHUTDOWN_TIMEOUT))
             .map(|_| ());
         let mut combined = wait_result;
         for (handle, label) in [
@@ -169,14 +219,24 @@ impl WarmWorker {
                 };
             }
         }
-        if let Some(handle) = self.stderr_thread.take()
-            && handle.join().is_err()
-        {
-            let err = worker_io_panic("isolated MCP stderr reader panicked");
-            combined = match combined {
-                Ok(()) => Err(err),
-                Err(primary) => Err(combine_cleanup_error(primary, err)),
-            };
+        if let Some(handle) = self.stderr_thread.take() {
+            match handle.join() {
+                Ok(mut captured) => {
+                    if let Some(err) = captured.capture_error.take() {
+                        combined = match combined {
+                            Ok(()) => Err(err),
+                            Err(primary) => Err(combine_cleanup_error(primary, err)),
+                        };
+                    }
+                }
+                Err(_) => {
+                    let err = worker_io_panic("isolated MCP stderr reader panicked");
+                    combined = match combined {
+                        Ok(()) => Err(err),
+                        Err(primary) => Err(combine_cleanup_error(primary, err)),
+                    };
+                }
+            }
         }
         combined
     }
@@ -225,10 +285,10 @@ impl WorkerPool {
         }
     }
 
-    fn recycle_active(&mut self) -> (Vec<u8>, Result<Option<u8>, DocsightError>) {
+    fn recycle_active(&mut self) -> (CapturedStderr, Result<Option<u8>, DocsightError>) {
         match self.active.take() {
             Some(worker) => worker.terminate_and_collect_stderr(),
-            None => (Vec::new(), Ok(None)),
+            None => (empty_captured_stderr(), Ok(None)),
         }
     }
 
@@ -351,15 +411,45 @@ impl WorkerPool {
                 });
             }
         };
-        let (req_tx, req_rx) = sync_channel::<FrameLimits>(1);
-        let (reply_tx, reply_rx) = sync_channel::<Result<WorkerReply, DocsightError>>(1);
+        let (req_tx, req_rx) = sync_channel::<ReceivePlan>(1);
+        let (reply_tx, reply_rx) = sync_channel::<Result<ReceivedReply, DocsightError>>(1);
         let rx_thread = match std::thread::Builder::new()
             .name("docsight-mcp-rx".to_owned())
             .spawn(move || {
                 let mut stdout = stdout;
-                while let Ok(limits) = req_rx.recv() {
-                    let reply = ipc::read_reply(&mut stdout, limits);
-                    if reply_tx.send(reply).is_err() {
+                while let Ok(plan) = req_rx.recv() {
+                    let mut staged_file: Option<tempfile::NamedTempFile> = None;
+                    let mut inline_bytes: Option<Vec<u8>> = None;
+                    let result = ipc::read_reply_streaming(&mut stdout, plan.limits, |chunk| {
+                        if plan.write_root.is_none() && !plan.wants_inline {
+                            return Err(security::usage(
+                                "isolated MCP worker sent unexpected artifact bytes",
+                            ));
+                        }
+                        if let Some(root) = plan.write_root.as_deref() {
+                            if staged_file.is_none() {
+                                staged_file =
+                                    Some(tempfile::NamedTempFile::new_in(root).map_err(io_error)?);
+                            }
+                            if let Some(file) = staged_file.as_mut() {
+                                file.write_all(chunk).map_err(io_error)?;
+                            }
+                        }
+                        if plan.wants_inline {
+                            inline_bytes
+                                .get_or_insert_with(Vec::new)
+                                .extend_from_slice(chunk);
+                        }
+                        Ok(())
+                    })
+                    .map(|reply| ReceivedReply {
+                        reply,
+                        artifact: ReceivedArtifact {
+                            staged_file,
+                            inline_bytes,
+                        },
+                    });
+                    if reply_tx.send(result).is_err() {
                         break;
                     }
                 }
@@ -386,13 +476,10 @@ impl WorkerPool {
                 });
             }
         };
-        let stderr_limit = affinity
-            .sandbox_policy
-            .max_output_bytes
-            .min(8 * 1024 * 1024);
+        let stderr_limit = affinity.sandbox_policy.max_output_bytes;
         let stderr_thread = match std::thread::Builder::new()
             .name("docsight-mcp-stderr".to_owned())
-            .spawn(move || drain_bounded_stderr(stderr, stderr_limit))
+            .spawn(move || drain_stderr(stderr, stderr_limit))
         {
             Ok(handle) => handle,
             Err(error) => {
@@ -486,11 +573,27 @@ impl WorkerPool {
             has_credentials,
         };
         let mut request_bytes = security::BoundedBytes::new(frame_limits.max_request_bytes);
-        serde_json::to_writer(&mut request_bytes, &request).map_err(|_| {
-            security::limit("MCP request bytes", frame_limits.max_request_bytes as u64)
-        })?;
+        if let Err(error) = serde_json::to_writer(&mut request_bytes, &request) {
+            if request_bytes.exceeded()
+                && let Some(limit) = frame_limits.max_request_bytes
+            {
+                return Err(security::limit("MCP request bytes", limit as u64));
+            }
+            return Err(serialization_error(error));
+        }
         let payload = request_bytes.finish();
-        let timeout = Duration::from_secs(policy.limits.wall_timeout_secs);
+        let timeout = policy.limits.wall_timeout_secs.map(Duration::from_secs);
+        let wants_inline = call.name == "render_crop"
+            && call
+                .arguments
+                .get("inline_image")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let receive_plan = ReceivePlan {
+            limits: frame_limits,
+            write_root: destination.as_ref().and_then(|_| policy.write_root.clone()),
+            wants_inline,
+        };
         let worker_pid = match self.active.as_ref() {
             Some(worker) => worker.session.pid(),
             None => {
@@ -508,17 +611,17 @@ impl WorkerPool {
                 &worker.req_tx,
                 &worker.reply_rx,
                 payload,
-                frame_limits,
+                receive_plan,
                 timeout,
                 policy.limits.wall_timeout_secs,
             ),
             None => unreachable_worker_error(),
         };
 
-        let reply = match exchange_result {
+        let received = match exchange_result {
             Ok(reply) => reply,
             Err(error) => {
-                let (stderr, exit_result) = self.recycle_active();
+                let (mut stderr, exit_result) = self.recycle_active();
                 self.emit_trace(json!({
                     "event": "mcp_worker_call",
                     "tool": call.name,
@@ -542,21 +645,22 @@ impl WorkerPool {
                     });
                 }
                 let _ = exit_result?;
-                if let Some(response) = decode_worker_stderr_error(id, &stderr)? {
+                if let Some(response) = decode_worker_stderr_error(id, &mut stderr)? {
                     return response_bytes(&response, policy.limits.max_response_bytes);
                 }
+                let truncation_note = if stderr.truncated { " (truncated)" } else { "" };
                 return Err(DocsightError::BackendFailure {
                     backend: "mcp-worker".to_owned(),
                     message: format!(
-                        "{error}; stderr sha256 {}; no result or artifact was accepted",
-                        crate::digest_bytes(&stderr)
+                        "{error}; stderr sha256 {}{truncation_note}; no result or artifact was accepted",
+                        stderr.sha256
                     ),
                 });
             }
         };
 
-        match reply {
-            WorkerReply::Error {
+        match received.reply {
+            WorkerReplyHeader::Error {
                 record,
                 stats,
                 wire_bytes,
@@ -584,35 +688,27 @@ impl WorkerPool {
                     policy.limits.max_response_bytes,
                 )?)
             }
-            WorkerReply::Output {
+            WorkerReplyHeader::Output {
                 header,
-                artifact,
+                artifact_bytes,
+                artifact_sha256,
                 wire_bytes,
             } => {
                 let has_out = destination.is_some();
-                let wants_inline = call.name == "render_crop"
-                    && call
-                        .arguments
-                        .get("inline_image")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                if (has_out || wants_inline) != artifact.is_some() {
+                let artifact_present = header.artifact_len.is_some();
+                if (has_out || wants_inline) != artifact_present {
                     return Err(self.fail_and_recycle(security::usage(
                         "isolated MCP artifact presence does not match the requested tool",
                     )));
                 }
-                let artifact_bytes = artifact.as_ref().map_or(0_u64, |bytes| bytes.len() as u64);
                 let inline_image_b64 = if wants_inline {
                     if !policy.allow_inline_images {
                         return Err(self.fail_and_recycle(security::denied("inline images")));
                     }
-                    let bytes = match artifact.as_ref() {
-                        Some(bytes) => bytes,
-                        None => {
-                            return Err(self.fail_and_recycle(security::usage(
-                                "missing isolated MCP inline image artifact",
-                            )));
-                        }
+                    let Some(bytes) = received.artifact.inline_bytes.as_deref() else {
+                        return Err(self.fail_and_recycle(security::usage(
+                            "missing isolated MCP inline image artifact",
+                        )));
                     };
                     if let Some(max_inline) = policy.max_inline_image_bytes
                         && bytes.len() as u64 > max_inline
@@ -624,14 +720,13 @@ impl WorkerPool {
                             policy.limits.max_response_bytes,
                         );
                     }
-                    if bytes.len() as u64 > policy.limits.max_artifact_bytes {
+                    if let Some(max_artifact) = policy.limits.max_artifact_bytes
+                        && bytes.len() as u64 > max_artifact
+                    {
                         self.recycle_gracefully()?;
                         return bounded_tool_error_bytes(
                             id.clone(),
-                            &security::limit(
-                                "MCP artifact bytes",
-                                policy.limits.max_artifact_bytes,
-                            ),
+                            &security::limit("MCP artifact bytes", max_artifact),
                             policy.limits.max_response_bytes,
                         );
                     }
@@ -639,9 +734,12 @@ impl WorkerPool {
                 } else {
                     None
                 };
-                let response =
-                    tool_success_compact(id.clone(), &header, inline_image_b64.as_deref())?;
-                let encoded = match response_bytes(&response, policy.limits.max_response_bytes) {
+                let encoded = match tool_success_compact_bytes(
+                    id,
+                    &header,
+                    inline_image_b64.as_deref(),
+                    policy.limits.max_response_bytes,
+                ) {
                     Ok(bytes) => bytes,
                     Err(error @ DocsightError::ResourceLimit { .. }) => {
                         self.recycle_gracefully()?;
@@ -656,28 +754,22 @@ impl WorkerPool {
                     }
                 };
                 if let Some(destination) = destination {
-                    let bytes = match artifact.as_ref() {
-                        Some(bytes) => bytes,
-                        None => {
-                            return Err(self.fail_and_recycle(security::usage(
-                                "missing isolated MCP artifact",
-                            )));
-                        }
-                    };
-                    if bytes.len() as u64 > policy.limits.max_artifact_bytes {
+                    if let Some(max_artifact) = policy.limits.max_artifact_bytes
+                        && artifact_bytes > max_artifact
+                    {
                         return Err(self.fail_and_recycle(security::limit(
                             "MCP artifact bytes",
-                            policy.limits.max_artifact_bytes,
+                            max_artifact,
                         )));
                     }
-                    let value: Value = match serde_json::from_str(&header.value_json) {
+                    let value: Value = match serde_json::from_str(header.value_json.get()) {
                         Ok(value) => value,
                         Err(error) => {
                             return Err(self.fail_and_recycle(serialization_error(error)));
                         }
                     };
-                    if value["output_sha256"].as_str() != Some(crate::digest_bytes(bytes).as_str())
-                        || value["output_bytes"].as_u64() != Some(bytes.len() as u64)
+                    if value["output_sha256"].as_str() != artifact_sha256.as_deref()
+                        || value["output_bytes"].as_u64() != Some(artifact_bytes)
                         || value["output_path"].as_str()
                             != Some(security::path_string(&destination)?.as_str())
                     {
@@ -686,12 +778,21 @@ impl WorkerPool {
                         )));
                     }
                     policy.output_path(&security::path_string(&destination)?)?;
-                    let root = policy
-                        .write_root
-                        .as_ref()
-                        .ok_or_else(|| security::denied("artifact writes"))?;
-                    let mut pending = tempfile::NamedTempFile::new_in(root).map_err(io_error)?;
-                    pending.write_all(bytes).map_err(io_error)?;
+                    let pending = match received.artifact.staged_file {
+                        Some(file) => file,
+                        None if artifact_bytes == 0 => {
+                            let root = policy
+                                .write_root
+                                .as_ref()
+                                .ok_or_else(|| security::denied("artifact writes"))?;
+                            tempfile::NamedTempFile::new_in(root).map_err(io_error)?
+                        }
+                        None => {
+                            return Err(self.fail_and_recycle(security::usage(
+                                "missing staged isolated MCP artifact",
+                            )));
+                        }
+                    };
                     pending.as_file().sync_all().map_err(io_error)?;
                     pending
                         .persist_noclobber(&destination)
@@ -699,14 +800,37 @@ impl WorkerPool {
                 }
 
                 let memory_check = match self.active.as_ref() {
-                    Some(worker) => worker.session.peak_memory_bytes(),
+                    Some(worker) => worker.session.live_memory_bytes(),
                     None => Ok(None),
                 };
                 let (memory_recycle_reason, memory_query_error) = match memory_check {
-                    Ok(Some(peak)) if peak >= policy.limits.max_memory_bytes => {
+                    Ok(Some(live))
+                        if policy
+                            .limits
+                            .max_memory_bytes
+                            .is_some_and(|max| live >= max) =>
+                    {
                         (Some("memory_limit"), None)
                     }
-                    Ok(_) => (None, None),
+                    Ok(Some(_)) => {
+                        let pressure = docsight_core::PressureProbe::memory_snapshot(
+                            &docsight_worker::OsPressureProbe::new(),
+                        )
+                        .map(|snapshot| snapshot.pressure_level());
+                        if matches!(
+                            pressure,
+                            Some(
+                                docsight_core::PressureLevel::Elevated
+                                    | docsight_core::PressureLevel::Critical
+                            )
+                        ) && header.stats.cache_entries == 0
+                        {
+                            (Some("os_memory_pressure"), None)
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    Ok(None) => (None, None),
                     Err(error) => (Some("memory_query_failed"), Some(error)),
                 };
                 let recycle_after_reason = if policy.fresh_worker_per_call {
@@ -767,15 +891,16 @@ impl Drop for WorkerPool {
 fn exchange_with_timeout(
     write_tx: &SyncSender<(Vec<u8>, FrameLimits)>,
     write_done_rx: &mpsc::Receiver<Result<(), DocsightError>>,
-    req_tx: &SyncSender<FrameLimits>,
-    reply_rx: &mpsc::Receiver<Result<WorkerReply, DocsightError>>,
+    req_tx: &SyncSender<ReceivePlan>,
+    reply_rx: &mpsc::Receiver<Result<ReceivedReply, DocsightError>>,
     payload: Vec<u8>,
-    frame_limits: FrameLimits,
-    timeout: Duration,
-    wall_timeout_secs: u64,
-) -> Result<WorkerReply, DocsightError> {
+    receive_plan: ReceivePlan,
+    timeout: Option<Duration>,
+    wall_timeout_secs: Option<u64>,
+) -> Result<ReceivedReply, DocsightError> {
     let start = std::time::Instant::now();
-    if req_tx.send(frame_limits).is_err() {
+    let frame_limits = receive_plan.limits;
+    if req_tx.send(receive_plan).is_err() {
         return Err(DocsightError::BackendFailure {
             backend: "mcp-worker".to_owned(),
             message: "isolated MCP reply reader stopped unexpectedly".to_owned(),
@@ -787,14 +912,21 @@ fn exchange_with_timeout(
             message: "isolated MCP request writer stopped unexpectedly".to_owned(),
         });
     }
-    match write_done_rx.recv_timeout(timeout) {
+    let write_res = match timeout {
+        Some(limit) => write_done_rx.recv_timeout(limit),
+        None => write_done_rx
+            .recv()
+            .map_err(|_| RecvTimeoutError::Disconnected),
+    };
+    match write_res {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(error),
         Err(RecvTimeoutError::Timeout) => {
             return Err(DocsightError::BackendFailure {
                 backend: "mcp-worker".to_owned(),
                 message: format!(
-                    "isolated MCP worker exceeded its wall-clock limit of {wall_timeout_secs} seconds while accepting request"
+                    "isolated MCP worker exceeded its wall-clock limit of {} seconds while accepting request",
+                    wall_timeout_secs.unwrap_or(0)
                 ),
             });
         }
@@ -805,23 +937,29 @@ fn exchange_with_timeout(
             });
         }
     }
-    let remaining = timeout
-        .checked_sub(start.elapsed())
-        .unwrap_or(Duration::ZERO);
-    if remaining.is_zero() {
-        return Err(DocsightError::BackendFailure {
-            backend: "mcp-worker".to_owned(),
-            message: format!(
-                "isolated MCP worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
-            ),
-        });
-    }
-    match reply_rx.recv_timeout(remaining) {
+    let recv_res = match timeout {
+        Some(limit) => {
+            let remaining = limit.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                return Err(DocsightError::BackendFailure {
+                    backend: "mcp-worker".to_owned(),
+                    message: format!(
+                        "isolated MCP worker exceeded its wall-clock limit of {} seconds",
+                        wall_timeout_secs.unwrap_or(0)
+                    ),
+                });
+            }
+            reply_rx.recv_timeout(remaining)
+        }
+        None => reply_rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    };
+    match recv_res {
         Ok(reply) => reply,
         Err(RecvTimeoutError::Timeout) => Err(DocsightError::BackendFailure {
             backend: "mcp-worker".to_owned(),
             message: format!(
-                "isolated MCP worker exceeded its wall-clock limit of {wall_timeout_secs} seconds"
+                "isolated MCP worker exceeded its wall-clock limit of {} seconds",
+                wall_timeout_secs.unwrap_or(0)
             ),
         }),
         Err(RecvTimeoutError::Disconnected) => Err(DocsightError::BackendFailure {
@@ -831,38 +969,90 @@ fn exchange_with_timeout(
     }
 }
 
-fn unreachable_worker_error() -> Result<WorkerReply, DocsightError> {
+fn unreachable_worker_error() -> Result<ReceivedReply, DocsightError> {
     Err(DocsightError::BackendFailure {
         backend: "mcp-worker".to_owned(),
         message: "isolated MCP worker slot is unexpectedly empty".to_owned(),
     })
 }
 
-fn drain_bounded_stderr(mut stderr: Box<dyn Read + Send + 'static>, limit: u64) -> Vec<u8> {
-    let cap = usize::try_from(limit).unwrap_or(8 * 1024 * 1024);
-    let mut out = Vec::new();
-    let mut chunk = [0_u8; 4096];
+fn drain_stderr(mut stderr: Box<dyn Read + Send + 'static>, limit: Option<u64>) -> CapturedStderr {
+    let mut file: Option<tempfile::NamedTempFile> = None;
+    let mut hasher = sha2::Sha256::new();
+    let mut written = 0_u64;
+    let mut truncated = false;
+    let mut capture_error: Option<DocsightError> = None;
+    let mut chunk = [0_u8; 64 * 1024];
     loop {
         match stderr.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
-                if out.len() < cap {
-                    let keep = (cap - out.len()).min(read);
-                    out.extend_from_slice(&chunk[..keep]);
+                let remaining = limit.map(|max| max.saturating_sub(written));
+                let keep = match remaining {
+                    Some(rem) => usize::try_from(rem).unwrap_or(read).min(read),
+                    None => read,
+                };
+                if keep < read {
+                    truncated = true;
+                }
+                if keep > 0 && capture_error.is_none() {
+                    if file.is_none() {
+                        match tempfile::NamedTempFile::new() {
+                            Ok(created) => file = Some(created),
+                            Err(error) => capture_error = Some(io_error(error)),
+                        }
+                    }
+                    if let Some(target) = file.as_mut() {
+                        if let Err(error) = target.write_all(&chunk[..keep]) {
+                            capture_error = Some(io_error(error));
+                        } else {
+                            hasher.update(&chunk[..keep]);
+                            written = written.saturating_add(keep as u64);
+                        }
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                if capture_error.is_none() {
+                    capture_error = Some(io_error(error));
+                }
+                break;
+            }
         }
     }
-    out
+    if capture_error.is_none()
+        && let Some(target) = file.as_mut()
+        && let Err(error) = target.flush()
+    {
+        capture_error = Some(io_error(error));
+    }
+    let digest = hasher.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha256, "{byte:02x}");
+    }
+    CapturedStderr {
+        file,
+        sha256,
+        truncated,
+        capture_error,
+    }
 }
 
 fn decode_worker_stderr_error(
     id: &Value,
-    stderr: &[u8],
+    stderr: &mut CapturedStderr,
 ) -> Result<Option<JsonRpcResponse>, DocsightError> {
-    if let Ok(envelope) = serde_json::from_slice::<Value>(stderr)
+    if stderr.truncated {
+        return Ok(None);
+    }
+    let Some(file) = stderr.file.as_mut() else {
+        return Ok(None);
+    };
+    file.rewind().map_err(io_error)?;
+    if let Ok(envelope) = serde_json::from_reader::<_, Value>(io::BufReader::new(file))
         && let Some(error) = envelope.get("error")
         && let Ok(record) =
             serde_json::from_value::<docsight_agent::AgentErrorRecord>(error.clone())
@@ -1042,14 +1232,12 @@ pub fn run_mcp_server(cli: &crate::Cli, policy_path: &Path) -> Result<(), Docsig
     Ok(())
 }
 
-fn worker_cache_budget_bytes() -> usize {
-    let max_memory = std::env::var_os(docsight_worker::SANDBOX_POLICY_ENV)
+fn worker_cache_budget_bytes() -> Option<usize> {
+    std::env::var_os(docsight_worker::SANDBOX_POLICY_ENV)
         .and_then(|value| value.into_string().ok())
         .and_then(|json| serde_json::from_str::<docsight_worker::SandboxPolicy>(&json).ok())
-        .map_or(security::Limits::default().max_memory_bytes, |policy| {
-            policy.max_memory_bytes
-        });
-    usize::try_from(max_memory / 2).unwrap_or(usize::MAX)
+        .and_then(|policy| policy.max_memory_bytes)
+        .and_then(|max| usize::try_from((max / 2).max(1)).ok())
 }
 
 fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightError> {
@@ -1062,11 +1250,12 @@ fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightEr
     );
     let worker_pid = std::process::id();
     let mut request_count = 0_u64;
-    let bootstrap_output = usize::try_from(worker_budget.max_output_bytes).unwrap_or(usize::MAX);
     let bootstrap_limits = FrameLimits {
-        max_request_bytes: bootstrap_output.max(1_048_576),
-        max_response_bytes: bootstrap_output.max(8_388_608),
-        max_artifact_bytes: worker_budget.max_output_bytes.max(64 * 1024 * 1024),
+        max_request_bytes: None,
+        max_response_bytes: worker_budget
+            .max_output_bytes
+            .and_then(|v| usize::try_from(v).ok()),
+        max_artifact_bytes: worker_budget.max_output_bytes,
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1084,6 +1273,8 @@ fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightEr
 
         if request.has_credentials {
             cache.borrow_mut().clear();
+        } else {
+            let _ = cache.borrow_mut().evict_under_pressure();
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
             run_worker_request(
@@ -1097,6 +1288,7 @@ fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightEr
             )
         }));
 
+        let _ = cache.borrow_mut().evict_under_pressure();
         let (cache_hits, cache_misses, cache_entries, cache_bytes) = cache.borrow().stats();
         let make_stats = |needs_recycle: bool| WorkerStats {
             worker_pid,
@@ -1125,13 +1317,13 @@ fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightEr
 
         match executed {
             Ok(output) => {
-                if output
-                    .artifact
-                    .as_ref()
-                    .is_some_and(|bytes| bytes.len() as u64 > request.limits.max_artifact_bytes)
+                if let Some(max_artifact) = request.limits.max_artifact_bytes
+                    && output
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|artifact| artifact.len > max_artifact)
                 {
-                    let error =
-                        security::limit("MCP artifact bytes", request.limits.max_artifact_bytes);
+                    let error = security::limit("MCP artifact bytes", max_artifact);
                     let record = docsight_agent::AgentErrorEnvelope::from_error(&error).error;
                     ipc::write_reply_error(&mut writer, &record, make_stats(true), frame_limits)?;
                     return Ok(());
@@ -1149,32 +1341,60 @@ fn run_worker_loop(cli: &crate::Cli, catalog: &[Value]) -> Result<(), DocsightEr
                         return Ok(());
                     }
                 };
-                let value_json =
-                    serde_json::to_string(&output.value).map_err(serialization_error)?;
+                let value_json = match output.value {
+                    ToolValue::Json(value) => RawValue::from_string(
+                        serde_json::to_string(&value).map_err(serialization_error)?,
+                    )
+                    .map_err(serialization_error)?,
+                    ToolValue::Raw(raw) => raw,
+                };
                 let mut diagnostics_json = Vec::with_capacity(output.diagnostics.len());
                 if warning_mode == WarningMode::Full {
                     for diagnostic in &output.diagnostics {
-                        diagnostics_json
-                            .push(serde_json::to_string(diagnostic).map_err(serialization_error)?);
+                        diagnostics_json.push(
+                            RawValue::from_string(
+                                serde_json::to_string(diagnostic).map_err(serialization_error)?,
+                            )
+                            .map_err(serialization_error)?,
+                        );
                     }
                 } else {
                     for formatted in format_warnings_json(&output.diagnostics, warning_mode)? {
-                        diagnostics_json
-                            .push(serde_json::to_string(&formatted).map_err(serialization_error)?);
+                        diagnostics_json.push(
+                            RawValue::from_string(
+                                serde_json::to_string(&formatted).map_err(serialization_error)?,
+                            )
+                            .map_err(serialization_error)?,
+                        );
                     }
                 }
+                let artifact_len = output.artifact.as_ref().map(|artifact| artifact.len);
+                let artifact_sha256 = output
+                    .artifact
+                    .as_ref()
+                    .map(|artifact| artifact.sha256.clone());
                 let header = WorkerResponseHeader {
                     value_json,
                     diagnostics_json,
-                    artifact_len: output.artifact.as_ref().map(|bytes| bytes.len() as u64),
+                    artifact_len,
+                    artifact_sha256,
                     stats: make_stats(request.has_credentials),
                 };
-                match ipc::write_reply_output(
-                    &mut writer,
-                    &header,
-                    output.artifact.as_deref(),
-                    frame_limits,
-                ) {
+                let send_result = match output.artifact {
+                    Some(mut artifact) => {
+                        artifact.file.rewind().map_err(io_error)?;
+                        ipc::write_reply_output_streaming(
+                            &mut writer,
+                            &header,
+                            Some(artifact.file.as_file_mut()),
+                            frame_limits,
+                        )
+                    }
+                    None => {
+                        ipc::write_reply_output_streaming(&mut writer, &header, None, frame_limits)
+                    }
+                };
+                match send_result {
                     Ok(_) => {
                         if request.has_credentials {
                             return Ok(());
@@ -1273,7 +1493,7 @@ impl<'a> ToolContext<'a> {
         if let Some(cache) = self.cache {
             let (key, source) = cache
                 .borrow_mut()
-                .open_source(path, self.loader.max_document_bytes())?;
+                .open_source(path, self.loader.budget().max_document_bytes)?;
             Ok((Some(key), source))
         } else {
             Ok((None, Arc::new(self.loader.open_source(path)?)))
@@ -1287,7 +1507,7 @@ impl<'a> ToolContext<'a> {
         if let Some(cache) = self.cache {
             let (key, source) = cache
                 .borrow_mut()
-                .open_source_semantic(path, self.loader.max_document_bytes())?;
+                .open_source_semantic(path, self.loader.budget().max_document_bytes)?;
             Ok((Some(key), source))
         } else {
             Ok((None, Arc::new(self.loader.open_source(path)?)))
@@ -1373,42 +1593,124 @@ fn tool_error(id: Value, error: &DocsightError) -> JsonRpcResponse {
     )
 }
 
-fn tool_success_compact(
-    id: Value,
+fn tool_success_compact_bytes(
+    id: &Value,
     header: &WorkerResponseHeader,
     inline_image_b64: Option<&str>,
-) -> Result<JsonRpcResponse, DocsightError> {
-    let structured: Value =
-        serde_json::from_str(&header.value_json).map_err(serialization_error)?;
-    let extra_image = usize::from(inline_image_b64.is_some());
-    let mut content = Vec::with_capacity(header.diagnostics_json.len() + 1 + extra_image);
-    content.push(json!({"type": "text", "text": header.value_json}));
+    maximum: Option<usize>,
+) -> Result<Vec<u8>, DocsightError> {
+    #[derive(Serialize)]
+    struct TextItem<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ImageMeta {
+        docsight: TrustMeta,
+    }
+    #[derive(Serialize)]
+    struct TrustMeta {
+        trust: &'static str,
+    }
+    #[derive(Serialize)]
+    struct ImageItem<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        data: &'a str,
+        #[serde(rename = "mimeType")]
+        mime_type: &'static str,
+        _meta: ImageMeta,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum ContentItem<'a> {
+        Text(TextItem<'a>),
+        Image(ImageItem<'a>),
+    }
+    #[derive(Serialize)]
+    struct ResponseMeta {
+        docsight: DocsightMeta,
+    }
+    #[derive(Serialize)]
+    struct DocsightMeta {
+        schema: &'static str,
+        trust: &'static str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompactResult<'a> {
+        content: Vec<ContentItem<'a>>,
+        structured_content: &'a RawValue,
+        is_error: bool,
+        #[serde(rename = "_meta")]
+        meta: ResponseMeta,
+    }
+    #[derive(Serialize)]
+    struct CompactEnvelope<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: CompactResult<'a>,
+    }
+
+    let mut content = Vec::with_capacity(
+        header.diagnostics_json.len() + 1 + usize::from(inline_image_b64.is_some()),
+    );
+    content.push(ContentItem::Text(TextItem {
+        kind: "text",
+        text: header.value_json.get(),
+    }));
     if let Some(data) = inline_image_b64 {
-        content.push(json!({
-            "type": "image",
-            "data": data,
-            "mimeType": "image/png",
-            "_meta": {
-                "docsight": {
-                    "trust": "untrusted_document"
-                }
-            }
+        content.push(ContentItem::Image(ImageItem {
+            kind: "image",
+            data,
+            mime_type: "image/png",
+            _meta: ImageMeta {
+                docsight: TrustMeta {
+                    trust: "untrusted_document",
+                },
+            },
         }));
     }
     for diagnostic in &header.diagnostics_json {
-        content.push(json!({"type": "text", "text": diagnostic}));
+        content.push(ContentItem::Text(TextItem {
+            kind: "text",
+            text: diagnostic.get(),
+        }));
     }
-    Ok(JsonRpcResponse {
+    let wire = CompactEnvelope {
         jsonrpc: "2.0",
         id,
-        error: None,
-        result: Some(json!({
-            "content": content,
-            "structuredContent": structured,
-            "isError": false,
-            "_meta": {"docsight": {"schema": security::CONTRACT, "trust": "untrusted_document"}}
-        })),
-    })
+        result: CompactResult {
+            content,
+            structured_content: &header.value_json,
+            is_error: false,
+            meta: ResponseMeta {
+                docsight: DocsightMeta {
+                    schema: security::CONTRACT,
+                    trust: "untrusted_document",
+                },
+            },
+        },
+    };
+    let effective = match maximum {
+        Some(limit) => Some(
+            limit
+                .checked_sub(1)
+                .ok_or_else(|| security::limit("MCP response bytes", limit as u64))?,
+        ),
+        None => None,
+    };
+    let mut output = security::BoundedBytes::new(effective);
+    if let Err(error) = serde_json::to_writer(&mut output, &wire) {
+        if output.exceeded()
+            && let Some(limit) = maximum
+        {
+            return Err(security::limit("MCP response bytes", limit as u64));
+        }
+        return Err(serialization_error(error));
+    }
+    Ok(output.finish())
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1577,14 +1879,27 @@ where
     Ok(val)
 }
 
-fn response_bytes(response: &JsonRpcResponse, maximum: usize) -> Result<Vec<u8>, DocsightError> {
-    let mut output = security::BoundedBytes::new(
-        maximum
-            .checked_sub(1)
-            .ok_or_else(|| security::limit("MCP response bytes", maximum as u64))?,
-    );
-    serde_json::to_writer(&mut output, response)
-        .map_err(|_| security::limit("MCP response bytes", maximum as u64))?;
+fn response_bytes(
+    response: &JsonRpcResponse,
+    maximum: Option<usize>,
+) -> Result<Vec<u8>, DocsightError> {
+    let effective = match maximum {
+        Some(limit) => Some(
+            limit
+                .checked_sub(1)
+                .ok_or_else(|| security::limit("MCP response bytes", limit as u64))?,
+        ),
+        None => None,
+    };
+    let mut output = security::BoundedBytes::new(effective);
+    if let Err(error) = serde_json::to_writer(&mut output, response) {
+        if output.exceeded()
+            && let Some(limit) = maximum
+        {
+            return Err(security::limit("MCP response bytes", limit as u64));
+        }
+        return Err(serialization_error(error));
+    }
     Ok(output.finish())
 }
 
@@ -1599,7 +1914,7 @@ fn write_frame_bytes(writer: &mut impl Write, bytes: &[u8]) -> Result<(), Docsig
 fn write_response(
     writer: &mut impl Write,
     response: &JsonRpcResponse,
-    maximum: usize,
+    maximum: Option<usize>,
 ) -> Result<(), DocsightError> {
     let bytes = response_bytes(response, maximum)?;
     write_frame_bytes(writer, &bytes)
@@ -1608,7 +1923,7 @@ fn write_response(
 fn bounded_tool_error_bytes(
     id: Value,
     error: &DocsightError,
-    maximum: usize,
+    maximum: Option<usize>,
 ) -> Result<Vec<u8>, DocsightError> {
     if let Ok(bytes) = response_bytes(&tool_error(id.clone(), error), maximum) {
         return Ok(bytes);
@@ -1643,7 +1958,7 @@ fn bounded_tool_error_bytes(
 
 fn bounded_response_or_error_bytes(
     response: JsonRpcResponse,
-    maximum: usize,
+    maximum: Option<usize>,
 ) -> Result<Vec<u8>, DocsightError> {
     match response_bytes(&response, maximum) {
         Ok(bytes) => Ok(bytes),
@@ -1657,13 +1972,16 @@ fn bounded_response_or_error_bytes(
 fn write_response_or_bounded_error(
     writer: &mut impl Write,
     response: JsonRpcResponse,
-    maximum: usize,
+    maximum: Option<usize>,
 ) -> Result<(), DocsightError> {
     let bytes = bounded_response_or_error_bytes(response, maximum)?;
     write_frame_bytes(writer, &bytes)
 }
 
-fn read_frame(reader: &mut impl BufRead, maximum: usize) -> Result<Option<Vec<u8>>, DocsightError> {
+fn read_frame(
+    reader: &mut impl BufRead,
+    maximum: Option<usize>,
+) -> Result<Option<Vec<u8>>, DocsightError> {
     let mut line = Vec::new();
     loop {
         let buffer = reader.fill_buf().map_err(io_error)?;
@@ -1672,12 +1990,13 @@ fn read_frame(reader: &mut impl BufRead, maximum: usize) -> Result<Option<Vec<u8
         }
         let newline = buffer.iter().position(|byte| *byte == b'\n');
         let count = newline.unwrap_or(buffer.len());
-        if line
-            .len()
-            .checked_add(count)
-            .is_none_or(|size| size > maximum)
+        if let Some(limit) = maximum
+            && line
+                .len()
+                .checked_add(count)
+                .is_none_or(|size| size > limit)
         {
-            return Err(security::limit("MCP request bytes", maximum as u64));
+            return Err(security::limit("MCP request bytes", limit as u64));
         }
         line.extend_from_slice(&buffer[..count]);
         reader.consume(count + usize::from(newline.is_some()));
@@ -1744,7 +2063,7 @@ fn tool_inspect(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
     let document = ctx.load_document(key.as_ref(), &source)?;
     let (result, diagnostics) = crate::inspect_result_from_document(&source, &document)?;
     Ok(ToolOutput {
-        value: serde_json::to_value(result).map_err(serialization_error)?,
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
         diagnostics,
         artifact: None,
     })
@@ -1800,7 +2119,7 @@ fn tool_search(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
             },
         )?;
         Ok(ToolOutput {
-            value: val,
+            value: ToolValue::Json(val),
             diagnostics,
             artifact: None,
         })
@@ -1820,7 +2139,7 @@ fn tool_search(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
         let result = docsight_search::find_with_limit(
             &document,
             &request,
-            Some(ctx.loader.budget().bounded_find_matches()),
+            ctx.loader.budget().bounded_find_matches(),
         )?;
         let base_val = serde_json::to_value(&result).map_err(serialization_error)?;
         let val = apply_mcp_collection(
@@ -1845,7 +2164,7 @@ fn tool_search(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
             },
         )?;
         Ok(ToolOutput {
-            value: val,
+            value: ToolValue::Json(val),
             diagnostics: document.warnings.clone(),
             artifact: None,
         })
@@ -1893,7 +2212,7 @@ fn tool_get_page(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
         obj.insert("spans_truncated".to_owned(), json!(truncated));
     }
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -1939,7 +2258,7 @@ fn tool_get_region(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutpu
     let document = ctx.load_document(key.as_ref(), &source)?;
     let result = docsight_render::hit_test(&document, page_num, &query)?;
     Ok(ToolOutput {
-        value: serde_json::to_value(result).map_err(serialization_error)?,
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -1993,8 +2312,7 @@ fn tool_compare(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
         } else {
             0
         };
-        let mut count = initial.len();
-        loop {
+        let build_candidate = |count: usize| -> Result<Value, DocsightError> {
             let slice = &records[start_offset..start_offset + count];
             let mut val = base_val.clone();
             if let Some(sem) = val.get_mut("semantic").and_then(Value::as_object_mut) {
@@ -2035,27 +2353,49 @@ fn tool_compare(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
                 &step_limits,
                 true,
             );
-            if let Some(budget) = limits.budget_bytes {
-                let encoded = serde_json::to_vec(&val).map_err(serialization_error)?;
-                if encoded.len() > budget {
-                    if count > 1 {
-                        count -= 1;
-                        continue;
+            Ok(val)
+        };
+        let initial_count = initial.len();
+        if let Some(budget) = limits.budget_bytes {
+            let full = build_candidate(initial_count)?;
+            if docsight_agent::serialized_json_len(&full)? <= budget {
+                full
+            } else if initial_count <= 1 {
+                return Err(DocsightError::InvalidArgument {
+                    message: format!(
+                        "budget {budget} bytes is smaller than the minimum compare_documents projection"
+                    ),
+                });
+            } else {
+                let mut lo = 1_usize;
+                let mut hi = initial_count - 1;
+                let mut best: Option<Value> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let candidate = build_candidate(mid)?;
+                    if docsight_agent::serialized_json_len(&candidate)? <= budget {
+                        best = Some(candidate);
+                        lo = mid + 1;
+                    } else if mid == 1 {
+                        break;
+                    } else {
+                        hi = mid - 1;
                     }
-                    return Err(DocsightError::InvalidArgument {
-                        message: format!(
-                            "budget {budget} bytes is smaller than the minimum compare_documents projection"
-                        ),
-                    });
                 }
+                best.ok_or_else(|| DocsightError::InvalidArgument {
+                    message: format!(
+                        "budget {budget} bytes is smaller than the minimum compare_documents projection"
+                    ),
+                })?
             }
-            break val;
+        } else {
+            build_candidate(initial_count)?
         }
     } else {
         serde_json::to_value(diff).map_err(serialization_error)?
     };
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics,
         artifact: None,
     })
@@ -2072,7 +2412,7 @@ fn tool_verify(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
     let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
     let report = compute_coverage(&document, &source, page_num, true, glyph_coverage)?;
     Ok(ToolOutput {
-        value: serde_json::to_value(report).map_err(serialization_error)?,
+        value: ToolValue::Json(serde_json::to_value(report).map_err(serialization_error)?),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2086,11 +2426,11 @@ fn tool_evidence(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
             let dpi = value
                 .as_u64()
                 .ok_or_else(|| DocsightError::InvalidArgument {
-                    message: "dpi must be an integer between 36 and 600".to_owned(),
+                    message: "dpi must be an integer greater than or equal to 36".to_owned(),
                 })?;
-            if !(36..=600).contains(&dpi) {
+            if dpi < 36 {
                 return Err(DocsightError::InvalidArgument {
-                    message: "dpi must be between 36 and 600".to_owned(),
+                    message: "dpi must be greater than or equal to 36".to_owned(),
                 });
             }
             u16::try_from(dpi).map_err(|_| security::usage("dpi is out of range"))?
@@ -2112,14 +2452,17 @@ fn tool_evidence(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
         dpi,
     };
     let prepared = ctx.open_prepared(key.as_ref(), &source)?;
-    let render_fingerprint = match docsight_render::render_prepared(
+    let render_fingerprint = match docsight_render::render_prepared_to_writer(
         &prepared,
         &request,
-        docsight_render::RenderOutputMode::PngAndPixels,
+        crate::HashingWriter::new(io::sink()),
     ) {
-        Ok(rendered) => {
-            warnings.extend(rendered.warnings.iter().cloned());
-            Some(crate::digest_bytes(rendered.png()))
+        Ok((_metadata, render_warnings, hasher)) => {
+            warnings.extend(render_warnings);
+            match hasher.finish() {
+                Ok((_, sha256, _)) => Some(sha256),
+                Err(error) => return Err(io_error(error)),
+            }
         }
         Err(error) => {
             let error_code = error.diagnostic().code;
@@ -2145,9 +2488,9 @@ fn tool_evidence(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
         render_fingerprint,
         glyph_coverage,
     )?;
-    let warnings = docsight_agent::consolidate_warnings(warnings);
+    let warnings = docsight_agent::consolidate_warnings(&warnings);
     Ok(ToolOutput {
-        value: serde_json::to_value(record).map_err(serialization_error)?,
+        value: ToolValue::Json(serde_json::to_value(record).map_err(serialization_error)?),
         diagnostics: warnings,
         artifact: None,
     })
@@ -2165,7 +2508,7 @@ fn tool_replay_bundle(
         })?;
     let bundle_path = PathBuf::from(bundle_path_str);
     let limits = docsight_render::trace::ArtifactLimits {
-        max_document_bytes: loader.max_document_bytes(),
+        max_document_bytes: loader.budget().max_document_bytes,
     };
     let bundle = docsight_render::trace::read_proof_bundle_with_limits(&bundle_path, limits)?;
     let verification = docsight_render::trace::verify_proof_bundle_with_password_and_budget(
@@ -2179,7 +2522,7 @@ fn tool_replay_bundle(
         verification,
     };
     Ok(ToolOutput {
-        value: serde_json::to_value(result).map_err(serialization_error)?,
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
         diagnostics: bundle.manifest.trace.warnings,
         artifact: None,
     })
@@ -2217,7 +2560,7 @@ fn tool_overview(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput,
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2249,7 +2592,7 @@ fn tool_outline(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2303,7 +2646,7 @@ fn tool_list_tables(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutp
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2335,7 +2678,7 @@ fn tool_text(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, Doc
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2387,7 +2730,7 @@ fn tool_images(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, D
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2439,7 +2782,7 @@ fn tool_links(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, Do
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2478,49 +2821,60 @@ fn tool_get_table(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput
         })?;
 
     let value = match format_str {
-        "json" => table_to_json(
-            target,
-            use_semantic && source.format() == DocumentFormat::Docx,
-        )?,
+        "json" => {
+            let mut bytes = Vec::new();
+            write_table_json(
+                target,
+                use_semantic && source.format() == DocumentFormat::Docx,
+                &mut bytes,
+            )?;
+            let text = String::from_utf8(bytes)
+                .map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+            ToolValue::Raw(RawValue::from_string(text).map_err(serialization_error)?)
+        }
         "markdown" => {
-            let md = table_to_markdown(target)?;
-            json!({
+            let mut md = String::new();
+            write_table_markdown(target, &mut md)?;
+            ToolValue::Json(json!({
                 "format": "markdown",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": md
-            })
+            }))
         }
         "csv" => {
-            let csv = table_to_csv(target)?;
-            json!({
+            let mut csv = String::new();
+            write_table_csv(target, &mut csv)?;
+            ToolValue::Json(json!({
                 "format": "csv",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": csv
-            })
+            }))
         }
         "tsv" => {
-            let tsv = table_to_tsv(target)?;
-            json!({
+            let mut tsv = String::new();
+            write_table_tsv(target, &mut tsv)?;
+            ToolValue::Json(json!({
                 "format": "tsv",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": tsv
-            })
+            }))
         }
         "html" => {
-            let html = table_to_html(target)?;
-            json!({
+            let mut html = String::new();
+            write_table_html(target, &mut html)?;
+            ToolValue::Json(json!({
                 "format": "html",
                 "object_id": object_id,
                 "rows": target.rows,
                 "columns": target.columns,
                 "content": html
-            })
+            }))
         }
         _ => {
             return Err(DocsightError::InvalidArgument {
@@ -2587,7 +2941,7 @@ fn tool_context(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
     };
 
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: warnings,
         artifact: None,
     })
@@ -2628,7 +2982,7 @@ fn tool_resolve(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2691,7 +3045,7 @@ fn tool_peek(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, Doc
         base_val
     };
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2743,7 +3097,7 @@ fn tool_focus(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, Do
         },
     )?;
     Ok(ToolOutput {
-        value: val,
+        value: ToolValue::Json(val),
         diagnostics: document.warnings.clone(),
         artifact: None,
     })
@@ -2769,11 +3123,11 @@ fn tool_render_crop(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutp
             let val = value
                 .as_u64()
                 .ok_or_else(|| DocsightError::InvalidArgument {
-                    message: "dpi must be an integer between 36 and 600".to_owned(),
+                    message: "dpi must be an integer greater than or equal to 36".to_owned(),
                 })?;
-            if !(36..=600).contains(&val) {
+            if !(36..=u64::from(u16::MAX)).contains(&val) {
                 return Err(DocsightError::InvalidArgument {
-                    message: "dpi must be between 36 and 600".to_owned(),
+                    message: "dpi must be between 36 and 65535".to_owned(),
                 });
             }
             u16::try_from(val).map_err(|_| security::usage("dpi is out of range"))?
@@ -2804,20 +3158,23 @@ fn tool_render_crop(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutp
     let (key, source) = ctx.open_source(&path)?;
     let prepared = ctx.open_prepared(key.as_ref(), &source)?;
     let request = docsight_render::RenderRequest { target, dpi };
-    let rendered = docsight_render::render_prepared(
-        &prepared,
-        &request,
-        docsight_render::RenderOutputMode::PngAndPixels,
-    )?;
+    let temp = tempfile::NamedTempFile::new().map_err(io_error)?;
+    let writer = crate::HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, temp));
+    let (metadata, warnings, writer) =
+        docsight_render::render_prepared_to_writer(&prepared, &request, writer)?;
+    let (buf_writer, output_sha256, output_bytes) = writer.finish().map_err(io_error)?;
+    let temp = buf_writer
+        .into_inner()
+        .map_err(|err| io_error(err.into_error()))?;
 
     let mut val = json!({
-        "output_sha256": crate::digest_bytes(rendered.png()),
-        "output_bytes": rendered.png().len(),
-        "width_px": rendered.metadata.width_px,
-        "height_px": rendered.metadata.height_px,
-        "page": rendered.metadata.page,
-        "dpi": rendered.metadata.dpi,
-        "bbox": rendered.metadata.bbox
+        "output_sha256": output_sha256,
+        "output_bytes": output_bytes,
+        "width_px": metadata.width_px,
+        "height_px": metadata.height_px,
+        "page": metadata.page,
+        "dpi": metadata.dpi,
+        "bbox": metadata.bbox
     });
     if let Some(obj) = val.as_object_mut() {
         if let Some(out) = out_str {
@@ -2828,11 +3185,14 @@ fn tool_render_crop(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutp
         }
     }
 
-    let artifact = rendered.png().to_vec();
     Ok(ToolOutput {
-        value: val,
-        diagnostics: rendered.warnings,
-        artifact: Some(artifact),
+        value: ToolValue::Json(val),
+        diagnostics: warnings,
+        artifact: Some(StagedArtifact {
+            file: temp,
+            len: output_bytes,
+            sha256: output_sha256,
+        }),
     })
 }
 
@@ -2854,11 +3214,11 @@ fn tool_create_bundle(
             let val = value
                 .as_u64()
                 .ok_or_else(|| DocsightError::InvalidArgument {
-                    message: "dpi must be an integer between 36 and 600".to_owned(),
+                    message: "dpi must be an integer greater than or equal to 36".to_owned(),
                 })?;
-            if !(36..=600).contains(&val) {
+            if !(36..=u64::from(u16::MAX)).contains(&val) {
                 return Err(DocsightError::InvalidArgument {
-                    message: "dpi must be between 36 and 600".to_owned(),
+                    message: "dpi must be between 36 and 65535".to_owned(),
                 });
             }
             u16::try_from(val).map_err(|_| security::usage("dpi is out of range"))?
@@ -2890,7 +3250,7 @@ fn tool_create_bundle(
     let prepared = ctx.open_prepared(key.as_ref(), &source)?;
     let request = docsight_render::RenderRequest { target, dpi };
     let limits = docsight_render::trace::ArtifactLimits {
-        max_document_bytes: ctx.loader.max_document_bytes(),
+        max_document_bytes: ctx.loader.budget().max_document_bytes,
     };
     let proof = docsight_render::trace::create_proof_bundle_prepared(
         &prepared,
@@ -2898,18 +3258,24 @@ fn tool_create_bundle(
         include_crop,
         limits,
     )?;
-    let bytes = proof.to_bytes_with_limits(limits)?;
+    let mut temp = tempfile::NamedTempFile::new().map_err(io_error)?;
+    let temp_path = temp.path().to_path_buf();
+    let written = proof.write_to_file_with_limits(temp.as_file_mut(), &temp_path, limits)?;
 
     Ok(ToolOutput {
-        value: json!({
+        value: ToolValue::Json(json!({
             "output_path": out_str,
-            "output_sha256": crate::digest_bytes(&bytes),
-            "output_bytes": bytes.len(),
+            "output_sha256": written.sha256,
+            "output_bytes": written.bytes,
             "evidence_count": proof.manifest.evidence.len(),
             "crop_included": proof.manifest.crop.is_some()
-        }),
+        })),
         diagnostics: proof.manifest.trace.warnings,
-        artifact: Some(bytes),
+        artifact: Some(StagedArtifact {
+            file: temp,
+            len: written.bytes,
+            sha256: written.sha256,
+        }),
     })
 }
 
@@ -3055,13 +3421,13 @@ mod transport_tests {
             frame.push(b'\n');
             let mut reader = Cursor::new(frame);
             assert_eq!(
-                read_frame(&mut reader, 1024)?.map(|line| line.len()),
+                read_frame(&mut reader, Some(1024))?.map(|line| line.len()),
                 Some(size)
             );
-            assert!(read_frame(&mut reader, 1024)?.is_none());
+            assert!(read_frame(&mut reader, Some(1024))?.is_none());
         }
         assert!(matches!(
-            read_frame(&mut Cursor::new(vec![b'x'; 1025]), 1024),
+            read_frame(&mut Cursor::new(vec![b'x'; 1025]), Some(1024)),
             Err(DocsightError::ResourceLimit { .. })
         ));
         Ok(())
@@ -3069,7 +3435,7 @@ mod transport_tests {
 
     #[test]
     fn output_buffer_never_accepts_a_partial_overflowing_write() -> Result<(), std::io::Error> {
-        let mut output = security::BoundedBytes::new(4);
+        let mut output = security::BoundedBytes::new(Some(4));
         output.write_all(b"123")?;
         assert!(output.write_all(b"45").is_err());
         output.write_all(b"4")?;
@@ -3085,7 +3451,7 @@ mod transport_tests {
             limit: 32_768,
         };
         let u64_id = serde_json::json!(u64::MAX);
-        let bytes = super::bounded_tool_error_bytes(u64_id, &huge_error, 32_768)?;
+        let bytes = super::bounded_tool_error_bytes(u64_id, &huge_error, Some(32_768))?;
         assert!(bytes.len() < 32_768);
         let raw = std::str::from_utf8(&bytes)?;
         assert!(raw.contains(&format!(r#""id":{}"#, u64::MAX)));
@@ -3096,14 +3462,15 @@ mod transport_tests {
         let oversized_response =
             super::tool_error(serde_json::Value::String("k".repeat(40_000)), &huge_error);
         let mut output = Vec::new();
-        super::write_response_or_bounded_error(&mut output, oversized_response, 32_768)?;
+        super::write_response_or_bounded_error(&mut output, oversized_response, Some(32_768))?;
         assert!(output.len() <= 32_768);
         let parsed_id: serde_json::Value = serde_json::from_slice(&output)?;
         assert_eq!(parsed_id["id"], serde_json::Value::Null);
         assert_eq!(parsed_id["result"]["isError"], true);
         assert!(parsed_id.to_string().contains("RESOURCE_LIMIT"));
 
-        let tight_bytes = super::bounded_tool_error_bytes(serde_json::json!(7), &huge_error, 300)?;
+        let tight_bytes =
+            super::bounded_tool_error_bytes(serde_json::json!(7), &huge_error, Some(300))?;
         assert!(tight_bytes.len() < 300);
         let tight: serde_json::Value = serde_json::from_slice(&tight_bytes)?;
         assert_eq!(tight["result"]["isError"], true);
@@ -3118,9 +3485,14 @@ mod transport_tests {
         let (req_tx, _req_rx) = std::sync::mpsc::sync_channel(1);
         let (_reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         let limits = super::ipc::FrameLimits {
-            max_request_bytes: 128 * 1024,
-            max_response_bytes: 32 * 1024,
-            max_artifact_bytes: 1024,
+            max_request_bytes: Some(128 * 1024),
+            max_response_bytes: Some(32 * 1024),
+            max_artifact_bytes: Some(1024),
+        };
+        let receive_plan = super::ReceivePlan {
+            limits,
+            write_root: None,
+            wants_inline: false,
         };
         let start = std::time::Instant::now();
         let outcome = super::exchange_with_timeout(
@@ -3129,9 +3501,9 @@ mod transport_tests {
             &req_tx,
             &reply_rx,
             vec![b'x'; 64 * 1024],
-            limits,
-            std::time::Duration::from_millis(150),
-            1,
+            receive_plan,
+            Some(std::time::Duration::from_millis(150)),
+            Some(1),
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         match outcome {

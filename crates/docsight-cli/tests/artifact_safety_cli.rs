@@ -604,3 +604,71 @@ fn visual_diff_rejects_existing_output_directory_without_clobber()
     assert_eq!(std::fs::read_dir(&output)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn render_preserves_output_when_trace_destination_fails() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let source = fixture("sample_render.pdf");
+    let source_text = source.to_str().ok_or("source path")?;
+    let trace_dir = directory.path().join("trace-dir");
+    std::fs::create_dir(&trace_dir)?;
+    let trace_text = trace_dir.to_str().ok_or("trace dir path")?;
+
+    let fresh_out = directory.path().join("fresh.png");
+    let fresh_result = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "render",
+            source_text,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            fresh_out.to_str().ok_or("fresh output path")?,
+            "--trace",
+            trace_text,
+        ])
+        .output()?;
+    assert_error(&fresh_result, 2, "USAGE")?;
+    assert!(!fresh_out.exists());
+    assert!(trace_dir.is_dir());
+    assert_eq!(std::fs::read_dir(&trace_dir)?.count(), 0);
+
+    let existing_out = directory.path().join("existing.png");
+    std::fs::write(&existing_out, b"preserve existing output")?;
+    let existing_result = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "render",
+            source_text,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            existing_out.to_str().ok_or("existing output path")?,
+            "--trace",
+            trace_text,
+        ])
+        .output()?;
+    assert_error(&existing_result, 2, "USAGE")?;
+    assert_eq!(std::fs::read(&existing_out)?, b"preserve existing output");
+    assert!(trace_dir.is_dir());
+    assert_eq!(std::fs::read_dir(&trace_dir)?.count(), 0);
+
+    let leftover_temps = std::fs::read_dir(directory.path())?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".docsight-")
+        })
+        .count();
+    assert_eq!(leftover_temps, 0);
+    Ok(())
+}

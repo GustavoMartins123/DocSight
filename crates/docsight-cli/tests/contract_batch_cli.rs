@@ -1376,3 +1376,56 @@ fn semantic_only_cli_batch_and_mcp_skip_layout_and_fonts() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+#[test]
+fn batch_render_accepts_dpi_above_600_and_diff_rejects_dpi_below_36()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let pdf = fixture("sample_render.pdf");
+    let after = fixture("sample_semantic.pdf");
+    let high_dpi_png = dir.path().join("high_dpi.png");
+    let lines = [
+        json!({
+            "id": "render-720",
+            "command": "render",
+            "args": {"path": pdf, "page": 1, "bbox": "0,0,72,72", "dpi": 720, "out": high_dpi_png}
+        })
+        .to_string(),
+        json!({
+            "id": "diff-low-dpi",
+            "command": "diff",
+            "args": {"before": pdf, "after": after, "visual": true, "dpi": 35, "summary": true}
+        })
+        .to_string(),
+    ];
+    let mut child = docsight()
+        .args(["--agent", "batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{}\n", lines.join("\n")).as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let rows: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "render-720");
+    assert_eq!(rows[0]["ok"], true, "{}", rows[0]);
+    assert_eq!(rows[0]["result"]["dpi"], 720);
+    assert!(high_dpi_png.is_file());
+    assert!(std::fs::read(&high_dpi_png)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(rows[1]["id"], "diff-low-dpi");
+    assert_eq!(rows[1]["ok"], false, "{}", rows[1]);
+    assert_eq!(rows[1]["error"]["code"], "USAGE");
+    Ok(())
+}

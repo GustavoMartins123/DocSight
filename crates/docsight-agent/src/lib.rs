@@ -162,7 +162,7 @@ where
             engine: env!("CARGO_PKG_VERSION"),
             document: source.into(),
             result,
-            warnings: consolidate_warnings(warnings),
+            warnings: consolidate_warnings(&warnings),
             limits: OutputLimits::default(),
         }
     }
@@ -178,7 +178,7 @@ where
             engine: env!("CARGO_PKG_VERSION"),
             document: source.into(),
             result,
-            warnings: consolidate_warnings(warnings),
+            warnings: consolidate_warnings(&warnings),
             limits,
         }
     }
@@ -451,7 +451,7 @@ pub fn format_warnings_json(
         message: error.to_string(),
     };
     match mode {
-        WarningMode::Full => consolidate_warnings(warnings.to_vec())
+        WarningMode::Full => consolidate_warnings(warnings)
             .into_iter()
             .map(|warning| serde_json::to_value(warning).map_err(map_err))
             .collect(),
@@ -606,7 +606,7 @@ pub fn build_single_envelope_bytes(
     text_truncated: bool,
     limits: &QueryLimits,
 ) -> Result<Vec<u8>, DocsightError> {
-    let warnings = consolidate_warnings(warnings.to_vec());
+    let warnings = consolidate_warnings(warnings);
     let doc_ref = DocumentReference::from(source);
     let formatted_warnings = if limits.warning_mode == WarningMode::Full {
         None
@@ -801,11 +801,11 @@ pub fn build_single_envelope_bytes(
 /// Merges diagnostics that repeat the same code, severity, message, effect and page, as happens
 /// when one condition affects many objects, keeping the first occurrence's position and recording
 /// how many diagnostics were merged. The object survives only if every merged diagnostic names it.
-pub fn consolidate_warnings(warnings: Vec<Diagnostic>) -> Vec<Diagnostic> {
+pub fn consolidate_warnings(warnings: &[Diagnostic]) -> Vec<Diagnostic> {
     let mut merged: Vec<Diagnostic> = Vec::with_capacity(warnings.len());
     let mut positions: FxHashMap<u64, SmallVec<[usize; 1]>> = FxHashMap::default();
     for warning in warnings {
-        let key_hash = diagnostic_key_hash(&warning);
+        let key_hash = diagnostic_key_hash(warning);
         let matched = positions.get(&key_hash).and_then(|bucket| {
             bucket.iter().copied().find(|&position| {
                 let existing = &merged[position];
@@ -831,7 +831,7 @@ pub fn consolidate_warnings(warnings: Vec<Diagnostic>) -> Vec<Diagnostic> {
             None => {
                 let position = merged.len();
                 positions.entry(key_hash).or_default().push(position);
-                merged.push(warning);
+                merged.push(warning.clone());
             }
         }
     }
@@ -1466,7 +1466,7 @@ pub fn apply_bounded_collection<T: Clone + Serialize, F>(
 where
     F: Fn(Vec<T>) -> Result<serde_json::Value, DocsightError>,
 {
-    let warnings = consolidate_warnings(warnings);
+    let warnings = consolidate_warnings(&warnings);
     let doc_ref = DocumentReference::from(source);
     let start_offset = if let Some(ref token) = limits.continue_token {
         ContinuationToken::decode(token, command, source.sha256())?
@@ -2109,7 +2109,7 @@ impl<W: Write> NdjsonWriter<W> {
     /// one record with an occurrence count.
     pub fn write_warnings(&mut self, warnings: &[Diagnostic]) -> Result<(), DocsightError> {
         if self.limits.warning_mode == WarningMode::Full {
-            for warning in consolidate_warnings(warnings.to_vec()) {
+            for warning in consolidate_warnings(warnings) {
                 self.write_warning(&warning)?;
             }
             return Ok(());
@@ -2388,7 +2388,7 @@ mod tests {
             diagnostic("DOCX_LAYOUT_PAGINATED", "font", None, Some("h_1")),
             diagnostic("DOCX_LAYOUT_PAGINATED", "font", None, Some("h_1")),
         ];
-        let merged = consolidate_warnings(warnings);
+        let merged = consolidate_warnings(&warnings);
         let summary: Vec<WarningSummary<'_>> = merged
             .iter()
             .map(|warning| {
@@ -2409,10 +2409,10 @@ mod tests {
                 ("DOCX_LAYOUT_PAGINATED", None, Some(2), Some("h_1")),
             ]
         );
-        assert_eq!(consolidate_warnings(merged.clone()), merged);
+        assert_eq!(consolidate_warnings(&merged), merged);
         let mut split = merged.clone();
         split.extend(merged.clone());
-        assert_eq!(consolidate_warnings(split)[0].occurrences, Some(6));
+        assert_eq!(consolidate_warnings(&split)[0].occurrences, Some(6));
     }
 
     #[derive(Clone, Serialize)]
@@ -2847,7 +2847,7 @@ mod tests {
         source: &DocumentSource,
         warnings: &[Diagnostic],
     ) -> Result<AgentEnvelope<serde_json::Value>, DocsightError> {
-        let warnings = consolidate_warnings(warnings.to_vec());
+        let warnings = consolidate_warnings(warnings);
         let start_offset = if let Some(ref token) = limits.continue_token {
             ContinuationToken::decode(token, command, source.sha256())?
         } else {

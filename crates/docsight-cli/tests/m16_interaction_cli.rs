@@ -345,12 +345,18 @@ fn interaction_limits_fail_closed_at_declared_boundaries() -> Result<(), Box<dyn
     assert!(eight_pages.stderr.is_empty());
 
     let nine_pages = docsight()
-        .args(["--agent", "peek", report, "--pages", "1..9"])
+        .args([
+            "--agent",
+            "--max-items",
+            "1",
+            "peek",
+            report,
+            "--pages",
+            "1..9",
+        ])
         .output()?;
-    assert_eq!(nine_pages.status.code(), Some(13));
-    assert!(nine_pages.stdout.is_empty());
-    let error: Value = serde_json::from_slice(&nine_pages.stderr)?;
-    assert_eq!(error["error"]["code"], "RESOURCE_LIMIT");
+    assert!(nine_pages.status.success());
+    assert!(nine_pages.stderr.is_empty());
 
     let allowed = "a".repeat(4096);
     let allowed_output = docsight()
@@ -359,14 +365,27 @@ fn interaction_limits_fail_closed_at_declared_boundaries() -> Result<(), Box<dyn
     assert!(allowed_output.status.success());
     assert!(allowed_output.stderr.is_empty());
 
-    let rejected = "a".repeat(4097);
-    let rejected_output = docsight()
-        .args(["--agent", "resolve", report, "--text", rejected.as_str()])
+    let long_query = "a".repeat(4097);
+    let long_output = docsight()
+        .args(["--agent", "resolve", report, "--text", long_query.as_str()])
         .output()?;
-    assert_eq!(rejected_output.status.code(), Some(13));
-    assert!(rejected_output.stdout.is_empty());
-    let error: Value = serde_json::from_slice(&rejected_output.stderr)?;
-    assert_eq!(error["error"]["code"], "RESOURCE_LIMIT");
+    assert!(
+        long_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&long_output.stderr)
+    );
+    assert!(long_output.stderr.is_empty());
+    let long_value: Value = serde_json::from_slice(&long_output.stdout)?;
+    assert_eq!(long_value["schema"], "docsight.agent/v2");
+    let result = long_value["result"]
+        .as_object()
+        .ok_or("resolve result must be an object")?;
+    assert_eq!(result.len(), 4);
+    assert_eq!(result["query"]["text"], long_query);
+    assert_eq!(result["query"]["matching"], "normalized_lexical");
+    assert_eq!(result["status"], "no_match");
+    assert_eq!(result["total_candidates"], 0);
+    assert_eq!(result["candidates"], serde_json::json!([]));
 
     let zero_section = docsight()
         .args(["--agent", "peek", report, "--section", "0"])

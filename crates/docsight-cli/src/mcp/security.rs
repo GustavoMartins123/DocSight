@@ -9,16 +9,16 @@ pub(super) const JOB_ENV: &str = "DOCSIGHT_MCP_REQUEST";
 pub(super) const WORKER_ENV: &str = "DOCSIGHT_MCP_WORKER";
 pub(super) const CONTRACT: &str = "docsight.mcp/v2";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Limits {
-    pub max_request_bytes: usize,
-    pub max_response_bytes: usize,
-    pub max_document_bytes: u64,
-    pub max_artifact_bytes: u64,
-    pub max_memory_bytes: u64,
-    pub cpu_timeout_secs: u64,
-    pub wall_timeout_secs: u64,
+    pub max_request_bytes: Option<usize>,
+    pub max_response_bytes: Option<usize>,
+    pub max_document_bytes: Option<u64>,
+    pub max_artifact_bytes: Option<u64>,
+    pub max_memory_bytes: Option<u64>,
+    pub cpu_timeout_secs: Option<u64>,
+    pub wall_timeout_secs: Option<u64>,
     pub max_output_bytes: Option<u64>,
     pub max_font_bytes: Option<u64>,
     pub max_pages: Option<u32>,
@@ -26,34 +26,25 @@ pub(super) struct Limits {
     pub max_contact_sheet_pages: Option<usize>,
 }
 
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_request_bytes: 65_536,
-            max_response_bytes: 1_048_576,
-            max_document_bytes: docsight_core::DEFAULT_MAX_DOCUMENT_BYTES,
-            max_artifact_bytes: 16 * 1024 * 1024,
-            max_memory_bytes: docsight_core::DEFAULT_MAX_MEMORY_BYTES,
-            cpu_timeout_secs: docsight_core::DEFAULT_MAX_CPU_SECS,
-            wall_timeout_secs: docsight_core::DEFAULT_MAX_WALL_SECS,
-            max_output_bytes: None,
-            max_font_bytes: None,
-            max_pages: None,
-            max_raster_pixels: None,
-            max_contact_sheet_pages: None,
-        }
-    }
-}
-
 impl Limits {
     pub fn validate(&self) -> Result<(), DocsightError> {
         let l = self;
-        if l.max_request_bytes < 1024
-            || u32::try_from(l.max_request_bytes).is_err()
-            || l.max_response_bytes < 32_768
-            || u32::try_from(l.max_response_bytes).is_err()
-            || l.max_artifact_bytes == 0
-            || l.max_artifact_bytes.checked_add(1).is_none()
+        if let Some(req) = l.max_request_bytes
+            && (req < 1024 || u32::try_from(req).is_err())
+        {
+            return Err(usage(
+                "MCP policy resource limits are outside the supported ranges",
+            ));
+        }
+        if let Some(resp) = l.max_response_bytes
+            && (resp < 32_768 || u32::try_from(resp).is_err())
+        {
+            return Err(usage(
+                "MCP policy resource limits are outside the supported ranges",
+            ));
+        }
+        if let Some(artifact) = l.max_artifact_bytes
+            && (artifact == 0 || artifact.checked_add(1).is_none())
         {
             return Err(usage(
                 "MCP policy resource limits are outside the supported ranges",
@@ -64,23 +55,26 @@ impl Limits {
         Ok(())
     }
 
-    pub fn job_output_bytes(&self) -> Result<u64, DocsightError> {
+    pub fn job_output_bytes(&self) -> Result<Option<u64>, DocsightError> {
         if let Some(explicit) = self.max_output_bytes {
             if explicit == 0 || explicit.checked_add(1).is_none() {
                 return Err(usage(
                     "MCP max_output_bytes must be positive and non-overflowing",
                 ));
             }
-            return Ok(explicit);
+            return Ok(Some(explicit));
         }
-        self.max_artifact_bytes
-            .checked_add(self.max_response_bytes as u64)
-            .and_then(|bytes| bytes.checked_add(4096))
-            .ok_or_else(|| usage("MCP worker output limit overflows"))
+        match (self.max_artifact_bytes, self.max_response_bytes) {
+            (Some(artifact), Some(response)) => artifact
+                .checked_add(response as u64)
+                .and_then(|bytes| bytes.checked_add(4096))
+                .map(Some)
+                .ok_or_else(|| usage("MCP worker output limit overflows")),
+            _ => Ok(None),
+        }
     }
 
     pub fn to_resource_budget(&self) -> Result<ResourceBudget, DocsightError> {
-        let defaults = ResourceBudget::default();
         let output_bytes = self.job_output_bytes()?;
         let budget = ResourceBudget {
             max_memory_bytes: self.max_memory_bytes,
@@ -88,13 +82,11 @@ impl Limits {
             max_wall_secs: self.wall_timeout_secs,
             max_output_bytes: output_bytes,
             max_document_bytes: self.max_document_bytes,
-            max_font_bytes: self.max_font_bytes.unwrap_or(defaults.max_font_bytes),
-            max_pages: self.max_pages.unwrap_or(defaults.max_pages),
-            max_raster_pixels: self.max_raster_pixels.unwrap_or(defaults.max_raster_pixels),
-            max_contact_sheet_pages: self
-                .max_contact_sheet_pages
-                .unwrap_or(defaults.max_contact_sheet_pages),
-            ..defaults
+            max_font_bytes: self.max_font_bytes,
+            max_pages: self.max_pages,
+            max_raster_pixels: self.max_raster_pixels,
+            max_contact_sheet_pages: self.max_contact_sheet_pages,
+            ..ResourceBudget::default()
         };
         budget.validate()?;
         Ok(budget)
@@ -363,7 +355,7 @@ impl Policy {
             .next()
             .ok_or_else(|| denied("output filename"))?
             .to_ascii_uppercase();
-        if name.len() > 128
+        if name.len() > 255
             || !name
                 .as_bytes()
                 .first()
@@ -458,25 +450,24 @@ pub(super) fn validate_arguments(
             usage("unknown MCP argument; credentials belong in host configuration")
         })?;
         let valid = match property["type"].as_str() {
-            Some("string") => value.as_str().is_some_and(|text| {
-                !text.is_empty() && text.chars().count() <= 8192 && !text.contains('\0')
-            }),
+            Some("string") => value
+                .as_str()
+                .is_some_and(|text| !text.is_empty() && !text.contains('\0')),
             Some("integer") => value.as_u64().is_some_and(|number| {
                 property["minimum"]
                     .as_u64()
                     .is_some_and(|min| number >= min)
-                    && property["maximum"]
-                        .as_u64()
-                        .is_some_and(|max| number <= max)
+                    && property
+                        .get("maximum")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|max| number <= max)
             }),
             Some("boolean") => value.is_boolean(),
             Some("array") => value.as_array().is_some_and(|items| {
                 !items.is_empty()
-                    && items.len() <= 16
-                    && items.iter().all(|item| {
-                        item.as_str()
-                            .is_some_and(|text| !text.is_empty() && text.len() <= 128)
-                    })
+                    && items
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|text| !text.is_empty()))
             }),
             _ => false,
         };
@@ -505,15 +496,20 @@ pub(super) fn validate_arguments(
 
 pub(super) struct BoundedBytes {
     bytes: Vec<u8>,
-    limit: usize,
+    limit: Option<usize>,
+    exceeded: bool,
 }
 
 impl BoundedBytes {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: Option<usize>) -> Self {
         Self {
             bytes: Vec::new(),
             limit,
+            exceeded: false,
         }
+    }
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
     }
     pub fn finish(self) -> Vec<u8> {
         self.bytes
@@ -522,12 +518,14 @@ impl BoundedBytes {
 
 impl Write for BoundedBytes {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|size| size > self.limit)
+        if let Some(limit) = self.limit
+            && self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|size| size > limit)
         {
+            self.exceeded = true;
             return Err(std::io::Error::other("MCP response limit exceeded"));
         }
         self.bytes.extend_from_slice(bytes);
@@ -596,14 +594,14 @@ mod tests {
         }))?;
         expanded.validate()?;
         let budget = expanded.to_resource_budget()?;
-        assert_eq!(budget.max_memory_bytes, 2 * 1024 * 1024 * 1024);
-        assert_eq!(budget.max_cpu_secs, 600);
-        assert_eq!(budget.max_wall_secs, 1800);
-        assert_eq!(budget.max_output_bytes, 256 * 1024 * 1024);
-        assert_eq!(budget.max_font_bytes, 64 * 1024 * 1024);
-        assert_eq!(budget.max_pages, 50_000);
-        assert_eq!(budget.max_raster_pixels, 100_000_000);
-        assert_eq!(budget.max_contact_sheet_pages, 256);
+        assert_eq!(budget.max_memory_bytes, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(budget.max_cpu_secs, Some(600));
+        assert_eq!(budget.max_wall_secs, Some(1800));
+        assert_eq!(budget.max_output_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(budget.max_font_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(budget.max_pages, Some(50_000));
+        assert_eq!(budget.max_raster_pixels, Some(100_000_000));
+        assert_eq!(budget.max_contact_sheet_pages, Some(256));
         Ok(())
     }
 

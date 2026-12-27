@@ -48,7 +48,7 @@ fn add_part(
     name: &str,
     contents: &str,
 ) -> Result<DocumentSource, Box<dyn std::error::Error>> {
-    let mut existing = zip::ZipArchive::new(Cursor::new(source.bytes()))?;
+    let mut existing = zip::ZipArchive::new(Cursor::new(source.try_bytes()?))?;
     let mut output = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut output);
@@ -341,7 +341,7 @@ fn source_font_names_are_normalized_without_loading_external_fonts() -> TestResu
         None,
     )?;
     let path = directory.path().join("missing-font.docx");
-    std::fs::write(&path, source.bytes())?;
+    std::fs::write(&path, source.try_bytes()?)?;
     let png = directory.path().join("page.png");
     let output = Command::new(env!("CARGO_BIN_EXE_docsight"))
         .env("DOCSIGHT_FONT_DIR", directory.path())
@@ -521,7 +521,7 @@ fn semantic_text_extraction_does_not_invoke_layout_or_font_discovery() -> TestRe
         None,
     )?;
     let path = directory.path().join("unrenderable.docx");
-    std::fs::write(&path, source.bytes())?;
+    std::fs::write(&path, source.try_bytes()?)?;
     let text = Command::new(env!("CARGO_BIN_EXE_docsight"))
         .env("DOCSIGHT_FONT_DIR", directory.path().join("nonexistent"))
         .args(["--agent", "--sandbox", "text"])
@@ -680,7 +680,7 @@ fn external_font_dir_updates_fingerprint_and_fails_closed() -> TestResult {
         None,
     )?;
     let docx_path = directory.path().join("sample.docx");
-    std::fs::write(&docx_path, source.bytes())?;
+    std::fs::write(&docx_path, source.try_bytes()?)?;
     let missing_dir = directory.path().join("missing-fonts");
     let png = directory.path().join("page.png");
 

@@ -613,7 +613,7 @@ fn mcp_artifact_routing_does_not_depend_on_extensions() -> Result<(), Box<dyn st
     let text = response["result"]["content"][0]["text"]
         .as_str()
         .ok_or("missing text")?;
-    assert!(text.contains("MALFORMED_DOCUMENT"), "{text}");
+    assert!(text.contains("UNSUPPORTED_FORMAT"), "{text}");
 
     let verify_bundle = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1742,7 +1742,7 @@ fn mcp_strict_arguments_reject_truncating_integers_and_invalid_types()
         serde_json::json!({"page":"1"}),
         serde_json::json!({"page":null}),
         serde_json::json!({"page":1,"max_items":0}),
-        serde_json::json!({"page":1,"max_items":1001}),
+        serde_json::json!({"page":1,"max_items":-1}),
     ] {
         let mut arguments = extra;
         arguments["path"] = serde_json::json!(sample_fixture());
@@ -2358,8 +2358,8 @@ fn mcp_warm_session_reuses_single_worker_cache_and_binary_artifact_frame()
         }
     }
     let last = &events[8];
-    assert_eq!(last["cache_misses"], 1);
-    assert_eq!(last["cache_hits"], 8);
+    assert_eq!(last["cache_misses"], 2);
+    assert_eq!(last["cache_hits"], 7);
     let artifact_bytes = last["artifact_bytes"]
         .as_u64()
         .ok_or("missing artifact_bytes")?;
@@ -2722,8 +2722,25 @@ fn mcp_policy_accepts_expanded_limits_and_propagates_page_and_font_budgets()
     );
 
     let mut default_font = McpClient::configured(&["--font-dir", font_dir_str], &[], None)?;
-    let docx_fail = call_tool(
+    let docx_default_ok = call_tool(
         &mut default_font,
+        "inspect_document",
+        serde_json::json!({"path": sample_fixture()}),
+    )?;
+    assert_eq!(
+        docx_default_ok["result"]["isError"], false,
+        "{docx_default_ok}"
+    );
+
+    let mut tight_font = McpClient::configured(
+        &["--font-dir", font_dir_str],
+        &[],
+        Some(serde_json::json!({
+            "max_font_bytes": 16 * 1024 * 1024
+        })),
+    )?;
+    let docx_fail = call_tool(
+        &mut tight_font,
         "inspect_document",
         serde_json::json!({"path": sample_fixture()}),
     )?;
@@ -2731,6 +2748,63 @@ fn mcp_policy_accepts_expanded_limits_and_propagates_page_and_font_budgets()
     assert!(
         docx_fail.to_string().contains("RESOURCE_LIMIT"),
         "{docx_fail}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_accepts_long_string_and_wide_array_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::start()?;
+    let path = headings_fixture();
+    let long_query = "z".repeat(8_193);
+    assert!(long_query.len() > 8_192);
+    let search = call_tool(
+        &mut client,
+        "search_document",
+        serde_json::json!({
+            "path": path,
+            "query": long_query,
+            "mode": "literal"
+        }),
+    )?;
+    assert_eq!(search["result"]["isError"], false, "{search}");
+    assert_eq!(search["result"]["structuredContent"]["total_matches"], 0);
+
+    let wide_select = vec![
+        "target",
+        "scope_pages",
+        "objects",
+        "object",
+        "id",
+        "kind",
+        "page",
+        "bbox",
+        "x0",
+        "y0",
+        "x1",
+        "y1",
+        "z_index",
+        "reading_order",
+        "source",
+        "confidence",
+        "text_snippet",
+    ];
+    assert!(wide_select.len() > 16);
+    let peek = call_tool(
+        &mut client,
+        "get_peek",
+        serde_json::json!({
+            "path": sample_fixture(),
+            "page": 1,
+            "select": wide_select
+        }),
+    )?;
+    assert_eq!(peek["result"]["isError"], false, "{peek}");
+    assert_eq!(
+        peek["result"]["structuredContent"]["selected_fields"]
+            .as_array()
+            .map(Vec::len),
+        Some(17)
     );
     Ok(())
 }

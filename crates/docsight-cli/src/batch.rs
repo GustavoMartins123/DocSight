@@ -7,10 +7,10 @@ use docsight_core::{
     Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
 };
 use docsight_diff::{DiffOptions, diff_documents_with_passwords_and_budget};
-use docsight_render::{PreparedDocument, RenderOutputMode, RenderRequest, RenderTarget};
+use docsight_render::{PreparedDocument, RenderRequest, RenderTarget, render_prepared_to_writer};
 use docsight_search::{FindMode, FindObjectKind, FindRequest, PageRange, SemanticKind};
 use docsight_tables::{
-    table_to_csv, table_to_html, table_to_json, table_to_markdown, table_to_tsv,
+    write_table_csv, write_table_html, write_table_json, write_table_markdown, write_table_tsv,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ struct BatchContext {
     password: Vec<u8>,
     before_password: Vec<u8>,
     after_password: Vec<u8>,
-    max_document_bytes: u64,
+    max_document_bytes: Option<u64>,
     budget: ResourceBudget,
     default_warning_mode: WarningMode,
 }
@@ -42,7 +42,7 @@ impl BatchContext {
         } else {
             Ok((
                 None,
-                Arc::new(DocumentSource::open_with_limit(
+                Arc::new(DocumentSource::open_with_optional_limit(
                     path,
                     self.max_document_bytes,
                 )?),
@@ -60,7 +60,7 @@ impl BatchContext {
         } else {
             Ok((
                 None,
-                Arc::new(DocumentSource::open_with_limit(
+                Arc::new(DocumentSource::open_with_optional_limit(
                     path,
                     self.max_document_bytes,
                 )?),
@@ -83,8 +83,8 @@ impl BatchContext {
                 &self.budget,
             )?;
             match source.format() {
-                DocumentFormat::Docx => Ok(Arc::new(
-                    docsight_layout::layout_docx_with_budget(semantic, &self.budget)?.document,
+                DocumentFormat::Docx => Ok(Arc::clone(
+                    &docsight_layout::layout_docx_with_budget(semantic, &self.budget)?.document,
                 )),
                 DocumentFormat::Pdf => Ok(Arc::new(semantic)),
             }
@@ -110,27 +110,48 @@ impl BatchContext {
         }
     }
 
-    fn render_prepared_op(
+    fn render_prepared_to_file(
         &mut self,
         key: Option<&SessionCacheKey>,
         source: &Arc<DocumentSource>,
         request: &RenderRequest,
-    ) -> Result<docsight_render::RenderedImage, DocsightError> {
-        if source.format() == DocumentFormat::Docx
+        out: &Path,
+    ) -> Result<
+        (
+            docsight_render::RenderMetadata,
+            Vec<Diagnostic>,
+            String,
+            u64,
+        ),
+        DocsightError,
+    > {
+        let temp = crate::create_stage_tempfile(out)?;
+        let writer = crate::HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, temp));
+        let (metadata, warnings, writer) = if source.format() == DocumentFormat::Docx
             && let (Some(cache), Some(key)) = (self.cache.as_mut(), key)
         {
             let layout = cache.get_or_load_docx_layout(key, source)?;
             let prepared =
                 PreparedDocument::from_laid_out_docx_with_budget(source, layout, &self.budget)?;
-            return docsight_render::render_prepared(
-                &prepared,
-                request,
-                RenderOutputMode::PngAndPixels,
-            );
-        }
-        let prepared =
-            PreparedDocument::open_with_password_and_budget(source, &self.password, &self.budget)?;
-        docsight_render::render_prepared(&prepared, request, RenderOutputMode::PngAndPixels)
+            render_prepared_to_writer(&prepared, request, writer)?
+        } else {
+            let prepared = PreparedDocument::open_with_password_and_budget(
+                source,
+                &self.password,
+                &self.budget,
+            )?;
+            render_prepared_to_writer(&prepared, request, writer)?
+        };
+        let (buf, sha256, bytes) = writer.finish().map_err(|source| DocsightError::Io {
+            path: out.to_path_buf(),
+            source,
+        })?;
+        let temp = buf.into_inner().map_err(|err| DocsightError::Io {
+            path: out.to_path_buf(),
+            source: err.into_error(),
+        })?;
+        crate::commit_staged_file(out, temp)?;
+        Ok((metadata, warnings, sha256, bytes))
     }
 }
 
@@ -139,13 +160,12 @@ struct OpSuccess {
     warnings: Vec<Diagnostic>,
 }
 
-fn cache_budget_bytes() -> usize {
+fn cache_budget_bytes() -> Option<usize> {
     std::env::var_os(docsight_worker::SANDBOX_POLICY_ENV)
         .and_then(|value| value.into_string().ok())
         .and_then(|json| serde_json::from_str::<docsight_worker::SandboxPolicy>(&json).ok())
-        .map_or(usize::MAX, |policy| {
-            usize::try_from(policy.max_memory_bytes / 2).unwrap_or(usize::MAX)
-        })
+        .and_then(|policy| policy.max_memory_bytes)
+        .and_then(|limit| usize::try_from((limit / 2).max(1)).ok())
 }
 
 pub(crate) fn run_batch(cli: &crate::Cli) -> Result<(), DocsightError> {
@@ -210,6 +230,9 @@ pub(crate) fn run_batch(cli: &crate::Cli) -> Result<(), DocsightError> {
             continue;
         }
         let response = process_line(trimmed, &mut ctx);
+        if let Some(cache) = ctx.cache.as_mut() {
+            let _ = cache.evict_under_pressure();
+        }
         serde_json::to_writer(&mut writer, &response).map_err(crate::output_serialization_error)?;
         writer
             .write_all(b"\n")
@@ -428,38 +451,59 @@ fn op_table(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightE
             object: object_id.to_owned(),
         })?;
     let value = match format {
-        "json" => table_to_json(
-            target,
-            use_semantic && source.format() == DocumentFormat::Docx,
-        )?,
-        "markdown" => json!({
-            "format": "markdown",
-            "object_id": object_id,
-            "rows": target.rows,
-            "columns": target.columns,
-            "content": table_to_markdown(target)?
-        }),
-        "csv" => json!({
-            "format": "csv",
-            "object_id": object_id,
-            "rows": target.rows,
-            "columns": target.columns,
-            "content": table_to_csv(target)?
-        }),
-        "tsv" => json!({
-            "format": "tsv",
-            "object_id": object_id,
-            "rows": target.rows,
-            "columns": target.columns,
-            "content": table_to_tsv(target)?
-        }),
-        "html" => json!({
-            "format": "html",
-            "object_id": object_id,
-            "rows": target.rows,
-            "columns": target.columns,
-            "content": table_to_html(target)?
-        }),
+        "json" => {
+            let mut bytes = Vec::new();
+            write_table_json(
+                target,
+                use_semantic && source.format() == DocumentFormat::Docx,
+                &mut bytes,
+            )?;
+            serde_json::from_slice(&bytes).map_err(crate::output_serialization_error)?
+        }
+        "markdown" => {
+            let mut content = String::new();
+            write_table_markdown(target, &mut content)?;
+            json!({
+                "format": "markdown",
+                "object_id": object_id,
+                "rows": target.rows,
+                "columns": target.columns,
+                "content": content
+            })
+        }
+        "csv" => {
+            let mut content = String::new();
+            write_table_csv(target, &mut content)?;
+            json!({
+                "format": "csv",
+                "object_id": object_id,
+                "rows": target.rows,
+                "columns": target.columns,
+                "content": content
+            })
+        }
+        "tsv" => {
+            let mut content = String::new();
+            write_table_tsv(target, &mut content)?;
+            json!({
+                "format": "tsv",
+                "object_id": object_id,
+                "rows": target.rows,
+                "columns": target.columns,
+                "content": content
+            })
+        }
+        "html" => {
+            let mut content = String::new();
+            write_table_html(target, &mut content)?;
+            json!({
+                "format": "html",
+                "object_id": object_id,
+                "rows": target.rows,
+                "columns": target.columns,
+                "content": content
+            })
+        }
         other => {
             return Err(DocsightError::InvalidArgument {
                 message: format!(
@@ -573,11 +617,8 @@ fn op_find(
         pages: pages.map(|p| (p.start, p.end)),
         region: bbox,
     };
-    let result = docsight_search::find_with_limit(
-        &document,
-        &request,
-        Some(ctx.budget.bounded_find_matches()),
-    )?;
+    let result =
+        docsight_search::find_with_limit(&document, &request, ctx.budget.bounded_find_matches())?;
     let base_val = serde_json::to_value(&result).map_err(crate::output_serialization_error)?;
     let value = apply_op_collection(&result.matches, limits, "find", &source, |slice| {
         let mut obj = base_val.clone();
@@ -743,14 +784,13 @@ fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, Docsight
     };
     let object = args.get("object").and_then(Value::as_str);
     let dpi = match optional_u32(args, "dpi")? {
-        Some(value) if (36..=600).contains(&value) => {
-            u16::try_from(value).map_err(|_| DocsightError::InvalidArgument {
+        Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => u16::try_from(value)
+            .map_err(|_| DocsightError::InvalidArgument {
                 message: "dpi is out of range".to_owned(),
-            })?
-        }
+            })?,
         Some(_) => {
             return Err(DocsightError::InvalidArgument {
-                message: "dpi must be between 36 and 600".to_owned(),
+                message: "dpi must be between 36 and 65535".to_owned(),
             });
         }
         None => 144,
@@ -771,23 +811,20 @@ fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, Docsight
     };
     let (key, source) = ctx.open_source(&path)?;
     let request = RenderRequest { target, dpi };
-    let rendered = ctx.render_prepared_op(key.as_ref(), &source, &request)?;
-    docsight_core::write_all(&out, rendered.png())?;
+    let (metadata, warnings, output_sha256, output_bytes) =
+        ctx.render_prepared_to_file(key.as_ref(), &source, &request, &out)?;
     let value = json!({
-        "page": rendered.metadata.page,
-        "dpi": rendered.metadata.dpi,
-        "bbox": rendered.metadata.bbox,
-        "width_px": rendered.metadata.width_px,
-        "height_px": rendered.metadata.height_px,
+        "page": metadata.page,
+        "dpi": metadata.dpi,
+        "bbox": metadata.bbox,
+        "width_px": metadata.width_px,
+        "height_px": metadata.height_px,
         "media_type": "image/png",
         "output_path": out.display().to_string(),
-        "output_sha256": crate::digest_bytes(rendered.png()),
-        "output_bytes": rendered.png().len()
+        "output_sha256": output_sha256,
+        "output_bytes": output_bytes
     });
-    Ok(OpSuccess {
-        value,
-        warnings: rendered.warnings,
-    })
+    Ok(OpSuccess { value, warnings })
 }
 
 fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
@@ -796,9 +833,15 @@ fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightEr
     let summary_only = optional_bool(args, "summary")?.unwrap_or(false);
     let visual = optional_bool(args, "visual")?.unwrap_or(false);
     let dpi = match optional_u32(args, "dpi")? {
-        Some(value) => u16::try_from(value).map_err(|_| DocsightError::InvalidArgument {
-            message: "dpi is out of range".to_owned(),
-        })?,
+        Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => u16::try_from(value)
+            .map_err(|_| DocsightError::InvalidArgument {
+                message: "dpi is out of range".to_owned(),
+            })?,
+        Some(_) => {
+            return Err(DocsightError::InvalidArgument {
+                message: "dpi must be between 36 and 65535".to_owned(),
+            });
+        }
         None => 144,
     };
     let threshold = match optional_u32(args, "threshold")? {
@@ -1077,155 +1120,194 @@ fn parse_optional_semantic_kind(raw: Option<&str>) -> Result<Option<SemanticKind
     }
 }
 
-fn read_bounded_lines(
+fn read_next_bounded_line(
     reader: &mut impl BufRead,
-    max_bytes: u64,
-) -> Result<Vec<String>, DocsightError> {
-    let mut lines = Vec::new();
-    let mut total = 0_u64;
-    let mut line = Vec::new();
+    max_bytes: Option<u64>,
+    total: &mut u64,
+    line: &mut Vec<u8>,
+) -> Result<bool, DocsightError> {
+    line.clear();
     loop {
-        line.clear();
-        loop {
-            let buffer = reader.fill_buf().map_err(|source| DocsightError::Io {
-                path: PathBuf::from("<stdin>"),
-                source,
-            })?;
-            if buffer.is_empty() {
-                break;
-            }
-            let newline = buffer.iter().position(|byte| *byte == b'\n');
-            let count = newline.unwrap_or(buffer.len());
-            let next_total = total
-                .checked_add(count as u64)
-                .and_then(|v| v.checked_add(u64::from(newline.is_some())))
-                .filter(|v| *v <= max_bytes)
-                .ok_or_else(|| DocsightError::ResourceLimit {
-                    resource: "batch stdin bytes".to_owned(),
-                    limit: max_bytes,
-                })?;
-            line.extend_from_slice(&buffer[..count]);
-            total = next_total;
-            reader.consume(count + usize::from(newline.is_some()));
-            if newline.is_some() {
-                break;
-            }
-        }
-        if line.is_empty() {
-            if reader
-                .fill_buf()
-                .map_err(|source| DocsightError::Io {
-                    path: PathBuf::from("<stdin>"),
-                    source,
-                })?
-                .is_empty()
-            {
-                break;
-            }
-            continue;
-        }
-        let text = String::from_utf8(line.clone()).map_err(|_| DocsightError::InvalidArgument {
-            message: "batch stdin must be valid UTF-8".to_owned(),
+        let buffer = reader.fill_buf().map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<stdin>"),
+            source,
         })?;
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed.to_owned());
+        if buffer.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let count = newline.unwrap_or(buffer.len());
+        let next_total = total
+            .checked_add(count as u64)
+            .and_then(|v| v.checked_add(u64::from(newline.is_some())))
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "batch stream bytes".to_owned(),
+                limit: max_bytes.unwrap_or(u64::MAX),
+            })?;
+        if let Some(limit) = max_bytes
+            && next_total > limit
+        {
+            return Err(DocsightError::ResourceLimit {
+                resource: "batch stream bytes".to_owned(),
+                limit,
+            });
+        }
+        line.extend_from_slice(&buffer[..count]);
+        *total = next_total;
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(true);
         }
     }
-    Ok(lines)
 }
 
 enum BatchSlot {
     ParentError(Value),
-    Forwarded(usize),
+    Forwarded,
 }
 
 struct PreparedSandboxBatch {
     slots: Vec<BatchSlot>,
-    forwarded_payload: Vec<u8>,
+    forwarded_file: tempfile::NamedTempFile,
     forwarded_count: usize,
     read_paths: Vec<PathBuf>,
     allowed_outputs: Vec<String>,
 }
 
-fn prepare_sandbox_batch(lines: Vec<String>) -> PreparedSandboxBatch {
-    let mut slots = Vec::with_capacity(lines.len());
-    let mut forwarded_payload = Vec::new();
+fn prepare_sandbox_batch_streaming(
+    reader: &mut impl BufRead,
+    max_bytes: Option<u64>,
+) -> Result<PreparedSandboxBatch, DocsightError> {
+    let mut forwarded_file =
+        tempfile::NamedTempFile::new().map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<batch-stdin-spool>"),
+            source,
+        })?;
+    let mut slots = Vec::new();
     let mut forwarded_count = 0_usize;
     let mut read_paths = Vec::new();
-    let mut accepted_output_paths: Vec<PathBuf> = Vec::new();
+    let mut accepted_output_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut allowed_outputs = Vec::new();
+    let mut total = 0_u64;
+    let mut raw_line = Vec::new();
 
-    for line in lines {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            slots.push(BatchSlot::Forwarded(forwarded_count));
-            forwarded_payload.extend_from_slice(line.as_bytes());
-            forwarded_payload.push(b'\n');
-            forwarded_count += 1;
-            continue;
-        };
-        let id = value.get("id").cloned().unwrap_or(Value::Null);
-        let command = value.get("command").and_then(Value::as_str);
-        let args = value.get("args").and_then(Value::as_object);
+    {
+        let mut spool = io::BufWriter::new(forwarded_file.as_file_mut());
+        while read_next_bounded_line(reader, max_bytes, &mut total, &mut raw_line)? {
+            let text =
+                std::str::from_utf8(&raw_line).map_err(|_| DocsightError::InvalidArgument {
+                    message: "batch stdin must be valid UTF-8".to_owned(),
+                })?;
+            let line = text.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                slots.push(BatchSlot::Forwarded);
+                spool
+                    .write_all(line.as_bytes())
+                    .and_then(|()| spool.write_all(b"\n"))
+                    .map_err(|source| DocsightError::Io {
+                        path: PathBuf::from("<batch-stdin-spool>"),
+                        source,
+                    })?;
+                forwarded_count += 1;
+                continue;
+            };
+            let id = value.get("id").cloned().unwrap_or(Value::Null);
+            let command = value.get("command").and_then(Value::as_str);
+            let args = value.get("args").and_then(Value::as_object);
 
-        let mut source_paths: Vec<PathBuf> = Vec::new();
-        if let Some(args) = args {
-            for key in ["path", "before", "after"] {
-                if let Some(raw) = args.get(key).and_then(Value::as_str) {
-                    let path = Path::new(raw);
-                    if path.is_file()
-                        && let Ok(canonical) = path.canonicalize()
-                    {
-                        source_paths.push(canonical);
+            let mut source_paths: Vec<PathBuf> = Vec::new();
+            if let Some(args) = args {
+                for key in ["path", "before", "after"] {
+                    if let Some(raw) = args.get(key).and_then(Value::as_str) {
+                        let path = Path::new(raw);
+                        if path.is_file()
+                            && let Ok(canonical) = path.canonicalize()
+                        {
+                            source_paths.push(canonical);
+                        }
                     }
                 }
             }
-        }
 
-        if command == Some("render")
-            && let Some(args) = args
-            && let Some(raw_out) = args.get("out").and_then(Value::as_str)
-        {
-            if raw_out.is_empty() || raw_out.contains('\0') {
-                slots.push(BatchSlot::ParentError(error_line(
-                    id,
-                    &DocsightError::InvalidArgument {
-                        message: "missing or invalid string argument 'out'".to_owned(),
-                    },
-                )));
-                continue;
+            if command == Some("render")
+                && let Some(args) = args
+                && let Some(raw_out) = args.get("out").and_then(Value::as_str)
+            {
+                if raw_out.is_empty() || raw_out.contains('\0') {
+                    slots.push(BatchSlot::ParentError(error_line(
+                        id,
+                        &DocsightError::InvalidArgument {
+                            message: "missing or invalid string argument 'out'".to_owned(),
+                        },
+                    )));
+                    continue;
+                }
+                let candidate_out = PathBuf::from(raw_out);
+                let source_refs: Vec<&Path> = source_paths.iter().map(PathBuf::as_path).collect();
+                if let Err(error) =
+                    docsight_core::validate_artifact_paths(&source_refs, &[candidate_out.as_path()])
+                {
+                    slots.push(BatchSlot::ParentError(error_line(id, &error)));
+                    continue;
+                }
+                let canonical_key = candidate_out
+                    .parent()
+                    .and_then(|parent| {
+                        let base = if parent.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            parent
+                        };
+                        base.canonicalize().ok()
+                    })
+                    .zip(candidate_out.file_name())
+                    .map(|(parent, name)| parent.join(name))
+                    .unwrap_or_else(|| candidate_out.clone());
+                if accepted_output_paths.contains(&canonical_key) {
+                    let error = DocsightError::InvalidArgument {
+                        message: format!(
+                            "artifact outputs must be distinct: {}",
+                            candidate_out.display()
+                        ),
+                    };
+                    slots.push(BatchSlot::ParentError(error_line(id, &error)));
+                    continue;
+                }
+                accepted_output_paths.insert(canonical_key);
+                allowed_outputs.push(raw_out.to_owned());
             }
-            let candidate_out = PathBuf::from(raw_out);
-            let mut outputs_to_check = accepted_output_paths.clone();
-            outputs_to_check.push(candidate_out.clone());
-            let source_refs: Vec<&Path> = source_paths.iter().map(PathBuf::as_path).collect();
-            let output_refs: Vec<&Path> = outputs_to_check.iter().map(PathBuf::as_path).collect();
-            if let Err(error) = docsight_core::validate_artifact_paths(&source_refs, &output_refs) {
-                slots.push(BatchSlot::ParentError(error_line(id, &error)));
-                continue;
-            }
-            accepted_output_paths.push(candidate_out);
-            allowed_outputs.push(raw_out.to_owned());
-        }
 
-        read_paths.extend(source_paths);
-        slots.push(BatchSlot::Forwarded(forwarded_count));
-        forwarded_payload.extend_from_slice(line.as_bytes());
-        forwarded_payload.push(b'\n');
-        forwarded_count += 1;
+            read_paths.extend(source_paths);
+            slots.push(BatchSlot::Forwarded);
+            spool
+                .write_all(line.as_bytes())
+                .and_then(|()| spool.write_all(b"\n"))
+                .map_err(|source| DocsightError::Io {
+                    path: PathBuf::from("<batch-stdin-spool>"),
+                    source,
+                })?;
+            forwarded_count += 1;
+        }
+        spool.flush().map_err(|source| DocsightError::Io {
+            path: PathBuf::from("<batch-stdin-spool>"),
+            source,
+        })?;
     }
 
     read_paths.sort();
     read_paths.dedup();
     allowed_outputs.sort();
     allowed_outputs.dedup();
-    PreparedSandboxBatch {
+    Ok(PreparedSandboxBatch {
         slots,
-        forwarded_payload,
+        forwarded_file,
         forwarded_count,
         read_paths,
         allowed_outputs,
-    }
+    })
 }
 
 fn path_strings(paths: &[PathBuf]) -> Result<Vec<String>, DocsightError> {
@@ -1259,12 +1341,11 @@ pub(crate) fn run_sandboxed(cli: &crate::Cli) -> ExitCode {
 fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
     let budget = cli.resource_budget()?;
     let policy = docsight_worker::SandboxPolicy::from_budget(&budget);
-    let lines = {
+    let prepared = {
         let stdin = io::stdin();
         let mut reader = stdin.lock();
-        read_bounded_lines(&mut reader, policy.max_output_bytes)?
+        prepare_sandbox_batch_streaming(&mut reader, None)?
     };
-    let prepared = prepare_sandbox_batch(lines);
     if prepared.forwarded_count == 0 {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
@@ -1362,7 +1443,7 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
             .filter(|arg| arg != "--sandbox")
             .collect(),
     );
-    let timeout = Duration::from_secs(policy.wall_timeout_secs);
+    let timeout = policy.wall_timeout_secs.map(Duration::from_secs);
     let max_output_bytes = policy.max_output_bytes;
     let mut session =
         docsight_worker::spawn_isolated_session(Some(&exe), &policy, &raw_args, &environment)?;
@@ -1377,22 +1458,65 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
             message: "isolated batch pipes were not created".to_owned(),
         });
     };
-    let payload = prepared.forwarded_payload;
+    let mut forwarded_file = prepared.forwarded_file;
     let writer_handle = std::thread::Builder::new()
         .name("docsight-batch-stdin".to_owned())
         .spawn(move || {
-            let _ = child_stdin.write_all(&payload);
-            let _ = child_stdin.flush();
+            use std::io::Seek;
+            if forwarded_file.seek(io::SeekFrom::Start(0)).is_ok() {
+                let mut reader = io::BufReader::new(forwarded_file);
+                let _ = io::copy(&mut reader, &mut child_stdin);
+                let _ = child_stdin.flush();
+            }
         })
         .map_err(|error| DocsightError::BackendFailure {
             backend: "batch-sandbox".to_owned(),
             message: format!("failed to start batch stdin writer: {error}"),
         })?;
+    let slots = prepared.slots;
     let stdout_handle = std::thread::Builder::new()
         .name("docsight-batch-stdout".to_owned())
-        .spawn(move || {
+        .spawn(move || -> Result<usize, DocsightError> {
             let mut reader = io::BufReader::new(child_stdout);
-            read_bounded_lines(&mut reader, max_output_bytes)
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            let mut total = 0_u64;
+            let mut line = Vec::new();
+            let mut received = 0_usize;
+            for slot in slots {
+                match slot {
+                    BatchSlot::ParentError(value) => {
+                        serde_json::to_writer(&mut writer, &value)
+                            .map_err(crate::output_serialization_error)?;
+                        writer
+                            .write_all(b"\n")
+                            .and_then(|()| writer.flush())
+                            .map_err(crate::stdout_error)?;
+                    }
+                    BatchSlot::Forwarded => {
+                        if !read_next_bounded_line(
+                            &mut reader,
+                            max_output_bytes,
+                            &mut total,
+                            &mut line,
+                        )? {
+                            break;
+                        }
+                        let trimmed = line.trim_ascii();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        writer
+                            .write_all(trimmed)
+                            .and_then(|()| writer.write_all(b"\n"))
+                            .and_then(|()| writer.flush())
+                            .map_err(crate::stdout_error)?;
+                        received += 1;
+                    }
+                }
+            }
+            writer.flush().map_err(crate::stdout_error)?;
+            Ok(received)
         })
         .map_err(|error| DocsightError::BackendFailure {
             backend: "batch-sandbox".to_owned(),
@@ -1416,7 +1540,7 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
             backend: "batch-sandbox".to_owned(),
             message: "batch stdin writer panicked".to_owned(),
         })?;
-    let child_lines = stdout_handle
+    let child_line_count = stdout_handle
         .join()
         .map_err(|_| DocsightError::BackendFailure {
             backend: "batch-sandbox".to_owned(),
@@ -1433,35 +1557,14 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
     {
         docsight_core::publish_staged_artifacts(stage_dir.path(), &prepared.allowed_outputs)?;
     }
-    if code == 0 && child_lines.len() != prepared.forwarded_count {
+    if code == 0 && child_line_count != prepared.forwarded_count {
         return Err(DocsightError::BackendFailure {
             backend: "batch-sandbox".to_owned(),
             message: format!(
-                "isolated batch returned {} lines for {} forwarded operations",
-                child_lines.len(),
+                "isolated batch returned {child_line_count} lines for {} forwarded operations",
                 prepared.forwarded_count
             ),
         });
     }
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    for slot in &prepared.slots {
-        match slot {
-            BatchSlot::ParentError(value) => {
-                serde_json::to_writer(&mut writer, value)
-                    .map_err(crate::output_serialization_error)?;
-                writer.write_all(b"\n").map_err(crate::stdout_error)?;
-            }
-            BatchSlot::Forwarded(idx) => {
-                if let Some(line) = child_lines.get(*idx) {
-                    writer
-                        .write_all(line.as_bytes())
-                        .map_err(crate::stdout_error)?;
-                    writer.write_all(b"\n").map_err(crate::stdout_error)?;
-                }
-            }
-        }
-    }
-    writer.flush().map_err(crate::stdout_error)?;
     Ok(code)
 }

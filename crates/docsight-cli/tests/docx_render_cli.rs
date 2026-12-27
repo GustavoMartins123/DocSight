@@ -103,11 +103,9 @@ fn cli_writes_bounded_contact_sheet_with_agent_metadata() -> Result<(), Box<dyn 
     let first_json: serde_json::Value = serde_json::from_slice(&first.stdout)?;
     assert_eq!(first_json["result"]["pages"], serde_json::json!([1]));
     assert_eq!(first_json["result"]["labels"], serde_json::json!(["p. 1"]));
-    assert_eq!(first_json["result"]["limits"]["max_pages"], 64);
-    assert_eq!(
-        first_json["result"]["limits"]["max_output_pixels"],
-        16_000_000
-    );
+    assert!(first_json["result"]["limits"]["max_pages"].is_null());
+    assert!(first_json["result"]["limits"]["max_output_pixels"].is_null());
+    assert!(first_json["result"]["limits"]["max_source_pixels"].is_null());
     assert_eq!(first_json["result"]["media_type"], "image/png");
     assert!(first_json["result"]["output_bytes"].as_u64().unwrap_or(0) > 0);
     let second = docsight()
@@ -188,8 +186,12 @@ fn cli_rejects_embedded_png_with_oversized_ihdr() -> Result<(), Box<dyn std::err
     let dir = tempdir()?;
     let docx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/adversarial/png_oversized_ihdr_embedded.docx");
-    let out_png = dir.path().join("blocked.png");
-    let output = docsight()
+    let bounded_png = dir.path().join("blocked_bounded.png");
+    let bounded = docsight()
+        .env(
+            docsight_core::RESOURCE_BUDGET_ENV,
+            r#"{"max_raster_pixels": 25000000}"#,
+        )
         .args([
             "--agent",
             "render",
@@ -199,13 +201,39 @@ fn cli_rejects_embedded_png_with_oversized_ihdr() -> Result<(), Box<dyn std::err
             "--dpi",
             "72",
             "--out",
-            out_png.to_str().ok_or("invalid output path")?,
+            bounded_png.to_str().ok_or("invalid output path")?,
         ])
         .output()?;
-    assert_eq!(output.status.code(), Some(13));
-    assert!(output.stdout.is_empty());
-    assert!(!out_png.exists());
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("RESOURCE_LIMIT"), "{stderr}");
+    assert_eq!(bounded.status.code(), Some(13));
+    assert!(bounded.stdout.is_empty());
+    assert!(!bounded_png.exists());
+    let bounded_stderr = String::from_utf8(bounded.stderr)?;
+    assert!(
+        bounded_stderr.contains("RESOURCE_LIMIT"),
+        "{bounded_stderr}"
+    );
+
+    let unbounded_png = dir.path().join("blocked_unbounded.png");
+    let unbounded = docsight()
+        .args([
+            "--agent",
+            "render",
+            docx.to_str().ok_or("invalid fixture path")?,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--out",
+            unbounded_png.to_str().ok_or("invalid output path")?,
+        ])
+        .output()?;
+    assert_eq!(unbounded.status.code(), Some(11));
+    assert!(unbounded.stdout.is_empty());
+    assert!(!unbounded_png.exists());
+    let unbounded_stderr = String::from_utf8(unbounded.stderr)?;
+    assert!(
+        unbounded_stderr.contains("MALFORMED_DOCUMENT"),
+        "{unbounded_stderr}"
+    );
     Ok(())
 }

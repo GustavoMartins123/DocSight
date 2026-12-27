@@ -188,25 +188,45 @@ fn adversarial_jbig2_and_ccitt_fixtures_fail_with_resource_limit()
                 output_str,
             ])
             .output()?;
-        assert_eq!(render.status.code(), Some(13), "{name}");
+        assert_eq!(render.status.code(), Some(11), "{name}");
         assert!(render.stdout.is_empty(), "{name}");
         let envelope: serde_json::Value = serde_json::from_slice(&render.stderr)?;
-        assert_eq!(envelope["error"]["code"], "RESOURCE_LIMIT", "{name}");
+        assert_eq!(envelope["error"]["code"], "MALFORMED_DOCUMENT", "{name}");
         assert!(!output.exists(), "{name}");
 
         let inspect = docsight()
             .args(["--agent", "inspect", fixture_str])
             .output()?;
-        assert_eq!(inspect.status.code(), Some(13), "{name}");
-        assert!(inspect.stdout.is_empty(), "{name}");
-        let inspect_error: serde_json::Value = serde_json::from_slice(&inspect.stderr)?;
-        assert_eq!(inspect_error["error"]["code"], "RESOURCE_LIMIT", "{name}");
+        if name == "jbig2_oversized_dimensions.pdf" {
+            assert_eq!(inspect.status.code(), Some(11), "{name}");
+            assert!(inspect.stdout.is_empty(), "{name}");
+            let inspect_error: serde_json::Value = serde_json::from_slice(&inspect.stderr)?;
+            assert_eq!(
+                inspect_error["error"]["code"], "MALFORMED_DOCUMENT",
+                "{name}"
+            );
+            let text = docsight().args(["--agent", "text", fixture_str]).output()?;
+            assert_eq!(text.status.code(), Some(11), "{name}");
+            assert!(text.stdout.is_empty(), "{name}");
+            let text_error: serde_json::Value = serde_json::from_slice(&text.stderr)?;
+            assert_eq!(text_error["error"]["code"], "MALFORMED_DOCUMENT", "{name}");
+        } else {
+            assert!(inspect.status.success(), "{name}");
+        }
 
-        let text = docsight().args(["--agent", "text", fixture_str]).output()?;
-        assert_eq!(text.status.code(), Some(13), "{name}");
-        assert!(text.stdout.is_empty(), "{name}");
-        let text_error: serde_json::Value = serde_json::from_slice(&text.stderr)?;
-        assert_eq!(text_error["error"]["code"], "RESOURCE_LIMIT", "{name}");
+        let bounded = docsight()
+            .env(
+                docsight_core::RESOURCE_BUDGET_ENV,
+                r#"{"max_raster_pixels": 25000000}"#,
+            )
+            .args(["--agent", "inspect", fixture_str])
+            .output()?;
+        assert_eq!(bounded.status.code(), Some(13), "{name} bounded");
+        let bounded_error: serde_json::Value = serde_json::from_slice(&bounded.stderr)?;
+        assert_eq!(
+            bounded_error["error"]["code"], "RESOURCE_LIMIT",
+            "{name} bounded"
+        );
     }
     Ok(())
 }
@@ -245,14 +265,14 @@ fn adversarial_ascii85_fixtures_enforce_terminator_and_output_limit()
         let output = docsight().args(["--agent", command, bomb_str]).output()?;
         assert_eq!(
             output.status.code(),
-            Some(13),
+            Some(11),
             "{command} stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.stdout.is_empty(), "{command}");
         let envelope: serde_json::Value = serde_json::from_slice(&output.stderr)?;
-        assert_eq!(envelope["error"]["code"], "RESOURCE_LIMIT", "{command}");
+        assert_eq!(envelope["error"]["code"], "MALFORMED_DOCUMENT", "{command}");
     }
     Ok(())
 }

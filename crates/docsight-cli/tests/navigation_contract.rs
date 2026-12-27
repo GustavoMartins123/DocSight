@@ -214,10 +214,13 @@ fn find_rejects_invalid_requests_with_typed_errors() -> Result<(), Box<dyn std::
         find(&document, &broken),
         Err(docsight_core::DocsightError::InvalidArgument { .. })
     ));
-    let oversized = literal(&"x".repeat(docsight_search::MAX_FIND_PATTERN_BYTES + 1));
+    let long_literal = literal(&"x".repeat(4_096 + 1));
+    assert_eq!(find(&document, &long_literal)?.total_matches, 0);
+    let mut oversized_regex = literal(&format!("({})", "a".repeat(2_000_000)));
+    oversized_regex.mode = FindMode::Regex;
     assert!(matches!(
-        find(&document, &oversized),
-        Err(docsight_core::DocsightError::ResourceLimit { .. })
+        find(&document, &oversized_regex),
+        Err(docsight_core::DocsightError::InvalidArgument { .. })
     ));
     Ok(())
 }
@@ -358,5 +361,16 @@ fn an_object_without_its_own_geometry_names_the_block_to_crop()
         message.contains("crop its anchoring block p_"),
         "the error must name the block to crop instead: {message}"
     );
+    Ok(())
+}
+
+#[test]
+fn spatial_dql_query_over_16_kib_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+    let document = ingest(&DocumentSource::open(fixture("sample_semantic.pdf"))?)?;
+    let query = format!("paragraph contains(\"{}\")", "x".repeat(16 * 1024 + 1));
+    assert!(query.len() > 16 * 1024);
+    let execution = docsight_search::execute_spatial_query(&document, &query)?;
+    assert_eq!(execution.result.total_matches, 0);
+    assert!(execution.result.matches.is_empty());
     Ok(())
 }
