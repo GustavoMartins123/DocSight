@@ -436,3 +436,117 @@ fn ir_snapshots_are_stable() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn watermarked_docx_and_pdf_satisfy_the_published_ir_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    use docsight_core::OverlayKind;
+    use std::io::{Cursor, Write};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let schema = ir_schema()?;
+
+    let content_types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#;
+    let root_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+    let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Quarterly memo body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId1"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#;
+    let header_xml = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><w:p><w:r><w:pict><v:shape id="PowerPlusWaterMarkObject901" o:spid="_x0000_s2049" style="position:absolute;width:468pt;height:117pt;rotation:315"><v:textpath style="font-family:Calibri;font-size:1pt" string="DRAFT COPY"/></v:shape></w:pict></w:r></w:p></w:hdr>"#;
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    for (name, content) in [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/document.xml", document_xml),
+        ("word/header1.xml", header_xml),
+    ] {
+        writer.start_file(name, options)?;
+        writer.write_all(content.as_bytes())?;
+    }
+    let docx_bytes = writer.finish()?.into_inner();
+    let docx_doc = docsight_ingest::ingest(&DocumentSource::from_bytes(docx_bytes)?)?;
+    assert!(
+        docx_doc
+            .sections
+            .iter()
+            .flat_map(|section| section.headers_footers.iter())
+            .any(|hf| !hf.watermarks.is_empty()),
+        "expected section header watermarks to be populated"
+    );
+    assert!(
+        docx_doc.pages[0]
+            .overlays
+            .iter()
+            .any(|overlay| overlay.kind == OverlayKind::Watermark && overlay.confidence.is_some()),
+        "expected DOCX watermark overlay with confidence"
+    );
+    validate_against_schema(&schema, &docx_doc, "watermarked_docx")?;
+
+    let pdf_content = b"\
+BT /F1 12 Tf 1 0 0 1 72 600 Tm (Field report line) Tj ET\n\
+/Artifact << /Subtype /Watermark >> BDC BT /F1 28 Tf 1 0 0 1 72 596 Tm (SAMPLE MARK) Tj ET EMC\n";
+    let objects = [
+        ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+        ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), None),
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [6 0 R] >>".to_owned(),
+            None,
+        ),
+        (
+            format!("<< /Length {} >>", pdf_content.len()),
+            Some(pdf_content.to_vec()),
+        ),
+        (
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Watermark /Rect [100 300 300 360] /Contents (COPY ONLY) >>".to_owned(),
+            None,
+        ),
+    ];
+    let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, (header, stream_data)) in objects.iter().enumerate() {
+        offsets.push(pdf_bytes.len());
+        match stream_data {
+            Some(data) => {
+                pdf_bytes.extend_from_slice(
+                    format!("{} 0 obj\n{header}\nstream\n", index + 1).as_bytes(),
+                );
+                pdf_bytes.extend_from_slice(data);
+                pdf_bytes.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+            None => {
+                pdf_bytes.extend_from_slice(
+                    format!("{} 0 obj\n{header}\nendobj\n", index + 1).as_bytes(),
+                );
+            }
+        }
+    }
+    let xref = pdf_bytes.len();
+    pdf_bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf_bytes.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf_bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf_bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let pdf_doc = docsight_ingest::ingest(&DocumentSource::from_bytes(pdf_bytes)?)?;
+    assert!(
+        pdf_doc.pages[0]
+            .overlays
+            .iter()
+            .any(|overlay| overlay.kind == OverlayKind::Watermark && overlay.confidence.is_some()),
+        "expected PDF watermark overlay with confidence"
+    );
+    validate_against_schema(&schema, &pdf_doc, "watermarked_pdf")?;
+    Ok(())
+}

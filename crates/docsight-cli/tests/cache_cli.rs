@@ -138,7 +138,8 @@ fn every_cached_command_is_byte_identical_on_miss_and_hit() -> TestResult {
         let directory = tempfile::tempdir()?;
         let cache = cache_prefix(&directory.path().join("cache"))?;
         let matrix = command_matrix(&fixture(fixture_name))?;
-        let covered: Vec<&str> = matrix.iter().map(|command| command[0].as_str()).collect();
+        let mut covered: Vec<&str> = matrix.iter().map(|command| command[0].as_str()).collect();
+        covered.extend(["render", "crop", "bundle", "diff"]);
         assert_eq!(
             covered, declared,
             "the matrix must cover every cached command"
@@ -532,6 +533,9 @@ fn cache_arguments_outside_the_contract_are_rejected() -> TestResult {
     let password = password.to_str().ok_or("password path")?;
     let out = directory.path().join("page.png");
     let out = out.to_str().ok_or("output path")?;
+    let key_file = directory.path().join("cache.key");
+    std::fs::write(&key_file, b"cache-passphrase\n")?;
+    let key_file = key_file.to_str().ok_or("key path")?;
 
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
@@ -543,13 +547,23 @@ fn cache_arguments_outside_the_contract_are_rejected() -> TestResult {
             "require --cache-dir",
         ),
         (
+            vec!["--cache-key-file", key_file, "text", document],
+            "--cache-key-file requires --cache-dir",
+        ),
+        (
             vec!["cache", "stats"],
             "cache maintenance requires --cache-dir",
+        ),
+        (
+            vec!["--cache-dir", cache, "fingerprint", document],
+            "applies only to commands that load the document IR or cache artifacts",
         ),
         (
             vec![
                 "--cache-dir",
                 cache,
+                "--password-file",
+                password,
                 "render",
                 document,
                 "--page",
@@ -557,11 +571,7 @@ fn cache_arguments_outside_the_contract_are_rejected() -> TestResult {
                 "--out",
                 out,
             ],
-            "applies only to commands that load the document IR",
-        ),
-        (
-            vec!["--cache-dir", cache, "fingerprint", document],
-            "applies only to commands that load the document IR",
+            "decrypted document content is never persisted",
         ),
         (
             vec![
@@ -631,6 +641,24 @@ fn cache_arguments_outside_the_contract_are_rejected() -> TestResult {
         assert_eq!(reserved.status.code(), Some(2), "sandbox={sandbox}");
         assert!(reserved.stdout.is_empty());
         assert!(String::from_utf8(reserved.stderr)?.contains("reserved for sandbox workers"));
+
+        let mut artifact_env = docsight();
+        artifact_env
+            .env("DOCSIGHT_SANDBOX_ARTIFACT_CACHE", "1")
+            .arg("--agent");
+        if sandbox {
+            artifact_env.arg("--sandbox");
+        }
+        let reserved_artifact = artifact_env.args(["text", document]).output()?;
+        assert_eq!(
+            reserved_artifact.status.code(),
+            Some(2),
+            "artifact env sandbox={sandbox}"
+        );
+        assert!(reserved_artifact.stdout.is_empty());
+        assert!(
+            String::from_utf8(reserved_artifact.stderr)?.contains("reserved for sandbox workers")
+        );
     }
 
     let file_as_cache = directory.path().join("not-a-directory");
@@ -717,9 +745,16 @@ fn cache_reports_match_the_published_schema() -> TestResult {
     let capabilities = agent_json(&["capabilities"])?;
     let cache = &capabilities["result"]["cache"];
     assert_eq!(cache["flag"], "--cache-dir");
+    assert_eq!(cache["key_file_flag"], "--cache-key-file");
+    assert_eq!(cache["artifact"], "document-ir-and-artifacts");
+    assert_eq!(
+        cache["artifact_buckets"],
+        serde_json::json!(["raster", "crop", "trace", "bundle", "diff"])
+    );
+    assert_eq!(cache["encryption"], "chacha20-poly1305-pbkdf2-hmac-sha256");
     assert_eq!(cache["agent_default"], false);
     assert_eq!(cache["sandbox_behavior"], "parent_process_owns_cache");
-    assert_eq!(cache["password_file_behavior"], "reject");
+    assert_eq!(cache["password_file_behavior"], "require_cache_key_file");
     assert_eq!(cache["output_identity"], "byte_identical");
     let command = capabilities["result"]["commands"]
         .as_array()
@@ -924,5 +959,706 @@ fn killing_the_process_never_publishes_a_partial_entry() -> TestResult {
     let stats = cache_json(&cache_dir, "stats")?;
     assert_eq!(stats["result"]["stats"]["entries"], 1);
     assert_eq!(stats["result"]["stats"]["temporary_files"], 0);
+    Ok(())
+}
+
+fn collect_dir_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for item in std::fs::read_dir(root)? {
+        let path = item?.path();
+        if path.is_dir() {
+            collect_dir_files(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn clear_path_if_exists(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+type DirSnapshot = Vec<(String, Vec<u8>)>;
+type ArtifactCase<'a> = (&'a str, Vec<&'a str>, Vec<&'a Path>, Option<&'a Path>);
+
+fn snapshot_dir_files(root: &Path) -> Result<DirSnapshot, Box<dyn std::error::Error>> {
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        entries.push((name, std::fs::read(item.path())?));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(entries)
+}
+
+#[test]
+fn artifact_commands_are_byte_identical_on_miss_hit_and_sandbox() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache_dir = directory.path().join("cache");
+    let doc = fixture("sample_headings.docx");
+    let doc_text = doc.to_str().ok_or("doc path")?;
+    let doc_after = fixture("sample_tables.docx");
+    let doc_after_text = doc_after.to_str().ok_or("doc after path")?;
+    let out_file = directory.path().join("out.bin");
+    let out_text = out_file.to_str().ok_or("out path")?;
+    let trace_file = directory.path().join("trace.zip");
+    let trace_text = trace_file.to_str().ok_or("trace path")?;
+    let diff_dir = directory.path().join("diff-visual");
+    let diff_dir_text = diff_dir.to_str().ok_or("diff dir path")?;
+
+    let cases: Vec<ArtifactCase<'_>> = vec![
+        (
+            "render-png",
+            vec![
+                "render", doc_text, "--page", "1", "--dpi", "72", "--out", out_text,
+            ],
+            vec![out_file.as_path()],
+            None,
+        ),
+        (
+            "render-svg-overlay",
+            vec![
+                "render",
+                doc_text,
+                "--page",
+                "1",
+                "--format",
+                "svg",
+                "--debug-boxes",
+                "--labels",
+                "--out",
+                out_text,
+            ],
+            vec![out_file.as_path()],
+            None,
+        ),
+        (
+            "render-trace",
+            vec![
+                "render", doc_text, "--page", "1", "--dpi", "72", "--out", out_text, "--trace",
+                trace_text,
+            ],
+            vec![out_file.as_path(), trace_file.as_path()],
+            None,
+        ),
+        (
+            "crop",
+            vec![
+                "crop",
+                doc_text,
+                "--page",
+                "1",
+                "--bbox",
+                "0,0,200,100",
+                "--dpi",
+                "72",
+                "--out",
+                out_text,
+            ],
+            vec![out_file.as_path()],
+            None,
+        ),
+        (
+            "bundle",
+            vec![
+                "bundle",
+                doc_text,
+                "--page",
+                "1",
+                "--dpi",
+                "72",
+                "--include-crop",
+                "--out",
+                out_text,
+            ],
+            vec![out_file.as_path()],
+            None,
+        ),
+        (
+            "diff-semantic",
+            vec!["diff", doc_text, doc_after_text],
+            vec![],
+            None,
+        ),
+        (
+            "diff-visual-dir",
+            vec![
+                "diff",
+                doc_text,
+                doc_after_text,
+                "--visual",
+                "--visual-heatmap",
+                "--blink-gif",
+                "--dpi",
+                "36",
+                "--threshold",
+                "8",
+                "--out-dir",
+                diff_dir_text,
+            ],
+            vec![],
+            Some(diff_dir.as_path()),
+        ),
+    ];
+
+    for (label, args, files, dir_out) in cases {
+        let reset = || -> std::io::Result<()> {
+            for file in &files {
+                clear_path_if_exists(file)?;
+            }
+            if let Some(dir) = dir_out {
+                clear_path_if_exists(dir)?;
+            }
+            Ok(())
+        };
+
+        reset()?;
+        let plain = docsight().arg("--agent").args(&args).output()?;
+        assert!(
+            plain.status.success(),
+            "{label} plain failed: {}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        let plain_files: Vec<Vec<u8>> =
+            files.iter().map(std::fs::read).collect::<Result<_, _>>()?;
+        let plain_dir = dir_out.map(snapshot_dir_files).transpose()?;
+
+        for run_label in ["miss", "hit", "sandbox-hit"] {
+            reset()?;
+            let mut cmd = docsight();
+            cmd.arg("--agent");
+            if run_label == "sandbox-hit" {
+                cmd.arg("--sandbox");
+            }
+            let out = cmd
+                .arg("--cache-dir")
+                .arg(&cache_dir)
+                .args(&args)
+                .output()?;
+            assert_same_output(&format!("{label} {run_label}"), &plain, &out);
+            let actual_files: Vec<Vec<u8>> =
+                files.iter().map(std::fs::read).collect::<Result<_, _>>()?;
+            assert_eq!(actual_files, plain_files, "{label} {run_label} files");
+            let actual_dir = dir_out.map(snapshot_dir_files).transpose()?;
+            assert_eq!(actual_dir, plain_dir, "{label} {run_label} dir");
+        }
+    }
+
+    let stats = cache_json(&cache_dir, "stats")?;
+    let s = &stats["result"]["stats"];
+    assert_eq!(s["encrypted"], false);
+    assert_eq!(s["entries"], 0);
+    assert!(s["artifact_entries"].as_u64().unwrap_or(0) >= 7, "{stats}");
+    assert_eq!(s["temporary_files"], 0);
+    Ok(())
+}
+
+#[test]
+fn sandbox_artifact_cache_populates_on_miss_and_reuses_on_hit() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache_dir = directory.path().join("sandbox-cache");
+    let doc = fixture("sample_headings.docx");
+    let doc_text = doc.to_str().ok_or("doc path")?;
+    let out_file = directory.path().join("page.png");
+    let out_text = out_file.to_str().ok_or("out path")?;
+    let trace_file = directory.path().join("trace.zip");
+    let trace_text = trace_file.to_str().ok_or("trace path")?;
+
+    let args = [
+        "render", doc_text, "--page", "1", "--dpi", "72", "--out", out_text, "--trace", trace_text,
+    ];
+    let plain = docsight().arg("--agent").args(args).output()?;
+    assert!(plain.status.success());
+    let plain_png = std::fs::read(&out_file)?;
+    let plain_trace = std::fs::read(&trace_file)?;
+
+    clear_path_if_exists(&out_file)?;
+    clear_path_if_exists(&trace_file)?;
+    let sandbox_miss = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(args)
+        .output()?;
+    assert_same_output("sandbox artifact miss", &plain, &sandbox_miss);
+    assert_eq!(std::fs::read(&out_file)?, plain_png);
+    assert_eq!(std::fs::read(&trace_file)?, plain_trace);
+    let stats = cache_json(&cache_dir, "stats")?;
+    assert_eq!(stats["result"]["stats"]["artifact_entries"], 2);
+
+    clear_path_if_exists(&out_file)?;
+    clear_path_if_exists(&trace_file)?;
+    let sandbox_hit = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(args)
+        .output()?;
+    assert_same_output("sandbox artifact hit", &plain, &sandbox_hit);
+    assert_eq!(std::fs::read(&out_file)?, plain_png);
+    assert_eq!(std::fs::read(&trace_file)?, plain_trace);
+    Ok(())
+}
+
+#[test]
+fn artifact_cache_isolates_options_and_diff_flags() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache_dir = directory.path().join("iso-cache");
+    let doc = fixture("sample_headings.docx");
+    let doc_text = doc.to_str().ok_or("doc path")?;
+    let doc_after = fixture("sample_tables.docx");
+    let doc_after_text = doc_after.to_str().ok_or("doc after path")?;
+    let out_file = directory.path().join("crop.bin");
+    let out_text = out_file.to_str().ok_or("out path")?;
+    let diff_dir = directory.path().join("diff-out");
+    let diff_dir_text = diff_dir.to_str().ok_or("diff dir path")?;
+
+    let c72 = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args([
+            "crop",
+            doc_text,
+            "--page",
+            "1",
+            "--bbox",
+            "0,0,150,80",
+            "--dpi",
+            "72",
+            "--out",
+            out_text,
+        ])
+        .output()?;
+    assert!(c72.status.success());
+    let b72 = std::fs::read(&out_file)?;
+
+    clear_path_if_exists(&out_file)?;
+    let c144 = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args([
+            "crop",
+            doc_text,
+            "--page",
+            "1",
+            "--bbox",
+            "0,0,150,80",
+            "--dpi",
+            "144",
+            "--out",
+            out_text,
+        ])
+        .output()?;
+    assert!(c144.status.success());
+    let b144 = std::fs::read(&out_file)?;
+    assert_ne!(b72, b144);
+
+    let d_t8 = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args([
+            "diff",
+            doc_text,
+            doc_after_text,
+            "--visual",
+            "--dpi",
+            "36",
+            "--threshold",
+            "8",
+        ])
+        .output()?;
+    assert!(d_t8.status.success());
+
+    let d_t16 = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args([
+            "diff",
+            doc_text,
+            doc_after_text,
+            "--visual",
+            "--dpi",
+            "36",
+            "--threshold",
+            "16",
+        ])
+        .output()?;
+    assert!(d_t16.status.success());
+
+    let d_t8_dir = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args([
+            "diff",
+            doc_text,
+            doc_after_text,
+            "--visual",
+            "--dpi",
+            "36",
+            "--threshold",
+            "8",
+            "--out-dir",
+            diff_dir_text,
+        ])
+        .output()?;
+    assert!(d_t8_dir.status.success());
+    assert!(diff_dir.is_dir());
+    assert!(std::fs::read_dir(&diff_dir)?.count() > 0);
+
+    let plain_summary = docsight()
+        .args(["diff", doc_text, doc_after_text, "--summary"])
+        .output()?;
+    let cached_summary = docsight()
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .args(["diff", doc_text, doc_after_text, "--summary"])
+        .output()?;
+    assert_same_output("diff summary", &plain_summary, &cached_summary);
+
+    let stats = cache_json(&cache_dir, "stats")?;
+    assert_eq!(stats["result"]["stats"]["artifact_entries"], 6);
+    Ok(())
+}
+
+#[test]
+fn encrypted_cache_protects_ir_artifacts_and_password_pdfs() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache_dir = directory.path().join("enc-cache");
+    let plain_cache_dir = directory.path().join("plain-cache");
+    let pdf_password = b"pdf-pass-open-9";
+    let wrong_pdf_password = b"pdf-pass-wrong";
+    let cache_passphrase = b"cache-master-passphrase-2026";
+    let wrong_cache_passphrase = b"wrong-cache-master-passphrase";
+
+    let pdf_path = directory.path().join("secret.pdf");
+    std::fs::write(&pdf_path, encrypted_pdf::build(pdf_password))?;
+    let pw_file = directory.path().join("pdf.pw");
+    std::fs::write(&pw_file, b"pdf-pass-open-9\n")?;
+    let wrong_pw_file = directory.path().join("wrong-pdf.pw");
+    std::fs::write(&wrong_pw_file, b"pdf-pass-wrong\n")?;
+    let key_file = directory.path().join("cache.key");
+    std::fs::write(&key_file, b"cache-master-passphrase-2026\n")?;
+    let wrong_key_file = directory.path().join("wrong-cache.key");
+    std::fs::write(&wrong_key_file, b"wrong-cache-master-passphrase\n")?;
+
+    let rejected_no_key = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("text")
+        .arg(&pdf_path)
+        .output()?;
+    assert_eq!(rejected_no_key.status.code(), Some(2));
+
+    let plain_text = docsight()
+        .arg("--agent")
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("text")
+        .arg(&pdf_path)
+        .output()?;
+    assert!(plain_text.status.success());
+
+    let miss_text = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("text")
+        .arg(&pdf_path)
+        .output()?;
+    assert_same_output("encrypted cache IR miss", &plain_text, &miss_text);
+
+    let hit_text = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("text")
+        .arg(&pdf_path)
+        .output()?;
+    assert_same_output("encrypted cache sandbox IR hit", &plain_text, &hit_text);
+
+    let wrong_pw = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&wrong_pw_file)
+        .arg("text")
+        .arg(&pdf_path)
+        .output()?;
+    assert_eq!(wrong_pw.status.code(), Some(12));
+    assert!(wrong_pw.stdout.is_empty());
+
+    let out_png = directory.path().join("secret.png");
+    let plain_render = docsight()
+        .arg("--agent")
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("render")
+        .arg(&pdf_path)
+        .args(["--page", "1", "--dpi", "72", "--out"])
+        .arg(&out_png)
+        .output()?;
+    assert!(plain_render.status.success());
+    let plain_png = std::fs::read(&out_png)?;
+
+    clear_path_if_exists(&out_png)?;
+    let enc_render_miss = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("render")
+        .arg(&pdf_path)
+        .args(["--page", "1", "--dpi", "72", "--out"])
+        .arg(&out_png)
+        .output()?;
+    assert_same_output("encrypted render miss", &plain_render, &enc_render_miss);
+    assert_eq!(std::fs::read(&out_png)?, plain_png);
+
+    clear_path_if_exists(&out_png)?;
+    let enc_render_hit = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("render")
+        .arg(&pdf_path)
+        .args(["--page", "1", "--dpi", "72", "--out"])
+        .arg(&out_png)
+        .output()?;
+    assert_same_output(
+        "encrypted render sandbox hit",
+        &plain_render,
+        &enc_render_hit,
+    );
+    assert_eq!(std::fs::read(&out_png)?, plain_png);
+
+    let enc_diff = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-before-file")
+        .arg(&pw_file)
+        .arg("--password-after-file")
+        .arg(&pw_file)
+        .arg("diff")
+        .arg(&pdf_path)
+        .arg(&pdf_path)
+        .output()?;
+    assert!(enc_diff.status.success());
+
+    let mut files = Vec::new();
+    collect_dir_files(&cache_dir, &mut files)?;
+    assert!(!files.is_empty());
+    for file in &files {
+        let bytes = std::fs::read(file)?;
+        assert!(
+            !contains_bytes(&bytes, b"Confidential"),
+            "plaintext document leaked in {}",
+            file.display()
+        );
+        assert!(
+            !contains_bytes(&bytes, pdf_password),
+            "pdf password leaked in {}",
+            file.display()
+        );
+        assert!(
+            !contains_bytes(&bytes, wrong_pdf_password),
+            "wrong pdf password leaked in {}",
+            file.display()
+        );
+        assert!(
+            !contains_bytes(&bytes, cache_passphrase),
+            "cache passphrase leaked in {}",
+            file.display()
+        );
+        assert!(
+            !contains_bytes(&bytes, wrong_cache_passphrase),
+            "wrong passphrase leaked in {}",
+            file.display()
+        );
+    }
+
+    let wrong_key = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&wrong_key_file)
+        .args(["cache", "stats"])
+        .output()?;
+    assert!(!wrong_key.status.success());
+
+    let missing_key = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["cache", "stats"])
+        .output()?;
+    assert_eq!(missing_key.status.code(), Some(2));
+
+    let stats_out = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .args(["cache", "stats"])
+        .output()?;
+    assert!(stats_out.status.success());
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_out.stdout)?;
+    assert_eq!(stats_json["result"]["stats"]["encrypted"], true);
+    assert_eq!(stats_json["result"]["stats"]["entries"], 1);
+    assert_eq!(stats_json["result"]["stats"]["artifact_entries"], 2);
+
+    let raster_dir = cache_dir.join("v1").join("artifacts").join("raster");
+    let raster_entry = std::fs::read_dir(&raster_dir)?
+        .next()
+        .ok_or("encrypted raster entry")??
+        .path();
+    let mut tampered = std::fs::read(&raster_entry)?;
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    std::fs::write(&raster_entry, &tampered)?;
+
+    clear_path_if_exists(&out_png)?;
+    let healed = docsight()
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .arg("--password-file")
+        .arg(&pw_file)
+        .arg("render")
+        .arg(&pdf_path)
+        .args(["--page", "1", "--dpi", "72", "--out"])
+        .arg(&out_png)
+        .output()?;
+    assert!(healed.status.success());
+    assert!(
+        String::from_utf8(healed.stderr)?.contains("CACHE_ENTRY_QUARANTINED"),
+        "tampered encrypted artifact must quarantine"
+    );
+    assert_eq!(std::fs::read(&out_png)?, plain_png);
+
+    let clear_out = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .args(["cache", "clear"])
+        .output()?;
+    assert!(clear_out.status.success());
+    assert!(cache_dir.join("v1").join("encryption.meta").is_file());
+
+    let plain_pop = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&plain_cache_dir)
+        .arg("outline")
+        .arg(fixture("sample_headings.docx"))
+        .output()?;
+    assert!(plain_pop.status.success());
+    let plain_with_key = docsight()
+        .args(["--agent", "--cache-dir"])
+        .arg(&plain_cache_dir)
+        .arg("--cache-key-file")
+        .arg(&key_file)
+        .args(["cache", "stats"])
+        .output()?;
+    assert_eq!(plain_with_key.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn sandbox_visual_diff_verifies_and_reuses_cached_artifacts() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache_dir = directory.path().join("diff-cache");
+    let diff_dir = directory.path().join("diff-out");
+    let diff_dir_text = diff_dir.to_str().ok_or("diff dir path")?;
+    let before = fixture("sample_headings.docx");
+    let before_text = before.to_str().ok_or("before path")?;
+    let after = fixture("sample_tables.docx");
+    let after_text = after.to_str().ok_or("after path")?;
+    let args = [
+        "diff",
+        before_text,
+        after_text,
+        "--visual",
+        "--visual-heatmap",
+        "--blink-gif",
+        "--dpi",
+        "36",
+        "--out-dir",
+        diff_dir_text,
+    ];
+
+    let plain = docsight().arg("--agent").args(args).output()?;
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let mut plain_files: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&diff_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        plain_files.insert(name, std::fs::read(entry.path())?);
+    }
+    assert!(!plain_files.is_empty());
+
+    std::fs::remove_dir_all(&diff_dir)?;
+    let sandbox_miss = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(args)
+        .output()?;
+    assert_same_output("sandbox visual diff miss", &plain, &sandbox_miss);
+    let mut miss_files: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&diff_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        miss_files.insert(name, std::fs::read(entry.path())?);
+    }
+    assert_eq!(miss_files, plain_files);
+
+    std::fs::remove_dir_all(&diff_dir)?;
+    let sandbox_hit = docsight()
+        .args(["--agent", "--sandbox", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(args)
+        .output()?;
+    assert_same_output("sandbox visual diff hit", &plain, &sandbox_hit);
+    let mut hit_files: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&diff_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        hit_files.insert(name, std::fs::read(entry.path())?);
+    }
+    assert_eq!(hit_files, plain_files);
     Ok(())
 }

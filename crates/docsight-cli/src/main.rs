@@ -1,6 +1,8 @@
 mod artifacts;
 mod batch;
 mod cache;
+mod doctor;
+mod explain;
 pub(crate) mod mcp;
 
 use artifacts::validate_command_artifacts;
@@ -23,8 +25,9 @@ use docsight_diff::{
 };
 use docsight_pdf::{ENGINE_NAME, PdfDocument};
 use docsight_render::{
-    ContactSheetRequest, HitQuery, PreparedDocument, RenderRequest, RenderTarget,
-    contact_sheet_prepared_to_writer, render_prepared_to_writer,
+    ContactSheetRequest, HitQuery, PreparedDocument, RenderFormat, RenderOverlayOptions,
+    RenderRequest, RenderTarget, collect_prepared_font_requests, contact_sheet_prepared_to_writer,
+    render_prepared_to_writer, render_prepared_with_options_to_writer,
     trace::{
         ArtifactLimits, ProofVerification, TraceDecisionCoverage, TraceTarget,
         create_proof_bundle_with_password_and_budget, read_proof_bundle_with_limits,
@@ -241,6 +244,14 @@ struct Cli {
         long,
         global = true,
         value_name = "PATH",
+        help = "Encrypt or unlock --cache-dir with a passphrase read from a single-line file"
+    )]
+    cache_key_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
         help = "Load additional OpenType fonts deterministically from a directory"
     )]
     font_dir: Option<PathBuf>,
@@ -337,7 +348,12 @@ impl Cli {
 
     fn cache_settings(&self) -> Option<CacheSettings> {
         self.cache_dir.as_deref().map(|directory| {
-            CacheSettings::new(directory, self.cache_max_bytes, self.cache_max_entries)
+            CacheSettings::new(
+                directory,
+                self.cache_max_bytes,
+                self.cache_max_entries,
+                self.cache_key_file.as_deref(),
+            )
         })
     }
 
@@ -410,6 +426,12 @@ enum Command {
         page: u32,
         #[arg(long, default_value_t = 144)]
         dpi: u16,
+        #[arg(long, value_enum, default_value_t = RenderFormatArg::Png)]
+        format: RenderFormatArg,
+        #[arg(long)]
+        debug_boxes: bool,
+        #[arg(long)]
+        labels: bool,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -465,6 +487,10 @@ enum Command {
         json: bool,
         #[arg(long)]
         visual: bool,
+        #[arg(long)]
+        visual_heatmap: bool,
+        #[arg(long)]
+        blink_gif: bool,
         #[arg(long, default_value_t = 144)]
         dpi: u16,
         #[arg(long, default_value_t = 8)]
@@ -621,6 +647,22 @@ enum Command {
         #[command(subcommand)]
         action: CacheCommand,
     },
+    #[command(about = SUMMARY_DOCTOR)]
+    Doctor {
+        #[command(subcommand)]
+        action: Option<DoctorCommand>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = SUMMARY_EXPLAIN)]
+    Explain {
+        path: PathBuf,
+        object: String,
+        #[arg(long)]
+        layout: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = SUMMARY_RESOLVE)]
     Resolve {
         path: PathBuf,
@@ -675,6 +717,32 @@ impl CacheCommand {
             Self::Verify { json } => (CacheAction::Verify, *json),
             Self::Prune { json } => (CacheAction::Prune, *json),
             Self::Clear { json } => (CacheAction::Clear, *json),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DoctorCommand {
+    #[command(about = "inspect bundled and configured fonts and resolution status")]
+    Fonts {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+enum RenderFormatArg {
+    #[default]
+    Png,
+    Svg,
+}
+
+impl From<RenderFormatArg> for RenderFormat {
+    fn from(value: RenderFormatArg) -> Self {
+        match value {
+            RenderFormatArg::Png => Self::Png,
+            RenderFormatArg::Svg => Self::Svg,
         }
     }
 }
@@ -1048,8 +1116,11 @@ struct AgentPdfPasswordCapability {
 struct AgentCacheCapability {
     flag: &'static str,
     limit_flags: &'static [&'static str],
+    key_file_flag: &'static str,
     agent_default: bool,
     artifact: &'static str,
+    artifact_buckets: &'static [&'static str],
+    encryption: &'static str,
     layout: &'static str,
     applies_to_commands: &'static [&'static str],
     maintenance_command: &'static str,
@@ -1550,13 +1621,34 @@ fn append_font_dir_read_grant(
             ));
         }
         if font_dir.is_dir() {
-            let grants = serde_json::to_string(&[font_dir_text]).map_err(|error| {
-                DocsightError::BackendFailure {
-                    backend: "docsight-cli".to_owned(),
-                    message: error.to_string(),
+            if let Some((_, existing)) = environment
+                .iter_mut()
+                .find(|(key, _)| key == docsight_worker::SANDBOX_READ_PATHS_ENV)
+            {
+                let mut paths: Vec<String> = serde_json::from_str(existing).map_err(|error| {
+                    DocsightError::BackendFailure {
+                        backend: "docsight-cli".to_owned(),
+                        message: format!("invalid sandbox read grant list: {error}"),
+                    }
+                })?;
+                if !paths.iter().any(|entry| entry == font_dir_text) {
+                    paths.push(font_dir_text.to_owned());
                 }
-            })?;
-            environment.push((docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(), grants));
+                *existing = serde_json::to_string(&paths).map_err(|error| {
+                    DocsightError::BackendFailure {
+                        backend: "docsight-cli".to_owned(),
+                        message: error.to_string(),
+                    }
+                })?;
+            } else {
+                let grants = serde_json::to_string(&[font_dir_text]).map_err(|error| {
+                    DocsightError::BackendFailure {
+                        backend: "docsight-cli".to_owned(),
+                        message: error.to_string(),
+                    }
+                })?;
+                environment.push((docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(), grants));
+            }
         }
     }
     Ok(())
@@ -1572,31 +1664,74 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
             ExitCode::from(40)
         };
     }
+    let fail = |error: DocsightError| -> ExitCode {
+        let exit_code = error.exit_code();
+        if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(exit_code)
+        } else {
+            ExitCode::from(40)
+        }
+    };
+    let budget = match cli.resource_budget() {
+        Ok(budget) => budget,
+        Err(error) => return fail(error),
+    };
+    let passwords = match read_invocation_passwords(cli) {
+        Ok(passwords) => passwords,
+        Err(error) => return fail(error),
+    };
+    let password = passwords
+        .primary
+        .as_ref()
+        .map(PdfPassword::as_bytes)
+        .unwrap_or_default();
+    let password_before = passwords
+        .before
+        .as_ref()
+        .map(PdfPassword::as_bytes)
+        .unwrap_or_default();
+    let password_after = passwords
+        .after
+        .as_ref()
+        .map(PdfPassword::as_bytes)
+        .unwrap_or_default();
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
-            let error = DocsightError::Io {
+            return fail(DocsightError::Io {
                 path: std::env::args()
                     .next()
                     .map(PathBuf::from)
                     .unwrap_or_default(),
                 source: error,
-            };
-            let exit_code = error.exit_code();
-            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                .is_ok()
-            {
-                ExitCode::from(exit_code)
-            } else {
-                ExitCode::from(40)
-            };
+            });
         }
+    };
+    let artifact_cache_session = match (
+        cli.cache_settings(),
+        is_artifact_cached_command(&cli.command),
+    ) {
+        (Some(settings), true) => match prepare_sandbox_artifact_cache(
+            cli,
+            &settings,
+            &exe,
+            password,
+            password_before,
+            password_after,
+            &budget,
+        ) {
+            Ok(SandboxArtifactOutcome::Hit) => return ExitCode::SUCCESS,
+            Ok(SandboxArtifactOutcome::Miss(session)) => Some(session),
+            Err(error) => return fail(error),
+        },
+        _ => None,
     };
     let handoff = match (cli.cache_settings(), cached_document_path(&cli.command)) {
         (Some(settings), Some(document)) => cache::SandboxCacheHandoff::prepare(
             &settings,
             document,
             &exe,
+            password,
             cli.reporting(),
             cli.max_document_bytes(),
         ),
@@ -1614,40 +1749,21 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
     });
     let (handoff, mut environment) = match environment {
         Ok(prepared) => prepared,
-        Err(error) => {
-            let exit_code = error.exit_code();
-            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                .is_ok()
-            {
-                ExitCode::from(exit_code)
-            } else {
-                ExitCode::from(40)
-            };
-        }
+        Err(error) => return fail(error),
     };
-    let artifact_handoff = match prepare_artifact_handoff(&cli.command) {
-        Ok(handoff) => handoff,
-        Err(error) => {
-            let exit_code = error.exit_code();
-            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                .is_ok()
-            {
-                ExitCode::from(exit_code)
-            } else {
-                ExitCode::from(40)
-            };
-        }
-    };
+    let artifact_handoff =
+        match prepare_artifact_handoff(&cli.command, artifact_cache_session.is_some()) {
+            Ok(handoff) => handoff,
+            Err(error) => return fail(error),
+        };
     if let Some(handoff) = &artifact_handoff {
         environment.extend(handoff.environment.iter().cloned());
     }
+    if artifact_cache_session.is_some() {
+        environment.push((cache::ARTIFACT_CACHE_ENV.to_owned(), "1".to_owned()));
+    }
     if let Err(error) = append_font_dir_read_grant(cli, &mut environment) {
-        let exit_code = error.exit_code();
-        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
-            ExitCode::from(exit_code)
-        } else {
-            ExitCode::from(40)
-        };
+        return fail(error);
     }
     let raw_args = cache::strip_cache_arguments(
         std::env::args()
@@ -1655,35 +1771,14 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
             .filter(|arg| arg != "--sandbox")
             .collect(),
     );
-    let budget = match cli.resource_budget() {
-        Ok(budget) => budget,
-        Err(error) => {
-            let exit_code = error.exit_code();
-            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                .is_ok()
-            {
-                ExitCode::from(exit_code)
-            } else {
-                ExitCode::from(40)
-            };
-        }
-    };
     let sandbox_policy = docsight_worker::SandboxPolicy::from_budget(&budget);
     let budget_json = match serde_json::to_string(&budget) {
         Ok(json) => json,
         Err(error) => {
-            let error = DocsightError::BackendFailure {
+            return fail(DocsightError::BackendFailure {
                 backend: "docsight-cli".to_owned(),
                 message: error.to_string(),
-            };
-            let exit_code = error.exit_code();
-            return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope())
-                .is_ok()
-            {
-                ExitCode::from(exit_code)
-            } else {
-                ExitCode::from(40)
-            };
+            });
         }
     };
     environment.push((docsight_core::RESOURCE_BUDGET_ENV.to_owned(), budget_json));
@@ -1699,36 +1794,33 @@ fn run_sandboxed(cli: &Cli) -> ExitCode {
             if let Some(handoff) = handoff
                 && let Err(error) = handoff.commit(cli.reporting())
             {
-                let exit_code = error.exit_code();
-                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err()
-                {
-                    return ExitCode::from(40);
-                }
-                return ExitCode::from(exit_code);
+                return fail(error);
             }
             if output.exit_code == 0
                 && let Some(artifact) = &artifact_handoff
-                && let Err(error) = docsight_core::publish_staged_artifacts(
-                    artifact.directory.path(),
-                    &artifact.allowed,
-                )
             {
-                let exit_code = error.exit_code();
-                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err()
+                if let Some(session) = artifact_cache_session
+                    && let Err(error) = commit_sandbox_artifact_cache(
+                        session,
+                        &exe,
+                        artifact.directory.path(),
+                        cli.reporting(),
+                    )
                 {
-                    return ExitCode::from(40);
+                    return fail(error);
                 }
-                return ExitCode::from(exit_code);
+                if !artifact.allowed.is_empty()
+                    && let Err(error) = docsight_core::publish_staged_artifacts(
+                        artifact.directory.path(),
+                        &artifact.allowed,
+                    )
+                {
+                    return fail(error);
+                }
             }
             ExitCode::from(output.exit_code)
         }
-        Err(error) => {
-            let exit_code = error.exit_code();
-            if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_err() {
-                return ExitCode::from(40);
-            }
-            ExitCode::from(exit_code)
-        }
+        Err(error) => fail(error),
     }
 }
 
@@ -1738,9 +1830,12 @@ struct ArtifactHandoff {
     environment: Vec<(String, String)>,
 }
 
-fn prepare_artifact_handoff(command: &Command) -> Result<Option<ArtifactHandoff>, DocsightError> {
+fn prepare_artifact_handoff(
+    command: &Command,
+    force_for_cache: bool,
+) -> Result<Option<ArtifactHandoff>, DocsightError> {
     let outputs = artifact_output_paths(command);
-    if outputs.is_empty() {
+    if outputs.is_empty() && !force_for_cache {
         return Ok(None);
     }
     let mut allowed = Vec::with_capacity(outputs.len());
@@ -1846,8 +1941,53 @@ fn cached_document_path(command: &Command) -> Option<&Path> {
         | Command::Replay { .. }
         | Command::Verify { .. }
         | Command::Cache { .. }
+        | Command::Doctor { .. }
+        | Command::Explain { .. }
         | Command::Batch
         | Command::Mcp { .. } => None,
+    }
+}
+
+fn is_artifact_cached_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Render { .. }
+            | Command::Crop { .. }
+            | Command::Bundle { .. }
+            | Command::Diff { .. }
+    )
+}
+
+fn resolve_crop_target(
+    page: Option<u32>,
+    bbox: Option<Rect>,
+    object: Option<&str>,
+) -> Result<RenderTarget, DocsightError> {
+    match (page, bbox, object) {
+        (Some(page), Some(bbox), None) => Ok(RenderTarget::Region { page, bbox }),
+        (None, None, Some(id)) => Ok(RenderTarget::Object { id: id.to_owned() }),
+        _ => Err(DocsightError::InvalidArgument {
+            message: "crop requires either --page with --bbox or only --object".to_owned(),
+        }),
+    }
+}
+
+fn resolve_bundle_target(
+    page: Option<u32>,
+    bbox: Option<Rect>,
+    object: Option<&str>,
+) -> Result<RenderTarget, DocsightError> {
+    match (page, bbox, object) {
+        (Some(page), Some(bbox), None) => Ok(RenderTarget::Region { page, bbox }),
+        (Some(page), None, None) => Ok(RenderTarget::Page { page }),
+        (None, None, Some(id)) => Ok(RenderTarget::Object { id: id.to_owned() }),
+        (None, None, None) => Ok(RenderTarget::Page { page: 1 }),
+        (None, Some(_), None) => Err(DocsightError::InvalidArgument {
+            message: "--bbox requires --page for bundle".to_owned(),
+        }),
+        _ => Err(DocsightError::InvalidArgument {
+            message: "cannot combine --object with --page or --bbox for bundle".to_owned(),
+        }),
     }
 }
 
@@ -1862,11 +2002,26 @@ fn validate_cache_arguments(cli: &Cli) -> Result<(), DocsightError> {
             ),
         });
     }
+    if std::env::var_os(cache::ARTIFACT_CACHE_ENV).is_some()
+        && std::env::var_os(docsight_worker::SANDBOX_CHILD_ENV).is_none()
+    {
+        return Err(DocsightError::InvalidArgument {
+            message: format!(
+                "{} is reserved for sandbox workers",
+                cache::ARTIFACT_CACHE_ENV
+            ),
+        });
+    }
     let maintenance = matches!(cli.command, Command::Cache { .. });
     if cli.cache_dir.is_none() {
         if cli.cache_max_bytes.is_some() || cli.cache_max_entries.is_some() {
             return Err(DocsightError::InvalidArgument {
                 message: "--cache-max-bytes and --cache-max-entries require --cache-dir".to_owned(),
+            });
+        }
+        if cli.cache_key_file.is_some() {
+            return Err(DocsightError::InvalidArgument {
+                message: "--cache-key-file requires --cache-dir".to_owned(),
             });
         }
         if maintenance {
@@ -1891,17 +2046,27 @@ fn validate_cache_arguments(cli: &Cli) -> Result<(), DocsightError> {
         }
         return Ok(());
     }
-    if cached_document_path(&cli.command).is_none() {
+    if matches!(cli.command, Command::Doctor { .. }) {
+        if cli.sandbox {
+            return Err(DocsightError::InvalidArgument {
+                message: "--cache-dir cannot be combined with --sandbox on doctor because sandboxed workers do not receive cache directory access"
+                    .to_owned(),
+            });
+        }
+        return Ok(());
+    }
+    if cached_document_path(&cli.command).is_none() && !is_artifact_cached_command(&cli.command) {
         return Err(DocsightError::InvalidArgument {
             message: format!(
-                "--cache-dir applies only to commands that load the document IR: {}",
+                "--cache-dir applies only to commands that load the document IR or cache artifacts: {}",
                 cache::CACHED_COMMANDS.join(", ")
             ),
         });
     }
-    if cli.password_file.is_some()
+    if (cli.password_file.is_some()
         || cli.password_before_file.is_some()
-        || cli.password_after_file.is_some()
+        || cli.password_after_file.is_some())
+        && cli.cache_key_file.is_none()
     {
         return Err(DocsightError::InvalidArgument {
             message: "--cache-dir cannot be combined with password files because decrypted document content is never persisted"
@@ -1909,6 +2074,577 @@ fn validate_cache_arguments(cli: &Cli) -> Result<(), DocsightError> {
         });
     }
     Ok(())
+}
+
+fn validate_password_flags(cli: &Cli) -> Result<(), DocsightError> {
+    let is_diff = matches!(cli.command, Command::Diff { .. });
+    let is_mcp = matches!(cli.command, Command::Mcp { .. });
+    if is_diff && cli.password_file.is_some() {
+        return Err(DocsightError::InvalidArgument {
+            message: "diff requires --password-before-file and --password-after-file instead of --password-file"
+                .to_owned(),
+        });
+    }
+    if !is_diff
+        && !is_mcp
+        && (cli.password_before_file.is_some() || cli.password_after_file.is_some())
+    {
+        return Err(DocsightError::InvalidArgument {
+            message: "--password-before-file and --password-after-file apply only to diff or MCP host configuration"
+                .to_owned(),
+        });
+    }
+    if !is_diff
+        && cli.password_file.is_some()
+        && (matches!(
+            cli.command,
+            Command::Capabilities { .. }
+                | Command::Completions { .. }
+                | Command::Fingerprint { .. }
+                | Command::Cache { .. }
+        ) || matches!(
+            &cli.command,
+            Command::Doctor { action: None, .. }
+                | Command::Doctor {
+                    action: Some(DoctorCommand::Fonts { path: None, .. }),
+                    ..
+                }
+        ))
+    {
+        return Err(DocsightError::InvalidArgument {
+            message: "--password-file applies only to operations that decrypt PDF content"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+struct InvocationPasswords {
+    primary: Option<PdfPassword>,
+    before: Option<PdfPassword>,
+    after: Option<PdfPassword>,
+}
+
+fn read_invocation_passwords(cli: &Cli) -> Result<InvocationPasswords, DocsightError> {
+    validate_password_flags(cli)?;
+    let is_diff = matches!(cli.command, Command::Diff { .. });
+    let is_mcp = matches!(cli.command, Command::Mcp { .. });
+    if is_mcp {
+        Ok(InvocationPasswords {
+            primary: None,
+            before: None,
+            after: None,
+        })
+    } else if is_diff {
+        Ok(InvocationPasswords {
+            primary: None,
+            before: cli
+                .password_before_file
+                .as_deref()
+                .map(read_pdf_password)
+                .transpose()?,
+            after: cli
+                .password_after_file
+                .as_deref()
+                .map(read_pdf_password)
+                .transpose()?,
+        })
+    } else {
+        Ok(InvocationPasswords {
+            primary: cli
+                .password_file
+                .as_deref()
+                .map(read_pdf_password)
+                .transpose()?,
+            before: None,
+            after: None,
+        })
+    }
+}
+
+enum SandboxArtifactOutcome {
+    Hit,
+    Miss(Box<SandboxArtifactCacheSession>),
+}
+
+struct SandboxArtifactCacheSession {
+    cache: Box<docsight_cache::DocumentCache>,
+    target: SandboxArtifactTarget,
+}
+
+enum SandboxArtifactTarget {
+    Render {
+        raster_key: docsight_cache::ArtifactCacheKey,
+        trace_key: Option<Box<docsight_cache::ArtifactCacheKey>>,
+        out: PathBuf,
+        trace_out: Option<PathBuf>,
+    },
+    Crop {
+        key: docsight_cache::ArtifactCacheKey,
+        out: PathBuf,
+    },
+    Bundle {
+        key: docsight_cache::ArtifactCacheKey,
+        out: PathBuf,
+    },
+    Diff {
+        key: docsight_cache::ArtifactCacheKey,
+        out_dir: Option<PathBuf>,
+    },
+}
+
+fn prepare_sandbox_artifact_cache(
+    cli: &Cli,
+    settings: &CacheSettings,
+    exe: &Path,
+    password: &[u8],
+    password_before: &[u8],
+    password_after: &[u8],
+    budget: &docsight_core::ResourceBudget,
+) -> Result<SandboxArtifactOutcome, DocsightError> {
+    let limits = cli.query_limits();
+    let reporting = cli.reporting();
+    let quiet = cli.quiet_mode();
+    let json_errors = cli.structured_errors();
+    let max_document_bytes = budget.max_document_bytes;
+    let cache = settings.open(exe)?;
+    match &cli.command {
+        Command::Render {
+            path,
+            page,
+            dpi,
+            format,
+            debug_boxes,
+            labels,
+            out,
+            trace,
+        } => {
+            let format: RenderFormat = (*format).into();
+            let overlay = RenderOverlayOptions {
+                debug_boxes: *debug_boxes,
+                labels: *labels,
+            };
+            overlay.validate()?;
+            if format == RenderFormat::Svg && trace.is_some() {
+                return Err(DocsightError::InvalidArgument {
+                    message: "--format svg cannot be combined with --trace".to_owned(),
+                });
+            }
+            let target = RenderTarget::Page { page: *page };
+            let source = DocumentSource::open_with_optional_limit(path, max_document_bytes)?;
+            let raster_options =
+                cache::render_options_sha256(&target, *dpi, format, overlay, budget)?;
+            let raster_key = cache.artifact_key(
+                docsight_cache::ArtifactBucket::Raster,
+                vec![(source.format(), source.sha256().to_owned())],
+                raster_options,
+                &[(b"document", password)],
+            );
+            let trace_key = trace
+                .as_ref()
+                .map(
+                    |_| -> Result<docsight_cache::ArtifactCacheKey, DocsightError> {
+                        let trace_options = cache::trace_options_sha256(&target, *dpi, budget)?;
+                        Ok(cache.artifact_key(
+                            docsight_cache::ArtifactBucket::Trace,
+                            vec![(source.format(), source.sha256().to_owned())],
+                            trace_options,
+                            &[(b"document", password)],
+                        ))
+                    },
+                )
+                .transpose()?;
+            if try_render_cache_hit(
+                &cache,
+                &source,
+                &raster_key,
+                trace_key.as_ref(),
+                "render",
+                format,
+                out,
+                trace.as_deref(),
+                cli.is_agent_json(false),
+                cli.ndjson,
+                &limits,
+                quiet,
+                json_errors,
+                reporting,
+            )? {
+                return Ok(SandboxArtifactOutcome::Hit);
+            }
+            Ok(SandboxArtifactOutcome::Miss(Box::new(
+                SandboxArtifactCacheSession {
+                    cache: Box::new(cache),
+                    target: SandboxArtifactTarget::Render {
+                        raster_key,
+                        trace_key: trace_key.map(Box::new),
+                        out: out.clone(),
+                        trace_out: trace.clone(),
+                    },
+                },
+            )))
+        }
+        Command::Crop {
+            path,
+            page,
+            bbox,
+            object,
+            dpi,
+            out,
+        } => {
+            let target = resolve_crop_target(*page, *bbox, object.as_deref())?;
+            let source = DocumentSource::open_with_optional_limit(path, max_document_bytes)?;
+            let options_sha = cache::crop_options_sha256(&target, *dpi, budget)?;
+            let key = cache.artifact_key(
+                docsight_cache::ArtifactBucket::Crop,
+                vec![(source.format(), source.sha256().to_owned())],
+                options_sha,
+                &[(b"document", password)],
+            );
+            if try_render_cache_hit(
+                &cache,
+                &source,
+                &key,
+                None,
+                "crop",
+                RenderFormat::Png,
+                out,
+                None,
+                cli.is_agent_json(false),
+                cli.ndjson,
+                &limits,
+                quiet,
+                json_errors,
+                reporting,
+            )? {
+                return Ok(SandboxArtifactOutcome::Hit);
+            }
+            Ok(SandboxArtifactOutcome::Miss(Box::new(
+                SandboxArtifactCacheSession {
+                    cache: Box::new(cache),
+                    target: SandboxArtifactTarget::Crop {
+                        key,
+                        out: out.clone(),
+                    },
+                },
+            )))
+        }
+        Command::Bundle {
+            path,
+            page,
+            bbox,
+            object,
+            dpi,
+            include_crop,
+            out,
+            json,
+        } => {
+            let target = resolve_bundle_target(*page, *bbox, object.as_deref())?;
+            let source = DocumentSource::open_with_optional_limit(path, max_document_bytes)?;
+            let options_sha = cache::bundle_options_sha256(&target, *dpi, *include_crop, budget)?;
+            let key = cache.artifact_key(
+                docsight_cache::ArtifactBucket::Bundle,
+                vec![(source.format(), source.sha256().to_owned())],
+                options_sha,
+                &[(b"document", password)],
+            );
+            if try_bundle_cache_hit(
+                &cache,
+                &source,
+                &key,
+                out,
+                cli.is_agent_json(*json),
+                cli.ndjson,
+                &limits,
+                quiet,
+                json_errors,
+                reporting,
+            )? {
+                return Ok(SandboxArtifactOutcome::Hit);
+            }
+            Ok(SandboxArtifactOutcome::Miss(Box::new(
+                SandboxArtifactCacheSession {
+                    cache: Box::new(cache),
+                    target: SandboxArtifactTarget::Bundle {
+                        key,
+                        out: out.clone(),
+                    },
+                },
+            )))
+        }
+        Command::Diff {
+            before,
+            after,
+            summary,
+            json,
+            visual,
+            visual_heatmap,
+            blink_gif,
+            dpi,
+            threshold,
+            out_dir,
+        } => {
+            if !cli.ndjson && (cli.max_items.is_some() || cli.continue_token.is_some()) {
+                return Err(DocsightError::InvalidArgument {
+                    message:
+                        "diff pagination with --max-items or --continue requires --ndjson streaming"
+                            .to_owned(),
+                });
+            }
+            if (*visual_heatmap || *blink_gif) && !*visual {
+                return Err(DocsightError::InvalidArgument {
+                    message: "--visual-heatmap and --blink-gif require --visual".to_owned(),
+                });
+            }
+            let options = DiffOptions {
+                visual: *visual,
+                dpi: *dpi,
+                threshold: *threshold,
+                emit_visual_artifacts: out_dir.is_some(),
+                visual_heatmap: *visual_heatmap,
+                emit_blink_gif: *blink_gif,
+            };
+            let source_before =
+                DocumentSource::open_with_optional_limit(before, max_document_bytes)?;
+            let source_after = DocumentSource::open_with_optional_limit(after, max_document_bytes)?;
+            let options_sha = cache::diff_options_sha256(&options, budget)?;
+            let key = cache.artifact_key(
+                docsight_cache::ArtifactBucket::Diff,
+                vec![
+                    (source_before.format(), source_before.sha256().to_owned()),
+                    (source_after.format(), source_after.sha256().to_owned()),
+                ],
+                options_sha,
+                &[(b"before", password_before), (b"after", password_after)],
+            );
+            if try_diff_cache_hit(
+                &cache,
+                &source_before,
+                &source_after,
+                &key,
+                &options,
+                out_dir.as_deref(),
+                *summary,
+                cli.is_agent_json(*json),
+                cli.ndjson,
+                &limits,
+                quiet,
+                json_errors,
+                reporting,
+            )? {
+                return Ok(SandboxArtifactOutcome::Hit);
+            }
+            Ok(SandboxArtifactOutcome::Miss(Box::new(
+                SandboxArtifactCacheSession {
+                    cache: Box::new(cache),
+                    target: SandboxArtifactTarget::Diff {
+                        key,
+                        out_dir: out_dir.clone(),
+                    },
+                },
+            )))
+        }
+        _ => Err(DocsightError::InvalidArgument {
+            message: "command does not produce cached artifacts".to_owned(),
+        }),
+    }
+}
+
+fn commit_sandbox_artifact_cache(
+    session: Box<SandboxArtifactCacheSession>,
+    exe: &Path,
+    stage: &Path,
+    reporting: Reporting,
+) -> Result<(), DocsightError> {
+    let SandboxArtifactCacheSession { cache, target } = *session;
+    if cache::engine_identity(exe)? != *cache.engine() {
+        return emit_warnings(
+            &[Diagnostic::warning(
+                "CACHE_RESULT_DISCARDED",
+                format!(
+                    "the sandbox worker executable {} changed while the artifact was generated",
+                    exe.display()
+                ),
+                "the generated artifact was not stored in the cache",
+            )],
+            reporting.quiet,
+            reporting.json_errors,
+        );
+    }
+    let Some(meta) = cache::read_staged_cache_meta(stage)? else {
+        return Err(DocsightError::VerificationFailed {
+            message: "sandbox worker did not emit artifact cache metadata".to_owned(),
+        });
+    };
+    let manifest = cache::read_staged_manifest(stage)?;
+    let path_key = |path: &Path| -> Result<String, DocsightError> {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| DocsightError::InvalidArgument {
+                message: format!("artifact path is not valid UTF-8: {}", path.display()),
+            })
+    };
+    match (target, meta) {
+        (
+            SandboxArtifactTarget::Render {
+                raster_key,
+                trace_key,
+                out,
+                trace_out,
+            },
+            cache::StagedCacheMeta::Render { raster, trace },
+        ) => {
+            let staged_raster = manifest.files.get(&path_key(&out)?).ok_or_else(|| {
+                DocsightError::VerificationFailed {
+                    message: "staged manifest is missing render artifact".to_owned(),
+                }
+            })?;
+            if staged_raster.sha256 != raster.output_sha256
+                || staged_raster.bytes != raster.output_bytes
+            {
+                return Err(DocsightError::VerificationFailed {
+                    message: "staged render artifact does not match cache metadata".to_owned(),
+                });
+            }
+            cache::verify_file_sha256_and_len(
+                &staged_raster.path,
+                &raster.output_sha256,
+                raster.output_bytes,
+            )?;
+            cache::store_artifact_json(
+                &cache,
+                &raster_key,
+                &raster,
+                &[("artifact.bin", staged_raster.path.as_path())],
+            )?;
+            if let (Some(t_key), Some(t_out), Some(t_meta)) =
+                (trace_key.as_deref(), trace_out.as_deref(), trace.as_ref())
+            {
+                if t_meta.raster_sha256 != raster.output_sha256 {
+                    return Err(DocsightError::VerificationFailed {
+                        message: "staged trace metadata does not match render digest".to_owned(),
+                    });
+                }
+                let staged_trace = manifest.files.get(&path_key(t_out)?).ok_or_else(|| {
+                    DocsightError::VerificationFailed {
+                        message: "staged manifest is missing trace artifact".to_owned(),
+                    }
+                })?;
+                if staged_trace.sha256 != t_meta.output_sha256
+                    || staged_trace.bytes != t_meta.output_bytes
+                {
+                    return Err(DocsightError::VerificationFailed {
+                        message: "staged trace artifact does not match cache metadata".to_owned(),
+                    });
+                }
+                cache::verify_file_sha256_and_len(
+                    &staged_trace.path,
+                    &t_meta.output_sha256,
+                    t_meta.output_bytes,
+                )?;
+                cache::store_artifact_json(
+                    &cache,
+                    t_key,
+                    t_meta,
+                    &[("trace.bin", staged_trace.path.as_path())],
+                )?;
+            } else if trace_out.is_some() || trace_key.is_some() {
+                return Err(DocsightError::VerificationFailed {
+                    message: "staged render metadata is missing requested trace".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        (SandboxArtifactTarget::Crop { key, out }, cache::StagedCacheMeta::Crop { raster }) => {
+            let staged_crop = manifest.files.get(&path_key(&out)?).ok_or_else(|| {
+                DocsightError::VerificationFailed {
+                    message: "staged manifest is missing crop artifact".to_owned(),
+                }
+            })?;
+            if staged_crop.sha256 != raster.output_sha256
+                || staged_crop.bytes != raster.output_bytes
+            {
+                return Err(DocsightError::VerificationFailed {
+                    message: "staged crop artifact does not match cache metadata".to_owned(),
+                });
+            }
+            cache::verify_file_sha256_and_len(
+                &staged_crop.path,
+                &raster.output_sha256,
+                raster.output_bytes,
+            )?;
+            cache::store_artifact_json(
+                &cache,
+                &key,
+                &raster,
+                &[("artifact.bin", staged_crop.path.as_path())],
+            )
+        }
+        (SandboxArtifactTarget::Bundle { key, out }, cache::StagedCacheMeta::Bundle { bundle }) => {
+            let staged_bundle = manifest.files.get(&path_key(&out)?).ok_or_else(|| {
+                DocsightError::VerificationFailed {
+                    message: "staged manifest is missing bundle artifact".to_owned(),
+                }
+            })?;
+            if staged_bundle.sha256 != bundle.output_sha256
+                || staged_bundle.bytes != bundle.output_bytes
+            {
+                return Err(DocsightError::VerificationFailed {
+                    message: "staged bundle artifact does not match cache metadata".to_owned(),
+                });
+            }
+            cache::verify_file_sha256_and_len(
+                &staged_bundle.path,
+                &bundle.output_sha256,
+                bundle.output_bytes,
+            )?;
+            cache::store_artifact_json(
+                &cache,
+                &key,
+                &bundle,
+                &[("bundle.zip", staged_bundle.path.as_path())],
+            )
+        }
+        (SandboxArtifactTarget::Diff { key, out_dir }, cache::StagedCacheMeta::Diff { result }) => {
+            if let Some(dir) = out_dir {
+                let staged_dir = manifest.directories.get(&path_key(&dir)?).ok_or_else(|| {
+                    DocsightError::VerificationFailed {
+                        message: "staged manifest is missing diff artifact directory".to_owned(),
+                    }
+                })?;
+                let expected_artifacts = diff_expected_artifacts(&result)?;
+                let mut sorted_staged = staged_dir.members.clone();
+                sorted_staged.sort();
+                let mut sorted_expected: Vec<String> = expected_artifacts
+                    .iter()
+                    .map(|(name, _, _)| name.clone())
+                    .collect();
+                sorted_expected.sort();
+                if sorted_staged != sorted_expected {
+                    return Err(DocsightError::VerificationFailed {
+                        message: "staged diff artifact directory does not match cache metadata"
+                            .to_owned(),
+                    });
+                }
+                let mut owned_paths = Vec::with_capacity(expected_artifacts.len());
+                for (member, expected_sha256, expected_bytes) in &expected_artifacts {
+                    let path = staged_dir.directory.join(member);
+                    cache::verify_file_sha256_and_len(&path, expected_sha256, *expected_bytes)?;
+                    owned_paths.push((member.as_str(), path));
+                }
+                let file_refs: Vec<(&str, &Path)> = owned_paths
+                    .iter()
+                    .map(|(name, path)| (*name, path.as_path()))
+                    .collect();
+                cache::store_artifact_json(&cache, &key, result.as_ref(), &file_refs)
+            } else {
+                cache::store_artifact_json(&cache, &key, result.as_ref(), &[])
+            }
+        }
+        _ => Err(DocsightError::VerificationFailed {
+            message: "sandbox cache metadata kind does not match command".to_owned(),
+        }),
+    }
 }
 
 fn execute(cli: &Cli) -> Result<(), DocsightError> {
@@ -1954,86 +2690,33 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
                 .to_owned(),
         });
     }
-    if is_diff && cli.password_file.is_some() {
-        return Err(DocsightError::InvalidArgument {
-            message: "diff requires --password-before-file and --password-after-file instead of --password-file"
-                .to_owned(),
-        });
-    }
-    if !is_diff
-        && !is_mcp
-        && (cli.password_before_file.is_some() || cli.password_after_file.is_some())
-    {
-        return Err(DocsightError::InvalidArgument {
-            message: "--password-before-file and --password-after-file apply only to diff or MCP host configuration"
-                .to_owned(),
-        });
-    }
-    if !is_diff
-        && cli.password_file.is_some()
-        && matches!(
-            cli.command,
-            Command::Capabilities { .. }
-                | Command::Completions { .. }
-                | Command::Fingerprint { .. }
-                | Command::Cache { .. }
-        )
-    {
-        return Err(DocsightError::InvalidArgument {
-            message: "--password-file applies only to operations that decrypt PDF content"
-                .to_owned(),
-        });
-    }
-    let primary_storage: Option<PdfPassword>;
-    let before_storage: Option<PdfPassword>;
-    let after_storage: Option<PdfPassword>;
-    if is_mcp {
-        primary_storage = None;
-        before_storage = None;
-        after_storage = None;
-    } else if is_diff {
-        primary_storage = None;
-        before_storage = cli
-            .password_before_file
-            .as_deref()
-            .map(read_pdf_password)
-            .transpose()?;
-        after_storage = cli
-            .password_after_file
-            .as_deref()
-            .map(read_pdf_password)
-            .transpose()?;
-    } else {
-        primary_storage = cli
-            .password_file
-            .as_deref()
-            .map(read_pdf_password)
-            .transpose()?;
-        before_storage = None;
-        after_storage = None;
-    }
-    let password = primary_storage
+    let passwords = read_invocation_passwords(cli)?;
+    let password = passwords
+        .primary
         .as_ref()
         .map(PdfPassword::as_bytes)
         .unwrap_or_default();
-    let password_before = before_storage
+    let password_before = passwords
+        .before
         .as_ref()
         .map(PdfPassword::as_bytes)
         .unwrap_or_default();
-    let password_after = after_storage
+    let password_after = passwords
+        .after
         .as_ref()
         .map(PdfPassword::as_bytes)
         .unwrap_or_default();
     let limits = cli.query_limits();
     let quiet = cli.quiet_mode();
     let json_errors = cli.structured_errors();
-    let cache_settings = cli
-        .cache_settings()
+    let all_cache_settings = cli.cache_settings();
+    let cache_settings = all_cache_settings
+        .as_ref()
         .filter(|_| cached_document_path(&cli.command).is_some());
     let budget = cli.resource_budget()?;
     let loader = DocumentLoader::for_invocation(
         password,
-        cache_settings.as_ref(),
+        cache_settings,
         cli.reporting(),
         budget.max_document_bytes,
     )?
@@ -2128,24 +2811,44 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             path,
             page,
             dpi,
+            format,
+            debug_boxes,
+            labels,
             out,
             trace,
-        } => render(RenderCommandArgs {
-            path,
-            password,
-            target: RenderTarget::Page { page: *page },
-            dpi: *dpi,
-            out,
-            trace: trace.as_deref(),
-            command: "render",
-            json: cli.is_agent_json(false),
-            ndjson: cli.ndjson,
-            limits: &limits,
-            quiet,
-            json_errors,
-            max_document_bytes: budget.max_document_bytes,
-            budget: &budget,
-        }),
+        } => {
+            let format: RenderFormat = (*format).into();
+            let overlay = RenderOverlayOptions {
+                debug_boxes: *debug_boxes,
+                labels: *labels,
+            };
+            overlay.validate()?;
+            if format == RenderFormat::Svg && trace.is_some() {
+                return Err(DocsightError::InvalidArgument {
+                    message: "--format svg cannot be combined with --trace".to_owned(),
+                });
+            }
+            render(RenderCommandArgs {
+                path,
+                password,
+                target: RenderTarget::Page { page: *page },
+                dpi: *dpi,
+                format,
+                overlay,
+                out,
+                trace: trace.as_deref(),
+                command: "render",
+                json: cli.is_agent_json(false),
+                ndjson: cli.ndjson,
+                limits: &limits,
+                quiet,
+                json_errors,
+                max_document_bytes: budget.max_document_bytes,
+                budget: &budget,
+                cache: all_cache_settings.as_ref(),
+                reporting: cli.reporting(),
+            })
+        }
         Command::ContactSheet {
             path,
             pages,
@@ -2174,24 +2877,14 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             dpi,
             out,
         } => {
-            let target = match (page, bbox, object) {
-                (Some(page), Some(bbox), None) => RenderTarget::Region {
-                    page: *page,
-                    bbox: *bbox,
-                },
-                (None, None, Some(id)) => RenderTarget::Object { id: id.clone() },
-                _ => {
-                    return Err(DocsightError::InvalidArgument {
-                        message: "crop requires either --page with --bbox or only --object"
-                            .to_owned(),
-                    });
-                }
-            };
+            let target = resolve_crop_target(*page, *bbox, object.as_deref())?;
             render(RenderCommandArgs {
                 path,
                 password,
                 target,
                 dpi: *dpi,
+                format: RenderFormat::Png,
+                overlay: RenderOverlayOptions::default(),
                 out,
                 trace: None,
                 command: "crop",
@@ -2202,6 +2895,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
                 json_errors,
                 max_document_bytes: budget.max_document_bytes,
                 budget: &budget,
+                cache: all_cache_settings.as_ref(),
+                reporting: cli.reporting(),
             })
         }
         Command::Images {
@@ -2238,30 +2933,43 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             summary,
             json,
             visual,
+            visual_heatmap,
+            blink_gif,
             dpi,
             threshold,
             out_dir,
-        } => diff(DiffCommandArgs {
-            before,
-            after,
-            password_before,
-            password_after,
-            summary: *summary,
-            json: cli.is_agent_json(*json),
-            ndjson: cli.ndjson,
-            out_dir: out_dir.as_deref(),
-            options: DiffOptions {
-                visual: *visual,
-                dpi: *dpi,
-                threshold: *threshold,
-                emit_visual_artifacts: out_dir.is_some(),
-            },
-            limits: &limits,
-            quiet,
-            json_errors,
-            max_document_bytes: budget.max_document_bytes,
-            budget: &budget,
-        }),
+        } => {
+            if (*visual_heatmap || *blink_gif) && !*visual {
+                return Err(DocsightError::InvalidArgument {
+                    message: "--visual-heatmap and --blink-gif require --visual".to_owned(),
+                });
+            }
+            diff(DiffCommandArgs {
+                before,
+                after,
+                password_before,
+                password_after,
+                summary: *summary,
+                json: cli.is_agent_json(*json),
+                ndjson: cli.ndjson,
+                out_dir: out_dir.as_deref(),
+                options: DiffOptions {
+                    visual: *visual,
+                    dpi: *dpi,
+                    threshold: *threshold,
+                    emit_visual_artifacts: out_dir.is_some(),
+                    visual_heatmap: *visual_heatmap,
+                    emit_blink_gif: *blink_gif,
+                },
+                limits: &limits,
+                quiet,
+                json_errors,
+                max_document_bytes: budget.max_document_bytes,
+                budget: &budget,
+                cache: all_cache_settings.as_ref(),
+                reporting: cli.reporting(),
+            })
+        }
         Command::Fingerprint { path, json } => fingerprint(
             path,
             cli.is_agent_json(*json),
@@ -2312,6 +3020,8 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             json_errors,
             max_document_bytes: budget.max_document_bytes,
             budget: &budget,
+            cache: all_cache_settings.as_ref(),
+            reporting: cli.reporting(),
         }),
         Command::Replay {
             trace,
@@ -2498,6 +3208,111 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             quiet,
             json_errors,
         }),
+        Command::Doctor { action, json } => {
+            let (mode, path, sub_json) = match action {
+                None => ("summary", None, *json),
+                Some(DoctorCommand::Fonts {
+                    path,
+                    json: fonts_json,
+                }) => ("fonts", path.as_deref(), *json || *fonts_json),
+            };
+            let is_json = cli.is_agent_json(sub_json);
+            let (source, requests) = match path {
+                Some(doc_path) => {
+                    let source = DocumentSource::open_with_optional_limit(
+                        doc_path,
+                        budget.max_document_bytes,
+                    )?;
+                    let prepared = PreparedDocument::open_with_password_and_budget(
+                        &source, password, &budget,
+                    )?;
+                    let requests = collect_prepared_font_requests(&prepared)?;
+                    (Some(source), Some(requests))
+                }
+                None => (None, None),
+            };
+            let result = doctor::build_doctor_result(
+                mode,
+                requests.as_deref(),
+                cli.cache_dir.as_deref(),
+                &budget,
+            )?;
+            if cli.ndjson {
+                if let Some(source) = &source {
+                    write_single_ndjson(source, "doctor", "doctor", &result, &[], &limits)
+                } else {
+                    let meta = serde_json::json!({
+                        "seq": 1,
+                        "type": "meta",
+                        "schema": docsight_agent::AGENT_SCHEMA,
+                        "engine": env!("CARGO_PKG_VERSION"),
+                        "scope": "doctor",
+                    });
+                    let mut item =
+                        serde_json::to_value(&result).map_err(output_serialization_error)?;
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.insert("seq".to_owned(), serde_json::json!(2));
+                        fields.insert("type".to_owned(), serde_json::json!("doctor"));
+                    }
+                    let done = serde_json::json!({
+                        "seq": 3,
+                        "type": "done",
+                        "limits": {
+                            "truncated": false,
+                            "total_items": 1,
+                            "returned_items": 1,
+                        },
+                    });
+                    let stdout = io::stdout();
+                    let mut writer = stdout.lock();
+                    for value in [meta, item, done] {
+                        serde_json::to_writer(&mut writer, &value)
+                            .map_err(output_serialization_error)?;
+                        writer.write_all(b"\n").map_err(stdout_error)?;
+                    }
+                    Ok(())
+                }
+            } else if is_json {
+                if let Some(source) = &source {
+                    let output = build_single_json(source, &result, Vec::new(), &limits)?;
+                    write_stdout_bytes(&output)
+                } else {
+                    let envelope = serde_json::json!({
+                        "schema": docsight_agent::AGENT_SCHEMA,
+                        "engine": env!("CARGO_PKG_VERSION"),
+                        "result": result,
+                    });
+                    let mut bytes =
+                        serde_json::to_vec(&envelope).map_err(output_serialization_error)?;
+                    bytes.push(b'\n');
+                    write_stdout_bytes(&bytes)
+                }
+            } else {
+                let text = doctor::format_doctor_human(&result);
+                write_stdout_bytes(text.as_bytes())
+            }
+        }
+        Command::Explain {
+            path,
+            object,
+            layout,
+            json,
+        } => {
+            let source = DocumentSource::open_with_optional_limit(path, budget.max_document_bytes)?;
+            let prepared =
+                PreparedDocument::open_with_password_and_budget(&source, password, &budget)?;
+            let (result, warnings) = explain::build_explain_result(&prepared, object, *layout)?;
+            if cli.ndjson {
+                write_single_ndjson(&source, "explain", "explain", &result, &warnings, &limits)
+            } else if cli.is_agent_json(*json) {
+                let output = build_single_json(&source, &result, warnings, &limits)?;
+                write_stdout_bytes(&output)
+            } else {
+                let text = explain::format_explain_human(&result);
+                write_stdout_bytes(text.as_bytes())?;
+                emit_warnings(&warnings, quiet, json_errors)
+            }
+        }
         Command::Batch => batch::run_batch(cli),
         Command::Mcp { policy } => mcp::run_mcp_server(cli, policy),
     }
@@ -2543,6 +3358,10 @@ const SUMMARY_CONTEXT: &str =
     "aggregate selected content, neighborhood, geometry, fidelity and provenance";
 const SUMMARY_CACHE: &str =
     "inspect, verify, prune or clear the opt-in content-addressed document IR cache";
+const SUMMARY_DOCTOR: &str =
+    "inspect bundled and configured fonts, sandbox capabilities and optional cache status";
+const SUMMARY_EXPLAIN: &str =
+    "explain provenance, style, table geometry and optional layout causality for one object";
 const SUMMARY_RESOLVE: &str =
     "rank deterministic descriptor matches with explainable component scores";
 
@@ -2626,8 +3445,11 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
         cache: AgentCacheCapability {
             flag: "--cache-dir",
             limit_flags: &["--cache-max-bytes", "--cache-max-entries"],
+            key_file_flag: cache::CACHE_KEY_FILE_FLAG,
             agent_default: false,
-            artifact: "document-ir",
+            artifact: "document-ir-and-artifacts",
+            artifact_buckets: cache::CACHE_ARTIFACT_BUCKETS,
+            encryption: cache::CACHE_ENCRYPTION,
             layout: cache::CACHE_LAYOUT,
             applies_to_commands: cache::CACHED_COMMANDS,
             maintenance_command: "cache",
@@ -2638,7 +3460,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             write_mode: "atomic_no_clobber",
             invalid_entry_behavior: "quarantine_and_reparse",
             sandbox_behavior: "parent_process_owns_cache",
-            password_file_behavior: "reject",
+            password_file_behavior: "require_cache_key_file",
             output_identity: "byte_identical",
             failure_mode: "fail_closed",
         },
@@ -2762,7 +3584,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "render",
                 summary: SUMMARY_RENDER,
-                invocation: "render <path> --page <page> --out <png> [--dpi <dpi>] [--trace <dstrace>]",
+                invocation: "render <path> --page <page> --out <path> [--dpi <dpi>] [--format <png|svg>] [--debug-boxes] [--labels] [--trace <dstrace>]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &["render"],
@@ -2795,7 +3617,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "diff",
                 summary: SUMMARY_DIFF,
-                invocation: "diff <before> <after> [--password-before-file <path>] [--password-after-file <path>] [--visual] [--dpi <dpi>] [--threshold <0..255>] [--out-dir <directory>]",
+                invocation: "diff <before> <after> [--password-before-file <path>] [--password-after-file <path>] [--visual] [--visual-heatmap] [--blink-gif] [--dpi <dpi>] [--threshold <0..255>] [--out-dir <directory>]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &[
@@ -2972,6 +3794,28 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
                 ndjson_events: &["cache"],
                 bounded: false,
                 result_schema: Some("https://docsight.dev/schemas/v2/cache-result.json"),
+                result_root: None,
+            },
+            CommandCapability {
+                name: "doctor",
+                summary: SUMMARY_DOCTOR,
+                invocation: "doctor [fonts [path]] [--cache-dir <path>] [--font-dir <path>]",
+                formats: DOCX_PDF_FORMATS,
+                ndjson: true,
+                ndjson_events: &["doctor"],
+                bounded: false,
+                result_schema: Some("https://docsight.dev/schemas/v2/doctor-result.json"),
+                result_root: None,
+            },
+            CommandCapability {
+                name: "explain",
+                summary: SUMMARY_EXPLAIN,
+                invocation: "explain <path> <object> [--layout]",
+                formats: DOCX_PDF_FORMATS,
+                ndjson: true,
+                ndjson_events: &["explain"],
+                bounded: true,
+                result_schema: Some("https://docsight.dev/schemas/v2/explain-result.json"),
                 result_root: None,
             },
             CommandCapability {
@@ -4018,6 +4862,8 @@ struct RenderCommandArgs<'a> {
     password: &'a [u8],
     target: RenderTarget,
     dpi: u16,
+    format: RenderFormat,
+    overlay: RenderOverlayOptions,
     out: &'a Path,
     trace: Option<&'a Path>,
     command: &'a str,
@@ -4028,10 +4874,293 @@ struct RenderCommandArgs<'a> {
     json_errors: bool,
     max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
+    cache: Option<&'a CacheSettings>,
+    reporting: Reporting,
+}
+
+#[derive(Serialize)]
+struct RenderResult {
+    page: u32,
+    dpi: u16,
+    bbox: Rect,
+    width_px: u32,
+    height_px: u32,
+    media_type: &'static str,
+    output_path: String,
+    output_sha256: String,
+    output_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<TraceOutput>,
+}
+
+struct RenderEmitInput<'a> {
+    source: &'a DocumentSource,
+    command: &'a str,
+    format: RenderFormat,
+    out: &'a Path,
+    trace_path: Option<&'a Path>,
+    png_temp: tempfile::NamedTempFile,
+    trace_temp: Option<tempfile::NamedTempFile>,
+    result: RenderResult,
+    warnings: Vec<Diagnostic>,
+    json: bool,
+    ndjson: bool,
+    limits: &'a QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+}
+
+fn emit_render_output(
+    input: RenderEmitInput<'_>,
+    before_commit: impl FnOnce(&Path, Option<&Path>) -> Result<(), DocsightError>,
+) -> Result<(), DocsightError> {
+    let png_path = input.png_temp.path().to_path_buf();
+    let trace_temp_path = input.trace_temp.as_ref().map(|t| t.path().to_path_buf());
+    let trace_pair = input.trace_path.zip(input.trace_temp);
+    if !input.ndjson && !input.json {
+        before_commit(&png_path, trace_temp_path.as_deref())?;
+        commit_staged_render_artifacts(input.out, input.png_temp, trace_pair)?;
+        let stdout = io::stdout();
+        let mut writer = stdout.lock();
+        if input.format == RenderFormat::Svg {
+            writeln!(
+                writer,
+                "Rendered page {} as SVG to {} ({:.2}x{:.2} pt)",
+                input.result.page,
+                input.out.display(),
+                input.result.bbox.width(),
+                input.result.bbox.height()
+            )
+            .map_err(stdout_error)?;
+        } else {
+            writeln!(
+                writer,
+                "Rendered page {} at {} DPI to {} ({}x{} px)",
+                input.result.page,
+                input.result.dpi,
+                input.out.display(),
+                input.result.width_px,
+                input.result.height_px
+            )
+            .map_err(stdout_error)?;
+        }
+        return emit_warnings(&input.warnings, input.quiet, input.json_errors);
+    }
+    if input.ndjson {
+        let mut spool = spool_single_ndjson(
+            input.source,
+            input.command,
+            input.command,
+            &input.result,
+            &input.warnings,
+            input.limits,
+        )?;
+        before_commit(&png_path, trace_temp_path.as_deref())?;
+        commit_staged_render_artifacts(input.out, input.png_temp, trace_pair)?;
+        copy_file_to_stdout(&mut spool)
+    } else {
+        let output = build_single_json(input.source, &input.result, input.warnings, input.limits)?;
+        before_commit(&png_path, trace_temp_path.as_deref())?;
+        commit_staged_render_artifacts(input.out, input.png_temp, trace_pair)?;
+        write_stdout_bytes(&output)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_render_cache_hit(
+    cache: &docsight_cache::DocumentCache,
+    source: &DocumentSource,
+    raster_key: &docsight_cache::ArtifactCacheKey,
+    trace_key: Option<&docsight_cache::ArtifactCacheKey>,
+    command: &str,
+    format: RenderFormat,
+    out: &Path,
+    trace_path: Option<&Path>,
+    json: bool,
+    ndjson: bool,
+    limits: &QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+    reporting: Reporting,
+) -> Result<bool, DocsightError> {
+    let extract_dir = tempfile::tempdir().map_err(|source_err| DocsightError::Io {
+        path: PathBuf::from("<artifact-cache-extract>"),
+        source: source_err,
+    })?;
+    let raster_dir = extract_dir.path().join("raster");
+    std::fs::create_dir_all(&raster_dir).map_err(|source_err| DocsightError::Io {
+        path: raster_dir.clone(),
+        source: source_err,
+    })?;
+    let Some((raster_meta, raster_files)) = cache::load_artifact_hit::<cache::CachedRenderMetadata>(
+        cache,
+        raster_key,
+        &raster_dir,
+        reporting,
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some((_, raster_file)) = raster_files.iter().find(|(name, _)| name == "artifact.bin")
+    else {
+        return Ok(false);
+    };
+    let trace_hit = match (trace_key, trace_path) {
+        (Some(t_key), Some(t_path)) => {
+            let trace_dir = extract_dir.path().join("trace");
+            std::fs::create_dir_all(&trace_dir).map_err(|source_err| DocsightError::Io {
+                path: trace_dir.clone(),
+                source: source_err,
+            })?;
+            let Some((t_meta, t_files)) = cache::load_artifact_hit::<cache::CachedTraceMetadata>(
+                cache, t_key, &trace_dir, reporting,
+            )?
+            else {
+                return Ok(false);
+            };
+            if t_meta.raster_sha256 != raster_meta.output_sha256 {
+                return Ok(false);
+            }
+            let Some((_, t_file)) = t_files.iter().find(|(name, _)| name == "trace.bin") else {
+                return Ok(false);
+            };
+            let output_path = t_path
+                .to_str()
+                .ok_or_else(|| DocsightError::InvalidArgument {
+                    message: "trace path must be valid UTF-8 for agent output".to_owned(),
+                })?
+                .to_owned();
+            let trace_temp = cache::copy_file_to_tempfile(t_file, create_stage_tempfile(t_path)?)?;
+            let trace_output = TraceOutput {
+                output_path,
+                output_sha256: t_meta.output_sha256,
+                output_bytes: t_meta.output_bytes,
+                trace_schema: t_meta.trace_schema,
+                target: t_meta.target,
+                display_list_sha256: t_meta.display_list_sha256,
+                raster_sha256: t_meta.raster_sha256,
+                decision_coverage: t_meta.decision_coverage,
+                resource_count: t_meta.resource_count,
+                glyph_run_count: t_meta.glyph_run_count,
+                table_sizing_decision_count: t_meta.table_sizing_decision_count,
+                pagination_decision_count: t_meta.pagination_decision_count,
+                display_operation_count: t_meta.display_operation_count,
+            };
+            Some((trace_temp, trace_output))
+        }
+        _ => None,
+    };
+    let media_type = cache::artifact_media_type(&raster_meta.media_type)?;
+    let output_path = out
+        .to_str()
+        .ok_or_else(|| DocsightError::InvalidArgument {
+            message: "output path must be valid UTF-8 for agent output".to_owned(),
+        })?
+        .to_owned();
+    let png_temp = cache::copy_file_to_tempfile(raster_file, create_stage_tempfile(out)?)?;
+    let (trace_temp, trace_output) = match trace_hit {
+        Some((temp, output)) => (Some(temp), Some(output)),
+        None => (None, None),
+    };
+    emit_render_output(
+        RenderEmitInput {
+            source,
+            command,
+            format,
+            out,
+            trace_path,
+            png_temp,
+            trace_temp,
+            result: RenderResult {
+                page: raster_meta.page,
+                dpi: raster_meta.dpi,
+                bbox: raster_meta.bbox,
+                width_px: raster_meta.width_px,
+                height_px: raster_meta.height_px,
+                media_type,
+                output_path,
+                output_sha256: raster_meta.output_sha256,
+                output_bytes: raster_meta.output_bytes,
+                trace: trace_output,
+            },
+            warnings: raster_meta.warnings,
+            json,
+            ndjson,
+            limits,
+            quiet,
+            json_errors,
+        },
+        |_, _| Ok(()),
+    )?;
+    Ok(true)
 }
 
 fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
     let source = DocumentSource::open_with_optional_limit(args.path, args.max_document_bytes)?;
+    let cache_bundle = if let Some(settings) = args.cache
+        && !cache::is_sandbox_artifact_cache_requested()
+    {
+        let cache = settings.open(&cache::running_executable()?)?;
+        let (bucket, raster_options) = if args.command == "crop" {
+            (
+                docsight_cache::ArtifactBucket::Crop,
+                cache::crop_options_sha256(&args.target, args.dpi, args.budget)?,
+            )
+        } else {
+            (
+                docsight_cache::ArtifactBucket::Raster,
+                cache::render_options_sha256(
+                    &args.target,
+                    args.dpi,
+                    args.format,
+                    args.overlay,
+                    args.budget,
+                )?,
+            )
+        };
+        let raster_key = cache.artifact_key(
+            bucket,
+            vec![(source.format(), source.sha256().to_owned())],
+            raster_options,
+            &[(b"document", args.password)],
+        );
+        let trace_key = args
+            .trace
+            .map(
+                |_| -> Result<docsight_cache::ArtifactCacheKey, DocsightError> {
+                    let trace_options =
+                        cache::trace_options_sha256(&args.target, args.dpi, args.budget)?;
+                    Ok(cache.artifact_key(
+                        docsight_cache::ArtifactBucket::Trace,
+                        vec![(source.format(), source.sha256().to_owned())],
+                        trace_options,
+                        &[(b"document", args.password)],
+                    ))
+                },
+            )
+            .transpose()?;
+        if try_render_cache_hit(
+            &cache,
+            &source,
+            &raster_key,
+            trace_key.as_ref(),
+            args.command,
+            args.format,
+            args.out,
+            args.trace,
+            args.json,
+            args.ndjson,
+            args.limits,
+            args.quiet,
+            args.json_errors,
+            args.reporting,
+        )? {
+            return Ok(());
+        }
+        Some((cache, raster_key, trace_key))
+    } else {
+        None
+    };
     let request = RenderRequest {
         target: args.target,
         dpi: args.dpi,
@@ -4040,8 +5169,13 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
         PreparedDocument::open_with_password_and_budget(&source, args.password, args.budget)?;
     let png_temp = create_stage_tempfile(args.out)?;
     let png_writer = HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, png_temp));
-    let (metadata, warnings, png_writer) =
-        render_prepared_to_writer(&prepared, &request, png_writer)?;
+    let (metadata, warnings, png_writer) = render_prepared_with_options_to_writer(
+        &prepared,
+        &request,
+        args.format,
+        args.overlay,
+        png_writer,
+    )?;
     let (png_buf, png_sha256, png_bytes) =
         png_writer.finish().map_err(|source| DocsightError::Io {
             path: args.out.to_path_buf(),
@@ -4096,39 +5230,9 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
                 pagination_decision_count: trace.manifest.pagination.len(),
                 display_operation_count: trace.manifest.display_list.operations.len(),
             };
-            Ok((path, trace_temp, output))
+            Ok((trace_temp, output))
         })
         .transpose()?;
-    if !args.ndjson && !args.json {
-        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
-        let stdout = io::stdout();
-        let mut writer = stdout.lock();
-        writeln!(
-            writer,
-            "Rendered page {} at {} DPI to {} ({}x{} px)",
-            metadata.page,
-            metadata.dpi,
-            args.out.display(),
-            metadata.width_px,
-            metadata.height_px
-        )
-        .map_err(stdout_error)?;
-        return emit_warnings(&warnings, args.quiet, args.json_errors);
-    }
-    #[derive(Serialize)]
-    struct RenderResult {
-        page: u32,
-        dpi: u16,
-        bbox: Rect,
-        width_px: u32,
-        height_px: u32,
-        media_type: &'static str,
-        output_path: String,
-        output_sha256: String,
-        output_bytes: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        trace: Option<TraceOutput>,
-    }
     let output_path = args
         .out
         .to_str()
@@ -4136,6 +5240,35 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
             message: "output path must be valid UTF-8 for agent output".to_owned(),
         })?
         .to_owned();
+    let (trace_temp, trace_output) = match trace {
+        Some((temp, output)) => (Some(temp), Some(output)),
+        None => (None, None),
+    };
+    let cached_raster = cache::CachedRenderMetadata {
+        page: metadata.page,
+        dpi: metadata.dpi,
+        bbox: metadata.bbox,
+        width_px: metadata.width_px,
+        height_px: metadata.height_px,
+        media_type: metadata.media_type.to_owned(),
+        output_sha256: png_sha256.clone(),
+        output_bytes: png_bytes,
+        warnings: warnings.clone(),
+    };
+    let cached_trace = trace_output.as_ref().map(|t| cache::CachedTraceMetadata {
+        output_sha256: t.output_sha256.clone(),
+        output_bytes: t.output_bytes,
+        trace_schema: t.trace_schema.clone(),
+        target: t.target.clone(),
+        display_list_sha256: t.display_list_sha256.clone(),
+        raster_sha256: t.raster_sha256.clone(),
+        decision_coverage: t.decision_coverage.clone(),
+        resource_count: t.resource_count,
+        glyph_run_count: t.glyph_run_count,
+        table_sizing_decision_count: t.table_sizing_decision_count,
+        pagination_decision_count: t.pagination_decision_count,
+        display_operation_count: t.display_operation_count,
+    });
     let result = RenderResult {
         page: metadata.page,
         dpi: metadata.dpi,
@@ -4146,24 +5279,56 @@ fn render(args: RenderCommandArgs<'_>) -> Result<(), DocsightError> {
         output_path,
         output_sha256: png_sha256,
         output_bytes: png_bytes,
-        trace: trace.as_ref().map(|(_, _, output)| output.clone()),
+        trace: trace_output,
     };
-    if args.ndjson {
-        let mut spool = spool_single_ndjson(
-            &source,
-            args.command,
-            args.command,
-            &result,
-            &warnings,
-            args.limits,
-        )?;
-        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
-        copy_file_to_stdout(&mut spool)
-    } else {
-        let output = build_single_json(&source, &result, warnings, args.limits)?;
-        commit_staged_render_artifacts(args.out, png_temp, trace.map(|(p, t, _)| (p, t)))?;
-        write_stdout_bytes(&output)
-    }
+    let is_crop = args.command == "crop";
+    emit_render_output(
+        RenderEmitInput {
+            source: &source,
+            command: args.command,
+            format: args.format,
+            out: args.out,
+            trace_path: args.trace,
+            png_temp,
+            trace_temp,
+            result,
+            warnings,
+            json: args.json,
+            ndjson: args.ndjson,
+            limits: args.limits,
+            quiet: args.quiet,
+            json_errors: args.json_errors,
+        },
+        |png_staged_path, trace_staged_path| {
+            if let Some((cache, raster_key, trace_key)) = &cache_bundle {
+                cache::store_artifact_json(
+                    cache,
+                    raster_key,
+                    &cached_raster,
+                    &[("artifact.bin", png_staged_path)],
+                )?;
+                if let (Some(t_key), Some(t_meta), Some(t_path)) =
+                    (trace_key.as_ref(), cached_trace.as_ref(), trace_staged_path)
+                {
+                    cache::store_artifact_json(cache, t_key, t_meta, &[("trace.bin", t_path)])?;
+                }
+            }
+            if cache::is_sandbox_artifact_cache_requested() {
+                let staged_meta = if is_crop {
+                    cache::StagedCacheMeta::Crop {
+                        raster: cached_raster,
+                    }
+                } else {
+                    cache::StagedCacheMeta::Render {
+                        raster: cached_raster,
+                        trace: cached_trace,
+                    }
+                };
+                cache::write_staged_cache_meta(&staged_meta)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn commit_staged_render_artifacts(
@@ -4332,26 +5497,178 @@ struct BundleArgs<'a> {
     json_errors: bool,
     max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
+    cache: Option<&'a CacheSettings>,
+    reporting: Reporting,
+}
+
+#[derive(Serialize)]
+struct BundleResult {
+    output_path: String,
+    output_sha256: String,
+    output_bytes: u64,
+    target: TraceTarget,
+    evidence_count: usize,
+    crop_included: bool,
+    trace_display_list_sha256: String,
+    trace_raster_sha256: String,
+}
+
+struct BundleEmitInput<'a> {
+    source: &'a DocumentSource,
+    out: &'a Path,
+    bundle_temp: tempfile::NamedTempFile,
+    result: BundleResult,
+    warnings: Vec<Diagnostic>,
+    json: bool,
+    ndjson: bool,
+    limits: &'a QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+}
+
+fn emit_bundle_output(
+    input: BundleEmitInput<'_>,
+    before_commit: impl FnOnce(&Path) -> Result<(), DocsightError>,
+) -> Result<(), DocsightError> {
+    let staged_path = input.bundle_temp.path().to_path_buf();
+    if !input.ndjson && !input.json {
+        before_commit(&staged_path)?;
+        commit_staged_file(input.out, input.bundle_temp)?;
+        let stdout = io::stdout();
+        let mut writer = stdout.lock();
+        writeln!(
+            writer,
+            "Proof bundle written to {} ({})",
+            input.out.display(),
+            input.result.output_sha256
+        )
+        .map_err(stdout_error)?;
+        writeln!(
+            writer,
+            "  Evidence records: {}",
+            input.result.evidence_count
+        )
+        .map_err(stdout_error)?;
+        writeln!(writer, "  Crop included:    {}", input.result.crop_included)
+            .map_err(stdout_error)?;
+        return emit_warnings(&input.warnings, input.quiet, input.json_errors);
+    }
+    if input.ndjson {
+        let mut spool = spool_single_ndjson(
+            input.source,
+            "bundle",
+            "bundle",
+            &input.result,
+            &input.warnings,
+            input.limits,
+        )?;
+        before_commit(&staged_path)?;
+        commit_staged_file(input.out, input.bundle_temp)?;
+        copy_file_to_stdout(&mut spool)
+    } else {
+        let output = build_single_json(input.source, &input.result, input.warnings, input.limits)?;
+        before_commit(&staged_path)?;
+        commit_staged_file(input.out, input.bundle_temp)?;
+        write_stdout_bytes(&output)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_bundle_cache_hit(
+    cache: &docsight_cache::DocumentCache,
+    source: &DocumentSource,
+    key: &docsight_cache::ArtifactCacheKey,
+    out: &Path,
+    json: bool,
+    ndjson: bool,
+    limits: &QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+    reporting: Reporting,
+) -> Result<bool, DocsightError> {
+    let extract_dir = tempfile::tempdir().map_err(|source_err| DocsightError::Io {
+        path: PathBuf::from("<artifact-cache-extract>"),
+        source: source_err,
+    })?;
+    let Some((meta, files)) = cache::load_artifact_hit::<cache::CachedBundleMetadata>(
+        cache,
+        key,
+        extract_dir.path(),
+        reporting,
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some((_, bundle_file)) = files.iter().find(|(name, _)| name == "bundle.zip") else {
+        return Ok(false);
+    };
+    let output_path = out
+        .to_str()
+        .ok_or_else(|| DocsightError::InvalidArgument {
+            message: "bundle path must be valid UTF-8 for agent output".to_owned(),
+        })?
+        .to_owned();
+    let bundle_temp = cache::copy_file_to_tempfile(bundle_file, create_stage_tempfile(out)?)?;
+    emit_bundle_output(
+        BundleEmitInput {
+            source,
+            out,
+            bundle_temp,
+            result: BundleResult {
+                output_path,
+                output_sha256: meta.output_sha256,
+                output_bytes: meta.output_bytes,
+                target: meta.target,
+                evidence_count: meta.evidence_count,
+                crop_included: meta.crop_included,
+                trace_display_list_sha256: meta.trace_display_list_sha256,
+                trace_raster_sha256: meta.trace_raster_sha256,
+            },
+            warnings: meta.warnings,
+            json,
+            ndjson,
+            limits,
+            quiet,
+            json_errors,
+        },
+        |_| Ok(()),
+    )?;
+    Ok(true)
 }
 
 fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
-    let target = match (args.page, args.bbox, args.object) {
-        (Some(page), Some(bbox), None) => RenderTarget::Region { page, bbox },
-        (Some(page), None, None) => RenderTarget::Page { page },
-        (None, None, Some(id)) => RenderTarget::Object { id: id.to_owned() },
-        (None, None, None) => RenderTarget::Page { page: 1 },
-        (None, Some(_), None) => {
-            return Err(DocsightError::InvalidArgument {
-                message: "--bbox requires --page for bundle".to_owned(),
-            });
-        }
-        _ => {
-            return Err(DocsightError::InvalidArgument {
-                message: "cannot combine --object with --page or --bbox for bundle".to_owned(),
-            });
-        }
-    };
+    let target = resolve_bundle_target(args.page, args.bbox, args.object)?;
     let source = DocumentSource::open_with_optional_limit(args.path, args.max_document_bytes)?;
+    let cache_bundle = if let Some(settings) = args.cache
+        && !cache::is_sandbox_artifact_cache_requested()
+    {
+        let cache = settings.open(&cache::running_executable()?)?;
+        let options_sha =
+            cache::bundle_options_sha256(&target, args.dpi, args.include_crop, args.budget)?;
+        let key = cache.artifact_key(
+            docsight_cache::ArtifactBucket::Bundle,
+            vec![(source.format(), source.sha256().to_owned())],
+            options_sha,
+            &[(b"document", args.password)],
+        );
+        if try_bundle_cache_hit(
+            &cache,
+            &source,
+            &key,
+            args.out,
+            args.json,
+            args.ndjson,
+            args.limits,
+            args.quiet,
+            args.json_errors,
+            args.reporting,
+        )? {
+            return Ok(());
+        }
+        Some((cache, key))
+    } else {
+        None
+    };
     let request = RenderRequest {
         target,
         dpi: args.dpi,
@@ -4378,17 +5695,16 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
             message: "bundle path must be valid UTF-8 for agent output".to_owned(),
         })?
         .to_owned();
-    #[derive(Serialize)]
-    struct BundleResult {
-        output_path: String,
-        output_sha256: String,
-        output_bytes: u64,
-        target: TraceTarget,
-        evidence_count: usize,
-        crop_included: bool,
-        trace_display_list_sha256: String,
-        trace_raster_sha256: String,
-    }
+    let cached_bundle = cache::CachedBundleMetadata {
+        output_sha256: written.sha256.clone(),
+        output_bytes: written.bytes,
+        target: proof.manifest.trace.target.clone(),
+        evidence_count: proof.manifest.evidence.len(),
+        crop_included: proof.manifest.crop.is_some(),
+        trace_display_list_sha256: proof.manifest.trace.display_list.sha256.clone(),
+        trace_raster_sha256: proof.manifest.trace.raster.sha256.clone(),
+        warnings: proof.manifest.trace.warnings.clone(),
+    };
     let result = BundleResult {
         output_path,
         output_sha256: written.sha256,
@@ -4399,42 +5715,36 @@ fn bundle(args: BundleArgs<'_>) -> Result<(), DocsightError> {
         trace_display_list_sha256: proof.manifest.trace.display_list.sha256.clone(),
         trace_raster_sha256: proof.manifest.trace.raster.sha256.clone(),
     };
-    if !args.ndjson && !args.json {
-        commit_staged_file(args.out, bundle_temp)?;
-        let stdout = io::stdout();
-        let mut writer = stdout.lock();
-        writeln!(
-            writer,
-            "Proof bundle written to {} ({})",
-            args.out.display(),
-            result.output_sha256
-        )
-        .map_err(stdout_error)?;
-        writeln!(writer, "  Evidence records: {}", result.evidence_count).map_err(stdout_error)?;
-        writeln!(writer, "  Crop included:    {}", result.crop_included).map_err(stdout_error)?;
-        return emit_warnings(&proof.manifest.trace.warnings, args.quiet, args.json_errors);
-    }
-    if args.ndjson {
-        let mut spool = spool_single_ndjson(
-            &source,
-            "bundle",
-            "bundle",
-            &result,
-            &proof.manifest.trace.warnings,
-            args.limits,
-        )?;
-        commit_staged_file(args.out, bundle_temp)?;
-        copy_file_to_stdout(&mut spool)
-    } else {
-        let output = build_single_json(
-            &source,
-            &result,
-            proof.manifest.trace.warnings.clone(),
-            args.limits,
-        )?;
-        commit_staged_file(args.out, bundle_temp)?;
-        write_stdout_bytes(&output)
-    }
+    emit_bundle_output(
+        BundleEmitInput {
+            source: &source,
+            out: args.out,
+            bundle_temp,
+            result,
+            warnings: proof.manifest.trace.warnings.clone(),
+            json: args.json,
+            ndjson: args.ndjson,
+            limits: args.limits,
+            quiet: args.quiet,
+            json_errors: args.json_errors,
+        },
+        |staged_path| {
+            if let Some((cache, key)) = &cache_bundle {
+                cache::store_artifact_json(
+                    cache,
+                    key,
+                    &cached_bundle,
+                    &[("bundle.zip", staged_path)],
+                )?;
+            }
+            if cache::is_sandbox_artifact_cache_requested() {
+                cache::write_staged_cache_meta(&cache::StagedCacheMeta::Bundle {
+                    bundle: cached_bundle,
+                })?;
+            }
+            Ok(())
+        },
+    )
 }
 
 struct ReplayArgs<'a> {
@@ -6402,6 +7712,8 @@ struct DiffCommandArgs<'a> {
     json_errors: bool,
     max_document_bytes: Option<u64>,
     budget: &'a docsight_core::ResourceBudget,
+    cache: Option<&'a CacheSettings>,
+    reporting: Reporting,
 }
 
 #[derive(Serialize)]
@@ -6447,22 +7759,67 @@ impl<'a> From<&'a VisualDiff> for DiffNdjsonVisualSummary<'a> {
     }
 }
 
-fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
-    let source_before =
-        DocumentSource::open_with_optional_limit(args.before, args.max_document_bytes)?;
-    let source_after =
-        DocumentSource::open_with_optional_limit(args.after, args.max_document_bytes)?;
-    let diff_result = diff_documents_with_passwords_budget_and_dir(
-        &source_before,
-        &source_after,
-        &args.options,
-        args.password_before,
-        args.password_after,
-        args.budget,
-        args.out_dir,
-    )?;
+fn diff_expected_artifacts(
+    diff_result: &docsight_diff::DocumentDiffResult,
+) -> Result<Vec<(String, String, u64)>, DocsightError> {
+    let mut artifacts = Vec::new();
+    if let Some(visual) = &diff_result.visual {
+        for page in &visual.page_diffs {
+            if let Some(artifact) = &page.artifact {
+                docsight_cache::validate_artifact_member_name(&artifact.relative_path)?;
+                artifacts.push((
+                    artifact.relative_path.clone(),
+                    artifact.sha256.clone(),
+                    artifact.bytes,
+                ));
+            }
+            if let Some(blink) = &page.blink_artifact {
+                docsight_cache::validate_artifact_member_name(&blink.relative_path)?;
+                artifacts.push((
+                    blink.relative_path.clone(),
+                    blink.sha256.clone(),
+                    blink.bytes,
+                ));
+            }
+        }
+    }
+    Ok(artifacts)
+}
 
-    if args.ndjson {
+fn diff_expected_members(
+    diff_result: &docsight_diff::DocumentDiffResult,
+) -> Result<Vec<String>, DocsightError> {
+    let mut members = Vec::new();
+    if let Some(visual) = &diff_result.visual {
+        for page in &visual.page_diffs {
+            if let Some(artifact) = &page.artifact {
+                docsight_cache::validate_artifact_member_name(&artifact.relative_path)?;
+                members.push(artifact.relative_path.clone());
+            }
+            if let Some(blink) = &page.blink_artifact {
+                docsight_cache::validate_artifact_member_name(&blink.relative_path)?;
+                members.push(blink.relative_path.clone());
+            }
+        }
+    }
+    Ok(members)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_diff_output(
+    source_before: &DocumentSource,
+    source_after: &DocumentSource,
+    options: &DiffOptions,
+    out_dir: Option<&Path>,
+    summary: bool,
+    json: bool,
+    ndjson: bool,
+    limits: &QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+    diff_result: &docsight_diff::DocumentDiffResult,
+) -> Result<(), DocsightError> {
+    if ndjson {
         let visual_items = match &diff_result.visual {
             Some(visual) => visual.page_diffs.len().checked_add(1).ok_or_else(|| {
                 DocsightError::ResourceLimit {
@@ -6483,24 +7840,26 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
         let scope = continuation_scope(
             "diff",
             &format!(
-                "before={};after={};visual={};dpi={};threshold={};artifacts={}",
+                "before={};after={};visual={};heatmap={};blink={};dpi={};threshold={};artifacts={}",
                 source_before.sha256(),
                 source_after.sha256(),
-                args.options.visual || args.out_dir.is_some(),
-                args.options.dpi,
-                args.options.threshold,
-                args.out_dir.is_some()
+                options.visual || out_dir.is_some(),
+                options.visual_heatmap,
+                options.emit_blink_gif,
+                options.dpi,
+                options.threshold,
+                out_dir.is_some()
             ),
         );
         let stdout = io::stdout();
         let mut writer = NdjsonWriter::new(
             stdout.lock(),
-            args.limits.clone(),
+            limits.clone(),
             scope,
             source_after.sha256().to_owned(),
             expected_items,
         )?;
-        writer.write_meta(&(&source_after).into())?;
+        writer.write_meta(&source_after.into())?;
         let summary_record = DiffNdjsonSummary {
             summary: &diff_result.summary,
             before_document: &diff_result.before_document,
@@ -6538,12 +7897,12 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
         return Ok(());
     }
 
-    if args.json {
+    if json {
         let output = build_single_json(
-            &source_after,
-            &diff_result,
+            source_after,
+            diff_result,
             diff_result.warnings.clone(),
-            args.limits,
+            limits,
         )?;
         return write_stdout_bytes(&output);
     }
@@ -6551,7 +7910,7 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     writeln!(writer, "{}", diff_result.summary.format_summary()).map_err(stdout_error)?;
-    if !args.summary {
+    if !summary {
         for record in diff_result
             .semantic
             .lineage
@@ -6577,10 +7936,185 @@ fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
             .map_err(stdout_error)?;
         }
     }
-    if let Some(dir) = args.out_dir {
+    if let Some(dir) = out_dir {
         writeln!(writer, "Visual diffs written to {}", dir.display()).map_err(stdout_error)?;
     }
-    emit_warnings(&diff_result.warnings, args.quiet, args.json_errors)
+    emit_warnings(&diff_result.warnings, quiet, json_errors)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_diff_cache_hit(
+    cache: &docsight_cache::DocumentCache,
+    source_before: &DocumentSource,
+    source_after: &DocumentSource,
+    key: &docsight_cache::ArtifactCacheKey,
+    options: &DiffOptions,
+    out_dir: Option<&Path>,
+    summary: bool,
+    json: bool,
+    ndjson: bool,
+    limits: &QueryLimits,
+    quiet: bool,
+    json_errors: bool,
+    reporting: Reporting,
+) -> Result<bool, DocsightError> {
+    let extract_dir = tempfile::tempdir().map_err(|source_err| DocsightError::Io {
+        path: PathBuf::from("<artifact-cache-extract>"),
+        source: source_err,
+    })?;
+    let Some((diff_result, files)) = cache::load_artifact_hit::<docsight_diff::DocumentDiffResult>(
+        cache,
+        key,
+        extract_dir.path(),
+        reporting,
+    )?
+    else {
+        return Ok(false);
+    };
+    if let Some(dir) = out_dir {
+        let expected_members = diff_expected_members(&diff_result)?;
+        let mut by_name: BTreeMap<&str, &Path> = BTreeMap::new();
+        for (name, path) in &files {
+            by_name.insert(name.as_str(), path.as_path());
+        }
+        for member in &expected_members {
+            if !by_name.contains_key(member.as_str()) {
+                return Ok(false);
+            }
+        }
+        docsight_core::artifacts::write_directory_atomic_with(dir, |staging_dir| {
+            let mut copied = Vec::with_capacity(expected_members.len());
+            for member in &expected_members {
+                let source_path = by_name[member.as_str()];
+                let destination = staging_dir.join(member);
+                let mut reader =
+                    std::fs::File::open(source_path).map_err(|source| DocsightError::Io {
+                        path: source_path.to_path_buf(),
+                        source,
+                    })?;
+                let mut writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&destination)
+                    .map_err(|source| DocsightError::Io {
+                        path: destination.clone(),
+                        source,
+                    })?;
+                io::copy(&mut reader, &mut writer).map_err(|source| DocsightError::Io {
+                    path: destination.clone(),
+                    source,
+                })?;
+                writer.sync_all().map_err(|source| DocsightError::Io {
+                    path: destination,
+                    source,
+                })?;
+                copied.push(member.clone());
+            }
+            Ok(((), copied))
+        })?;
+    }
+    emit_diff_output(
+        source_before,
+        source_after,
+        options,
+        out_dir,
+        summary,
+        json,
+        ndjson,
+        limits,
+        quiet,
+        json_errors,
+        &diff_result,
+    )?;
+    Ok(true)
+}
+
+fn diff(args: DiffCommandArgs<'_>) -> Result<(), DocsightError> {
+    let source_before =
+        DocumentSource::open_with_optional_limit(args.before, args.max_document_bytes)?;
+    let source_after =
+        DocumentSource::open_with_optional_limit(args.after, args.max_document_bytes)?;
+    let cache_bundle = if let Some(settings) = args.cache
+        && !cache::is_sandbox_artifact_cache_requested()
+    {
+        let cache = settings.open(&cache::running_executable()?)?;
+        let options_sha = cache::diff_options_sha256(&args.options, args.budget)?;
+        let key = cache.artifact_key(
+            docsight_cache::ArtifactBucket::Diff,
+            vec![
+                (source_before.format(), source_before.sha256().to_owned()),
+                (source_after.format(), source_after.sha256().to_owned()),
+            ],
+            options_sha,
+            &[
+                (b"before", args.password_before),
+                (b"after", args.password_after),
+            ],
+        );
+        if try_diff_cache_hit(
+            &cache,
+            &source_before,
+            &source_after,
+            &key,
+            &args.options,
+            args.out_dir,
+            args.summary,
+            args.json,
+            args.ndjson,
+            args.limits,
+            args.quiet,
+            args.json_errors,
+            args.reporting,
+        )? {
+            return Ok(());
+        }
+        Some((cache, key))
+    } else {
+        None
+    };
+    let diff_result = diff_documents_with_passwords_budget_and_dir(
+        &source_before,
+        &source_after,
+        &args.options,
+        args.password_before,
+        args.password_after,
+        args.budget,
+        args.out_dir,
+    )?;
+    if let Some((cache, key)) = &cache_bundle {
+        if let Some(dir) = args.out_dir {
+            let expected_members = diff_expected_members(&diff_result)?;
+            let mut owned_paths = Vec::with_capacity(expected_members.len());
+            for member in &expected_members {
+                owned_paths.push((member.as_str(), dir.join(member)));
+            }
+            let file_refs: Vec<(&str, &Path)> = owned_paths
+                .iter()
+                .map(|(name, path)| (*name, path.as_path()))
+                .collect();
+            cache::store_artifact_json(cache, key, &diff_result, &file_refs)?;
+        } else {
+            cache::store_artifact_json(cache, key, &diff_result, &[])?;
+        }
+    }
+    if cache::is_sandbox_artifact_cache_requested() {
+        cache::write_staged_cache_meta(&cache::StagedCacheMeta::Diff {
+            result: Box::new(diff_result.clone()),
+        })?;
+    }
+    emit_diff_output(
+        &source_before,
+        &source_after,
+        &args.options,
+        args.out_dir,
+        args.summary,
+        args.json,
+        args.ndjson,
+        args.limits,
+        args.quiet,
+        args.json_errors,
+        &diff_result,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -7099,6 +8633,32 @@ mod tests {
             coverage_continuation_scope(Some(1), false),
             coverage_continuation_scope(None, false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn append_font_dir_read_grant_merges_existing_sandbox_read_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let font_dir = dir.path().join("fonts");
+        std::fs::create_dir_all(&font_dir)?;
+        let font_text = font_dir.to_str().ok_or("utf8 font dir")?.to_owned();
+        let cli = Cli::try_parse_from(["docsight", "--font-dir", &font_text, "capabilities"])?;
+
+        let existing = serde_json::to_string(&["/existing/cache"])?;
+        let mut environment = vec![(docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(), existing)];
+        append_font_dir_read_grant(&cli, &mut environment)?;
+        assert_eq!(environment.len(), 1);
+        let merged: Vec<String> = serde_json::from_str(&environment[0].1)?;
+        assert_eq!(
+            merged,
+            vec!["/existing/cache".to_owned(), font_text.clone()]
+        );
+
+        append_font_dir_read_grant(&cli, &mut environment)?;
+        assert_eq!(environment.len(), 1);
+        let deduped: Vec<String> = serde_json::from_str(&environment[0].1)?;
+        assert_eq!(deduped, vec!["/existing/cache".to_owned(), font_text]);
         Ok(())
     }
 }

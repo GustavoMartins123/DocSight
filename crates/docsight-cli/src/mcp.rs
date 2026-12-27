@@ -2284,6 +2284,8 @@ fn tool_compare(arguments: &Value, ctx: &ToolContext<'_>) -> Result<ToolOutput, 
         dpi: 144,
         threshold: 8,
         emit_visual_artifacts: false,
+        visual_heatmap: false,
+        emit_blink_gif: false,
     };
     let diff = docsight_diff::diff_documents_with_passwords_and_budget(
         &before_source,

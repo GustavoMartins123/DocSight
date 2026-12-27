@@ -1140,6 +1140,10 @@ fn matches_diff_pattern(text: &str, pattern: &str) -> Result<bool, String> {
             .strip_prefix("diff_p")
             .and_then(|rest| rest.strip_suffix(".png"))
             .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit()))),
+        "^blink_p[0-9]{4,}\\.gif$" => Ok(text
+            .strip_prefix("blink_p")
+            .and_then(|rest| rest.strip_suffix(".gif"))
+            .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit()))),
         other => Err(format!("unsupported pattern {other}")),
     }
 }
@@ -1344,5 +1348,192 @@ fn diff_select_summary_shrinks_payload_and_matches_schema() -> Result<(), Box<dy
         "summary schema errors: {summary_errors:?}"
     );
     assert!(summary_json["result"].get("semantic").is_none());
+    Ok(())
+}
+
+#[test]
+fn diff_visual_heatmap_blink_gif_and_dirty_regions_match_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before.pdf");
+    let after = temp.path().join("after.pdf");
+    let before_pdf = build_pdf("q 0 0 0 rg 10 340 25 25 re f Q", "<< >>", &[]);
+    let after_pdf = build_pdf(
+        "q 0.9 0.9 0.9 rg 10 340 25 25 re f Q q 0 0 0 rg 180 40 40 40 re f Q",
+        "<< >>",
+        &[],
+    );
+    std::fs::write(&before, before_pdf)?;
+    std::fs::write(&after, after_pdf)?;
+    let before_str = before.to_str().ok_or("before path")?;
+    let after_str = after.to_str().ok_or("after path")?;
+
+    let flat_dir = temp.path().join("flat");
+    let heat_dir = temp.path().join("heat");
+    let heat_repeat_dir = temp.path().join("heat-repeat");
+
+    let flat_out = docsight()
+        .args([
+            "--agent",
+            "diff",
+            before_str,
+            after_str,
+            "--visual",
+            "--dpi",
+            "72",
+            "--out-dir",
+            flat_dir.to_str().ok_or("flat dir")?,
+        ])
+        .output()?;
+    assert!(
+        flat_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flat_out.stderr)
+    );
+
+    let heat_out = docsight()
+        .args([
+            "--agent",
+            "diff",
+            before_str,
+            after_str,
+            "--visual",
+            "--visual-heatmap",
+            "--blink-gif",
+            "--dpi",
+            "72",
+            "--out-dir",
+            heat_dir.to_str().ok_or("heat dir")?,
+        ])
+        .output()?;
+    assert!(
+        heat_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&heat_out.stderr)
+    );
+
+    let heat_repeat_out = docsight()
+        .args([
+            "--agent",
+            "diff",
+            before_str,
+            after_str,
+            "--visual",
+            "--visual-heatmap",
+            "--blink-gif",
+            "--dpi",
+            "72",
+            "--out-dir",
+            heat_repeat_dir.to_str().ok_or("heat repeat dir")?,
+        ])
+        .output()?;
+    assert!(heat_repeat_out.status.success());
+    assert_eq!(heat_out.stdout, heat_repeat_out.stdout);
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let schema: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        root.join("schemas/v2/diff-result.json"),
+    )?)?;
+    let heat_json: serde_json::Value = serde_json::from_slice(&heat_out.stdout)?;
+    let mut errors = Vec::new();
+    validate_diff_schema(
+        &schema,
+        &schema,
+        &heat_json["result"],
+        "/result",
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "schema errors: {errors:?}");
+
+    let page = &heat_json["result"]["visual"]["page_diffs"][0];
+    let changed_regions = page["changed_regions"]
+        .as_array()
+        .ok_or("changed_regions")?;
+    let dirty_regions = page["dirty_regions"].as_array().ok_or("dirty_regions")?;
+    assert_eq!(changed_regions.len(), 2);
+    assert_eq!(dirty_regions.len(), 2);
+    for region in dirty_regions {
+        let crop = &region["suggested_crop"];
+        assert!(crop["x0"].as_f64().is_some_and(|v| v >= 0.0));
+        assert!(crop["y0"].as_f64().is_some_and(|v| v >= 0.0));
+        assert!(crop["x1"].as_f64().is_some_and(|v| v <= 300.0));
+        assert!(crop["y1"].as_f64().is_some_and(|v| v <= 400.0));
+    }
+
+    let flat_png = std::fs::read(flat_dir.join("diff_p0001.png"))?;
+    let heat_png = std::fs::read(heat_dir.join("diff_p0001.png"))?;
+    let heat_png_repeat = std::fs::read(heat_repeat_dir.join("diff_p0001.png"))?;
+    assert_ne!(flat_png, heat_png);
+    assert_eq!(heat_png, heat_png_repeat);
+
+    let blink_gif = std::fs::read(heat_dir.join("blink_p0001.gif"))?;
+    let blink_gif_repeat = std::fs::read(heat_repeat_dir.join("blink_p0001.gif"))?;
+    assert!(blink_gif.starts_with(b"GIF89a"));
+    assert_eq!(blink_gif.last().copied(), Some(0x3B));
+    assert_eq!(blink_gif, blink_gif_repeat);
+    let blink_sha: String = Sha256::digest(&blink_gif)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(page["blink_artifact"]["sha256"], blink_sha);
+    assert_eq!(page["blink_artifact"]["media_type"], "image/gif");
+    assert_eq!(page["blink_artifact"]["bytes"], blink_gif.len());
+
+    let no_visual_heat = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "diff",
+            before_str,
+            after_str,
+            "--visual-heatmap",
+        ])
+        .output()?;
+    assert_eq!(no_visual_heat.status.code(), Some(2));
+    let no_visual_blink = docsight()
+        .args([
+            "--agent",
+            "--json-errors",
+            "diff",
+            before_str,
+            after_str,
+            "--blink-gif",
+        ])
+        .output()?;
+    assert_eq!(no_visual_blink.status.code(), Some(2));
+
+    let mut batch = docsight()
+        .args(["--agent", "batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = batch.stdin.take() {
+        let payload = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "id": "b-heat",
+                "command": "diff",
+                "args": {"before": before_str, "after": after_str, "visual": false, "visual_heatmap": true}
+            }),
+            serde_json::json!({
+                "id": "b-blink",
+                "command": "diff",
+                "args": {"before": before_str, "after": after_str, "emit_blink_gif": true}
+            }),
+        );
+        stdin.write_all(payload.as_bytes())?;
+    }
+    let batch_out = batch.wait_with_output()?;
+    assert!(batch_out.status.success());
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&batch_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["ok"], false);
+    assert_eq!(rows[0]["error"]["code"], "USAGE");
+    assert_eq!(rows[1]["ok"], false);
+    assert_eq!(rows[1]["error"]["code"], "USAGE");
     Ok(())
 }

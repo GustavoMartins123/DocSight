@@ -832,6 +832,13 @@ fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightEr
     let after = required_path(args, "after")?;
     let summary_only = optional_bool(args, "summary")?.unwrap_or(false);
     let visual = optional_bool(args, "visual")?.unwrap_or(false);
+    let visual_heatmap = optional_bool(args, "visual_heatmap")?.unwrap_or(false);
+    let emit_blink_gif = optional_bool(args, "emit_blink_gif")?.unwrap_or(false);
+    if (visual_heatmap || emit_blink_gif) && !visual {
+        return Err(DocsightError::InvalidArgument {
+            message: "visual_heatmap and emit_blink_gif require visual to be true".to_owned(),
+        });
+    }
     let dpi = match optional_u32(args, "dpi")? {
         Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => u16::try_from(value)
             .map_err(|_| DocsightError::InvalidArgument {
@@ -857,6 +864,8 @@ fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightEr
         dpi,
         threshold,
         emit_visual_artifacts: false,
+        visual_heatmap,
+        emit_blink_gif,
     };
     let result = diff_documents_with_passwords_and_budget(
         &before_source,
