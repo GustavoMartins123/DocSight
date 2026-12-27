@@ -353,27 +353,71 @@ fn read_cgroup_v2_memory() -> (Option<u64>, Option<u64>) {
     let Some(relative) = crate::parse_cgroup_v2_path(&proc_cgroup) else {
         return (None, None);
     };
-    let base = if relative.is_empty() {
-        std::path::PathBuf::from("/sys/fs/cgroup")
+    read_cgroup_v2_memory_at(Path::new("/sys/fs/cgroup"), relative)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_cgroup_v2_memory_at(root: &Path, relative: &str) -> (Option<u64>, Option<u64>) {
+    let start = if relative.is_empty() {
+        root.to_path_buf()
     } else {
-        Path::new("/sys/fs/cgroup").join(relative)
+        root.join(relative)
     };
-    let current = std::fs::read_to_string(base.join("memory.current"))
-        .ok()
-        .and_then(|text| parse_cgroup_v2_memory_value(&text));
-    let max_limit = std::fs::read_to_string(base.join("memory.max"))
-        .ok()
-        .and_then(|text| parse_cgroup_v2_memory_value(&text));
-    let high_limit = std::fs::read_to_string(base.join("memory.high"))
-        .ok()
-        .and_then(|text| parse_cgroup_v2_memory_value(&text));
-    let limit = match (max_limit, high_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    (limit, current)
+    let mut base_current = None;
+    let mut tightest: Option<(u64, Option<u64>)> = None;
+    let mut cursor = start.as_path();
+    loop {
+        let current = std::fs::read_to_string(cursor.join("memory.current"))
+            .ok()
+            .and_then(|text| parse_cgroup_v2_memory_value(&text));
+        if cursor == start.as_path() {
+            base_current = current;
+        }
+        let max_limit = std::fs::read_to_string(cursor.join("memory.max"))
+            .ok()
+            .and_then(|text| parse_cgroup_v2_memory_value(&text));
+        let high_limit = std::fs::read_to_string(cursor.join("memory.high"))
+            .ok()
+            .and_then(|text| parse_cgroup_v2_memory_value(&text));
+        let level_limit = match (max_limit, high_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(limit) = level_limit {
+            let should_replace = match tightest {
+                None => true,
+                Some((best_limit, best_current)) => {
+                    let candidate_headroom = current
+                        .map(|cur| limit.saturating_sub(cur))
+                        .unwrap_or(limit);
+                    let best_headroom = best_current
+                        .map(|cur| best_limit.saturating_sub(cur))
+                        .unwrap_or(best_limit);
+                    candidate_headroom < best_headroom
+                        || (candidate_headroom == best_headroom && limit < best_limit)
+                }
+            };
+            if should_replace {
+                tightest = Some((limit, current));
+            }
+        }
+        if cursor == root {
+            break;
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        cursor = parent;
+    }
+    match tightest {
+        Some((limit, current)) => (Some(limit), current.or(base_current)),
+        None => (None, base_current),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -490,8 +534,57 @@ mod tests {
     use super::{
         OsPressureProbe, parse_cgroup_v2_memory_value, parse_proc_meminfo,
         parse_proc_statm_rss_bytes, parse_psi_some_avg10_millipct, process_rss_bytes,
+        read_cgroup_v2_memory_at,
     };
     use docsight_core::PressureProbe;
+
+    #[test]
+    fn resolves_cgroup_v2_private_and_nested_ancestor_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("memory.current"), "40000000\n")?;
+        std::fs::write(root.path().join("memory.max"), "200000000\n")?;
+        std::fs::write(root.path().join("memory.high"), "150000000\n")?;
+        assert_eq!(
+            read_cgroup_v2_memory_at(root.path(), ""),
+            (Some(150_000_000), Some(40_000_000))
+        );
+
+        let nested_root = tempfile::tempdir()?;
+        let parent = nested_root.path().join("slice");
+        let child = parent.join("container");
+        std::fs::create_dir_all(&child)?;
+        std::fs::write(parent.join("memory.max"), "201326592\n")?;
+        std::fs::write(parent.join("memory.high"), "max\n")?;
+        std::fs::write(parent.join("memory.current"), "120000000\n")?;
+        std::fs::write(child.join("memory.max"), "max\n")?;
+        std::fs::write(child.join("memory.high"), "max\n")?;
+        std::fs::write(child.join("memory.current"), "50000000\n")?;
+        assert_eq!(
+            read_cgroup_v2_memory_at(nested_root.path(), "slice/container"),
+            (Some(201_326_592), Some(120_000_000))
+        );
+
+        std::fs::write(child.join("memory.max"), "100000000\n")?;
+        assert_eq!(
+            read_cgroup_v2_memory_at(nested_root.path(), "slice/container"),
+            (Some(100_000_000), Some(50_000_000))
+        );
+
+        std::fs::write(parent.join("memory.current"), "190000000\n")?;
+        assert_eq!(
+            read_cgroup_v2_memory_at(nested_root.path(), "slice/container"),
+            (Some(201_326_592), Some(190_000_000))
+        );
+
+        std::fs::write(parent.join("memory.max"), "max\n")?;
+        std::fs::write(child.join("memory.max"), "max\n")?;
+        assert_eq!(
+            read_cgroup_v2_memory_at(nested_root.path(), "slice/container"),
+            (None, Some(50_000_000))
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_linux_proc_cgroup_and_psi_records() {

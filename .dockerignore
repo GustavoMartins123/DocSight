@@ -1,0 +1,11 @@
+target/
+fuzz/target/
+.git/
+ai-docs/
+scratch/
+fixtures/goldens/
+dist/
+release/
+beta-reports/
+.tmp*/
+debug.log
