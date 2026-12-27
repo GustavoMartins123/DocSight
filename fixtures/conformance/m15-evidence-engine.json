@@ -300,7 +300,7 @@
           "DOCX_FONT_NORMALIZED: DOCX visual text uses bundled DejaVu Sans, Liberation Serif and Liberation Mono under docx-normalized-v1"
         ]
       },
-      "total_records": 50
+      "total_records": 52
     },
     "render": {
       "bbox": {
@@ -666,17 +666,17 @@
     {
       "file": "cache-result.json",
       "id": "https://docsight.dev/schemas/v2/cache-result.json",
-      "sha256": "f549978159a142bc6e2f378c95aba91589f3f205c5b4d3912c3f7a7525573430"
+      "sha256": "8bef696aa1c9d5bf1e98c0d9ad319f12e6e0a33d5ef96705954874b2f15120b4"
     },
     {
       "file": "capabilities-envelope.json",
       "id": "https://docsight.dev/schemas/v2/capabilities-envelope.json",
-      "sha256": "7f66a876d4574d460338b16c82953edd03e932877faa3fdf9cfa991182774921"
+      "sha256": "c34e9029ac586a8744ebd391924245bd455afd48689e7478291dfe36460c6123"
     },
     {
       "file": "capabilities-result.json",
       "id": "https://docsight.dev/schemas/v2/capabilities-result.json",
-      "sha256": "fec87ff58cf984fbbd6a23338663b8eb8cddc8a4a75534d0fbda7731e9a983ea"
+      "sha256": "c76b0e498c89b88ed38034df09470f1aed1444752984b42f5c996d0e38de66ce"
     },
     {
       "file": "contact-sheet-result.json",
@@ -701,7 +701,12 @@
     {
       "file": "diff-result.json",
       "id": "https://docsight.dev/schemas/v2/diff-result.json",
-      "sha256": "5a2daa9fc39a3ef14c16fee280b9edc21ab5e6852781a8edaee1caf1aebc6e24"
+      "sha256": "5cd75c25d9e96114ab01362a462c1b9a109ef1757baa16b411853d88b89ee849"
+    },
+    {
+      "file": "doctor-result.json",
+      "id": "https://docsight.dev/schemas/v2/doctor-result.json",
+      "sha256": "a1763706c497e31d23c04bb2f79e4eca6ad0b75928ef78a130790706a48f0927"
     },
     {
       "file": "error-envelope.json",
@@ -712,6 +717,11 @@
       "file": "evidence-record.json",
       "id": "https://docsight.dev/schemas/v2/evidence-record.json",
       "sha256": "e281de6145b3a59e2c2e718f826bd58e3be7b8837169317fa26d011bf7b73fde"
+    },
+    {
+      "file": "explain-result.json",
+      "id": "https://docsight.dev/schemas/v2/explain-result.json",
+      "sha256": "06cd5a6f23167f121c750d8ba85c42d64c35db4605b9911e0b1aff93976bd091"
     },
     {
       "file": "find-result.json",
@@ -746,7 +756,7 @@
     {
       "file": "mcp-output-schemas.json",
       "id": "https://docsight.dev/schemas/v2/mcp-output-schemas.json",
-      "sha256": "1d3439998d4dd2554fb5fd6bde6c63741dd2fb5083755e36c466a8d4a0b40006"
+      "sha256": "79940bfd2a36477d53589ee2e2ea9c2d7746f79c79942841c798d680bd0fa291"
     },
     {
       "file": "mcp-policy.json",
@@ -766,7 +776,7 @@
     {
       "file": "ndjson-event.json",
       "id": "https://docsight.dev/schemas/v2/ndjson-event.json",
-      "sha256": "aba6733bbcca134df8ac618fb9824df40da7c2bdbd697ebf413b4b28ea09be8c"
+      "sha256": "a2dd73519808207a4cedd2010e09d697ff62ca8a97bf519f9cf5edd9f2e19a19"
     },
     {
       "file": "outline-result.json",
@@ -806,7 +816,7 @@
     {
       "file": "render-result.json",
       "id": "https://docsight.dev/schemas/v2/render-result.json",
-      "sha256": "108947ae7bc0eec1eefd398b71daae9a07b56369fb06f904f6b409e5fdd1941b"
+      "sha256": "cb8f0035875a9f339054046b65931e6cda49c2ddde368132d7b700d0fb8aec0f"
     },
     {
       "file": "replay-result.json",

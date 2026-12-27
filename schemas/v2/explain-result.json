@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docsight.dev/schemas/v2/explain-result.json",
+  "title": "ExplainResult",
+  "type": "object",
+  "required": [
+    "object_id",
+    "kind",
+    "source",
+    "continuations",
+    "related_links",
+    "related_comments",
+    "related_notes",
+    "confidence",
+    "warnings"
+  ],
+  "properties": {
+    "object_id": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "minLength": 1 },
+    "source": { "$ref": "#/$defs/source_span" },
+    "page": { "type": "integer", "minimum": 1 },
+    "bbox": { "$ref": "#/$defs/rect" },
+    "continuations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/continuation" }
+    },
+    "style": { "$ref": "#/$defs/style_provenance" },
+    "table": { "$ref": "#/$defs/table_info" },
+    "related_links": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/related_link" }
+    },
+    "related_comments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/related_comment" }
+    },
+    "related_notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/related_note" }
+    },
+    "confidence": { "type": "number" },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "layout": {
+      "type": "object",
+      "required": ["object_id", "layout_mode", "warnings"]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "rect": {
+      "type": "object",
+      "required": ["x0", "y0", "x1", "y1"],
+      "properties": {
+        "x0": { "type": "number" },
+        "y0": { "type": "number" },
+        "x1": { "type": "number" },
+        "y1": { "type": "number" }
+      },
+      "additionalProperties": false
+    },
+    "source_span": {
+      "type": "object",
+      "required": ["path", "offset", "length"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "offset": { "type": ["integer", "null"], "minimum": 0 },
+        "length": { "type": ["integer", "null"], "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "continuation": {
+      "type": "object",
+      "required": ["page", "bbox", "text_start_char"],
+      "properties": {
+        "page": { "type": "integer", "minimum": 1 },
+        "bbox": { "$ref": "#/$defs/rect" },
+        "text_start_char": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "style_provenance": {
+      "type": "object",
+      "required": ["style_chain", "has_direct_format"],
+      "properties": {
+        "style_id": { "type": "string" },
+        "based_on": { "type": "string" },
+        "style_chain": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "has_direct_format": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "table_merge": {
+      "type": "object",
+      "required": ["cell_id", "row", "column", "row_span", "column_span"],
+      "properties": {
+        "cell_id": { "type": "string" },
+        "row": { "type": "integer", "minimum": 0 },
+        "column": { "type": "integer", "minimum": 0 },
+        "row_span": { "type": "integer", "minimum": 1 },
+        "column_span": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "table_info": {
+      "type": "object",
+      "required": ["rows", "columns", "header_rows", "merges"],
+      "properties": {
+        "rows": { "type": "integer", "minimum": 1 },
+        "columns": { "type": "integer", "minimum": 1 },
+        "header_rows": { "type": "integer", "minimum": 0 },
+        "detector": { "type": "string" },
+        "column_widths_pt": {
+          "type": "array",
+          "items": { "type": "number" }
+        },
+        "merges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/table_merge" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "related_link": {
+      "type": "object",
+      "required": ["id", "target", "is_external"],
+      "properties": {
+        "id": { "type": "string" },
+        "target": { "type": "string" },
+        "is_external": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "related_comment": {
+      "type": "object",
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string" },
+        "author": { "type": "string" },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "related_note": {
+      "type": "object",
+      "required": ["id", "kind", "note_id", "text"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string", "enum": ["footnote", "endnote"] },
+        "note_id": { "type": "string" },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

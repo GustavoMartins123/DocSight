@@ -46,6 +46,14 @@
         "paragraphs": { "$ref": "#/$defs/change_counter" },
         "tables": { "$ref": "#/$defs/change_counter" },
         "images": { "$ref": "#/$defs/change_counter" },
+        "list_items": { "$ref": "#/$defs/change_counter" },
+        "shapes": { "$ref": "#/$defs/change_counter" },
+        "notes": { "$ref": "#/$defs/change_counter" },
+        "unknowns": { "$ref": "#/$defs/change_counter" },
+        "overlays": { "$ref": "#/$defs/change_counter" },
+        "hyperlinks": { "$ref": "#/$defs/change_counter" },
+        "comments": { "$ref": "#/$defs/change_counter" },
+        "tracked_changes": { "$ref": "#/$defs/change_counter" },
         "records": {
           "type": "array",
           "items": { "$ref": "#/$defs/semantic_change" }
@@ -127,7 +135,29 @@
           "type": "array",
           "items": { "$ref": "#/$defs/rect" }
         },
-        "artifact": { "$ref": "#/$defs/visual_diff_artifact" }
+        "dirty_regions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/visual_dirty_region" }
+        },
+        "artifact": { "$ref": "#/$defs/visual_diff_artifact" },
+        "blink_artifact": { "$ref": "#/$defs/blink_diff_artifact" }
+      }
+    },
+    "visual_dirty_region": {
+      "type": "object",
+      "required": [
+        "bbox",
+        "changed_pixels",
+        "before_objects",
+        "after_objects",
+        "suggested_crop"
+      ],
+      "properties": {
+        "bbox": { "$ref": "#/$defs/rect" },
+        "changed_pixels": { "type": "integer", "minimum": 1 },
+        "before_objects": { "type": "array", "items": { "type": "string" } },
+        "after_objects": { "type": "array", "items": { "type": "string" } },
+        "suggested_crop": { "$ref": "#/$defs/rect" }
       }
     },
     "visual_diff_artifact": {
@@ -143,6 +173,25 @@
       "properties": {
         "relative_path": { "type": "string", "pattern": "^diff_p[0-9]{4,}\\.png$" },
         "media_type": { "type": "string", "const": "image/png" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "width_px": { "type": "integer", "minimum": 1 },
+        "height_px": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "blink_diff_artifact": {
+      "type": "object",
+      "required": [
+        "relative_path",
+        "media_type",
+        "bytes",
+        "sha256",
+        "width_px",
+        "height_px"
+      ],
+      "properties": {
+        "relative_path": { "type": "string", "pattern": "^blink_p[0-9]{4,}\\.gif$" },
+        "media_type": { "type": "string", "const": "image/gif" },
         "bytes": { "type": "integer", "minimum": 1 },
         "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "width_px": { "type": "integer", "minimum": 1 },
@@ -246,7 +295,22 @@
       "properties": {
         "id": { "type": "string", "pattern": "^lin_[0-9a-f]{32}$" },
         "status": { "enum": ["matched", "ambiguous"] },
-        "target_type": { "enum": ["heading", "paragraph", "table", "figure"] },
+        "target_type": {
+          "enum": [
+            "heading",
+            "paragraph",
+            "table",
+            "figure",
+            "list_item",
+            "shape",
+            "note",
+            "unknown",
+            "overlay",
+            "hyperlink",
+            "comment",
+            "tracked_change"
+          ]
+        },
         "before_object": { "type": "string" },
         "after_object": { "type": "string" },
         "match_score": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -291,7 +355,22 @@
         "kind": { "enum": ["added", "removed", "modified", "moved"] },
         "object_id": { "type": "string" },
         "page": { "type": "integer", "minimum": 1 },
-        "target_type": { "enum": ["heading", "paragraph", "table", "figure"] },
+        "target_type": {
+          "enum": [
+            "heading",
+            "paragraph",
+            "table",
+            "figure",
+            "list_item",
+            "shape",
+            "note",
+            "unknown",
+            "overlay",
+            "hyperlink",
+            "comment",
+            "tracked_change"
+          ]
+        },
         "description": { "type": "string" },
         "before": { "type": "string" },
         "after": { "type": "string" },

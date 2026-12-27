@@ -70,7 +70,8 @@ Ingestion has a single boundary, `docsight-ingest`, which detects the format, di
 - Text and tables: `text`, `tables`, `table` (JSON, Markdown, CSV, TSV, HTML).
 - Resources and links: `images`, `links`. Link targets are reported, never fetched.
 - Geometry: page-local points at 1/72 inch with the page origin at the top-left, used identically by geometry, render, crop, hit-testing and diff.
-- Raster output: `render` (page PNG), `contact-sheet` (bounded deterministic PNG index for explicitly selected pages) and `crop` (page region or object region derived from its bounding box). Embedded PNG and JPEG images from DOCX and supported PDF Image XObjects (DCTDecode/JPEG, 8-bit FlateDecode in DeviceRGB and DeviceGray) are decoded locally and drawn into their figure box; unsupported DOCX images fail closed without an artifact; unsupported PDF images are reported with typed diagnostics; text, lines, boxes, table borders and fills are drawn from the same display list at any supported DPI.
+- Raster output: `render` (page PNG or streaming SVG, with optional `--debug-boxes` and `--labels` overlays), `contact-sheet` (bounded deterministic PNG index for explicitly selected pages) and `crop` (page region or object region derived from its bounding box). Embedded PNG and JPEG images from DOCX and supported PDF Image XObjects (DCTDecode/JPEG, 8-bit FlateDecode in DeviceRGB and DeviceGray) are decoded locally and drawn into their figure box; unsupported DOCX images fail closed without an artifact; unsupported PDF images are reported with typed diagnostics; text, lines, boxes, table borders and fills are drawn from the same display list at any supported DPI.
+- Diagnostics and explanation: `doctor` (including `doctor fonts [path]`) reports bundled and configured font inventory, resolution status, platform sandbox capabilities and optional read-only cache status; `explain` reports object provenance, style chain, table geometry, related records and optional `--layout` causality (`fixed_pdf_geometry` for PDF).
 - Search: `find` returns every literal or regex occurrence at the finest object granularity the IR holds — a table is searched cell by cell — with the matched character range, surrounding context, page, bounding box, source, confidence and the diagnostics that affect that object. Results can be narrowed by object kind, page range and a page region, and are bounded with deterministic continuation. Regular expressions run in guaranteed linear time.
 - Spatial and structural selection: `query` (DQL with `above`, `below`, `inside`, `overlaps`, `nearest`, `distance-to`), `hit` (point or region to objects), `resolve` (ranked descriptor matching with explainable components).
 - Object addressing is closed: every object identifier any command emits — block, table cell, nested block, overlay or hyperlink — is accepted by `evidence`, `context` and `crop`. An object without geometry of its own fails with a typed error that names the anchoring block to use instead.
@@ -121,6 +122,7 @@ Behaviour in this section works, but is not source-faithful. Each item is report
 | A spacing, indentation, page size or margin length is written as a decimal within 0.001 of a whole number of twentieths of a point and is read as that whole number; a length further from a whole number still rejects the document | `DOCX_MEASURE_ROUNDED` |
 | A comment anchors to a block without canonical geometry, so its marker overlay has no bounding box | `DOCX_COMMENT_ANCHOR_GEOMETRY_MISSING` |
 | A negative section vertical margin or header/footer distance is normalized to its absolute value | `DOCX_SECTION_NEGATIVE_MARGIN_NORMALIZED` |
+| A header watermark was inferred from a behind-document diagonal text shape rather than explicit watermark markers | `DOCX_WATERMARK_INFERRED` |
 
 
 DOCX layout never reads system/user font directories. Its normalized policy is selected before resolution, not after a missing-font error. Characters outside the declared face fail explicitly; no fonts are downloaded and no arbitrary glyphs are substituted. DOCX `text` reads semantic IR independently of layout and can extract unrenderable text. Static header/footer content controls are supported; bound controls fail explicitly without fetching external data.
@@ -136,7 +138,9 @@ Tracked changes record per-revision kind (`insert`, `delete`, `move_from`, `move
 | A page paints only images and carries no text operators, so there is nothing to extract without OCR | `PDF_PAGE_HAS_NO_TEXT_LAYER` |
 | A page contains glyphs drawn with invisible text rendering mode (`Tr == 3`), typical of OCR text overlays | `PDF_INVISIBLE_TEXT_LAYER` |
 | A page combines high raster image coverage (`>= 70%`) with sparse visible text or invisible OCR text, advising visual inspection | `PDF_HYBRID_SCANNED_PAGE` |
-| A shading resource (`sh`) is not painted | `PDF_SHADING_UNSUPPORTED` |
+| A shading resource (`sh`) uses an unsupported shading type or feature and is not painted | `PDF_SHADING_UNSUPPORTED` |
+| An `ICCBased` color space was converted using its declared `/Alternate` color space instead of full ICC profile transformation (missing `/Alternate` fails closed) | `PDF_ICC_ALTERNATE_USED` |
+| Page text was inferred as a watermark overlay from large diagonal or translucent background styling rather than an explicit watermark annotation or artifact | `PDF_WATERMARK_INFERRED` |
 | Text whose font program provides no glyph outlines is still extracted, but rasterizing the page fails closed | `PDF_FONT_OUTLINE_MISSING` |
 | Codes the `ToUnicode` CMap does not map are extracted as the replacement character | `PDF_TEXT_CODE_UNMAPPED` |
 | Unsupported `ExtGState` entries are ignored for painting | `PDF_EXTGSTATE_IGNORED` |
@@ -181,13 +185,13 @@ Scaling to the figure box is nearest-neighbour, which is deterministic but does 
 
 ### Cross-cutting
 
-- Recognized DrawingML lines produce `Shape` blocks. Other Office shapes and `Watermark` overlays are not produced yet.
+- Recognized DrawingML lines produce `Shape` blocks; DOCX header VML/DrawingML watermarks and PDF watermark annotations, `/Artifact /Watermark` marked content, and inferred watermarks produce `Watermark` overlays with provenance and confidence.
 - Headers, footers and comment markers are DOCX-only and come from layout; `Annotation` overlays are PDF-only and come from page annotations.
-- Annotation appearance streams are not rendered. An annotation contributes its geometry and text to the IR, not its pixels.
+- Annotation normal appearance streams (`/AP /N`, respecting `/AS` and `/F` Hidden/NoView flags) are rendered into annotation `/Rect` bounds in addition to contributing annotation geometry and text to the IR.
 - Resource coverage counts figures and declared resources. A PDF whose content lives in an untraversed Form XObject therefore reports reduced resource coverage rather than silently reporting none.
-- The `caption` DQL selector is DOCX-only and fails closed for PDF, because caption semantics are not reconstructed there.
-- The cache is opt-in and stores only the document IR. `render`, `contact-sheet`, `crop`, `bundle`, `replay`, `verify`, `diff` and `fingerprint` re-ingest the document, and `--cache-dir` is rejected for them and together with `--password-file`, so decrypted content is never persisted.
-- Cache entries hold document content as plain JSON. Directories are created with owner-only permissions and a cache directory that is a symbolic link is rejected, but the entries are not encrypted.
+- The `caption` DQL selector works for DOCX captions and Tagged PDF caption structure elements.
+- The cache is opt-in and stores canonical document IR plus non-IR content-addressed artifact buckets for `render`, `crop`, `bundle` and `diff` (`contact-sheet`, `replay`, `verify` and `fingerprint` remain uncached). Without `--cache-key-file`, `--cache-dir` rejects `--password-file` so decrypted content is never persisted in plaintext.
+- Without `--cache-key-file`, cache entries hold compressed document data in plaintext under owner-only directories (symlinks rejected). With opt-in `--cache-key-file`, IR entries, sidecars and artifact buckets are AEAD-encrypted (ChaCha20-Poly1305 with PBKDF2-HMAC-SHA256) and encrypted PDFs may be cached with keyed password binding without storing passphrases or plaintext on disk.
 - A cache entry is bound to the document bytes in its key, so it is only ever served for that exact document, and it records whether it was produced in process or by a sandboxed worker. A document that compromised a sandboxed worker could still have a forged IR stored for its own bytes, which is why cache directories should not be shared between sources with different levels of trust.
 - An entry is only reused by the identical executable. Upgrading or rebuilding DocSight turns existing entries into other-engine entries, which `cache prune` removes.
 

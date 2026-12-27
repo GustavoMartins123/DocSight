@@ -228,8 +228,11 @@
           "required": [
             "flag",
             "limit_flags",
+            "key_file_flag",
             "agent_default",
             "artifact",
+            "artifact_buckets",
+            "encryption",
             "layout",
             "applies_to_commands",
             "maintenance_command",
@@ -256,13 +259,31 @@
                 "--cache-max-entries"
               ]
             },
+            "key_file_flag": {
+              "type": "string",
+              "const": "--cache-key-file"
+            },
             "agent_default": {
               "type": "boolean",
               "const": false
             },
             "artifact": {
               "type": "string",
-              "const": "document-ir"
+              "const": "document-ir-and-artifacts"
+            },
+            "artifact_buckets": {
+              "type": "array",
+              "const": [
+                "raster",
+                "crop",
+                "trace",
+                "bundle",
+                "diff"
+              ]
+            },
+            "encryption": {
+              "type": "string",
+              "const": "chacha20-poly1305-pbkdf2-hmac-sha256"
             },
             "layout": {
               "type": "string",
@@ -329,7 +350,7 @@
             },
             "password_file_behavior": {
               "type": "string",
-              "const": "reject"
+              "const": "require_cache_key_file"
             },
             "output_identity": {
               "type": "string",

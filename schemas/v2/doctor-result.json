@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docsight.dev/schemas/v2/doctor-result.json",
+  "title": "DoctorResult",
+  "type": "object",
+  "required": [
+    "schema",
+    "mode",
+    "fonts",
+    "sandbox"
+  ],
+  "properties": {
+    "schema": {
+      "const": "docsight.doctor/v1"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "summary",
+        "fonts"
+      ]
+    },
+    "fonts": {
+      "$ref": "#/$defs/font_report"
+    },
+    "sandbox": {
+      "$ref": "#/$defs/sandbox_report"
+    },
+    "cache": {
+      "$ref": "#/$defs/cache_report"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "font_face": {
+      "type": "object",
+      "required": [
+        "family",
+        "style",
+        "bold",
+        "italic",
+        "source",
+        "sha256",
+        "script_tags",
+        "covered_range_count",
+        "covered_codepoint_count"
+      ],
+      "properties": {
+        "family": { "type": "string", "minLength": 1 },
+        "style": { "type": "string", "enum": ["regular", "bold", "italic", "bold_italic"] },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["bundled", "font_dir"] },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "script_tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "covered_range_count": { "type": "integer", "minimum": 0 },
+        "covered_codepoint_count": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "font_resolution": {
+      "type": "object",
+      "required": [
+        "requested",
+        "bold",
+        "italic",
+        "status"
+      ],
+      "properties": {
+        "requested": { "type": "string", "minLength": 1 },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "resolved": { "type": "string", "minLength": 1 },
+        "resolved_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "status": { "type": "string", "enum": ["exact", "substitute", "unavailable"] },
+        "reason": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "font_report": {
+      "type": "object",
+      "required": [
+        "profile",
+        "fingerprint",
+        "external_dir_configured",
+        "external_file_count",
+        "faces",
+        "resolutions"
+      ],
+      "properties": {
+        "profile": { "type": "string", "minLength": 1 },
+        "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "external_dir_configured": { "type": "boolean" },
+        "external_file_count": { "type": "integer", "minimum": 0 },
+        "faces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/font_face" }
+        },
+        "resolutions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/font_resolution" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "sandbox_report": {
+      "type": "object",
+      "required": [
+        "platform",
+        "backend",
+        "supported",
+        "enforced_controls",
+        "advisory_controls",
+        "limits"
+      ],
+      "properties": {
+        "platform": { "type": "string", "minLength": 1 },
+        "backend": { "type": "string", "minLength": 1 },
+        "supported": { "type": "boolean" },
+        "enforced_controls": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "advisory_controls": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "limits": {
+          "type": "object",
+          "required": [
+            "memory_enforced",
+            "cpu_enforced",
+            "network_isolated",
+            "filesystem_isolated"
+          ],
+          "properties": {
+            "memory_enforced": { "type": "boolean" },
+            "cpu_enforced": { "type": "boolean" },
+            "network_isolated": { "type": "boolean" },
+            "filesystem_isolated": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "cache_report": {
+      "type": "object",
+      "required": [
+        "path",
+        "exists",
+        "entry_count",
+        "total_bytes"
+      ],
+      "properties": {
+        "path": { "type": "string" },
+        "exists": { "type": "boolean" },
+        "entry_count": { "type": "integer", "minimum": 0 },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "free_disk_bytes": { "type": "integer", "minimum": 0 },
+        "total_disk_bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

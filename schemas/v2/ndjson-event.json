@@ -59,7 +59,9 @@
         "context",
         "context.candidate",
         "resolve.summary",
-        "resolve.candidate"
+        "resolve.candidate",
+        "doctor",
+        "explain"
       ]
     }
   }

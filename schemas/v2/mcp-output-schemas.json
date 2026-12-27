@@ -815,6 +815,30 @@
             "images": {
               "$ref": "#/$defs/compare_documents/$defs/change_counter"
             },
+            "list_items": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "shapes": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "notes": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "unknowns": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "overlays": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "hyperlinks": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "comments": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
+            "tracked_changes": {
+              "$ref": "#/$defs/compare_documents/$defs/change_counter"
+            },
             "records": {
               "type": "array",
               "items": {
@@ -1011,8 +1035,51 @@
                 "$ref": "#/$defs/compare_documents/$defs/rect"
               }
             },
+            "dirty_regions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/compare_documents/$defs/visual_dirty_region"
+              }
+            },
             "artifact": {
               "$ref": "#/$defs/compare_documents/$defs/visual_diff_artifact"
+            },
+            "blink_artifact": {
+              "$ref": "#/$defs/compare_documents/$defs/blink_diff_artifact"
+            }
+          }
+        },
+        "visual_dirty_region": {
+          "type": "object",
+          "required": [
+            "bbox",
+            "changed_pixels",
+            "before_objects",
+            "after_objects",
+            "suggested_crop"
+          ],
+          "properties": {
+            "bbox": {
+              "$ref": "#/$defs/compare_documents/$defs/rect"
+            },
+            "changed_pixels": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "before_objects": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "after_objects": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "suggested_crop": {
+              "$ref": "#/$defs/compare_documents/$defs/rect"
             }
           }
         },
@@ -1034,6 +1101,43 @@
             "media_type": {
               "type": "string",
               "const": "image/png"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "width_px": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height_px": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "blink_diff_artifact": {
+          "type": "object",
+          "required": [
+            "relative_path",
+            "media_type",
+            "bytes",
+            "sha256",
+            "width_px",
+            "height_px"
+          ],
+          "properties": {
+            "relative_path": {
+              "type": "string",
+              "pattern": "^blink_p[0-9]{4,}\\.gif$"
+            },
+            "media_type": {
+              "type": "string",
+              "const": "image/gif"
             },
             "bytes": {
               "type": "integer",
@@ -1265,7 +1369,15 @@
                 "heading",
                 "paragraph",
                 "table",
-                "figure"
+                "figure",
+                "list_item",
+                "shape",
+                "note",
+                "unknown",
+                "overlay",
+                "hyperlink",
+                "comment",
+                "tracked_change"
               ]
             },
             "before_object": {
@@ -1396,7 +1508,15 @@
                 "heading",
                 "paragraph",
                 "table",
-                "figure"
+                "figure",
+                "list_item",
+                "shape",
+                "note",
+                "unknown",
+                "overlay",
+                "hyperlink",
+                "comment",
+                "tracked_change"
               ]
             },
             "description": {

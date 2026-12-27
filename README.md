@@ -99,7 +99,8 @@ Rules that keep results trustworthy:
 | Content | `outline`, `text`, `page`, `images`, `links` | Read normalized structure, text, page geometry and resources. |
 | Tables | `tables`, `table` | List tables or export one as JSON, Markdown, CSV, TSV or HTML. |
 | Retrieval | `find`, `query`, `hit` | Locate literal or regex matches, run spatial DQL and resolve coordinates. |
-| Visual evidence | `render`, `contact-sheet`, `crop`, `evidence` | Produce deterministic PNG evidence, bounded page indexes and provenance records. |
+| Visual evidence | `render`, `contact-sheet`, `crop`, `evidence` | Produce deterministic PNG or SVG evidence (with optional debug-box overlays), bounded page indexes and provenance records. |
+| Diagnostics | `doctor`, `explain` | Inspect font resolution, sandbox capabilities and cache status, or explain object provenance and layout causality. |
 | Portable evidence | `bundle`, `verify`, `replay` | Create and verify proof bundles or deterministic render traces offline. |
 | Comparison | `diff` | Compare package, semantic and visual changes with lineage. |
 | Caching | `cache` | Report, verify, prune or clear the opt-in document IR cache. |

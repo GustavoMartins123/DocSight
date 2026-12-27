@@ -56,7 +56,10 @@
       "minimum": 1
     },
     "media_type": {
-      "const": "image/png"
+      "enum": [
+        "image/png",
+        "image/svg+xml"
+      ]
     },
     "output_path": {
       "type": "string",

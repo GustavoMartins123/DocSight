@@ -147,8 +147,11 @@
     "stats": {
       "type": "object",
       "required": [
+        "encrypted",
         "entries",
         "entry_bytes",
+        "artifact_entries",
+        "artifact_bytes",
         "current_engine_entries",
         "other_engine_entries",
         "unreadable_entries",
@@ -161,11 +164,22 @@
         "max_entries"
       ],
       "properties": {
+        "encrypted": {
+          "type": "boolean"
+        },
         "entries": {
           "type": "integer",
           "minimum": 0
         },
         "entry_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "artifact_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "artifact_bytes": {
           "type": "integer",
           "minimum": 0
         },
