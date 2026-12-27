@@ -52,7 +52,6 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BINARY: ${{ matrix.binary }}
-      WORKER: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'docsight-worker.exe' || 'docsight-worker' }}
       VERSION: ${{ needs.configuration.outputs.version }}
       CARGO_TERM_COLOR: never
       RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
@@ -90,12 +89,10 @@ jobs:
           rm -f "$RUNNER_TEMP/developer-id.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
           security list-keychains -d user -s "$keychain"
-          for executable in "$BINARY" "$WORKER"; do
-            codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$SIGNING_IDENTITY" "target/$TARGET/release/$executable"
-          done
+          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$SIGNING_IDENTITY" "target/$TARGET/release/$BINARY"
       - name: Enforce DS9 budgets on the canonical host
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo run --locked --release -p xtask --bin xtask -- benchmark --check --output target/ds9-performance.json
+        run: cargo run --locked --release -p xtask --bin xtask --features alloc-stats -- benchmark --check --output target/ds9-performance.json
       - name: Enforce operation budgets on the Windows host
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo run --locked --release -p xtask --bin xtask -- benchmark operations --check --output target/ds18-operations.json
@@ -103,8 +100,8 @@ jobs:
         run: |
           cargo metadata --locked --format-version 1 --all-features --filter-platform "$TARGET" > target/release-metadata.json
           cargo xtask notices --metadata target/release-metadata.json --out target/THIRD_PARTY_NOTICES.md
-      - name: Package the native CLI and worker
-        run: cargo xtask release package --binary "target/$TARGET/release/$BINARY" --worker "target/$TARGET/release/$WORKER" --target "$TARGET" --revision "$GITHUB_SHA" --notices target/THIRD_PARTY_NOTICES.md --out dist
+      - name: Package the native CLI
+        run: cargo xtask release package --binary "target/$TARGET/release/$BINARY" --target "$TARGET" --revision "$GITHUB_SHA" --notices target/THIRD_PARTY_NOTICES.md --out dist
       - name: Notarize the macOS archive
         if: runner.os == 'macOS' && matrix.signing == 'required'
         env:

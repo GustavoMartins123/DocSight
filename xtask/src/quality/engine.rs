@@ -68,7 +68,6 @@ pub struct DiffSummary {
     pub images: BTreeMap<String, u64>,
 }
 
-/// What the engine reports for one document, reduced to the facts a reviewer can check.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -77,6 +76,24 @@ pub struct Observation {
     pub geometry: Geometry,
     pub diagnostics: Vec<String>,
     pub render: RenderSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TablesSummary {
+    pub count: u64,
+    pub rows: u64,
+    pub columns: u64,
+    pub review_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageSummary {
+    pub pages: u64,
+    pub global_overall_fidelity: f64,
+    pub affected_objects_count: u64,
+    pub unsupported_feature_count: u64,
 }
 
 pub struct EngineSession<'a, R: Runner> {
@@ -183,10 +200,24 @@ impl<'a, R: Runner> EngineSession<'a, R> {
     }
 
     pub fn observe(&mut self, document: &Path) -> Result<Observation> {
+        self.observe_at(document, RENDER_PAGE, RENDER_DPI)
+    }
+
+    pub fn observe_at(
+        &mut self,
+        document: &Path,
+        page_number: u32,
+        dpi: u32,
+    ) -> Result<Observation> {
+        require(
+            page_number >= 1 && dpi >= 1,
+            "QUALITY_INVALID_ARGUMENT",
+            "Quality observation page and dpi must be positive",
+        )?;
         let path: OsString = document.as_os_str().to_owned();
         let inspect = self.agent(&["inspect".into(), path.clone()])?;
         let listing = self.agent(&["text".into(), path.clone()])?;
-        let page = self.agent(&["page".into(), path.clone(), RENDER_PAGE.to_string().into()])?;
+        let page = self.agent(&["page".into(), path.clone(), page_number.to_string().into()])?;
         let output = self.work.join("quality-render.png");
         if output.try_exists()? {
             fs::remove_file(&output)?;
@@ -195,9 +226,9 @@ impl<'a, R: Runner> EngineSession<'a, R> {
             "render".into(),
             path,
             "--page".into(),
-            RENDER_PAGE.to_string().into(),
+            page_number.to_string().into(),
             "--dpi".into(),
-            RENDER_DPI.to_string().into(),
+            dpi.to_string().into(),
             "--out".into(),
             output.as_os_str().to_owned(),
         ])?;
@@ -210,12 +241,56 @@ impl<'a, R: Runner> EngineSession<'a, R> {
             geometry: geometry(&page)?,
             diagnostics: warning_codes(&inspect)?,
             render: RenderSummary {
-                page: RENDER_PAGE,
-                dpi: RENDER_DPI,
+                page: page_number,
+                dpi,
                 width_px: count(&render, "/result/width_px")?,
                 height_px: count(&render, "/result/height_px")?,
                 png_sha256: digest(&png),
             },
+        })
+    }
+
+    pub fn observe_tables(&mut self, document: &Path) -> Result<TablesSummary> {
+        let value = self.agent(&["tables".into(), document.as_os_str().to_owned()])?;
+        let tables = value
+            .pointer("/result/tables")
+            .and_then(Value::as_array)
+            .ok_or_else(protocol_error)?;
+        let mut rows = 0_u64;
+        let mut columns = 0_u64;
+        let mut review_count = 0_u64;
+        for table in tables {
+            rows = rows.saturating_add(count(table, "/rows")?);
+            columns = columns.saturating_add(count(table, "/columns")?);
+            if table.get("review").and_then(Value::as_bool) == Some(true) {
+                review_count = review_count.saturating_add(1);
+            }
+        }
+        Ok(TablesSummary {
+            count: tables.len() as u64,
+            rows,
+            columns,
+            review_count,
+        })
+    }
+
+    pub fn observe_coverage(&mut self, document: &Path) -> Result<CoverageSummary> {
+        let value = self.agent(&["coverage".into(), document.as_os_str().to_owned()])?;
+        let pages = value
+            .pointer("/result/pages")
+            .and_then(Value::as_array)
+            .ok_or_else(protocol_error)?
+            .len() as u64;
+        let global_overall_fidelity = value
+            .pointer("/result/global/overall_fidelity")
+            .and_then(Value::as_f64)
+            .filter(|score| score.is_finite() && (0.0..=1.0).contains(score))
+            .ok_or_else(protocol_error)?;
+        Ok(CoverageSummary {
+            pages,
+            global_overall_fidelity,
+            affected_objects_count: count(&value, "/result/affected_objects_count")?,
+            unsupported_feature_count: count(&value, "/result/unsupported_feature_count")?,
         })
     }
 
@@ -239,7 +314,6 @@ impl<'a, R: Runner> EngineSession<'a, R> {
     }
 }
 
-/// The measured values a document class declares signals for.
 pub fn signal_values(structure: &Structure) -> BTreeMap<String, u64> {
     BTreeMap::from([
         ("pages".to_owned(), structure.pages),
@@ -250,7 +324,6 @@ pub fn signal_values(structure: &Structure) -> BTreeMap<String, u64> {
     ])
 }
 
-/// A page raster covers the page it renders to within one pixel on each axis.
 pub fn render_covers_page(render: &RenderSummary, geometry: &Geometry) -> bool {
     let scale = f64::from(render.dpi) / 72.0;
     let covers = |pixels: u64, points: f64| {

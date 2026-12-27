@@ -299,13 +299,13 @@ fn removed_schemas_and_protocol_changes_are_breaking() -> TestResult {
     candidate.version = "0.0.2".into();
     candidate
         .files
-        .retain(|record| record.path != "schemas/ir/v1/document-ir.json");
+        .retain(|record| record.path != "schemas/ir/v1.6/document-ir.json");
     let full = capabilities(&["inspect"], 21);
     let compatibility = compare_capabilities(&full, &full, &previous, &candidate)?;
     assert!(compatibility.breaking);
     assert_eq!(
         compatibility.removed_schemas,
-        ["schemas/ir/v1/document-ir.json"]
+        ["schemas/ir/v1.6/document-ir.json"]
     );
 
     let mut next_protocol = full.clone();

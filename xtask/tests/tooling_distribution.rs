@@ -329,7 +329,7 @@ fn pending_and_unsigned_targets_are_recorded_without_platform_tools() -> TestRes
         )?;
         assert_eq!(receipt.status, status, "{target}");
         assert_eq!(receipt.error_code, None);
-        assert_eq!(receipt.executables.len(), 2);
+        assert_eq!(receipt.executables.len(), 1);
         assert!(
             receipt
                 .executables
@@ -397,11 +397,11 @@ fn notarized_developer_id_signatures_are_verified_against_the_policy_team() -> T
         assert_eq!(record.timestamped, Some(true));
         assert_eq!(record.notarized, Some(true));
     }
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 3);
     for call in &calls {
         let path = PathBuf::from(call.last().ok_or("path")?);
         assert!(path.is_absolute());
-        assert!(path.ends_with("package/docsight") || path.ends_with("package/docsight-worker"));
+        assert!(path.ends_with("package/docsight"));
     }
     Ok(())
 }
@@ -496,9 +496,8 @@ fn authenticode_signatures_are_verified_against_the_policy_subject() -> TestResu
             && record.timestamped == Some(true)
             && record.notarized.is_none()
     }));
-    assert_eq!(signed_files.len(), 2);
+    assert_eq!(signed_files.len(), 1);
     assert!(signed_files[0].ends_with("package/docsight.exe"));
-    assert!(signed_files[1].ends_with("package/docsight-worker.exe"));
 
     for (answer, expected) in [
         (

@@ -182,8 +182,34 @@ fn run_case<R: Runner>(
             "--agent".into(),
             "--sandbox".into(),
             case.operation.clone().into(),
-            document.into_os_string(),
         ];
+        if case.operation == "doctor" {
+            match case.args.as_deref() {
+                None => {
+                    args.push("fonts".into());
+                    args.push(document.into_os_string());
+                }
+                Some([first, rest @ ..]) if first == "fonts" => {
+                    args.push("fonts".into());
+                    args.push(document.into_os_string());
+                    args.extend(rest.iter().map(OsString::from));
+                }
+                Some(extra) if extra.first().is_some_and(|arg| arg.starts_with('-')) => {
+                    args.push("fonts".into());
+                    args.push(document.into_os_string());
+                    args.extend(extra.iter().map(OsString::from));
+                }
+                Some(extra) => {
+                    args.extend(extra.iter().map(OsString::from));
+                    args.push(document.into_os_string());
+                }
+            }
+        } else {
+            args.push(document.into_os_string());
+            if let Some(extra) = &case.args {
+                args.extend(extra.iter().map(OsString::from));
+            }
+        }
         if case.operation == "render" {
             args.extend([
                 "--page".into(),
@@ -193,6 +219,19 @@ fn run_case<R: Runner>(
                 "--out".into(),
                 output.as_os_str().to_owned(),
             ]);
+        }
+        if case.operation == "crop" {
+            if case.args.is_none() {
+                args.extend([
+                    "--page".into(),
+                    "1".into(),
+                    "--bbox".into(),
+                    "0,0,100,100".into(),
+                    "--dpi".into(),
+                    "72".into(),
+                ]);
+            }
+            args.extend(["--out".into(), output.as_os_str().to_owned()]);
         }
         if case.operation == "diff" {
             args.push(reference.into_os_string());
@@ -222,7 +261,7 @@ fn run_case<R: Runner>(
             hash.update(&result.stdout);
             hash.update([0]);
             hash.update(&result.stderr);
-            if case.operation == "render" && result.returncode == 0 {
+            if matches!(case.operation.as_str(), "render" | "crop") && result.returncode == 0 {
                 let bytes = read_bytes(&output, 67_108_864)?;
                 validate_png_bytes(&bytes)?;
                 hash.update(Sha256::digest(&bytes));

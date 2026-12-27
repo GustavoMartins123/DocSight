@@ -374,17 +374,6 @@ fn check_engine(engine: &Path) -> Result<PathBuf> {
     let absolute = engine
         .canonicalize()
         .map_err(|_| ToolError::new("TASK_ENGINE", "Task engine path is unavailable"))?;
-    let worker = absolute.with_file_name(if cfg!(windows) {
-        "docsight-worker.exe"
-    } else {
-        "docsight-worker"
-    });
-    no_symlinks(&worker)?;
-    require(
-        fs::metadata(&worker).is_ok_and(|metadata| metadata.is_file()),
-        "TASK_ENGINE",
-        "Task engine requires its worker next to it for sandbox isolation",
-    )?;
     Ok(absolute)
 }
 

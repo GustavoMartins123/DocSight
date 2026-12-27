@@ -10,8 +10,8 @@ pub use classes::{
 };
 pub use compare::{COMPARISON_SCHEMA, Candidate, Change, Comparison, compare};
 pub use engine::{
-    DiffSummary, EngineSession, Geometry, Observation, RENDER_DPI, RENDER_PAGE, RenderSummary,
-    Structure, TextSummary, render_covers_page, signal_values,
+    CoverageSummary, DiffSummary, EngineSession, Geometry, Observation, RENDER_DPI, RENDER_PAGE,
+    RenderSummary, Structure, TablesSummary, TextSummary, render_covers_page, signal_values,
 };
 pub use ground_truth::{
     DiffExpectation, GROUND_TRUTH_SCHEMA, GroundTruth, Proposal, REVIEW_STATUSES, Review,

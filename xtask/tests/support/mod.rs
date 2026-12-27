@@ -41,9 +41,9 @@ impl Fixture {
             fs::write(root.join("fixtures/validation").join(example), example)?;
         }
         fs::create_dir_all(root.join("schemas/v2"))?;
-        fs::create_dir_all(root.join("schemas/ir/v1"))?;
+        fs::create_dir_all(root.join("schemas/ir/v1.6"))?;
         fs::write(root.join("schemas/v2/agent-envelope.json"), b"{}\n")?;
-        fs::write(root.join("schemas/ir/v1/document-ir.json"), b"{}\n")?;
+        fs::write(root.join("schemas/ir/v1.6/document-ir.json"), b"{}\n")?;
         fs::write(
             root.join("NOTICES"),
             "Synthetic unit-test notices; not product license evidence.\n",
@@ -81,13 +81,10 @@ impl Fixture {
         bytes: &[u8],
     ) -> TestResult<PathBuf> {
         let bin = self.root.join(format!("test-binary-{target}"));
-        let worker = self.root.join(format!("test-worker-{target}"));
         fs::write(&bin, bytes)?;
-        fs::write(&worker, bytes)?;
         Ok(release::archive::make_package(
             &self.root,
             &bin,
-            &worker,
             target,
             REVISION,
             &self.root.join("NOTICES"),
@@ -437,6 +434,7 @@ pub fn one_case(file: &str, data: &[u8], operation: &str) -> xtask::corpus::Mani
             class: "docx-structured".into(),
             operation: operation.into(),
             reference: None,
+            args: None,
             expected: xtask::corpus::Expectation {
                 exit_code: 0,
                 diagnostic_codes: Vec::new(),
@@ -451,7 +449,6 @@ pub fn code<T>(result: common::Result<T>) -> Option<&'static str> {
     result.err().map(|error| error.code)
 }
 
-/// A deterministic stand-in for the engine that answers the commands quality measurement runs.
 #[derive(Clone)]
 pub struct FakeEngine {
     pub tables: u64,

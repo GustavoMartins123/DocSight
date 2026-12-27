@@ -15,7 +15,7 @@ use std::process::ExitCode;
     name = "xtask",
     version,
     about = "Native DocSight maintenance and evidence tooling",
-    after_help = "The xtask binary also accepts: benchmark --check --output PATH, benchmark operations --check --iterations N --output PATH, and benchmark hotspots --iterations N --output PATH"
+    after_help = "The xtask binary also accepts: benchmark --check --output PATH, benchmark operations --check --iterations N --output PATH, benchmark rss-large --check --output PATH, and benchmark hotspots --iterations N --output PATH"
 )]
 pub struct Cli {
     #[arg(long, global = true)]
@@ -94,8 +94,6 @@ enum ReleaseCommand {
     Package {
         #[arg(long)]
         binary: PathBuf,
-        #[arg(long)]
-        worker: PathBuf,
         #[arg(long)]
         target: String,
         #[arg(long)]
@@ -213,6 +211,8 @@ struct Collection {
     reference: Option<PathBuf>,
     #[arg(long)]
     password_file: Option<PathBuf>,
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    args: Vec<String>,
     #[arg(long)]
     include_document_digest: bool,
     #[arg(long)]
@@ -316,14 +316,13 @@ pub fn execute(cli: Cli) -> Result<bool> {
             }
             ReleaseCommand::Package {
                 binary,
-                worker,
                 target,
                 revision,
                 notices,
                 out,
             } => {
                 let archive = release::archive::make_package(
-                    &root, &binary, &worker, &target, &revision, &notices, &out,
+                    &root, &binary, &target, &revision, &notices, &out,
                 )?;
                 emit(
                     &json!({"archive": archive.file_name().and_then(|name| name.to_str()), "sha256": sha256_file(&archive)?}),
@@ -437,6 +436,7 @@ pub fn execute(cli: Cli) -> Result<bool> {
                     document: options.document,
                     reference: options.reference,
                     password_file: options.password_file,
+                    args: options.args,
                     include_document_digest: options.include_document_digest,
                 };
                 let report = beta::collect(&options.archive, &settings)?;

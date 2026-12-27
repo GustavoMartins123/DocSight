@@ -148,6 +148,13 @@
             "inspect",
             "overview",
             "text",
+            "tables",
+            "query",
+            "find",
+            "crop",
+            "coverage",
+            "doctor",
+            "explain",
             "render",
             "diff"
           ]
@@ -295,10 +302,26 @@
                 "pattern": "^[a-z0-9][a-z0-9-]{0,79}$",
                 "type": "string"
               },
+              "args": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
               "operation": {
                 "enum": [
                   "inspect",
+                  "overview",
                   "text",
+                  "tables",
+                  "query",
+                  "find",
+                  "crop",
+                  "coverage",
+                  "doctor",
+                  "explain",
                   "render",
                   "diff"
                 ]
@@ -422,7 +445,15 @@
               "operation": {
                 "enum": [
                   "inspect",
+                  "overview",
                   "text",
+                  "tables",
+                  "query",
+                  "find",
+                  "crop",
+                  "coverage",
+                  "doctor",
+                  "explain",
                   "render",
                   "diff"
                 ]
@@ -1955,8 +1986,8 @@
         },
         "executables": {
           "type": "array",
-          "minItems": 2,
-          "maxItems": 2,
+          "minItems": 1,
+          "maxItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -1973,9 +2004,7 @@
               "path": {
                 "enum": [
                   "docsight",
-                  "docsight-worker",
-                  "docsight.exe",
-                  "docsight-worker.exe"
+                  "docsight.exe"
                 ]
               },
               "sha256": {

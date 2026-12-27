@@ -1,6 +1,6 @@
 use super::archive::{Manifest, extract_verified, packaged_executables, verify_archive};
 use super::signature::{EmbeddedSignature, inspect};
-use super::{TARGETS, binary_names};
+use super::{TARGETS, binary_name};
 use crate::tooling::common::*;
 use crate::tooling::process::{ProcessLimits, ProcessResult, Runner};
 use serde::{Deserialize, Serialize};
@@ -530,27 +530,24 @@ pub fn verify_signatures_with<R: Runner>(
         work: &work,
         runner,
     };
-    let (binary, worker) = binary_names(&manifest.target)?;
-    let mut executables = Vec::new();
+    let binary = binary_name(&manifest.target)?;
+    let path = package.join(binary);
+    let bytes = read_bytes(&path, MAX_FILE_BYTES)?;
+    let inspection = inspect(&bytes, &manifest.target)?;
+    let mut record = ExecutableSignature {
+        path: binary.into(),
+        sha256: digest(&bytes),
+        embedded: inspection.embedded,
+        hardened_runtime: inspection.hardened_runtime,
+        publisher: None,
+        timestamped: None,
+        notarized: None,
+    };
     let mut failure = None;
-    for name in [binary, worker] {
-        let path = package.join(name);
-        let bytes = read_bytes(&path, MAX_FILE_BYTES)?;
-        let inspection = inspect(&bytes, &manifest.target)?;
-        let mut record = ExecutableSignature {
-            path: name.into(),
-            sha256: digest(&bytes),
-            embedded: inspection.embedded,
-            hardened_runtime: inspection.hardened_runtime,
-            publisher: None,
-            timestamped: None,
-            notarized: None,
-        };
-        if let Err(error) = examine(entry, &mut record, &path, &mut verification) {
-            failure.get_or_insert(error.code);
-        }
-        executables.push(record);
+    if let Err(error) = examine(entry, &mut record, &path, &mut verification) {
+        failure.get_or_insert(error.code);
     }
+    let executables = vec![record];
     require(
         sha256_file(archive)? == archive_sha256,
         "ARCHIVE_CHANGED",
@@ -611,7 +608,7 @@ pub fn validate_signature_receipt(
     require(
         receipt.executables.len() == executables.len(),
         "INVALID_SIGNATURE_RECEIPT",
-        "Signature receipt must describe both packaged executables",
+        "Signature receipt must describe the packaged executable",
     )?;
     for (record, (name, bytes)) in receipt.executables.iter().zip(&executables) {
         let inspection = inspect(bytes, &manifest.target)?;

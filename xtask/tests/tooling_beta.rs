@@ -30,6 +30,7 @@ fn options(operation: &str, document: Option<PathBuf>) -> CollectOptions {
         document,
         reference: None,
         password_file: None,
+        args: Vec::new(),
         include_document_digest: false,
     }
 }
@@ -458,6 +459,139 @@ fn copied_mixed_and_absent_observations_are_rejected() -> TestResult {
     assert_eq!(
         code(aggregate(&directory, &fixture.root)),
         Some("NO_BETA_REPORTS")
+    );
+    Ok(())
+}
+
+#[test]
+fn expanded_beta_operations_support_tables_crop_and_doctor() -> TestResult {
+    let session = Session::new()?;
+    let mut doctor_args = Vec::new();
+    let report = session.collect(
+        &options("doctor", Some(session.document.clone())),
+        |arguments| {
+            doctor_args.push(arguments.to_vec());
+            success_with_warnings(&[])
+        },
+    )?;
+    assert_eq!(report.outcome, "success");
+    assert_eq!(doctor_args[0][doctor_args[0].len() - 3], "doctor");
+    assert_eq!(doctor_args[0][doctor_args[0].len() - 2], "fonts");
+    assert_eq!(
+        PathBuf::from(&doctor_args[0][doctor_args[0].len() - 1]),
+        session.document.canonicalize()?
+    );
+
+    let mut doctor_flag_args = Vec::new();
+    let mut doctor_with_flags = options("doctor", Some(session.document.clone()));
+    doctor_with_flags.args = vec!["--cache-dir".into(), "cache".into()];
+    let report = session.collect(&doctor_with_flags, |arguments| {
+        doctor_flag_args.push(arguments.to_vec());
+        success_with_warnings(&[])
+    })?;
+    assert_eq!(report.outcome, "success");
+    let flag_tail = &doctor_flag_args[0][doctor_flag_args[0].len() - 5..];
+    assert_eq!(flag_tail[0], "doctor");
+    assert_eq!(flag_tail[1], "fonts");
+    assert_eq!(
+        PathBuf::from(&flag_tail[2]),
+        session.document.canonicalize()?
+    );
+    assert_eq!(flag_tail[3], "--cache-dir");
+    assert_eq!(flag_tail[4], "cache");
+
+    let mut doctor_sub_args = Vec::new();
+    let mut doctor_with_sub = options("doctor", Some(session.document.clone()));
+    doctor_with_sub.args = vec!["fonts".into(), "--json".into()];
+    let report = session.collect(&doctor_with_sub, |arguments| {
+        doctor_sub_args.push(arguments.to_vec());
+        success_with_warnings(&[])
+    })?;
+    assert_eq!(report.outcome, "success");
+    let sub_tail = &doctor_sub_args[0][doctor_sub_args[0].len() - 4..];
+    assert_eq!(sub_tail[0], "doctor");
+    assert_eq!(sub_tail[1], "fonts");
+    assert_eq!(
+        PathBuf::from(&sub_tail[2]),
+        session.document.canonicalize()?
+    );
+    assert_eq!(sub_tail[3], "--json");
+
+    let doctor_no_doc = session.collect(&options("doctor", None), |arguments| {
+        assert!(has(arguments, "doctor"));
+        success_with_warnings(&[])
+    })?;
+    assert_eq!(doctor_no_doc.outcome, "success");
+
+    let mut crop_args = Vec::new();
+    let crop = session.collect(
+        &options("crop", Some(session.document.clone())),
+        |arguments| {
+            crop_args.push(arguments.to_vec());
+            success_with_warnings(&[])
+        },
+    )?;
+    assert_eq!(crop.outcome, "success");
+    assert!(has(&crop_args[0], "--bbox"));
+    assert!(has(&crop_args[0], "--out"));
+
+    let mut capabilities_args = Vec::new();
+    let capabilities = session.collect(&options("capabilities", None), |arguments| {
+        capabilities_args.push(arguments.to_vec());
+        success_with_warnings(&[])
+    })?;
+    assert_eq!(capabilities.outcome, "success");
+    assert!(!has(&capabilities_args[0], "--max-bytes"));
+
+    let mut capabilities_with_args = options("capabilities", None);
+    capabilities_with_args.args = vec!["extra".into()];
+    assert_eq!(
+        code(session.collect(&capabilities_with_args, |_| success_with_warnings(&[]))),
+        Some("UNUSED_BETA_INPUT")
+    );
+
+    for (op, required_args) in [
+        ("query", vec!["table".to_owned()]),
+        ("find", vec!["a".to_owned()]),
+        ("explain", vec!["p_123".to_owned(), "--layout".to_owned()]),
+    ] {
+        let mut calls = 0;
+        let missing = session.collect(&options(op, Some(session.document.clone())), |_| {
+            calls += 1;
+            success_with_warnings(&[])
+        });
+        assert_eq!(code(missing), Some("BETA_ARGS_REQUIRED"), "{op}");
+        assert_eq!(calls, 0, "{op}");
+
+        let mut request = options(op, Some(session.document.clone()));
+        request.args = required_args.clone();
+        let mut captured = Vec::new();
+        let report = session.collect(&request, |arguments| {
+            captured.push(arguments.to_vec());
+            success_with_warnings(&[])
+        })?;
+        assert_eq!(report.operation, op);
+        assert_eq!(report.outcome, "success");
+        let tail: Vec<_> = captured[0][captured[0].len() - required_args.len()..]
+            .iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tail, required_args, "{op}");
+    }
+
+    for op in ["tables", "coverage"] {
+        let report = session.collect(&options(op, Some(session.document.clone())), |_| {
+            success_with_warnings(&[])
+        })?;
+        assert_eq!(report.operation, op);
+        assert_eq!(report.outcome, "success");
+    }
+
+    let mut bad_arg = options("query", Some(session.document.clone()));
+    bad_arg.args = vec!["bad\0arg".into()];
+    assert_eq!(
+        code(session.collect(&bad_arg, |_| success_with_warnings(&[]))),
+        Some("INVALID_BETA_VALUE")
     );
     Ok(())
 }

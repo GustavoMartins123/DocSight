@@ -19,7 +19,10 @@
       "maximum_peak_memory_bytes": 67108864,
       "maximum_output_size_bytes": 5242880,
       "minimum_objects_per_second": 10.0,
-      "minimum_pages_per_second": 1.0
+      "minimum_pages_per_second": 1.0,
+      "maximum_alloc_count": 625000,
+      "maximum_total_allocated_bytes": 86000000,
+      "maximum_peak_live_bytes": 26000000
     },
     {
       "name": "docx_medium",
@@ -32,7 +35,10 @@
       "maximum_peak_memory_bytes": 134217728,
       "maximum_output_size_bytes": 20971520,
       "minimum_objects_per_second": 25.0,
-      "minimum_pages_per_second": 1.0
+      "minimum_pages_per_second": 1.0,
+      "maximum_alloc_count": 750000,
+      "maximum_total_allocated_bytes": 195000000,
+      "maximum_peak_live_bytes": 63000000
     },
     {
       "name": "docx_5000_blocks",
@@ -45,7 +51,10 @@
       "maximum_peak_memory_bytes": 536870912,
       "maximum_output_size_bytes": 104857600,
       "minimum_objects_per_second": 100.0,
-      "minimum_pages_per_second": 1.0
+      "minimum_pages_per_second": 1.0,
+      "maximum_alloc_count": 3050000,
+      "maximum_total_allocated_bytes": 640000000,
+      "maximum_peak_live_bytes": 62000000
     },
     {
       "name": "pdf_1_page",
@@ -58,7 +67,10 @@
       "maximum_peak_memory_bytes": 67108864,
       "maximum_output_size_bytes": 1048576,
       "minimum_objects_per_second": 1.0,
-      "minimum_pages_per_second": 1.0
+      "minimum_pages_per_second": 1.0,
+      "maximum_alloc_count": 1000,
+      "maximum_total_allocated_bytes": 2000000,
+      "maximum_peak_live_bytes": 1000000
     },
     {
       "name": "pdf_100_pages",
@@ -71,7 +83,10 @@
       "maximum_peak_memory_bytes": 134217728,
       "maximum_output_size_bytes": 10485760,
       "minimum_objects_per_second": 25.0,
-      "minimum_pages_per_second": 25.0
+      "minimum_pages_per_second": 25.0,
+      "maximum_alloc_count": 36000,
+      "maximum_total_allocated_bytes": 33000000,
+      "maximum_peak_live_bytes": 2000000
     },
     {
       "name": "pdf_1000_pages",
@@ -84,7 +99,10 @@
       "maximum_peak_memory_bytes": 268435456,
       "maximum_output_size_bytes": 104857600,
       "minimum_objects_per_second": 50.0,
-      "minimum_pages_per_second": 50.0
+      "minimum_pages_per_second": 50.0,
+      "maximum_alloc_count": 360000,
+      "maximum_total_allocated_bytes": 750000000,
+      "maximum_peak_live_bytes": 10000000
     },
     {
       "name": "pdf_large_image",
@@ -97,7 +115,10 @@
       "maximum_peak_memory_bytes": 268435456,
       "maximum_output_size_bytes": 5242880,
       "minimum_objects_per_second": 1.0,
-      "minimum_pages_per_second": 1.0
+      "minimum_pages_per_second": 1.0,
+      "maximum_alloc_count": 1000,
+      "maximum_total_allocated_bytes": 29000000,
+      "maximum_peak_live_bytes": 27000000
     }
   ],
   "growth_limits": [

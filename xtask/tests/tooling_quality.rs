@@ -153,6 +153,7 @@ fn case(
         class: class.into(),
         operation: operation.into(),
         reference: None,
+        args: None,
         expected: xtask::corpus::Expectation {
             exit_code: 0,
             diagnostic_codes: Vec::new(),
@@ -745,5 +746,91 @@ fn comparisons_report_regressions_improvements_and_coverage() -> TestResult {
         code(compare(&baseline, &forged)),
         Some("INVALID_QUALITY_REPORT")
     );
+    Ok(())
+}
+
+#[test]
+fn session_supports_configurable_observation_and_tables_and_coverage_signals() -> TestResult {
+    let bench = Bench::new()?;
+    let document = bench.fixture.root.join("doc.docx");
+    let mut runner = Callback(
+        |arguments: &[std::ffi::OsString],
+         _: &std::path::Path,
+         _: &ProcessLimits,
+         _: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>| {
+            let has = |flag: &str| arguments.iter().any(|arg| arg == flag);
+            if has("--version") {
+                return Ok(version());
+            }
+            if has("tables") {
+                return agent(json!({
+                    "tables": [
+                        {"id": "tbl_1", "page": 1, "rows": 3, "columns": 4, "review": true, "source": "s"},
+                        {"id": "tbl_2", "page": 2, "rows": 2, "columns": 2, "review": false, "source": "s"}
+                    ]
+                }));
+            }
+            if has("coverage") {
+                return agent(json!({
+                    "pages": [{"page": 1}, {"page": 2}],
+                    "global": {"overall_fidelity": 0.9},
+                    "affected_objects_count": 3,
+                    "unsupported_feature_count": 1
+                }));
+            }
+            if has("render") {
+                let index = arguments
+                    .iter()
+                    .position(|arg| arg == "--out")
+                    .ok_or_else(|| xtask::tooling::common::ToolError::new("TEST_ARG", "out"))?;
+                let pixels = vec![200u8; 20 * 40 * 3];
+                let png = docsight_core::encode_png(20, 40, &pixels)
+                    .map_err(|_| xtask::tooling::common::ToolError::new("TEST_PNG", "png"))?;
+                std::fs::write(&arguments[index + 1], png)?;
+                return agent(json!({"page": 2, "dpi": 144, "width_px": 20, "height_px": 40}));
+            }
+            if has("page") {
+                return agent(
+                    json!({"number": 2, "width_pt": 10.0, "height_pt": 20.0, "spans": [{}]}),
+                );
+            }
+            if has("text") {
+                return agent(
+                    json!({"blocks": [{"id": "p_1", "kind": "paragraph", "text": "hello"}]}),
+                );
+            }
+            agent(json!({
+                "format": "docx",
+                "pages": 2,
+                "paragraphs": 1,
+                "headings": 0,
+                "tables": 2,
+                "figures": 0,
+                "blocks_by_kind": {"paragraph": 1, "table": 2}
+            }))
+        },
+    );
+    let mut session = xtask::quality::EngineSession::open(&bench.archive, &mut runner)?;
+    let observed = session.observe_at(&document, 2, 144)?;
+    assert_eq!(observed.render.page, 2);
+    assert_eq!(observed.render.dpi, 144);
+    assert_eq!(observed.geometry.page, 2);
+    assert!(xtask::quality::render_covers_page(
+        &observed.render,
+        &observed.geometry
+    ));
+
+    let tables = session.observe_tables(&document)?;
+    assert_eq!(tables.count, 2);
+    assert_eq!(tables.rows, 5);
+    assert_eq!(tables.columns, 6);
+    assert_eq!(tables.review_count, 1);
+
+    let coverage = session.observe_coverage(&document)?;
+    assert_eq!(coverage.pages, 2);
+    assert!((coverage.global_overall_fidelity - 0.9).abs() < 1e-6);
+    assert_eq!(coverage.affected_objects_count, 3);
+    assert_eq!(coverage.unsupported_feature_count, 1);
+    assert!(session.observe_at(&document, 0, 72).is_err());
     Ok(())
 }

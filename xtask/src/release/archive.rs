@@ -1,6 +1,6 @@
 use super::distribution::{SignatureReceipt, load_policy, validate_signature_receipt};
 use super::{
-    DOCUMENTS, EXAMPLES, SmokeReceipt, TARGETS, basename, binary, binary_names,
+    DOCUMENTS, EXAMPLES, SmokeReceipt, TARGETS, basename, binary, binary_name,
     validate_smoke_receipt,
 };
 use crate::tooling::common::*;
@@ -53,15 +53,14 @@ fn options(executable: bool) -> SimpleFileOptions {
 }
 
 pub fn required_files(target: &str) -> Result<BTreeSet<String>> {
-    let (binary, worker) = binary_names(target)?;
+    let binary = binary_name(target)?;
     let mut names: BTreeSet<String> = DOCUMENTS.into_iter().map(str::to_owned).collect();
     names.extend(
         [
             binary,
-            worker,
             "THIRD_PARTY_NOTICES.md",
             "schemas/v2/agent-envelope.json",
-            "schemas/ir/v1/document-ir.json",
+            "schemas/ir/v1.6/document-ir.json",
         ]
         .into_iter()
         .map(str::to_owned),
@@ -96,7 +95,6 @@ fn toolchain(root: &Path) -> Result<String> {
 pub fn make_package(
     root: &Path,
     binary_path: &Path,
-    worker_path: &Path,
     target: &str,
     revision: &str,
     notices: &Path,
@@ -105,13 +103,12 @@ pub fn make_package(
     checked_revision(revision)?;
     let version = workspace_version();
     let base = basename(version, target)?;
-    let (binary_name, worker_name) = binary_names(target)?;
+    let binary_file = binary_name(target)?;
     let mut payload: BTreeMap<String, PathBuf> = BTreeMap::new();
     for name in DOCUMENTS {
         payload.insert(name.to_owned(), contained_file(root, name)?);
     }
-    payload.insert(binary_name.into(), binary_path.to_path_buf());
-    payload.insert(worker_name.into(), worker_path.to_path_buf());
+    payload.insert(binary_file.into(), binary_path.to_path_buf());
     payload.insert("THIRD_PARTY_NOTICES.md".into(), notices.to_path_buf());
     for example in EXAMPLES {
         payload.insert(
@@ -172,7 +169,7 @@ pub fn make_package(
             "RELEASE_SIZE_LIMIT",
             "Expanded release exceeds its byte limit",
         )?;
-        let executable = name == binary_name || name == worker_name;
+        let executable = name == binary_file;
         if executable {
             binary::check_bytes(&bytes, target)?;
         }
@@ -189,7 +186,7 @@ pub fn make_package(
     }
     let executable_sha256 = files
         .iter()
-        .find(|record| record.path == binary_name)
+        .find(|record| record.path == binary_file)
         .map(|record| record.sha256.clone())
         .ok_or_else(|| corrupt(()))?;
     let manifest = Manifest {
@@ -308,7 +305,7 @@ pub fn verify_archive(path: &Path) -> Result<Manifest> {
         "ARCHIVE_IDENTITY_MISMATCH",
         "Archive name, root and manifest identity must agree",
     )?;
-    let (binary_name, worker_name) = binary_names(&manifest.target)?;
+    let binary_file = binary_name(&manifest.target)?;
     require(
         manifest.executable_schema == EXECUTABLE_SCHEMA,
         "INVALID_EXECUTABLE_SCHEMA",
@@ -319,7 +316,7 @@ pub fn verify_archive(path: &Path) -> Result<Manifest> {
         manifest
             .files
             .iter()
-            .find(|record| record.path == binary_name)
+            .find(|record| record.path == binary_file)
             .is_some_and(|record| record.sha256 == manifest.executable_sha256),
         "EXECUTABLE_IDENTITY_MISMATCH",
         "Release executable digest does not match its manifest record",
@@ -341,11 +338,11 @@ pub fn verify_archive(path: &Path) -> Result<Manifest> {
             "INVALID_MANIFEST",
             "Manifest path is duplicated",
         )?;
-        let executable = record.path == binary_name || record.path == worker_name;
+        let executable = record.path == binary_file;
         require(
             record.executable == executable,
             "INVALID_EXECUTABLE_MODE",
-            "Only the two native binaries may be executable",
+            "Only the native binary may be executable",
         )?;
         let mode = if executable { 0o100755 } else { 0o100644 };
         require(
@@ -428,10 +425,9 @@ pub fn extract_verified(path: &Path, destination: &Path) -> Result<(PathBuf, Man
             "ARCHIVE_CHANGED",
             "Archive changed during extraction",
         )?;
-        let (binary, worker) = binary_names(&manifest.target)?;
-        binary::check_binary(&destination.join(binary), &manifest.target)?;
-        binary::check_binary(&destination.join(worker), &manifest.target)?;
-        Ok((destination.join(binary), manifest))
+        let binary_file = binary_name(&manifest.target)?;
+        binary::check_binary(&destination.join(binary_file), &manifest.target)?;
+        Ok((destination.join(binary_file), manifest))
     })();
     if result.is_err() {
         fs::remove_dir_all(destination)?;
@@ -441,24 +437,20 @@ pub fn extract_verified(path: &Path, destination: &Path) -> Result<(PathBuf, Man
 
 pub fn packaged_executables(path: &Path, manifest: &Manifest) -> Result<Vec<(String, Vec<u8>)>> {
     let base = basename(&manifest.version, &manifest.target)?;
-    let (binary, worker) = binary_names(&manifest.target)?;
+    let binary_file = binary_name(&manifest.target)?;
     let mut archive = ZipArchive::new(File::open(path)?).map_err(corrupt)?;
-    let mut executables = Vec::new();
-    for name in [binary, worker] {
-        let record = manifest
-            .files
-            .iter()
-            .find(|record| record.path == name && record.executable)
-            .ok_or_else(|| corrupt(()))?;
-        let bytes = read_entry(&mut archive, &format!("{base}/{name}"), record.size)?;
-        require(
-            digest(&bytes) == record.sha256,
-            "ARCHIVE_CHANGED",
-            "Archive changed after verification",
-        )?;
-        executables.push((name.to_owned(), bytes));
-    }
-    Ok(executables)
+    let record = manifest
+        .files
+        .iter()
+        .find(|record| record.path == binary_file && record.executable)
+        .ok_or_else(|| corrupt(()))?;
+    let bytes = read_entry(&mut archive, &format!("{base}/{binary_file}"), record.size)?;
+    require(
+        digest(&bytes) == record.sha256,
+        "ARCHIVE_CHANGED",
+        "Archive changed after verification",
+    )?;
+    Ok(vec![(binary_file.to_owned(), bytes)])
 }
 
 pub fn verify_sidecar(path: &Path) -> Result<String> {

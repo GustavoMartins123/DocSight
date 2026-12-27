@@ -32,6 +32,8 @@ pub struct Case {
     pub expected: Expectation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +114,23 @@ pub fn validate_manifest(
                 "Only diff accepts a reference document",
             )?;
             checked_input(&reference.file, &reference.sha256, root)?;
+        }
+        if let Some(args) = &case.args {
+            require(
+                args.len() <= 32
+                    && args
+                        .iter()
+                        .all(|arg| !arg.is_empty() && arg.len() <= 1024 && !arg.contains('\0')),
+                "INVALID_CORPUS_VALUE",
+                "Corpus operation arguments must be bounded non-empty strings without NUL bytes",
+            )?;
+        }
+        if matches!(case.operation.as_str(), "query" | "find" | "explain") {
+            require(
+                case.args.as_ref().is_some_and(|args| !args.is_empty()),
+                "INVALID_CORPUS_VALUE",
+                "Query, find and explain corpus cases require explicit args",
+            )?;
         }
         let expected = &case.expected;
         require(

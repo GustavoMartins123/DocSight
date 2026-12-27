@@ -111,21 +111,15 @@ fn fake_engine(
     agent(body)
 }
 
-fn engine_pair(root: &Path) -> TestResult<PathBuf> {
+fn engine_binary(root: &Path) -> TestResult<PathBuf> {
     let binary = root.join("docsight-engine");
-    let worker = root.join(if cfg!(windows) {
-        "docsight-worker.exe"
-    } else {
-        "docsight-worker"
-    });
     fs::write(&binary, b"engine")?;
-    fs::write(&worker, b"worker")?;
     Ok(binary)
 }
 
 fn run_scenario(name: &str) -> TestResult<xtask::task::TaskReceipt> {
     let fixture = Fixture::new()?;
-    let engine = engine_pair(&fixture.root)?;
+    let engine = engine_binary(&fixture.root)?;
     let scenario = workspace_root().join("fixtures").join("tasks").join(name);
     let root = workspace_root().join("fixtures").join("validation");
     let mut runner = Callback(fake_engine);
@@ -190,7 +184,7 @@ fn shipped_task_scenarios_complete_within_budgets() -> TestResult {
 #[test]
 fn task_run_rejects_bad_manifests_before_any_invocation() -> TestResult {
     let fixture = Fixture::new()?;
-    let engine = engine_pair(&fixture.root)?;
+    let engine = engine_binary(&fixture.root)?;
     let root = workspace_root().join("fixtures").join("validation");
     let manifest = |id: &str, primary: &str, args: Value| {
         json!({
@@ -257,7 +251,7 @@ fn task_run_rejects_bad_manifests_before_any_invocation() -> TestResult {
 #[test]
 fn task_run_enforces_the_invocation_budget() -> TestResult {
     let fixture = Fixture::new()?;
-    let engine = engine_pair(&fixture.root)?;
+    let engine = engine_binary(&fixture.root)?;
     let root = workspace_root().join("fixtures").join("validation");
     let scenario = json!({
         "schema": "docsight.task-scenario/v1",

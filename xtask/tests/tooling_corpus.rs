@@ -589,3 +589,92 @@ fn archives_for_another_platform_are_not_executed() -> TestResult {
     assert_eq!(calls, 0);
     Ok(())
 }
+
+#[test]
+fn expanded_corpus_operations_validate_args_and_dispatch() -> TestResult {
+    let mut query = one_case("doc.docx", b"document", "query");
+    assert_eq!(
+        code(validate_manifest(query.clone(), None, &taxonomy())),
+        Some("INVALID_CORPUS_VALUE")
+    );
+    query.cases[0].args = Some(vec!["paragraph".into()]);
+    assert!(validate_manifest(query, None, &taxonomy()).is_ok());
+
+    let mut bad_arg = one_case("doc.docx", b"document", "find");
+    bad_arg.cases[0].args = Some(vec!["bad\0arg".into()]);
+    assert_eq!(
+        code(validate_manifest(bad_arg, None, &taxonomy())),
+        Some("INVALID_CORPUS_VALUE")
+    );
+
+    let mut crop = one_case("doc.docx", b"document", "crop");
+    crop.cases[0].expected.repeat = 1;
+    let campaign = Campaign::new(&crop, &[("doc.docx", b"document")])?;
+    let mut crop_args = Vec::new();
+    let report = campaign.run(|arguments, cwd, limits, environment| {
+        if has(arguments, "crop") {
+            crop_args.push(arguments.to_vec());
+            let index = arguments
+                .iter()
+                .position(|argument| argument == "--out")
+                .ok_or_else(|| common::ToolError::new("TEST_ARGUMENT", "Missing output"))?;
+            fs::write(
+                &arguments[index + 1],
+                small_png()
+                    .map_err(|_| common::ToolError::new("TEST_PNG", "Cannot build test png"))?,
+            )?;
+            return agent(json!({"cropped": true}));
+        }
+        synthetic(arguments, cwd, limits, environment)
+    })?;
+    assert!(report.passed);
+    assert!(has(&crop_args[0], "--bbox"));
+
+    for (extra, expected_tail) in [
+        (None, vec!["doctor", "fonts", "<doc>"]),
+        (Some(vec!["fonts".into()]), vec!["doctor", "fonts", "<doc>"]),
+        (
+            Some(vec!["fonts".into(), "--json".into()]),
+            vec!["doctor", "fonts", "<doc>", "--json"],
+        ),
+        (
+            Some(vec!["--json".into()]),
+            vec!["doctor", "fonts", "<doc>", "--json"],
+        ),
+        (
+            Some(vec!["--cache-dir".into(), "cache".into()]),
+            vec!["doctor", "fonts", "<doc>", "--cache-dir", "cache"],
+        ),
+        (
+            Some(vec!["unknown".into()]),
+            vec!["doctor", "unknown", "<doc>"],
+        ),
+    ] {
+        let mut doctor = one_case("doc.docx", b"document", "doctor");
+        doctor.cases[0].args = extra;
+        doctor.cases[0].expected.repeat = 1;
+        let campaign = Campaign::new(&doctor, &[("doc.docx", b"document")])?;
+        let doc_path = campaign.fixture.root.join("doc.docx");
+        let mut doctor_args = Vec::new();
+        let report = campaign.run(|arguments, cwd, limits, environment| {
+            if has(arguments, "doctor") {
+                doctor_args.push(arguments.to_vec());
+                return agent(json!({"fonts": []}));
+            }
+            synthetic(arguments, cwd, limits, environment)
+        })?;
+        assert!(report.passed);
+        let actual: Vec<String> = doctor_args[0][3..]
+            .iter()
+            .map(|item| {
+                if Path::new(item) == doc_path {
+                    "<doc>".to_owned()
+                } else {
+                    item.to_string_lossy().into_owned()
+                }
+            })
+            .collect();
+        assert_eq!(actual, expected_tail);
+    }
+    Ok(())
+}

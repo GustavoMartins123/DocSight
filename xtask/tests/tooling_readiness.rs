@@ -188,6 +188,7 @@ impl Candidate {
                     repeat: 2,
                 },
                 reference: None,
+                args: None,
             })
             .collect()
     }
@@ -684,7 +685,7 @@ fn distribution_receipts_must_agree_with_the_archive_and_the_policy() -> TestRes
             value["executables"][0]["publisher"] = json!("ZZZZZ99999");
         }),
         ("signature", "SIGNATURE_POLICY_UNMET", |value| {
-            value["executables"][1]["notarized"] = json!(false);
+            value["executables"][0]["notarized"] = json!(false);
         }),
         ("signature", "INVALID_SIGNATURE_RECEIPT", |value| {
             value["executables"][0]["embedded"] = json!("ad-hoc");

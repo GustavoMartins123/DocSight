@@ -501,6 +501,7 @@ fn generated_corpus_and_beta_reports_satisfy_their_contracts() -> TestResult {
         document: Some(fixture.root.join("doc.docx")),
         reference: None,
         password_file: None,
+        args: Vec::new(),
         include_document_digest: true,
     };
     let observation = collect_with(&archive, &options, &mut runner)?;

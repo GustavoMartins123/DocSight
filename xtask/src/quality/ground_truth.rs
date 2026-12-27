@@ -37,8 +37,6 @@ pub struct Review {
     pub evidence: Option<Input>,
 }
 
-/// Expected facts about one document. A record proposed from engine output stays
-/// `unreviewed` until a person checks it against the document and records the review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GroundTruth {
@@ -150,7 +148,6 @@ pub fn validate_record(
     Ok(record)
 }
 
-/// Loads every `*.json` record of a register directory, keyed by document digest.
 pub fn load_register(
     register: &Path,
     taxonomy: &Taxonomy,
@@ -175,7 +172,6 @@ pub fn load_register(
     Ok(records)
 }
 
-/// Proposes a record from what the engine reports. The proposal is never marked reviewed.
 pub fn prepare_with<R: Runner>(
     archive: &Path,
     document: &Path,

@@ -68,12 +68,12 @@ pub fn checked_target(target: &str) -> Result<()> {
     )
 }
 
-pub fn binary_names(target: &str) -> Result<(&'static str, &'static str)> {
+pub fn binary_name(target: &str) -> Result<&'static str> {
     checked_target(target)?;
     if target == "x86_64-pc-windows-msvc" {
-        Ok(("docsight.exe", "docsight-worker.exe"))
+        Ok("docsight.exe")
     } else {
-        Ok(("docsight", "docsight-worker"))
+        Ok("docsight")
     }
 }
 
@@ -100,7 +100,7 @@ pub fn matrix(root: &Path) -> Result<Matrix> {
     let matrix: Matrix = decode(read_json(&root.join("release/targets.json"))?)?;
     let mut seen = BTreeSet::new();
     for entry in &matrix.include {
-        let (binary, _) = binary_names(&entry.target)?;
+        let binary = binary_name(&entry.target)?;
         require(
             seen.insert(entry.target.as_str()) && entry.binary == binary,
             "INVALID_MATRIX",

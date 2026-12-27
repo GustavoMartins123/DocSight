@@ -1,9 +1,9 @@
 use docsight_core::{
     Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, DocumentSource,
-    IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan, TableBlock,
-    TableCell, TrackedChanges, compute_coverage, validate_canonical,
+    HeadingBlock, IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section,
+    SourceSpan, TableBlock, TableCell, TrackedChanges, compute_coverage, validate_canonical,
 };
-use docsight_diff::diff_semantic;
+use docsight_diff::{diff_semantic, diff_visual};
 use docsight_layout::layout_docx;
 use docsight_ooxml::parse_docx;
 use docsight_pdf::PdfDocument;
@@ -11,7 +11,7 @@ use docsight_render::{
     RenderRequest, RenderTarget,
     trace::{create_proof_bundle, record_trace, verify_proof_bundle, verify_trace},
 };
-use docsight_search::{FindMode, FindRequest, find};
+use docsight_search::{FindMode, FindRequest, execute_spatial_query, find, resolve};
 use docsight_tables::{RulingSegment, TextSpanItem, detect_tables};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -20,6 +20,7 @@ use std::fmt::{Display, Formatter};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Instant;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -36,6 +37,13 @@ const TABLE_SPAN_SCALE: usize = 10_000;
 const SHARED_RESOURCE_PAGES: u32 = 1_000;
 const SEMANTIC_DIFF_SCALE: usize = 1_000;
 const FIND_REPEAT_COUNT: usize = 256;
+const RESOLVE_PAGE_COUNT: u32 = 50;
+const SPATIAL_DQL_PAGE_COUNT: u32 = 12;
+const BATCH_OPERATION_COUNT: usize = 10;
+const RULING_PAGE_WIDTH: f32 = 1_200.0;
+const RULING_PAGE_HEIGHT: f32 = 800.0;
+const UNRULED_PAGE_WIDTH: f32 = 1_500.0;
+const UNRULED_PAGE_HEIGHT: f32 = 8_000.0;
 
 #[derive(Debug)]
 struct HotspotError(String);
@@ -116,6 +124,10 @@ struct CaseDefinition {
 
 const CASES: &[CaseDefinition] = &[
     CaseDefinition {
+        name: "batch_warm_session_10",
+        prepare: prepare_batch_warm_session,
+    },
+    CaseDefinition {
         name: "canonical_pages_10000",
         prepare: prepare_canonical_pages,
     },
@@ -124,12 +136,20 @@ const CASES: &[CaseDefinition] = &[
         prepare: prepare_coverage_pages,
     },
     CaseDefinition {
+        name: "diff_visual_dirty_rects",
+        prepare: prepare_diff_visual_dirty_rects,
+    },
+    CaseDefinition {
         name: "docx_keep_next_1000",
         prepare: prepare_keep_next_1000,
     },
     CaseDefinition {
         name: "docx_keep_next_10000",
         prepare: prepare_keep_next_10000,
+    },
+    CaseDefinition {
+        name: "hostile_defense_suite",
+        prepare: prepare_hostile_defense_suite,
     },
     CaseDefinition {
         name: "pdf_rulings_10000",
@@ -152,8 +172,16 @@ const CASES: &[CaseDefinition] = &[
         prepare: prepare_vector_raster,
     },
     CaseDefinition {
+        name: "resolve_ranked_multipage",
+        prepare: prepare_resolve_ranked_multipage,
+    },
+    CaseDefinition {
         name: "semantic_diff_1000",
         prepare: prepare_semantic_diff,
+    },
+    CaseDefinition {
+        name: "spatial_dql_multipage",
+        prepare: prepare_spatial_dql_multipage,
     },
     CaseDefinition {
         name: "unicode_find_512",
@@ -388,7 +416,7 @@ fn prepare_pdf_rulings() -> HotspotResult<Box<dyn Workload>> {
     Ok(workload(move || {
         measure(
             || {
-                detect_tables(1, &spans, &rulings, 400.0, 400.0)
+                detect_tables(1, &spans, &rulings, RULING_PAGE_WIDTH, RULING_PAGE_HEIGHT)
                     .map_err(|error| HotspotError(error.to_string()))
             },
             |tables| {
@@ -408,7 +436,7 @@ fn prepare_pdf_unruled() -> HotspotResult<Box<dyn Workload>> {
     Ok(workload(move || {
         measure(
             || {
-                detect_tables(1, &spans, &[], 1_000.0, 6_020.0)
+                detect_tables(1, &spans, &[], UNRULED_PAGE_WIDTH, UNRULED_PAGE_HEIGHT)
                     .map_err(|error| HotspotError(error.to_string()))
             },
             |tables| {
@@ -471,7 +499,7 @@ fn prepare_vector_raster() -> HotspotResult<Box<dyn Workload>> {
 }
 
 fn prepare_trace_and_proof() -> HotspotResult<Box<dyn Workload>> {
-    let path = workspace_fixture("synthetic_table.pdf");
+    let path = workspace_fixture("sample_render.pdf");
     let source = DocumentSource::open(path).map_err(hotspot_error)?;
     let document = PdfDocument::open(&source)
         .and_then(|pdf| pdf.to_document())
@@ -550,6 +578,10 @@ fn prepare_semantic_diff() -> HotspotResult<Box<dyn Workload>> {
                 let diff = outcome.semantic;
                 if diff.lineage.is_empty()
                     || diff.lineage_ambiguous == 0
+                    || !diff
+                        .lineage
+                        .iter()
+                        .any(|record| record.candidates.len() >= 2)
                     || diff.paragraphs.moved == 0
                     || diff.paragraphs.modified == 0
                     || diff.paragraphs.added == 0
@@ -593,6 +625,531 @@ fn prepare_unicode_find() -> HotspotResult<Box<dyn Workload>> {
             },
         )
     }))
+}
+
+fn prepare_batch_warm_session() -> HotspotResult<Box<dyn Workload>> {
+    let binary = sibling_docsight_binary()?;
+    let fixture = workspace_fixture("sample_tables.docx");
+    let path = fixture
+        .to_str()
+        .ok_or_else(|| HotspotError("batch fixture path is not UTF-8".to_owned()))?
+        .to_owned();
+    let commands = [
+        serde_json::json!({"id": 1, "command": "inspect", "args": {"path": path}}),
+        serde_json::json!({"id": 2, "command": "overview", "args": {"path": path}}),
+        serde_json::json!({"id": 3, "command": "tables", "args": {"path": path}}),
+        serde_json::json!({"id": 4, "command": "text", "args": {"path": path, "max_items": 20}}),
+        serde_json::json!({"id": 5, "command": "find", "args": {"path": path, "pattern": "Col 1"}}),
+        serde_json::json!({"id": 6, "command": "outline", "args": {"path": path}}),
+        serde_json::json!({"id": 7, "command": "focus", "args": {"path": path, "pages": "1..1"}}),
+        serde_json::json!({"id": 8, "command": "peek", "args": {"path": path, "page": 1}}),
+        serde_json::json!({"id": 9, "command": "resolve", "args": {"path": path, "text": "Col 1", "kind": "table"}}),
+        serde_json::json!({"id": 10, "command": "images", "args": {"path": path}}),
+    ];
+    if commands.len() != BATCH_OPERATION_COUNT {
+        return Err(HotspotError("batch command list count mismatch".to_owned()));
+    }
+    let mut payload = String::new();
+    for command in commands {
+        payload.push_str(&serde_json::to_string(&command).map_err(hotspot_error)?);
+        payload.push('\n');
+    }
+    Ok(workload(move || {
+        measure(
+            || {
+                let mut child = Command::new(&binary)
+                    .args(["--agent", "batch"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(hotspot_error)?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(payload.as_bytes()).map_err(hotspot_error)?;
+                }
+                let output = child.wait_with_output().map_err(hotspot_error)?;
+                if !output.status.success() {
+                    return Err(HotspotError(format!(
+                        "batch warm session failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+                Ok(output.stdout)
+            },
+            |stdout| {
+                let text = std::str::from_utf8(&stdout).map_err(hotspot_error)?;
+                let mut lines = Vec::with_capacity(BATCH_OPERATION_COUNT);
+                for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(line).map_err(hotspot_error)?;
+                    if parsed.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                        return Err(HotspotError(format!(
+                            "batch warm session returned error line: {line}"
+                        )));
+                    }
+                    lines.push(parsed);
+                }
+                if lines.len() != BATCH_OPERATION_COUNT {
+                    return Err(HotspotError(format!(
+                        "batch warm session returned {} lines instead of {BATCH_OPERATION_COUNT}",
+                        lines.len()
+                    )));
+                }
+                bounded_json(&lines)
+            },
+        )
+    }))
+}
+
+fn prepare_diff_visual_dirty_rects() -> HotspotResult<Box<dyn Workload>> {
+    let before_bytes = build_visual_diff_pdf(0.0)?;
+    let after_bytes = build_visual_diff_pdf(40.0)?;
+    let source_before = DocumentSource::from_bytes(before_bytes).map_err(hotspot_error)?;
+    let source_after = DocumentSource::from_bytes(after_bytes).map_err(hotspot_error)?;
+    let doc_before = PdfDocument::open(&source_before)
+        .and_then(|pdf| pdf.to_document())
+        .map_err(hotspot_error)?;
+    let doc_after = PdfDocument::open(&source_after)
+        .and_then(|pdf| pdf.to_document())
+        .map_err(hotspot_error)?;
+    Ok(workload(move || {
+        measure(
+            || {
+                diff_visual(
+                    &source_before,
+                    &source_after,
+                    &doc_before,
+                    &doc_after,
+                    72,
+                    8,
+                    false,
+                )
+                .map_err(hotspot_error)
+            },
+            |visual| {
+                let dirty_count: usize = visual
+                    .page_diffs
+                    .iter()
+                    .map(|page| page.dirty_regions.len())
+                    .sum();
+                if visual.layout_changed_pages == 0 || dirty_count == 0 {
+                    return Err(HotspotError(
+                        "visual diff produced no changed pages or dirty regions".to_owned(),
+                    ));
+                }
+                bounded_json(&visual)
+            },
+        )
+    }))
+}
+
+fn prepare_hostile_defense_suite() -> HotspotResult<Box<dyn Workload>> {
+    let traversal_docx = build_traversal_docx()?;
+    let malformed_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\nxref\n0 2\n0000000000 65535 f \n0000099999 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n52\n%%EOF\n".to_vec();
+    let doc = text_document("hostile query subject")?;
+    let deep_dql = format!("{}paragraph{}", "(".repeat(80), ")".repeat(80));
+    let invalid_regex = "(".repeat(200);
+    Ok(workload(move || {
+        measure(
+            || {
+                let traversal_source =
+                    DocumentSource::from_bytes(traversal_docx.clone()).map_err(hotspot_error)?;
+                let traversal_rejected = parse_docx(&traversal_source).is_err();
+                let malformed_pdf_rejected = DocumentSource::from_bytes(malformed_pdf.clone())
+                    .and_then(|source| PdfDocument::open(&source))
+                    .is_err();
+                let deep_dql_rejected = execute_spatial_query(&doc, &deep_dql).is_err();
+                let invalid_regex_rejected = find(
+                    &doc,
+                    &FindRequest {
+                        pattern: invalid_regex.clone(),
+                        mode: FindMode::Regex,
+                        ignore_case: false,
+                        kinds: Default::default(),
+                        pages: None,
+                        region: None,
+                    },
+                )
+                .is_err();
+                Ok((
+                    traversal_rejected,
+                    malformed_pdf_rejected,
+                    deep_dql_rejected,
+                    invalid_regex_rejected,
+                ))
+            },
+            |(
+                traversal_rejected,
+                malformed_pdf_rejected,
+                deep_dql_rejected,
+                invalid_regex_rejected,
+            )| {
+                if !traversal_rejected
+                    || !malformed_pdf_rejected
+                    || !deep_dql_rejected
+                    || !invalid_regex_rejected
+                {
+                    return Err(HotspotError(
+                        "hostile defense suite allowed an invalid input".to_owned(),
+                    ));
+                }
+                bounded_json(&serde_json::json!({
+                    "deep_dql_rejected": deep_dql_rejected,
+                    "invalid_regex_rejected": invalid_regex_rejected,
+                    "malformed_pdf_rejected": malformed_pdf_rejected,
+                    "traversal_rejected": traversal_rejected
+                }))
+            },
+        )
+    }))
+}
+
+fn prepare_resolve_ranked_multipage() -> HotspotResult<Box<dyn Workload>> {
+    let document = build_resolve_multipage_document(RESOLVE_PAGE_COUNT)?;
+    Ok(workload(move || {
+        measure(
+            || resolve(&document, "regional ledger balance", None, None).map_err(hotspot_error),
+            |result| {
+                if result.candidates.len() < 2 {
+                    return Err(HotspotError(
+                        "resolve benchmark returned fewer than two ranked candidates".to_owned(),
+                    ));
+                }
+                bounded_json(&result)
+            },
+        )
+    }))
+}
+
+fn prepare_spatial_dql_multipage() -> HotspotResult<Box<dyn Workload>> {
+    let document = build_spatial_dql_document(SPATIAL_DQL_PAGE_COUNT)?;
+    let query = format!(
+        "page[1..{SPATIAL_DQL_PAGE_COUNT}] (table_cell matches(\"ledger\") overlaps(paragraph) OR (paragraph matches(\"summary\") AND NOT paragraph contains(\"excluded\")))"
+    );
+    Ok(workload(move || {
+        measure(
+            || execute_spatial_query(&document, &query).map_err(hotspot_error),
+            |execution| {
+                if execution.result.total_matches == 0 {
+                    return Err(HotspotError(
+                        "spatial DQL benchmark returned no matches".to_owned(),
+                    ));
+                }
+                bounded_json(&execution.result)
+            },
+        )
+    }))
+}
+
+fn sibling_docsight_binary() -> HotspotResult<PathBuf> {
+    let current = std::env::current_exe().map_err(hotspot_error)?;
+    let directory = current
+        .parent()
+        .ok_or_else(|| HotspotError("hotspot runner has no binary directory".to_owned()))?;
+    let name = if cfg!(windows) {
+        "docsight.exe"
+    } else {
+        "docsight"
+    };
+    let binary = directory.join(name);
+    if !binary.is_file() {
+        return Err(HotspotError(format!(
+            "docsight binary is missing next to hotspot runner: {}",
+            binary.display()
+        )));
+    }
+    Ok(binary)
+}
+
+fn build_visual_diff_pdf(shift_pt: f32) -> HotspotResult<Vec<u8>> {
+    let page_1 =
+        stream_object(b"0.1 0.1 0.1 rg 40 120 120 40 re f 0.3 0.3 0.3 RG 2 w 40 60 m 240 60 l S");
+    let page_2_content = format!(
+        "0.2 0.3 0.6 rg {} {} 140 48 re f 0.8 0.2 0.2 RG 3 w {} {} m {} {} l S",
+        40.0 + shift_pt * 0.75,
+        120.0 + shift_pt,
+        40.0 + shift_pt * 0.75,
+        110.0 + shift_pt,
+        180.0 + shift_pt * 0.75,
+        178.0 + shift_pt,
+    );
+    let page_2 = stream_object(page_2_content.as_bytes());
+    assemble_pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 320] /Resources << >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 320] /Resources << >> /Contents 6 0 R >>"
+            .to_vec(),
+        page_1,
+        page_2,
+    ])
+}
+
+fn build_traversal_docx() -> HotspotResult<Vec<u8>> {
+    let cursor = io::Cursor::new(Vec::new());
+    let mut zip = ZipWriter::new(cursor);
+    let options = SimpleFileOptions::default();
+    zip.start_file("[Content_Types].xml", options)
+        .map_err(hotspot_error)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+    )
+    .map_err(hotspot_error)?;
+    zip.start_file("_rels/.rels", options)
+        .map_err(hotspot_error)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    )
+    .map_err(hotspot_error)?;
+    zip.start_file("word/document.xml", options)
+        .map_err(hotspot_error)?;
+    zip.write_all(
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>body</w:t></w:r></w:p></w:body></w:document>"#,
+    )
+    .map_err(hotspot_error)?;
+    zip.start_file("../evil.xml", options)
+        .map_err(hotspot_error)?;
+    zip.write_all(b"<evil/>").map_err(hotspot_error)?;
+    zip.finish()
+        .map(|cursor| cursor.into_inner())
+        .map_err(hotspot_error)
+}
+
+fn build_resolve_multipage_document(page_count: u32) -> HotspotResult<Document> {
+    let digest = "5".repeat(64);
+    let mut pages = Vec::with_capacity(usize::try_from(page_count).map_err(hotspot_error)?);
+    let mut blocks = Vec::new();
+    let mut order = 1_u32;
+    for page in 1..=page_count {
+        let mut block_ids = Vec::with_capacity(5);
+        for slot in 0..5_u32 {
+            let path = format!("/body/p[{page}]/s[{slot}]");
+            let id = ObjectId::new("p", &digest, &path).map_err(hotspot_error)?;
+            let text = match slot {
+                0 => format!("regional ledger balance overview page {page}"),
+                1 => format!("quarterly ledger audit statement page {page}"),
+                2 => format!("regional depot balance summary page {page}"),
+                3 => format!("operational inventory notes page {page}"),
+                _ => format!("archive appendix record page {page}"),
+            };
+            blocks.push(paragraph_block(
+                id,
+                page,
+                order,
+                40.0 + f32::from(slot as u16) * 28.0,
+                &path,
+                &text,
+            )?);
+            block_ids.push(id);
+            order = order.saturating_add(1);
+        }
+        pages.push(Page {
+            number: page,
+            width_pt: 595.0,
+            height_pt: 842.0,
+            rotation: 0,
+            user_unit: 1.0,
+            section_index: Some(1),
+            block_ids,
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        });
+    }
+    wrap_multipage_document("resolve_multi", digest, pages, blocks)
+}
+
+fn build_spatial_dql_document(page_count: u32) -> HotspotResult<Document> {
+    let digest = "6".repeat(64);
+    let mut pages = Vec::with_capacity(usize::try_from(page_count).map_err(hotspot_error)?);
+    let mut blocks = Vec::new();
+    let mut order = 1_u32;
+    for page in 1..=page_count {
+        let mut block_ids = Vec::with_capacity(4);
+        let tbl_path = format!("/body/tbl[{page}]");
+        let tbl_id = ObjectId::new("tbl", &digest, &tbl_path).map_err(hotspot_error)?;
+        let cell_0 = TableCell {
+            id: ObjectId::new("cell", &digest, &format!("{tbl_path}/r0c0"))
+                .map_err(hotspot_error)?,
+            row: 0,
+            column: 0,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(50.0, 100.0, 200.0, 130.0).map_err(hotspot_error)?),
+            page: Some(page),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: format!("ledger total page {page}"),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("{tbl_path}/r0c0")),
+        };
+        let cell_1 = TableCell {
+            id: ObjectId::new("cell", &digest, &format!("{tbl_path}/r0c1"))
+                .map_err(hotspot_error)?,
+            row: 0,
+            column: 1,
+            row_span: 1,
+            column_span: 1,
+            bbox: Some(Rect::new(200.0, 100.0, 350.0, 130.0).map_err(hotspot_error)?),
+            page: Some(page),
+            continuations: Vec::new(),
+            format: Default::default(),
+            text: format!("region west page {page}"),
+            blocks: Vec::new(),
+            source: SourceSpan::new(format!("{tbl_path}/r0c1")),
+        };
+        blocks.push(Block {
+            id: tbl_id,
+            kind: BlockKind::Table,
+            page: Some(page),
+            bbox: Some(Rect::new(50.0, 100.0, 350.0, 130.0).map_err(hotspot_error)?),
+            z_index: 0,
+            reading_order: order,
+            source: SourceSpan::new(tbl_path),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Table(TableBlock {
+                rows: 1,
+                columns: 2,
+                header_rows: 1,
+                cells: vec![cell_0, cell_1],
+                column_widths_pt: None,
+                row_heights_pt: Vec::new(),
+                cant_split_rows: Vec::new(),
+                detector: None,
+            }),
+        });
+        block_ids.push(tbl_id);
+        order = order.saturating_add(1);
+
+        let overlap_path = format!("/body/p[{page}]/overlap");
+        let overlap_id = ObjectId::new("p", &digest, &overlap_path).map_err(hotspot_error)?;
+        blocks.push(Block {
+            id: overlap_id,
+            kind: BlockKind::Paragraph,
+            page: Some(page),
+            bbox: Some(Rect::new(60.0, 105.0, 190.0, 125.0).map_err(hotspot_error)?),
+            z_index: 1,
+            reading_order: order,
+            source: SourceSpan::new(overlap_path),
+            confidence: 1.0,
+            flags: LayoutFlags::default(),
+            format: Default::default(),
+            continuations: Vec::new(),
+            inline_runs: Vec::new(),
+            content: BlockContent::Paragraph(ParagraphBlock {
+                text: format!("overlay annotation page {page}"),
+                style_id: None,
+            }),
+        });
+        block_ids.push(overlap_id);
+        order = order.saturating_add(1);
+
+        let summary_path = format!("/body/p[{page}]/summary");
+        let summary_id = ObjectId::new("p", &digest, &summary_path).map_err(hotspot_error)?;
+        blocks.push(paragraph_block(
+            summary_id,
+            page,
+            order,
+            200.0,
+            &summary_path,
+            &format!("summary report page {page}"),
+        )?);
+        block_ids.push(summary_id);
+        order = order.saturating_add(1);
+
+        let excluded_path = format!("/body/p[{page}]/excluded");
+        let excluded_id = ObjectId::new("p", &digest, &excluded_path).map_err(hotspot_error)?;
+        blocks.push(paragraph_block(
+            excluded_id,
+            page,
+            order,
+            240.0,
+            &excluded_path,
+            &format!("summary excluded page {page}"),
+        )?);
+        block_ids.push(excluded_id);
+        order = order.saturating_add(1);
+
+        pages.push(Page {
+            number: page,
+            width_pt: 595.0,
+            height_pt: 842.0,
+            rotation: 0,
+            user_unit: 1.0,
+            section_index: Some(1),
+            block_ids,
+            continued_block_ids: Vec::new(),
+            overlays: Vec::new(),
+        });
+    }
+    wrap_multipage_document("dql_multi", digest, pages, blocks)
+}
+
+fn wrap_multipage_document(
+    name: &str,
+    digest: String,
+    pages: Vec<Page>,
+    blocks: Vec<Block>,
+) -> HotspotResult<Document> {
+    let last_block_id = blocks
+        .last()
+        .map(|block| block.id)
+        .ok_or_else(|| HotspotError("multipage document has no blocks".to_owned()))?;
+    Ok(Document {
+        version: IrVersion::current(),
+        id: format!("doc_{name}"),
+        sha256: digest.clone(),
+        format: DocumentFormat::Docx,
+        size_bytes: 1,
+        metadata: DocumentMetadata::default(),
+        styles: Vec::new(),
+        sections: vec![Section {
+            id: ObjectId::new("sec", &digest, "/body/sect[1]").map_err(hotspot_error)?,
+            section_index: 1,
+            page_width_pt: Some(595.0),
+            page_height_pt: Some(842.0),
+            margin_top_pt: Some(72.0),
+            margin_right_pt: Some(72.0),
+            margin_bottom_pt: Some(72.0),
+            margin_left_pt: Some(72.0),
+            header_text: None,
+            footer_text: None,
+            start: Default::default(),
+            title_page: false,
+            even_and_odd_headers: false,
+            header_distance_pt: None,
+            footer_distance_pt: None,
+            columns: 1,
+            column_spacing_pt: None,
+            column_widths_pt: None,
+            column_spacings_pt: None,
+            gutter_pt: 0.0,
+            page_number_start: None,
+            page_number_format: None,
+            headers_footers: Vec::new(),
+            last_block_id: Some(last_block_id),
+        }],
+        pages,
+        blocks,
+        resources: Vec::new(),
+        links: Vec::new(),
+        comments: Vec::new(),
+        tracked_changes: TrackedChanges::default(),
+        warnings: Vec::new(),
+        outlines: Vec::new(),
+        page_labels: Vec::new(),
+        structure_tree: Vec::new(),
+        form_fields: Vec::new(),
+        xmp_metadata: None,
+        attachments: Vec::new(),
+        bookmarks: Vec::new(),
+        font_table: Vec::new(),
+        custom_xml_parts: Vec::new(),
+    })
 }
 
 fn paged_document(page_count: u32) -> HotspotResult<Document> {
@@ -740,6 +1297,60 @@ fn build_semantic_diff_pair() -> HotspotResult<(Document, Document)> {
             "after",
             format!("summary record-{index:04} approved balance totals for quarter close"),
         )?;
+    }
+
+    for group in 0..10_usize {
+        let heading = format!("regional ledger section-{group:02}");
+        for _ in 0..2 {
+            let index = before_blocks.len() + 1;
+            let path = format!("/before/h[{index}]");
+            let order = u32::try_from(index)
+                .map_err(|_| HotspotError("side document heading order overflow".to_owned()))?;
+            before_blocks.push(Block {
+                id: ObjectId::new("h", &before_digest, &path).map_err(hotspot_error)?,
+                kind: BlockKind::Heading,
+                page: Some(1),
+                bbox: Some(Rect::new(50.0, 10.0, 500.0, 26.0).map_err(hotspot_error)?),
+                z_index: 0,
+                reading_order: order,
+                source: SourceSpan::new(path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Heading(HeadingBlock {
+                    level: 2,
+                    text: heading.clone(),
+                    style_id: None,
+                }),
+            });
+        }
+        for _ in 0..3 {
+            let index = after_blocks.len() + 1;
+            let path = format!("/after/h[{index}]");
+            let order = u32::try_from(index)
+                .map_err(|_| HotspotError("side document heading order overflow".to_owned()))?;
+            after_blocks.push(Block {
+                id: ObjectId::new("h", &after_digest, &path).map_err(hotspot_error)?,
+                kind: BlockKind::Heading,
+                page: Some(1),
+                bbox: Some(Rect::new(50.0, 10.0, 500.0, 26.0).map_err(hotspot_error)?),
+                z_index: 0,
+                reading_order: order,
+                source: SourceSpan::new(path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Heading(HeadingBlock {
+                    level: 2,
+                    text: heading.clone(),
+                    style_id: None,
+                }),
+            });
+        }
     }
 
     for group in 0..10_usize {
@@ -1103,9 +1714,21 @@ fn ruled_table_input(
             y1: 380.0,
         });
     }
+    let mut extra_index = 0_u32;
     while rulings.len() < target_rulings {
-        let index = rulings.len() % 34;
-        rulings.push(rulings[index].clone());
+        let col = extra_index % 100;
+        let row = extra_index / 100;
+        let x0 = 420.0 + coordinate(col)? * 6.0;
+        let y0 = 20.0 + coordinate(row)? * 6.0;
+        rulings.push(RulingSegment {
+            x0,
+            y0,
+            x1: x0 + 2.0,
+            y1: y0,
+        });
+        extra_index = extra_index
+            .checked_add(1)
+            .ok_or_else(|| HotspotError("ruling segment index overflow".to_owned()))?;
     }
     if rulings.len() != target_rulings {
         return Err(HotspotError("ruling scale construction failed".to_owned()));
@@ -1132,9 +1755,18 @@ fn ruled_table_input(
 }
 
 fn unruled_table_input(target_spans: usize) -> HotspotResult<Vec<TextSpanItem>> {
-    let columns = 20_u32;
-    let column_count = usize::try_from(columns)
-        .map_err(|_| HotspotError("unruled table column conversion failed".to_owned()))?;
+    const COLUMN_WIDTHS: [f32; 20] = [
+        38.0, 62.0, 46.0, 84.0, 52.0, 70.0, 40.0, 58.0, 92.0, 44.0, 66.0, 48.0, 76.0, 54.0, 60.0,
+        42.0, 80.0, 50.0, 64.0, 48.0,
+    ];
+    const COLUMN_GAPS: [f32; 20] = [
+        10.0, 14.0, 8.0, 16.0, 12.0, 18.0, 9.0, 15.0, 11.0, 13.0, 17.0, 10.0, 14.0, 12.0, 16.0,
+        9.0, 15.0, 11.0, 13.0, 10.0,
+    ];
+    const ROW_STEPS: [f32; 5] = [11.0, 13.5, 16.0, 12.0, 14.5];
+    const FONT_SIZES: [f32; 4] = [7.0, 8.0, 8.5, 7.5];
+
+    let column_count = COLUMN_WIDTHS.len();
     let row_count = target_spans / column_count;
     let rows = u32::try_from(row_count)
         .map_err(|_| HotspotError("unruled table scale conversion failed".to_owned()))?;
@@ -1143,18 +1775,36 @@ fn unruled_table_input(target_spans: usize) -> HotspotResult<Vec<TextSpanItem>> 
             "unruled table scale is not rectangular".to_owned(),
         ));
     }
+    let mut column_starts = [0.0_f32; 20];
+    let mut cursor_x = 12.0_f32;
+    for col in 0..column_count {
+        column_starts[col] = cursor_x;
+        cursor_x += COLUMN_WIDTHS[col] + COLUMN_GAPS[col];
+    }
     let mut spans = Vec::with_capacity(target_spans);
+    let mut y0 = 12.0_f32;
     for row in 0..rows {
-        for column in 0..columns {
-            let x0 = 10.0 + coordinate(column)? * 50.0;
-            let y0 = 10.0 + coordinate(row)? * 12.0;
+        let row_index = usize::try_from(row)
+            .map_err(|_| HotspotError("unruled row index overflow".to_owned()))?;
+        let font_size = FONT_SIZES[row_index % FONT_SIZES.len()];
+        let bold = row % 25 == 0;
+        for (column, &width) in COLUMN_WIDTHS.iter().enumerate() {
+            let x0 = column_starts[column];
+            let trimmed_width = (width - ((row_index + column) % 3) as f32 * 4.0).max(16.0);
+            let text = match column % 3 {
+                0 => format!("item {row:03}"),
+                1 => format!("north depot {row:03}"),
+                _ => format!("r{row:03} c{column:02}"),
+            };
             spans.push(TextSpanItem {
-                text: format!("r{row:03}c{column:02}"),
-                bbox: Rect::new(x0, y0, x0 + 42.0, y0 + 8.0).map_err(hotspot_error)?,
-                font_size: 8.0,
-                bold: false,
+                text,
+                bbox: Rect::new(x0, y0, x0 + trimmed_width, y0 + font_size)
+                    .map_err(hotspot_error)?,
+                font_size,
+                bold,
             });
         }
+        y0 += ROW_STEPS[row_index % ROW_STEPS.len()];
     }
     Ok(spans)
 }
@@ -1246,16 +1896,17 @@ fn build_vector_pdf() -> HotspotResult<Vec<u8>> {
             30.0 + offset
         ));
     }
-    content.push_str("BT /F1 8 Tf 20 100 Td ");
-    for _ in 0..2_048 {
-        content.push_str("(A) Tj 1 0 Td ");
+    for index in 0..256_u32 {
+        let x = 20.0 + coordinate(index % 32)? * 5.0;
+        let y = 20.0 + coordinate(index / 32)? * 20.0;
+        content.push_str(&format!("{x} {y} 3 14 re f "));
     }
-    content.push_str("ET Q");
+    content.push('Q');
     assemble_pdf(vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 220] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 220] /Resources << >> /Contents 4 0 R >>"
+            .to_vec(),
         stream_object(content.as_bytes()),
     ])
 }
@@ -1348,7 +1999,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(names, sorted);
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 16);
     }
 
     #[test]
@@ -1376,7 +2027,80 @@ mod tests {
         assert_eq!(laid_out.document.blocks.len(), 17);
         let (spans, rulings) = ruled_table_input(100)?;
         assert_eq!(rulings.len(), 100);
-        assert_eq!(detect_tables(1, &spans, &rulings, 400.0, 400.0)?.len(), 1);
+        assert_eq!(
+            detect_tables(1, &spans, &rulings, RULING_PAGE_WIDTH, RULING_PAGE_HEIGHT)?.len(),
+            1
+        );
+        let unique_rulings: std::collections::BTreeSet<_> = rulings
+            .iter()
+            .map(|r| {
+                (
+                    r.x0.to_bits(),
+                    r.y0.to_bits(),
+                    r.x1.to_bits(),
+                    r.y1.to_bits(),
+                )
+            })
+            .collect();
+        assert_eq!(unique_rulings.len(), rulings.len());
+        let unruled = unruled_table_input(100)?;
+        assert_eq!(unruled.len(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn added_hotspot_cases_produce_expected_evidence() -> Result<(), Box<dyn std::error::Error>> {
+        let mut visual = prepare_diff_visual_dirty_rects()?;
+        let visual_measurement = visual.measure()?;
+        let visual_value: serde_json::Value = serde_json::from_slice(&visual_measurement.result)?;
+        assert!(visual_value["layout_changed_pages"].as_u64().unwrap_or(0) > 0);
+
+        let mut hostile = prepare_hostile_defense_suite()?;
+        let hostile_measurement = hostile.measure()?;
+        let hostile_value: serde_json::Value = serde_json::from_slice(&hostile_measurement.result)?;
+        assert_eq!(hostile_value["traversal_rejected"].as_bool(), Some(true));
+        assert_eq!(
+            hostile_value["malformed_pdf_rejected"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(hostile_value["deep_dql_rejected"].as_bool(), Some(true));
+        assert_eq!(
+            hostile_value["invalid_regex_rejected"].as_bool(),
+            Some(true)
+        );
+
+        let mut resolved = prepare_resolve_ranked_multipage()?;
+        let resolve_measurement = resolved.measure()?;
+        let resolve_value: serde_json::Value = serde_json::from_slice(&resolve_measurement.result)?;
+        assert!(
+            resolve_value["candidates"]
+                .as_array()
+                .is_some_and(|items| items.len() >= 2)
+        );
+
+        let mut dql = prepare_spatial_dql_multipage()?;
+        let dql_measurement = dql.measure()?;
+        let dql_value: serde_json::Value = serde_json::from_slice(&dql_measurement.result)?;
+        assert!(dql_value["total_matches"].as_u64().unwrap_or(0) > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn full_ruled_table_input_has_ten_thousand_distinct_segments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_, rulings) = ruled_table_input(TABLE_RULING_SCALE)?;
+        let unique: std::collections::BTreeSet<_> = rulings
+            .iter()
+            .map(|r| {
+                (
+                    r.x0.to_bits(),
+                    r.y0.to_bits(),
+                    r.x1.to_bits(),
+                    r.y1.to_bits(),
+                )
+            })
+            .collect();
+        assert_eq!(unique.len(), TABLE_RULING_SCALE);
         Ok(())
     }
 
@@ -1392,6 +2116,13 @@ mod tests {
                 .is_some_and(|items| !items.is_empty())
         );
         assert!(value["lineage_ambiguous"].as_u64().unwrap_or(0) > 0);
+        assert!(value["lineage"].as_array().is_some_and(|items| {
+            items.iter().any(|record| {
+                record["candidates"]
+                    .as_array()
+                    .is_some_and(|candidates| candidates.len() >= 2)
+            })
+        }));
         assert!(value["paragraphs"]["moved"].as_u64().unwrap_or(0) > 0);
         assert!(value["paragraphs"]["modified"].as_u64().unwrap_or(0) > 0);
         assert!(value["tables"]["modified"].as_u64().unwrap_or(0) > 0);

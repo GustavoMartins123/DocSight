@@ -59,8 +59,6 @@ impl MetricOutcome {
         }
     }
 
-    /// Failures against engine invariants, declared corpus expectations or reviewed ground
-    /// truth fail the measurement; drift from an unreviewed proposal is reported only.
     pub fn blocking_failure(&self) -> bool {
         self.status == "failed" && self.basis != "unreviewed-proposal"
     }

@@ -36,9 +36,6 @@ pub struct Comparison {
     pub passed: bool,
 }
 
-/// Compares two measurements of the same documents. A metric that passed and now fails or
-/// is no longer measured, a document that started failing to measure, and a document that
-/// disappeared are regressions; the reverse transitions are improvements.
 pub fn compare(baseline: &QualityReport, candidate: &QualityReport) -> Result<Comparison> {
     validate_report(baseline)?;
     validate_report(candidate)?;

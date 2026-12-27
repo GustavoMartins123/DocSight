@@ -1,10 +1,16 @@
+mod alloc_stats;
 mod hotspots;
 
-use docsight_core::{Document, DocumentFormat, DocumentSource};
+use docsight_core::{
+    Document, DocumentFormat, DocumentSource, PressureProbe, SystemMemorySnapshot,
+};
 use docsight_layout::layout_docx;
 use docsight_ooxml::parse_docx;
 use docsight_pdf::PdfDocument;
-use docsight_render::{RenderRequest, RenderTarget, render_document};
+use docsight_render::{
+    DEFAULT_BAND_HEIGHT, PreparedDocument, RenderRequest, RenderTarget, render_prepared_bands,
+    render_prepared_to_writer,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -12,12 +18,11 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use xtask::tooling::memory::{
+    OsPressureProbe, read_self_peak_memory, supports_peak_memory, wait_with_output_and_peak_memory,
+};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -25,12 +30,36 @@ type TaskResult<T> = Result<T, Box<dyn Error>>;
 
 const REPORT_SCHEMA: &str = "docsight.performance-report/v1";
 const BUDGET_SCHEMA: &str = "docsight.performance-budgets/v1";
+const RSS_LARGE_REPORT_SCHEMA: &str = "docsight.rss-large-report/v1";
+const RSS_LARGE_DEFAULT_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+const RSS_LARGE_PDF_PAGES: usize = 500;
+const RSS_LARGE_CANVAS_PT: u32 = 10_000;
+const RSS_LARGE_EXPECTED_RGB_BYTES: u64 = 10_000_u64 * 10_000_u64 * 3_u64;
 const DEFAULT_ITERATIONS: u32 = 3;
+
+struct CountingWriter(u64);
+
+impl IoWrite for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let len =
+            u64::try_from(buffer.len()).map_err(|_| io::Error::other("write length overflow"))?;
+        self.0 = self
+            .0
+            .checked_add(len)
+            .ok_or_else(|| io::Error::other("counted byte total overflow"))?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum FixtureKind {
     SampleDocx,
     SampleTablesDocx,
+    SampleRenderPdf,
     SyntheticTablePdf,
     UnsupportedBin,
     ReportDocx,
@@ -128,6 +157,12 @@ struct ScenarioBudget {
     maximum_output_size_bytes: u64,
     minimum_objects_per_second: f64,
     minimum_pages_per_second: f64,
+    #[serde(default)]
+    maximum_alloc_count: Option<u64>,
+    #[serde(default)]
+    maximum_total_allocated_bytes: Option<u64>,
+    #[serde(default)]
+    maximum_peak_live_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +187,8 @@ struct WorkerMetrics {
     pages: u64,
     objects: u64,
     peak_memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocations: Option<alloc_stats::AllocSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -174,6 +211,52 @@ struct ScenarioReport {
     objects: u64,
     objects_per_second: f64,
     pages_per_second: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocations: Option<alloc_stats::AllocSnapshot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RssLargeWorkerMetrics {
+    workload: String,
+    pages: u64,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    output_bytes: u64,
+    elapsed_ms: f64,
+    peak_memory_bytes: u64,
+    memory_before: Option<SystemMemorySnapshot>,
+    memory_after: Option<SystemMemorySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocations: Option<alloc_stats::AllocSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RssLargeWorkloadReport {
+    workload: String,
+    pages: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width_px: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height_px: Option<u32>,
+    output_bytes: u64,
+    elapsed_ms: f64,
+    peak_memory_bytes: u64,
+    max_peak_memory_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_before: Option<SystemMemorySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_after: Option<SystemMemorySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allocations: Option<alloc_stats::AllocSnapshot>,
+}
+
+#[derive(Debug, Serialize)]
+struct RssLargeReport {
+    schema: &'static str,
+    engine: &'static str,
+    host: HostEnvironment,
+    workloads: Vec<RssLargeWorkloadReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -221,6 +304,8 @@ fn run() -> TaskResult<()> {
                 run_operation_command(rest[1..].to_vec())
             } else if rest.first().is_some_and(|command| command == "hotspots") {
                 hotspots::run(rest[1..].to_vec())
+            } else if rest.first().is_some_and(|command| command == "rss-large") {
+                run_rss_large_command(rest[1..].to_vec())
             } else {
                 run_benchmark_command(rest)
             }
@@ -232,14 +317,27 @@ fn run() -> TaskResult<()> {
             if arguments.next().is_some() {
                 return Err(failure("benchmark worker received unexpected arguments"));
             }
+            alloc_stats::reset();
             let mut metrics = measure_document(Path::new(&path))?;
-            metrics.peak_memory_bytes = read_peak_memory(std::process::id())?;
+            metrics.allocations = alloc_stats::snapshot();
+            metrics.peak_memory_bytes = read_self_peak_memory()?;
+            serde_json::to_writer(io::stdout().lock(), &metrics)?;
+            Ok(())
+        }
+        Some("__rss-large-worker") => {
+            let workload = arguments
+                .next()
+                .ok_or_else(|| failure("rss-large worker requires a workload name"))?;
+            if arguments.next().is_some() {
+                return Err(failure("rss-large worker received unexpected arguments"));
+            }
+            let metrics = measure_rss_large_workload(&workload)?;
             serde_json::to_writer(io::stdout().lock(), &metrics)?;
             Ok(())
         }
         Some(command) => Err(failure(format!("unknown xtask command: {command}"))),
         None => Err(failure(
-            "usage: cargo run --locked --release -p xtask --bin xtask -- benchmark [--check] [--budgets PATH] [--output PATH] | benchmark operations [--check] [--iterations N] [--output PATH] | benchmark hotspots [--iterations N] [--output PATH]",
+            "usage: cargo run --locked --release -p xtask --bin xtask -- benchmark [--check] [--budgets PATH] [--output PATH] | benchmark operations [--check] [--iterations N] [--output PATH] | benchmark hotspots [--iterations N] [--output PATH] | benchmark rss-large [--check] [--output PATH]",
         )),
     }
 }
@@ -322,11 +420,11 @@ fn run_benchmark_command(arguments: Vec<String>) -> TaskResult<()> {
 }
 
 fn ensure_supported_host() -> TaskResult<()> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if supports_peak_memory() {
         Ok(())
     } else {
         Err(failure(
-            "the canonical performance benchmark requires Linux x86_64 for comparable peak-memory readings",
+            "peak-memory measurement requires Windows, Linux, or macOS",
         ))
     }
 }
@@ -369,6 +467,23 @@ fn validate_budgets(budgets: &PerformanceBudgets) -> TaskResult<()> {
             "performance budgets must contain every scenario exactly once",
         ));
     }
+    for scenario in &budgets.scenarios {
+        for (label, value) in [
+            ("maximum_alloc_count", scenario.maximum_alloc_count),
+            (
+                "maximum_total_allocated_bytes",
+                scenario.maximum_total_allocated_bytes,
+            ),
+            ("maximum_peak_live_bytes", scenario.maximum_peak_live_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(failure(format!(
+                    "{}.{label} must be positive when configured",
+                    scenario.name
+                )));
+            }
+        }
+    }
     for growth in &budgets.growth_limits {
         if !actual.contains(growth.baseline.as_str()) || !actual.contains(growth.scaled.as_str()) {
             return Err(failure(format!(
@@ -395,6 +510,7 @@ fn prepare_fixtures() -> TaskResult<PreparedFixtures> {
         let path = match scenario.fixture {
             FixtureKind::SampleDocx => root.join("fixtures/validation/sample_headings.docx"),
             FixtureKind::SampleTablesDocx => root.join("fixtures/validation/sample_tables.docx"),
+            FixtureKind::SampleRenderPdf => root.join("fixtures/validation/sample_render.pdf"),
             FixtureKind::SyntheticTablePdf => root.join("fixtures/validation/synthetic_table.pdf"),
             FixtureKind::UnsupportedBin => root.join("fixtures/validation/unsupported.bin"),
             FixtureKind::ReportDocx => root.join("fixtures/validation/sample_report.docx"),
@@ -451,12 +567,21 @@ fn measure_scenario(
             || sample.metrics.layout_time_ns.is_some() != first.metrics.layout_time_ns.is_some()
             || sample.metrics.normalize_time_ns.is_some()
                 != first.metrics.normalize_time_ns.is_some()
+            || sample.metrics.allocations.is_some() != first.metrics.allocations.is_some()
         {
             return Err(failure(format!(
                 "benchmark scenario produced inconsistent results: {}",
                 definition.name
             )));
         }
+    }
+    let allocations =
+        aggregate_allocations(samples.iter().map(|sample| sample.metrics.allocations));
+    if alloc_stats::is_enabled() && allocations.is_none() {
+        return Err(failure(format!(
+            "allocation telemetry was not produced for {}",
+            definition.name
+        )));
     }
     let parse_time_ns = median(samples.iter().map(|sample| sample.metrics.parse_time_ns))?;
     let layout_time_ns =
@@ -495,27 +620,43 @@ fn measure_scenario(
         objects: first.metrics.objects,
         objects_per_second: rate(first.metrics.objects, processing_time_ns),
         pages_per_second: rate(first.metrics.pages, processing_time_ns),
+        allocations,
     })
+}
+
+fn aggregate_allocations(
+    snapshots: impl Iterator<Item = Option<alloc_stats::AllocSnapshot>>,
+) -> Option<alloc_stats::AllocSnapshot> {
+    let mut combined: Option<alloc_stats::AllocSnapshot> = None;
+    for snapshot in snapshots {
+        let item = snapshot?;
+        combined = Some(match combined {
+            None => item,
+            Some(current) => alloc_stats::AllocSnapshot {
+                alloc_count: current.alloc_count.max(item.alloc_count),
+                realloc_count: current.realloc_count.max(item.realloc_count),
+                dealloc_count: current.dealloc_count.max(item.dealloc_count),
+                total_allocated_bytes: current
+                    .total_allocated_bytes
+                    .max(item.total_allocated_bytes),
+                live_bytes: current.live_bytes.max(item.live_bytes),
+                peak_live_bytes: current.peak_live_bytes.max(item.peak_live_bytes),
+            },
+        });
+    }
+    combined
 }
 
 fn run_worker(executable: &Path, path: &Path) -> TaskResult<WorkerSample> {
     let started = Instant::now();
-    let mut child = Command::new(executable)
+    let child = Command::new(executable)
         .arg("__benchmark-worker")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut peak_memory_bytes = 0;
-    loop {
-        peak_memory_bytes = peak_memory_bytes.max(read_peak_memory(child.id())?);
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let output = child.wait_with_output()?;
+    let (output, observed_peak_memory_bytes) = wait_with_output_and_peak_memory(child)?;
     let wall_time_ns = duration_ns(started.elapsed())?;
     if !output.status.success() {
         return Err(failure(format!(
@@ -525,7 +666,7 @@ fn run_worker(executable: &Path, path: &Path) -> TaskResult<WorkerSample> {
         )));
     }
     let metrics: WorkerMetrics = serde_json::from_slice(&output.stdout)?;
-    let peak_memory_bytes = peak_memory_bytes.max(metrics.peak_memory_bytes);
+    let peak_memory_bytes = observed_peak_memory_bytes.max(metrics.peak_memory_bytes);
     if peak_memory_bytes == 0 {
         return Err(failure(format!(
             "peak memory could not be measured for {}",
@@ -539,34 +680,203 @@ fn run_worker(executable: &Path, path: &Path) -> TaskResult<WorkerSample> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn read_peak_memory(process_id: u32) -> TaskResult<u64> {
-    let path = PathBuf::from(format!("/proc/{process_id}/status"));
-    let status = match std::fs::read_to_string(path) {
-        Ok(status) => status,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
+fn run_rss_large_command(arguments: Vec<String>) -> TaskResult<()> {
+    let mut check = false;
+    let mut output_path = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--check" => check = true,
+            "--output" => {
+                index += 1;
+                output_path = Some(PathBuf::from(
+                    arguments
+                        .get(index)
+                        .ok_or_else(|| failure("--output requires a path"))?,
+                ));
+            }
+            argument => {
+                return Err(failure(format!("unknown rss-large argument: {argument}")));
+            }
+        }
+        index += 1;
+    }
+    ensure_supported_host()?;
+    let executable = std::env::current_exe()?;
+    let mut workloads = Vec::with_capacity(2);
+    for workload in ["pdf_500_pages", "raster_banded_100mp"] {
+        let child = Command::new(&executable)
+            .arg("__rss-large-worker")
+            .arg(workload)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (output, observed_peak_memory_bytes) = wait_with_output_and_peak_memory(child)?;
+        if !output.status.success() {
+            return Err(failure(format!(
+                "rss-large worker failed for {workload}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let metrics: RssLargeWorkerMetrics = serde_json::from_slice(&output.stdout)?;
+        if alloc_stats::is_enabled() && metrics.allocations.is_none() {
+            return Err(failure(format!(
+                "allocation telemetry was not produced for {workload}"
+            )));
+        }
+        let peak_memory_bytes = observed_peak_memory_bytes.max(metrics.peak_memory_bytes);
+        if peak_memory_bytes == 0 {
+            return Err(failure(format!(
+                "peak memory could not be measured for {workload}"
+            )));
+        }
+        workloads.push(RssLargeWorkloadReport {
+            workload: metrics.workload,
+            pages: metrics.pages,
+            width_px: metrics.width_px,
+            height_px: metrics.height_px,
+            output_bytes: metrics.output_bytes,
+            elapsed_ms: metrics.elapsed_ms,
+            peak_memory_bytes,
+            max_peak_memory_bytes: RSS_LARGE_DEFAULT_BUDGET_BYTES,
+            memory_before: metrics.memory_before,
+            memory_after: metrics.memory_after,
+            allocations: metrics.allocations,
+        });
+    }
+    let report = RssLargeReport {
+        schema: RSS_LARGE_REPORT_SCHEMA,
+        engine: env!("CARGO_PKG_VERSION"),
+        host: HostEnvironment {
+            os: std::env::consts::OS,
+            architecture: std::env::consts::ARCH,
+            profile: "release",
+        },
+        workloads,
     };
-    for field in ["VmHWM:", "VmRSS:"] {
-        if let Some(line) = status.lines().find(|line| line.starts_with(field)) {
-            let kibibytes = line
-                .split_ascii_whitespace()
-                .nth(1)
-                .ok_or_else(|| failure(format!("invalid {field} value")))?
-                .parse::<u64>()?;
-            return kibibytes
-                .checked_mul(1_024)
-                .ok_or_else(|| failure("peak-memory byte count overflow"));
+    let encoded = serde_json::to_vec_pretty(&report)?;
+    if let Some(path) = output_path {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &encoded)?;
+    }
+    io::stdout().lock().write_all(&encoded)?;
+    io::stdout().lock().write_all(b"\n")?;
+    if check {
+        let mut violations = Vec::new();
+        for item in &report.workloads {
+            check_maximum(
+                &mut violations,
+                &item.workload,
+                "peak_memory_bytes",
+                item.peak_memory_bytes as f64,
+                item.max_peak_memory_bytes as f64,
+            );
+        }
+        if !violations.is_empty() {
+            return Err(failure(format!(
+                "rss-large budget violations:\n{}",
+                violations.join("\n")
+            )));
         }
     }
-    Ok(0)
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn read_peak_memory(_process_id: u32) -> TaskResult<u64> {
-    Err(failure(
-        "peak-memory measurement is only supported by the Linux benchmark runner",
-    ))
+fn measure_rss_large_workload(workload: &str) -> TaskResult<RssLargeWorkerMetrics> {
+    let probe = OsPressureProbe::new();
+    let directory = tempfile::tempdir()?;
+    match workload {
+        "pdf_500_pages" => {
+            let path = directory.path().join("pdf-500-pages.pdf");
+            std::fs::write(&path, build_multipage_pdf(RSS_LARGE_PDF_PAGES)?)?;
+            let memory_before = probe.memory_snapshot();
+            alloc_stats::reset();
+            let started = Instant::now();
+            let source = DocumentSource::open(&path)?;
+            let pdf = PdfDocument::open(&source)?;
+            let document = pdf.to_document()?;
+            let mut ir_counter = CountingWriter(0);
+            serde_json::to_writer(&mut ir_counter, &document)?;
+            let elapsed_ms = milliseconds(duration_ns(started.elapsed())?);
+            let allocations = alloc_stats::snapshot();
+            let memory_after = probe.memory_snapshot();
+            let pages = u64::try_from(document.pages.len())?;
+            if pages != u64::try_from(RSS_LARGE_PDF_PAGES)? {
+                return Err(failure(format!(
+                    "pdf_500_pages produced {pages} pages instead of {RSS_LARGE_PDF_PAGES}"
+                )));
+            }
+            Ok(RssLargeWorkerMetrics {
+                workload: workload.to_owned(),
+                pages,
+                width_px: None,
+                height_px: None,
+                output_bytes: ir_counter.0,
+                elapsed_ms,
+                peak_memory_bytes: read_self_peak_memory()?,
+                memory_before,
+                memory_after,
+                allocations,
+            })
+        }
+        "raster_banded_100mp" => {
+            let path = directory.path().join("canvas-100mp.pdf");
+            std::fs::write(
+                &path,
+                build_large_canvas_pdf(RSS_LARGE_CANVAS_PT, RSS_LARGE_CANVAS_PT)?,
+            )?;
+            let memory_before = probe.memory_snapshot();
+            alloc_stats::reset();
+            let started = Instant::now();
+            let source = DocumentSource::open(&path)?;
+            let prepared = PreparedDocument::open(&source, None)?;
+            let mut rgb_counter = CountingWriter(0);
+            let (metadata, _) = render_prepared_bands(
+                &prepared,
+                &RenderRequest {
+                    target: RenderTarget::Page { page: 1 },
+                    dpi: 72,
+                },
+                DEFAULT_BAND_HEIGHT,
+                |_y0, _active_h, band| {
+                    rgb_counter
+                        .write_all(band)
+                        .map_err(|source| docsight_core::DocsightError::Io {
+                            path: path.clone(),
+                            source,
+                        })
+                },
+            )?;
+            let elapsed_ms = milliseconds(duration_ns(started.elapsed())?);
+            let allocations = alloc_stats::snapshot();
+            let memory_after = probe.memory_snapshot();
+            if metadata.width_px != RSS_LARGE_CANVAS_PT
+                || metadata.height_px != RSS_LARGE_CANVAS_PT
+                || rgb_counter.0 != RSS_LARGE_EXPECTED_RGB_BYTES
+            {
+                return Err(failure(format!(
+                    "raster_banded_100mp produced {}x{} ({} bytes) instead of {RSS_LARGE_CANVAS_PT}x{RSS_LARGE_CANVAS_PT} ({RSS_LARGE_EXPECTED_RGB_BYTES} bytes)",
+                    metadata.width_px, metadata.height_px, rgb_counter.0
+                )));
+            }
+            Ok(RssLargeWorkerMetrics {
+                workload: workload.to_owned(),
+                pages: 1,
+                width_px: Some(metadata.width_px),
+                height_px: Some(metadata.height_px),
+                output_bytes: rgb_counter.0,
+                elapsed_ms,
+                peak_memory_bytes: read_self_peak_memory()?,
+                memory_before,
+                memory_after,
+                allocations,
+            })
+        }
+        other => Err(failure(format!("unknown rss-large workload: {other}"))),
+    }
 }
 
 fn measure_document(path: &Path) -> TaskResult<WorkerMetrics> {
@@ -617,16 +927,20 @@ fn finish_measurement(
     normalize_time_ns: Option<u64>,
 ) -> TaskResult<WorkerMetrics> {
     let render_started = Instant::now();
-    let rendered = render_document(
-        source,
+    let prepared = PreparedDocument::open(source, None)?;
+    let (_, _, png_counter) = render_prepared_to_writer(
+        &prepared,
         &RenderRequest {
             target: RenderTarget::Page { page: 1 },
             dpi: 72,
         },
+        CountingWriter(0),
     )?;
     let render_time_ns = duration_ns(render_started.elapsed())?;
-    let ir_size_bytes = u64::try_from(serde_json::to_vec(&document)?.len())?;
-    let png_size_bytes = u64::try_from(rendered.png().len())?;
+    let mut ir_counter = CountingWriter(0);
+    serde_json::to_writer(&mut ir_counter, &document)?;
+    let ir_size_bytes = ir_counter.0;
+    let png_size_bytes = png_counter.0;
     let output_size_bytes = ir_size_bytes
         .checked_add(png_size_bytes)
         .ok_or_else(|| failure("benchmark output byte count overflow"))?;
@@ -642,6 +956,7 @@ fn finish_measurement(
         pages: u64::try_from(document.pages.len())?,
         objects: u64::try_from(document.object_ids()?.len())?,
         peak_memory_bytes: 0,
+        allocations: None,
     })
 }
 
@@ -733,6 +1048,35 @@ fn budget_violations(
             scenario.pages_per_second,
             budget.minimum_pages_per_second,
         );
+        if let Some(allocations) = scenario.allocations {
+            if let Some(maximum) = budget.maximum_alloc_count {
+                check_maximum(
+                    &mut violations,
+                    &budget.name,
+                    "alloc_count",
+                    allocations.alloc_count as f64,
+                    maximum as f64,
+                );
+            }
+            if let Some(maximum) = budget.maximum_total_allocated_bytes {
+                check_maximum(
+                    &mut violations,
+                    &budget.name,
+                    "total_allocated_bytes",
+                    allocations.total_allocated_bytes as f64,
+                    maximum as f64,
+                );
+            }
+            if let Some(maximum) = budget.maximum_peak_live_bytes {
+                check_maximum(
+                    &mut violations,
+                    &budget.name,
+                    "peak_live_bytes",
+                    allocations.peak_live_bytes as f64,
+                    maximum as f64,
+                );
+            }
+        }
     }
     for growth in &budgets.growth_limits {
         let baseline = reports
@@ -1007,7 +1351,7 @@ const OPERATIONS: &[OperationDefinition] = &[
     },
     OperationDefinition {
         name: "render_pdf",
-        fixture: FixtureKind::SyntheticTablePdf,
+        fixture: FixtureKind::SampleRenderPdf,
         reference: None,
         cacheable: false,
         artifact: true,
@@ -1092,6 +1436,7 @@ fn operation_fixture_path(root: &Path, kind: FixtureKind) -> TaskResult<PathBuf>
     let path = match kind {
         FixtureKind::SampleDocx => root.join("fixtures/validation/sample_headings.docx"),
         FixtureKind::SampleTablesDocx => root.join("fixtures/validation/sample_tables.docx"),
+        FixtureKind::SampleRenderPdf => root.join("fixtures/validation/sample_render.pdf"),
         FixtureKind::SyntheticTablePdf => root.join("fixtures/validation/synthetic_table.pdf"),
         FixtureKind::UnsupportedBin => root.join("fixtures/validation/unsupported.bin"),
         FixtureKind::ReportDocx => root.join("fixtures/validation/sample_report.docx"),
@@ -1204,25 +1549,10 @@ fn spawn_operation(binary: &Path, args: &[String], work: &Path) -> TaskResult<Pr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let child_id = child.id();
-    let done = Arc::new(AtomicBool::new(false));
-    let sampler_done = Arc::clone(&done);
-    let sampler = std::thread::spawn(move || {
-        let mut peak_memory_bytes = 0;
-        while !sampler_done.load(Ordering::Relaxed) {
-            if let Ok(peak) = read_peak_memory(child_id) {
-                peak_memory_bytes = peak_memory_bytes.max(peak);
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        peak_memory_bytes
-    });
-    let output = child.wait_with_output()?;
-    done.store(true, Ordering::Relaxed);
-    let peak_memory_bytes = sampler
-        .join()
-        .map_err(|_| failure("peak-memory sampler did not complete"))?;
-    let memory_measured = peak_memory_bytes > 0;
+    let (output, peak_memory_bytes) = wait_with_output_and_peak_memory(child)?;
+    if supports_peak_memory() && peak_memory_bytes == 0 {
+        return Err(failure("operation peak memory could not be measured"));
+    }
     let wall_ns = duration_ns(started.elapsed())?;
     let exit_code = output
         .status
@@ -1233,7 +1563,7 @@ fn spawn_operation(binary: &Path, args: &[String], work: &Path) -> TaskResult<Pr
         stdout: output.stdout,
         stderr: output.stderr,
         exit_code,
-        peak_memory_bytes: memory_measured.then_some(peak_memory_bytes),
+        peak_memory_bytes: (peak_memory_bytes > 0).then_some(peak_memory_bytes),
     })
 }
 
@@ -1295,6 +1625,18 @@ fn measure_operation(inputs: &MeasureInputs<'_>) -> TaskResult<Vec<OperationSamp
                     definition.name
                 )));
             }
+        }
+        let expected_exit = match definition.expectation {
+            OpExpectation::Success => 0,
+            OpExpectation::TypedError { exit, .. } => exit,
+        };
+        if sample.exit_code != expected_exit {
+            return Err(failure(format!(
+                "operation {} in {mode} mode exited {}: {}",
+                definition.name,
+                sample.exit_code,
+                String::from_utf8_lossy(&sample.stderr).trim()
+            )));
         }
         let artifact_sha256 = output
             .as_deref()
@@ -1705,7 +2047,7 @@ fn build_multipage_pdf(pages: usize) -> TaskResult<Vec<u8>> {
     if pages == 0 {
         return Err(failure("generated PDF page count must be positive"));
     }
-    let font_number = pages
+    let image_number = pages
         .checked_add(3)
         .ok_or_else(|| failure("generated PDF object count overflow"))?;
     let content_number = pages
@@ -1721,13 +2063,16 @@ fn build_multipage_pdf(pages: usize) -> TaskResult<Vec<u8>> {
     for _ in 0..pages {
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 {font_number} 0 R >> >> /Contents {content_number} 0 R >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /XObject << /Im1 {image_number} 0 R >> >> /Contents {content_number} 0 R >>"
             )
             .into_bytes(),
         );
     }
-    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-    let content = b"BT /F1 10 Tf 10 20 Td (Performance page) Tj ET";
+    objects.push(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream"
+            .to_vec(),
+    );
+    let content = b"q 120 0 0 40 10 20 cm /Im1 Do Q 0.1 0.1 0.1 RG 1 w 10 15 m 180 15 l S";
     let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
     stream.extend_from_slice(content);
     stream.extend_from_slice(b"\nendstream");
@@ -1762,6 +2107,33 @@ fn build_large_image_pdf(width: u32, height: u32) -> TaskResult<Vec<u8>> {
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
         image,
+        stream,
+    ])
+}
+
+fn build_large_canvas_pdf(width_pt: u32, height_pt: u32) -> TaskResult<Vec<u8>> {
+    let content = format!(
+        "0.2 0.3 0.5 RG 4 w 120 120 {} {} re S 0.85 0.88 0.92 rg 240 {} {} 180 re f 0.15 0.25 0.45 rg 240 {} {} 180 re f 0.25 0.35 0.55 rg 240 240 {} 180 re f 0.7 0.2 0.2 RG 6 w 120 120 m {} {} l S",
+        width_pt.saturating_sub(240),
+        height_pt.saturating_sub(240),
+        height_pt.saturating_sub(420),
+        width_pt.saturating_sub(480),
+        height_pt / 2,
+        width_pt.saturating_sub(480),
+        width_pt.saturating_sub(480),
+        width_pt.saturating_sub(120),
+        height_pt.saturating_sub(120),
+    );
+    let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    stream.extend_from_slice(content.as_bytes());
+    stream.extend_from_slice(b"\nendstream");
+    assemble_pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width_pt} {height_pt}] /Resources << >> /Contents 4 0 R >>"
+        )
+        .into_bytes(),
         stream,
     ])
 }
@@ -1862,6 +2234,67 @@ mod tests {
         let source = DocumentSource::from_bytes(build_docx(5_000)?)?;
         assert_eq!(parse_docx(&source)?.blocks.len(), 5_000);
 
+        let canvas = DocumentSource::from_bytes(super::build_large_canvas_pdf(10_000, 10_000)?)?;
+        assert_eq!(PdfDocument::open(&canvas)?.page_count(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_budgets_are_validated_and_enforced() -> Result<(), Box<dyn std::error::Error>> {
+        let mut budgets: PerformanceBudgets =
+            serde_json::from_str(include_str!("../../benchmarks/ds9-budgets.json"))?;
+        budgets.scenarios[0].maximum_alloc_count = Some(0);
+        assert!(validate_budgets(&budgets).is_err());
+        budgets.scenarios[0].maximum_alloc_count = Some(10);
+        budgets.scenarios[0].maximum_total_allocated_bytes = Some(100);
+        budgets.scenarios[0].maximum_peak_live_bytes = Some(50);
+        validate_budgets(&budgets)?;
+        let report = super::PerformanceReport {
+            schema: super::REPORT_SCHEMA,
+            engine: env!("CARGO_PKG_VERSION"),
+            host: super::HostEnvironment {
+                os: "linux",
+                architecture: "x86_64",
+                profile: "release",
+            },
+            scenarios: budgets
+                .scenarios
+                .iter()
+                .map(|budget| super::ScenarioReport {
+                    name: budget.name.clone(),
+                    document_class: "test".to_owned(),
+                    workload: "test".to_owned(),
+                    iterations: 1,
+                    input_size_bytes: 1,
+                    parse_time_ms: 1.0,
+                    layout_time_ms: Some(1.0),
+                    normalize_time_ms: None,
+                    render_time_ms: 1.0,
+                    wall_time_ms: 1.0,
+                    peak_memory_bytes: 1024,
+                    output_size_bytes: 1,
+                    ir_size_bytes: 1,
+                    png_size_bytes: 0,
+                    pages: budget.minimum_pages,
+                    objects: budget.minimum_objects,
+                    objects_per_second: budget.minimum_objects_per_second + 1.0,
+                    pages_per_second: budget.minimum_pages_per_second + 1.0,
+                    allocations: (budget.name == budgets.scenarios[0].name).then_some(
+                        super::alloc_stats::AllocSnapshot {
+                            alloc_count: 11,
+                            realloc_count: 0,
+                            dealloc_count: 0,
+                            total_allocated_bytes: 101,
+                            live_bytes: 51,
+                            peak_live_bytes: 51,
+                        },
+                    ),
+                })
+                .collect(),
+        };
+        let violations = super::budget_violations(&report, &budgets)?;
+        assert_eq!(violations.len(), 3);
         Ok(())
     }
 

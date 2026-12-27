@@ -16,11 +16,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const OPERATIONS: [&str; 6] = [
+pub const OPERATIONS: [&str; 13] = [
     "capabilities",
     "inspect",
     "overview",
     "text",
+    "tables",
+    "query",
+    "find",
+    "crop",
+    "coverage",
+    "doctor",
+    "explain",
     "render",
     "diff",
 ];
@@ -65,6 +72,7 @@ pub struct CollectOptions {
     pub document: Option<PathBuf>,
     pub reference: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
+    pub args: Vec<String>,
     pub include_document_digest: bool,
 }
 
@@ -262,7 +270,8 @@ fn validate_options(options: &CollectOptions) -> Result<()> {
         "Choose a documented beta operation and experience",
     )?;
     require(
-        options.operation == "capabilities" || options.document.is_some(),
+        matches!(options.operation.as_str(), "capabilities" | "doctor")
+            || options.document.is_some(),
         "BETA_DOCUMENT_REQUIRED",
         "This operation requires an explicitly selected document",
     )?;
@@ -275,10 +284,57 @@ fn validate_options(options: &CollectOptions) -> Result<()> {
         options.operation != "capabilities"
             || (options.document.is_none()
                 && options.password_file.is_none()
+                && options.args.is_empty()
                 && !options.include_document_digest),
         "UNUSED_BETA_INPUT",
-        "Capabilities does not consume document or password inputs",
+        "Capabilities does not consume document, password or operation arguments",
+    )?;
+    require(
+        options.args.len() <= 32
+            && options
+                .args
+                .iter()
+                .all(|arg| !arg.is_empty() && arg.len() <= 1024 && !arg.contains('\0')),
+        "INVALID_BETA_VALUE",
+        "Beta operation arguments must be bounded non-empty strings without NUL bytes",
+    )?;
+    require(
+        !matches!(options.operation.as_str(), "query" | "find" | "explain")
+            || !options.args.is_empty(),
+        "BETA_ARGS_REQUIRED",
+        "Query, find and explain require explicit operation arguments",
     )
+}
+
+fn append_doctor_args(
+    args: &mut Vec<OsString>,
+    document: Option<&Path>,
+    extra: &[String],
+) -> Result<()> {
+    match (document, extra) {
+        (None, extra) => {
+            args.extend(extra.iter().map(OsString::from));
+        }
+        (Some(document), []) => {
+            args.push("fonts".into());
+            args.push(document.canonicalize()?.into_os_string());
+        }
+        (Some(document), [first, rest @ ..]) if first == "fonts" => {
+            args.push("fonts".into());
+            args.push(document.canonicalize()?.into_os_string());
+            args.extend(rest.iter().map(OsString::from));
+        }
+        (Some(document), extra) if extra.first().is_some_and(|arg| arg.starts_with('-')) => {
+            args.push("fonts".into());
+            args.push(document.canonicalize()?.into_os_string());
+            args.extend(extra.iter().map(OsString::from));
+        }
+        (Some(document), extra) => {
+            args.extend(extra.iter().map(OsString::from));
+            args.push(document.canonicalize()?.into_os_string());
+        }
+    }
+    Ok(())
 }
 
 pub fn collect_with<R: Runner>(
@@ -339,9 +395,10 @@ pub fn collect_with<R: Runner>(
         binary.into_os_string(),
         "--agent".into(),
         "--sandbox".into(),
-        "--max-bytes".into(),
-        "65536".into(),
     ];
+    if options.operation != "capabilities" {
+        args.extend(["--max-bytes".into(), "65536".into()]);
+    }
     if let Some(password) = &options.password_file {
         args.extend([
             "--password-file".into(),
@@ -349,21 +406,35 @@ pub fn collect_with<R: Runner>(
         ]);
     }
     args.push(options.operation.clone().into());
-    for path in [&options.document, &options.reference]
-        .into_iter()
-        .flatten()
-    {
-        args.push(path.canonicalize()?.into_os_string());
-    }
-    if options.operation == "render" {
-        args.extend([
-            "--page".into(),
-            "1".into(),
-            "--dpi".into(),
-            "72".into(),
-            "--out".into(),
-            work.join("render.png").into_os_string(),
-        ]);
+    if options.operation == "doctor" {
+        append_doctor_args(&mut args, options.document.as_deref(), &options.args)?;
+    } else {
+        for path in [&options.document, &options.reference]
+            .into_iter()
+            .flatten()
+        {
+            args.push(path.canonicalize()?.into_os_string());
+        }
+        if options.operation == "crop" && options.args.is_empty() {
+            args.extend([
+                "--page".into(),
+                "1".into(),
+                "--bbox".into(),
+                "0,0,100,100".into(),
+                "--dpi".into(),
+                "72".into(),
+            ]);
+        } else if options.operation == "render" && options.args.is_empty() {
+            args.extend(["--page".into(), "1".into(), "--dpi".into(), "72".into()]);
+        } else {
+            args.extend(options.args.iter().map(OsString::from));
+        }
+        if options.operation == "render" {
+            args.extend(["--out".into(), work.join("render.png").into_os_string()]);
+        }
+        if options.operation == "crop" {
+            args.extend(["--out".into(), work.join("crop.png").into_os_string()]);
+        }
     }
     let result = runner.run(
         &args,

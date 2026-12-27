@@ -31,7 +31,6 @@ fn package_with(fixture: &Fixture, binary: &[u8], target: &str) -> TestResult<Pa
     Ok(make_package(
         &fixture.root,
         &path,
-        &path,
         target,
         REVISION,
         &fixture.root.join("NOTICES"),
@@ -40,7 +39,7 @@ fn package_with(fixture: &Fixture, binary: &[u8], target: &str) -> TestResult<Pa
 }
 
 #[test]
-fn every_target_packages_and_verifies_with_both_native_binaries() -> TestResult {
+fn every_target_packages_and_verifies_with_the_native_binary() -> TestResult {
     let fixture = Fixture::new()?;
     for target in TARGETS {
         let archive = fixture.package(target, &format!("dist-{target}"))?;
@@ -69,9 +68,9 @@ fn every_target_packages_and_verifies_with_both_native_binaries() -> TestResult 
             .map(|file| file.path.as_str())
             .collect();
         let expected: BTreeSet<_> = if target.contains("windows") {
-            ["docsight-worker.exe", "docsight.exe"].into()
+            ["docsight.exe"].into()
         } else {
-            ["docsight", "docsight-worker"].into()
+            ["docsight"].into()
         };
         assert_eq!(executables, expected);
         assert_eq!(verify_sidecar(&archive)?, sha256_file(&archive)?);
@@ -173,7 +172,7 @@ fn packaging_requires_every_nonempty_release_resource() -> TestResult {
     fs::remove_file(fixture.root.join("BETA.md"))?;
     assert!(fixture.package(LINUX, "missing-guide").is_err());
     let fixture = Fixture::new()?;
-    fs::remove_file(fixture.root.join("schemas/ir/v1/document-ir.json"))?;
+    fs::remove_file(fixture.root.join("schemas/ir/v1.6/document-ir.json"))?;
     assert!(fixture.package(LINUX, "missing-schema").is_err());
     Ok(())
 }

@@ -33,7 +33,7 @@ fn help_exposes_every_native_maintenance_command() -> TestResult {
     Ok(())
 }
 #[test]
-fn package_requires_both_native_binaries() {
+fn package_accepts_single_binary_and_rejects_worker_flag() {
     assert!(
         Cli::try_parse_from([
             "xtask",
@@ -41,6 +41,26 @@ fn package_requires_both_native_binaries() {
             "package",
             "--binary",
             "a",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--revision",
+            REVISION,
+            "--notices",
+            "notices",
+            "--out",
+            "dist"
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "xtask",
+            "release",
+            "package",
+            "--binary",
+            "a",
+            "--worker",
+            "b",
             "--target",
             "x86_64-unknown-linux-gnu",
             "--revision",

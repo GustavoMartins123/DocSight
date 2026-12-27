@@ -60,7 +60,6 @@ impl Taxonomy {
 }
 
 impl DocumentClass {
-    /// Reports the signals an inspect result contradicts, which identifies a mislabelled case.
     pub fn violations(&self, measured: &BTreeMap<String, u64>) -> Vec<String> {
         let mut violations = Vec::new();
         for (metric, signal) in &self.signals {
@@ -142,8 +141,6 @@ pub fn load_taxonomy(root: &Path) -> Result<Taxonomy> {
     )?)?)
 }
 
-/// Reads the taxonomy from an explicit path, or from the repository that owns this tool, so a
-/// corpus kept outside the repository is still classified by the reviewed taxonomy.
 pub fn read_taxonomy(path: Option<&Path>) -> Result<Taxonomy> {
     match path {
         Some(path) => validate_taxonomy(decode(read_json(path)?)?),
