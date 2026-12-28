@@ -2004,6 +2004,12 @@ fn execute_tool(
         "get_focus" => tool_focus(arguments, ctx),
         "render_crop" => tool_render_crop(arguments, ctx),
         "create_bundle" => tool_create_bundle(arguments, ctx),
+        "query_document" => tool_query_document(arguments, ctx),
+        "explain_object" => tool_explain_object(arguments, ctx),
+        "hit_test" => tool_get_region(arguments, ctx),
+        "get_coverage" => tool_get_coverage(arguments, ctx),
+        "render_contact_sheet" => tool_render_contact_sheet(arguments, ctx),
+        "diagnose_environment" => tool_diagnose_environment(arguments, ctx),
         _ => Err(DocsightError::InvalidArgument {
             message: format!("Unknown tool name: {name}"),
         }),
@@ -3232,6 +3238,212 @@ fn tool_create_bundle(
             len: written.bytes,
             sha256: written.sha256,
         }),
+    })
+}
+
+fn tool_query_document(
+    arguments: &Value,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let expression = required_string(arguments, "expression")?;
+    let limits = parse_query_limits(arguments)?;
+    let path = PathBuf::from(path_str);
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let execution = execute_spatial_query(&document, expression)?;
+    let mut diagnostics = document.warnings.clone();
+    for warning in execution.warnings {
+        if !diagnostics.contains(&warning) {
+            diagnostics.push(warning);
+        }
+    }
+    let result = execution.result;
+    let base_val = serde_json::to_value(&result).map_err(serialization_error)?;
+    let val = apply_mcp_collection(
+        &result.matches,
+        &limits,
+        CollectionMeta {
+            command: "query_document",
+            total_key: Some("total_matches"),
+            returned_key: Some("returned_matches"),
+            always_emit_counts: true,
+        },
+        &source,
+        |slice| {
+            let mut obj = base_val.clone();
+            if let Some(map) = obj.as_object_mut() {
+                map.insert(
+                    "matches".to_owned(),
+                    serde_json::to_value(slice).map_err(serialization_error)?,
+                );
+            }
+            Ok(obj)
+        },
+    )?;
+    Ok(ToolOutput {
+        value: ToolValue::Json(val),
+        diagnostics,
+        artifact: None,
+    })
+}
+
+fn tool_explain_object(
+    arguments: &Value,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let object_id = required_string(arguments, "object_id")?;
+    let layout = arguments
+        .get("layout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let path = PathBuf::from(path_str);
+    let (key, source) = ctx.open_source(&path)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let (result, diagnostics) = crate::explain::build_explain_result(&prepared, object_id, layout)?;
+    Ok(ToolOutput {
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
+        diagnostics,
+        artifact: None,
+    })
+}
+
+fn tool_get_coverage(
+    arguments: &Value,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let page_num = optional_integer::<u32>(arguments, "page")?;
+    let regions = arguments
+        .get("regions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let path = PathBuf::from(path_str);
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let glyph_coverage = docsight_render::glyph_coverage_prepared(&prepared)?;
+    let report = compute_coverage(&document, &source, page_num, regions, glyph_coverage)?;
+    Ok(ToolOutput {
+        value: ToolValue::Json(serde_json::to_value(report).map_err(serialization_error)?),
+        diagnostics: document.warnings.clone(),
+        artifact: None,
+    })
+}
+
+fn tool_render_contact_sheet(
+    arguments: &Value,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let path_str = required_string(arguments, "path")?;
+    let out_str = required_string(arguments, "out")?;
+    let pages_raw = required_string(arguments, "pages")?;
+    let pages =
+        crate::parse_contact_sheet_pages(pages_raw, ctx.loader.budget().max_contact_sheet_pages)
+            .map_err(|message| DocsightError::InvalidArgument { message })?;
+    let dpi = match arguments.get("dpi") {
+        Some(value) => {
+            let val = value
+                .as_u64()
+                .ok_or_else(|| DocsightError::InvalidArgument {
+                    message: "dpi must be an integer greater than or equal to 36".to_owned(),
+                })?;
+            if !(36..=u64::from(u16::MAX)).contains(&val) {
+                return Err(DocsightError::InvalidArgument {
+                    message: "dpi must be between 36 and 65535".to_owned(),
+                });
+            }
+            u16::try_from(val).map_err(|_| security::usage("dpi is out of range"))?
+        }
+        None => docsight_render::CONTACT_SHEET_DEFAULT_DPI,
+    };
+    let path = PathBuf::from(path_str);
+    let (key, source) = ctx.open_source(&path)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let temp = tempfile::NamedTempFile::new().map_err(io_error)?;
+    let writer = crate::HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, temp));
+    let (metadata, warnings, writer) = docsight_render::contact_sheet_prepared_to_writer(
+        &prepared,
+        &docsight_render::ContactSheetRequest { pages, dpi },
+        ctx.loader.budget().max_contact_sheet_pages,
+        writer,
+    )?;
+    let (buf_writer, output_sha256, output_bytes) = writer.finish().map_err(io_error)?;
+    let temp = buf_writer
+        .into_inner()
+        .map_err(|err| io_error(err.into_error()))?;
+    let result = crate::ContactSheetResult {
+        pages: metadata.pages,
+        labels: metadata.labels,
+        limits: metadata.limits,
+        dpi: metadata.dpi,
+        columns: metadata.columns,
+        rows: metadata.rows,
+        width_px: metadata.width_px,
+        height_px: metadata.height_px,
+        thumbnail_max_width_px: metadata.thumbnail_max_width_px,
+        thumbnail_max_height_px: metadata.thumbnail_max_height_px,
+        media_type: metadata.media_type,
+        output_path: out_str.to_owned(),
+        output_sha256: output_sha256.clone(),
+        output_bytes,
+    };
+    Ok(ToolOutput {
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
+        diagnostics: warnings,
+        artifact: Some(StagedArtifact {
+            file: temp,
+            len: output_bytes,
+            sha256: output_sha256,
+        }),
+    })
+}
+
+fn tool_diagnose_environment(
+    arguments: &Value,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, DocsightError> {
+    let explicit_mode = match arguments.get("mode").and_then(Value::as_str) {
+        None => None,
+        Some("summary") => Some("summary"),
+        Some("fonts") => Some("fonts"),
+        Some(other) => {
+            return Err(security::usage(format!(
+                "invalid mode '{other}'; expected summary or fonts"
+            )));
+        }
+    };
+    let path_arg = arguments.get("path").and_then(Value::as_str);
+    if explicit_mode == Some("summary") && path_arg.is_some() {
+        return Err(security::usage(
+            "diagnose_environment 'path' cannot be combined with mode 'summary'; omit 'mode' or pass mode 'fonts'",
+        ));
+    }
+    let requests = match path_arg {
+        Some(path_str) => {
+            let path = PathBuf::from(path_str);
+            let (key, source) = ctx.open_source(&path)?;
+            let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+            Some(docsight_render::collect_prepared_font_requests(&prepared)?)
+        }
+        None => None,
+    };
+    let effective_mode = match (explicit_mode, requests.is_some()) {
+        (Some(mode), _) => mode,
+        (None, true) => "fonts",
+        (None, false) => "summary",
+    };
+    let result = crate::doctor::build_doctor_result(
+        effective_mode,
+        requests.as_deref(),
+        None,
+        ctx.loader.budget(),
+    )?;
+    Ok(ToolOutput {
+        value: ToolValue::Json(serde_json::to_value(result).map_err(serialization_error)?),
+        diagnostics: Vec::new(),
+        artifact: None,
     })
 }
 

@@ -53,7 +53,13 @@
           "get_peek",
           "get_focus",
           "render_crop",
-          "create_bundle"
+          "create_bundle",
+          "query_document",
+          "explain_object",
+          "hit_test",
+          "get_coverage",
+          "render_contact_sheet",
+          "diagnose_environment"
         ]
       }
     },

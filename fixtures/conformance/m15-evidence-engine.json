@@ -661,7 +661,7 @@
     {
       "file": "batch-request.json",
       "id": "https://docsight.dev/schemas/v2/batch-request.json",
-      "sha256": "c83b489fd4e3960cf62ff73caa5d6b8a2c9d4b48339af45031d736b50786c81d"
+      "sha256": "fe6bc04c20432565a21231b057ea78bfd667e2e21ceceb7c09138edc3d813979"
     },
     {
       "file": "batch-result.json",
@@ -716,7 +716,7 @@
     {
       "file": "doctor-result.json",
       "id": "https://docsight.dev/schemas/v2/doctor-result.json",
-      "sha256": "a1763706c497e31d23c04bb2f79e4eca6ad0b75928ef78a130790706a48f0927"
+      "sha256": "29485230cff231a9b6b8c0d1e30fca90baf4f07ef306e8ddf208a89b6d519e41"
     },
     {
       "file": "error-envelope.json",
@@ -766,12 +766,12 @@
     {
       "file": "mcp-output-schemas.json",
       "id": "https://docsight.dev/schemas/v2/mcp-output-schemas.json",
-      "sha256": "79940bfd2a36477d53589ee2e2ea9c2d7746f79c79942841c798d680bd0fa291"
+      "sha256": "57dde602b3582b898df1028bae5cb82680eae86255a0074aef93977482fe2f18"
     },
     {
       "file": "mcp-policy.json",
       "id": "https://docsight.dev/schemas/v2/mcp-policy.json",
-      "sha256": "301b59aa9da669d892f486d5c32aea892f6a5c604ca3a5912289d0b8d52fd402"
+      "sha256": "64e79a3e9009f5e23f1fce37a55bb54652ead313843e213a087d80a662cfa376"
     },
     {
       "file": "mcp-tool-error.json",

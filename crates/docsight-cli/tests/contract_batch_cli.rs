@@ -378,7 +378,9 @@ impl McpSession {
             .filter_map(|t| t["name"].as_str())
             .filter(|name| {
                 with_write_root
-                    || (*name != "create_bundle" && (*name != "render_crop" || allow_inline))
+                    || (*name != "create_bundle"
+                        && *name != "render_contact_sheet"
+                        && (*name != "render_crop" || allow_inline))
             })
             .collect();
         let mut config = json!({
@@ -486,7 +488,7 @@ fn mcp_tools_list_declares_output_schemas_and_responses_conform()
     let tools = list["result"]["tools"]
         .as_array()
         .ok_or("tools array missing")?;
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 27);
     for tool in tools {
         let name = tool["name"].as_str().ok_or("tool name missing")?;
         let schema = tool["outputSchema"]
@@ -513,6 +515,7 @@ fn mcp_tools_list_declares_output_schemas_and_responses_conform()
 
     let bundle_path = session.output.path().join("proof.dse");
     let crop_path = session.output.path().join("crop.png");
+    let contact_sheet_path = session.output.path().join("sheet.png");
 
     let bundle_res = session.call(
         4,
@@ -560,6 +563,27 @@ fn mcp_tools_list_declares_output_schemas_and_responses_conform()
             "render_crop",
             json!({"path": sample, "page": 1, "dpi": 36, "out": crop_path}),
         ),
+        (
+            "query_document",
+            json!({"path": headings, "expression": "heading"}),
+        ),
+        (
+            "explain_object",
+            json!({"path": sample, "object_id": span_id, "layout": true}),
+        ),
+        (
+            "hit_test",
+            json!({"path": sample, "page": 1, "point": "100,100"}),
+        ),
+        (
+            "get_coverage",
+            json!({"path": sample, "page": 1, "regions": true}),
+        ),
+        (
+            "render_contact_sheet",
+            json!({"path": sample, "pages": "1", "dpi": 36, "out": contact_sheet_path}),
+        ),
+        ("diagnose_environment", json!({"mode": "summary"})),
     ];
 
     for (idx, (name, args)) in calls.into_iter().enumerate() {
@@ -1328,7 +1352,9 @@ fn semantic_only_cli_batch_and_mcp_skip_layout_and_fonts() -> Result<(), Box<dyn
         .ok_or("tools array")?
         .iter()
         .filter_map(|t| t["name"].as_str())
-        .filter(|name| *name != "create_bundle" && *name != "render_crop")
+        .filter(|name| {
+            *name != "create_bundle" && *name != "render_crop" && *name != "render_contact_sheet"
+        })
         .collect();
     let mut policy_file = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(
@@ -2285,6 +2311,202 @@ fn global_limit_boundaries_and_continuation_replay_guards_fail_closed()
         let err: Value = serde_json::from_slice(&out.stderr)?;
         assert_eq!(err["error"]["code"], "USAGE", "{label}");
         assert_conforms_to_schema("error-envelope.json", &err, label)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_supports_all_new_commands_with_schemas_and_sandbox_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let sample = fixture("sample_features.docx");
+    let headings = fixture("sample_headings.docx");
+    let sample_str = sample.to_str().ok_or("sample path")?;
+
+    let page_out = docsight()
+        .args(["--agent", "page", sample_str, "1"])
+        .output()?;
+    assert!(page_out.status.success());
+    let page_val: Value = serde_json::from_slice(&page_out.stdout)?;
+    let span_id = page_val["result"]["spans"][0]["id"]
+        .as_str()
+        .ok_or("missing span id")?
+        .to_owned();
+
+    let trace_png = dir.path().join("seed.png");
+    let trace_file = dir.path().join("seed.dstrace");
+    let bundle_file = dir.path().join("seed.dse");
+    let seed_render = docsight()
+        .args([
+            "--agent",
+            "render",
+            sample_str,
+            "--page",
+            "1",
+            "--dpi",
+            "36",
+            "--out",
+            trace_png.to_str().ok_or("png")?,
+            "--trace",
+            trace_file.to_str().ok_or("trace")?,
+        ])
+        .output()?;
+    assert!(
+        seed_render.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_render.stderr)
+    );
+    let seed_bundle = docsight()
+        .args([
+            "--agent",
+            "bundle",
+            sample_str,
+            "--page",
+            "1",
+            "--dpi",
+            "36",
+            "--out",
+            bundle_file.to_str().ok_or("bundle")?,
+        ])
+        .output()?;
+    assert!(
+        seed_bundle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_bundle.stderr)
+    );
+
+    for sandbox in [false, true] {
+        let mode = if sandbox { "sandbox" } else { "direct" };
+        let crop_out = dir.path().join(format!("batch_crop_{mode}.png"));
+        let sheet_out = dir.path().join(format!("batch_sheet_{mode}.png"));
+        let bundle_out = dir.path().join(format!("batch_bundle_{mode}.dse"));
+        let dup_crop = dir.path().join(format!("batch_crop_{mode}.png"));
+
+        let cases: Vec<(Value, Option<&str>)> = vec![
+            (
+                json!({"id": "b-page", "command": "page", "args": {"path": sample, "page": 1}}),
+                Some("page-result.json"),
+            ),
+            (
+                json!({"id": "b-context", "command": "context", "args": {"path": sample, "object": span_id}}),
+                Some("context-result.json"),
+            ),
+            (
+                json!({"id": "b-query", "command": "query", "args": {"path": headings, "expression": "heading"}}),
+                Some("spatial-query-result.json"),
+            ),
+            (
+                json!({"id": "b-hit", "command": "hit", "args": {"path": sample, "page": 1, "point": "100,100"}}),
+                Some("hit-result.json"),
+            ),
+            (
+                json!({"id": "b-coverage", "command": "coverage", "args": {"path": sample, "page": 1, "regions": true}}),
+                Some("coverage-report.json"),
+            ),
+            (
+                json!({"id": "b-evidence", "command": "evidence", "args": {"path": sample, "object": span_id, "render_dpi": 36}}),
+                Some("evidence-record.json"),
+            ),
+            (
+                json!({"id": "b-explain", "command": "explain", "args": {"path": sample, "object": span_id, "layout": true}}),
+                Some("explain-result.json"),
+            ),
+            (
+                json!({"id": "b-crop", "command": "crop", "args": {"path": sample, "object": span_id, "dpi": 36, "out": crop_out}}),
+                Some("render-result.json"),
+            ),
+            (
+                json!({"id": "b-sheet", "command": "contact-sheet", "args": {"path": sample, "pages": "1", "dpi": 36, "out": sheet_out}}),
+                Some("contact-sheet-result.json"),
+            ),
+            (
+                json!({"id": "b-bundle", "command": "bundle", "args": {"path": sample, "page": 1, "dpi": 36, "include_crop": true, "out": bundle_out}}),
+                Some("bundle-result.json"),
+            ),
+            (
+                json!({"id": "b-verify", "command": "verify", "args": {"bundle": bundle_file}}),
+                Some("verify-result.json"),
+            ),
+            (
+                json!({"id": "b-replay", "command": "replay", "args": {"trace": trace_file, "verify": true}}),
+                Some("replay-result.json"),
+            ),
+            (
+                json!({"id": "b-fingerprint", "command": "fingerprint", "args": {"path": sample}}),
+                Some("fingerprint-result.json"),
+            ),
+            (
+                json!({"id": "b-replay-noverify", "command": "replay", "args": {"trace": trace_file}}),
+                None,
+            ),
+            (
+                json!({"id": "b-crop-collide", "command": "crop", "args": {"path": sample, "object": span_id, "dpi": 36, "out": sample}}),
+                None,
+            ),
+            (
+                json!({"id": "b-crop-dup", "command": "crop", "args": {"path": sample, "object": span_id, "dpi": 36, "out": dup_crop}}),
+                None,
+            ),
+        ];
+
+        for (idx, (req, _)) in cases.iter().enumerate() {
+            assert_conforms_to_schema(
+                "batch-request.json",
+                req,
+                &format!("batch-{mode}-req[{idx}]"),
+            )?;
+        }
+
+        let input_lines: Vec<String> = cases.iter().map(|(req, _)| req.to_string()).collect();
+        let mut cmd = docsight();
+        cmd.arg("--agent");
+        if sandbox {
+            cmd.arg("--sandbox");
+        }
+        cmd.arg("batch")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{}\n", input_lines.join("\n")).as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "batch {mode} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let rows: Vec<Value> = std::str::from_utf8(&out.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), cases.len(), "batch {mode} row count mismatch");
+
+        for (idx, (row, (_, expected_schema))) in rows.iter().zip(cases.iter()).enumerate() {
+            assert_conforms_to_schema(
+                "batch-result.json",
+                row,
+                &format!("batch-{mode}-res[{idx}]"),
+            )?;
+            if let Some(schema) = expected_schema {
+                assert_eq!(row["ok"], true, "batch {mode} row {idx} failed: {row}");
+                assert_conforms_to_schema(
+                    schema,
+                    &row["result"],
+                    &format!("batch-{mode}-payload[{idx}]"),
+                )?;
+            } else {
+                assert_eq!(
+                    row["ok"], false,
+                    "batch {mode} negative row {idx} unexpectedly succeeded: {row}"
+                );
+            }
+        }
+        assert!(crop_out.is_file());
+        assert!(sheet_out.is_file());
+        assert!(bundle_out.is_file());
     }
     Ok(())
 }

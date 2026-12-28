@@ -418,7 +418,10 @@ fn canonical_directory(path: &Path) -> Result<PathBuf, DocsightError> {
 }
 
 pub fn writes_artifact(name: &str) -> bool {
-    matches!(name, "render_crop" | "create_bundle")
+    matches!(
+        name,
+        "render_crop" | "render_contact_sheet" | "create_bundle"
+    )
 }
 
 pub fn validate_arguments(
@@ -704,6 +707,19 @@ mod tests {
             ),
             Err(DocsightError::AccessDenied { .. })
         ));
+
+        let mut sheet_without_write = tempfile::NamedTempFile::new_in(directory.path())?;
+        serde_json::to_writer(
+            sheet_without_write.as_file_mut(),
+            &json!({
+                "schema": "docsight.mcp-policy/v1",
+                "read_roots": [input],
+                "allowed_tools": ["render_contact_sheet"],
+                "allow_inline_images": true
+            }),
+        )?;
+        sheet_without_write.flush()?;
+        assert!(Policy::load(sheet_without_write.path(), &catalog).is_err());
         Ok(())
     }
 

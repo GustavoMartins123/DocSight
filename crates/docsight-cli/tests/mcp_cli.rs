@@ -200,6 +200,12 @@ fn mcp_tools_list_declares_all_tools() -> Result<(), Box<dyn std::error::Error>>
         "get_focus",
         "render_crop",
         "create_bundle",
+        "query_document",
+        "explain_object",
+        "hit_test",
+        "get_coverage",
+        "render_contact_sheet",
+        "diagnose_environment",
     ];
 
     for expected in expected_tools {
@@ -2805,6 +2811,185 @@ fn mcp_accepts_long_string_and_wide_array_arguments() -> Result<(), Box<dyn std:
             .as_array()
             .map(Vec::len),
         Some(17)
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_parity_tools_enforce_isolation_policy_and_contracts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = McpClient::start()?;
+    let sample = sample_fixture();
+    let headings = headings_fixture();
+
+    let query_res = call_tool(
+        &mut client,
+        "query_document",
+        serde_json::json!({
+            "path": headings,
+            "expression": "heading",
+            "max_items": 1
+        }),
+    )?;
+    assert_eq!(query_res["result"]["isError"], false, "{query_res}");
+    assert_eq!(
+        query_res["result"]["structuredContent"]["returned_matches"],
+        1
+    );
+    assert!(
+        query_res["result"]["structuredContent"]["total_matches"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+
+    let page_res = call_tool(
+        &mut client,
+        "get_page",
+        serde_json::json!({"path": sample, "page": 1}),
+    )?;
+    let span_id = page_res["result"]["structuredContent"]["spans"][0]["id"]
+        .as_str()
+        .ok_or("span id")?
+        .to_owned();
+
+    let explain_res = call_tool(
+        &mut client,
+        "explain_object",
+        serde_json::json!({
+            "path": sample,
+            "object_id": span_id,
+            "layout": true
+        }),
+    )?;
+    assert_eq!(explain_res["result"]["isError"], false, "{explain_res}");
+    assert_eq!(
+        explain_res["result"]["structuredContent"]["object_id"],
+        span_id
+    );
+    assert_eq!(
+        explain_res["result"]["structuredContent"]["layout"]["layout_mode"],
+        "docx_flow_pagination"
+    );
+
+    let hit_res = call_tool(
+        &mut client,
+        "hit_test",
+        serde_json::json!({"path": sample, "page": 1, "point": "100,100"}),
+    )?;
+    assert_eq!(hit_res["result"]["isError"], false, "{hit_res}");
+    assert!(hit_res["result"]["structuredContent"]["total_hits"].is_u64());
+
+    let cov_no_regions = call_tool(
+        &mut client,
+        "get_coverage",
+        serde_json::json!({"path": sample, "page": 1, "regions": false}),
+    )?;
+    assert_eq!(
+        cov_no_regions["result"]["isError"], false,
+        "{cov_no_regions}"
+    );
+    assert!(
+        cov_no_regions["result"]["structuredContent"]["pages"][0]
+            .get("regions")
+            .is_none(),
+        "{cov_no_regions}"
+    );
+
+    let cov_with_regions = call_tool(
+        &mut client,
+        "get_coverage",
+        serde_json::json!({"path": sample, "page": 1, "regions": true}),
+    )?;
+    assert_eq!(
+        cov_with_regions["result"]["isError"], false,
+        "{cov_with_regions}"
+    );
+    assert_eq!(
+        cov_with_regions["result"]["structuredContent"]["pages"][0]["page"],
+        1
+    );
+
+    let sheet_path = client.output.path().join("contact.png");
+    let sheet_res = call_tool(
+        &mut client,
+        "render_contact_sheet",
+        serde_json::json!({
+            "path": sample,
+            "pages": "1",
+            "dpi": 36,
+            "out": sheet_path
+        }),
+    )?;
+    assert_eq!(sheet_res["result"]["isError"], false, "{sheet_res}");
+    assert!(sheet_path.is_file());
+    let sheet_bytes = std::fs::read(&sheet_path)?;
+    assert!(sheet_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        sheet_res["result"]["structuredContent"]["output_bytes"].as_u64(),
+        Some(sheet_bytes.len() as u64)
+    );
+
+    let clobber = call_tool(
+        &mut client,
+        "render_contact_sheet",
+        serde_json::json!({
+            "path": sample,
+            "pages": "1",
+            "dpi": 36,
+            "out": sheet_path
+        }),
+    )?;
+    assert_eq!(clobber["result"]["isError"], true, "{clobber}");
+    assert!(clobber.to_string().contains("ACCESS_DENIED"), "{clobber}");
+
+    let env_res = call_tool(
+        &mut client,
+        "diagnose_environment",
+        serde_json::json!({"mode": "summary"}),
+    )?;
+    assert_eq!(env_res["result"]["isError"], false, "{env_res}");
+    assert_eq!(
+        env_res["result"]["structuredContent"]["environment"]["in_sandbox_worker"],
+        true
+    );
+    assert_eq!(
+        env_res["result"]["structuredContent"]["integrity"]["ready"],
+        true
+    );
+
+    let env_doc = call_tool(
+        &mut client,
+        "diagnose_environment",
+        serde_json::json!({"path": sample}),
+    )?;
+    assert_eq!(env_doc["result"]["isError"], false, "{env_doc}");
+    assert_eq!(env_doc["result"]["structuredContent"]["mode"], "fonts");
+    assert!(
+        env_doc["result"]["structuredContent"]["fonts"]["resolutions"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+
+    let env_conflict = call_tool(
+        &mut client,
+        "diagnose_environment",
+        serde_json::json!({"mode": "summary", "path": sample}),
+    )?;
+    assert_eq!(env_conflict["result"]["isError"], true, "{env_conflict}");
+    assert!(env_conflict.to_string().contains("USAGE"), "{env_conflict}");
+
+    let outside = tempfile::tempdir()?;
+    let outside_doc = outside.path().join("outside.docx");
+    std::fs::copy(&sample, &outside_doc)?;
+    let denied_env = call_tool(
+        &mut client,
+        "diagnose_environment",
+        serde_json::json!({"path": outside_doc}),
+    )?;
+    assert_eq!(denied_env["result"]["isError"], true, "{denied_env}");
+    assert!(
+        denied_env.to_string().contains("ACCESS_DENIED"),
+        "{denied_env}"
     );
     Ok(())
 }

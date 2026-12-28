@@ -5332,6 +5332,9 @@
         }
       },
       "additionalProperties": false
+    },
+    "query_document": {
+      "$ref": "#/$defs/search_document/oneOf/1"
     }
   }
 }
