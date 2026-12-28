@@ -5,8 +5,8 @@ use crate::content::{
 };
 use crate::font::GlyphOutline;
 use crate::graphics::{
-    BlendMode, PatternArena, PatternId, ShadingArena, ShadingGeometry, ShadingSpec, SoftMaskArena,
-    SoftMaskId, SoftMaskSubtype,
+    BlendMode, PatternArena, PatternEntry, PatternId, ShadingArena, ShadingGeometry,
+    ShadingPattern, ShadingSpec, SoftMaskArena, SoftMaskId, SoftMaskSubtype, TiledPattern,
 };
 use crate::images::color_space_to_rgba;
 use docsight_core::{ByteLru, DocsightError, Rect};
@@ -126,6 +126,63 @@ impl TileBuffer {
             [slot[0], slot[1], slot[2], slot[3]]
         } else {
             [0, 0, 0, 0]
+        }
+    }
+}
+
+enum PatternSampler<'a> {
+    Tiled(Rc<TileBuffer>),
+    Shading(&'a ShadingPattern),
+}
+
+impl PatternSampler<'_> {
+    fn page_transform(&self) -> PageTransform {
+        match self {
+            Self::Tiled(tile) => tile.page_transform,
+            Self::Shading(pat) => pat.page_transform,
+        }
+    }
+
+    fn sample_rgba(
+        &self,
+        pdf_x: f32,
+        pdf_y: f32,
+        fn_scratch: &mut Vec<f32>,
+        fn_out: &mut Vec<f32>,
+    ) -> Result<[u8; 4], DocsightError> {
+        match self {
+            Self::Tiled(tile) => Ok(tile.sample_rgba(pdf_x, pdf_y)),
+            Self::Shading(pat) => {
+                if !pat.alpha.is_finite() || pat.alpha <= 0.0 {
+                    return Ok([0, 0, 0, 0]);
+                }
+                let px = f64::from(pdf_x);
+                let py = f64::from(pdf_y);
+                let sx = px * pat.inv_matrix[0] + py * pat.inv_matrix[2] + pat.inv_matrix[4];
+                let sy = px * pat.inv_matrix[1] + py * pat.inv_matrix[3] + pat.inv_matrix[5];
+                if !sx.is_finite() || !sy.is_finite() {
+                    return Ok([0, 0, 0, 0]);
+                }
+                if let Some([bx0, by0, bx1, by1]) = pat.shading.bbox
+                    && (sx < bx0 || sx > bx1 || sy < by0 || sy > by1)
+                {
+                    let Some(bg) = pat.shading.background else {
+                        return Ok([0, 0, 0, 0]);
+                    };
+                    let alpha = (255.0 * pat.alpha.clamp(0.0, 1.0))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    return Ok([bg.red, bg.green, bg.blue, alpha]);
+                }
+                let Some(rgba) = eval_shading_rgba(&pat.shading, sx, sy, true, fn_scratch, fn_out)?
+                else {
+                    return Ok([0, 0, 0, 0]);
+                };
+                let alpha = (f32::from(rgba[3]) * pat.alpha.clamp(0.0, 1.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                Ok([rgba[0], rgba[1], rgba[2], alpha])
+            }
         }
     }
 }
@@ -418,7 +475,7 @@ fn render_command_list(
                     None => None,
                 };
                 let fill_pat = match run.fill_pattern {
-                    Some(pat_id) => Some(ensure_pattern_tile(
+                    Some(pat_id) => Some(ensure_pattern_sampler(
                         pat_id,
                         ctx,
                         canvas.scale,
@@ -428,7 +485,7 @@ fn render_command_list(
                     None => None,
                 };
                 let stroke_pat = match run.stroke_pattern {
-                    Some(pat_id) => Some(ensure_pattern_tile(
+                    Some(pat_id) => Some(ensure_pattern_sampler(
                         pat_id,
                         ctx,
                         canvas.scale,
@@ -442,8 +499,8 @@ fn render_command_list(
                     ctx.clip_arena,
                     ctx.outline_arena,
                     mask.as_deref().map(Vec::as_slice),
-                    fill_pat.as_deref(),
-                    stroke_pat.as_deref(),
+                    fill_pat.as_ref(),
+                    stroke_pat.as_ref(),
                 )?;
             }
             DisplayCommand::Image {
@@ -527,7 +584,7 @@ fn render_command_list(
                         None => None,
                     };
                     let tile = match *pattern {
-                        Some(pat_id) => Some(ensure_pattern_tile(
+                        Some(pat_id) => Some(ensure_pattern_sampler(
                             pat_id,
                             ctx,
                             canvas.scale,
@@ -542,7 +599,7 @@ fn render_command_list(
                         *even_odd,
                         *blend_mode,
                         mask.as_deref().map(Vec::as_slice),
-                        tile.as_deref(),
+                        tile.as_ref(),
                         clips,
                         ctx.clip_arena,
                     )?;
@@ -590,7 +647,7 @@ fn render_command_list(
                         None => None,
                     };
                     let tile = match *pattern {
-                        Some(pat_id) => Some(ensure_pattern_tile(
+                        Some(pat_id) => Some(ensure_pattern_sampler(
                             pat_id,
                             ctx,
                             canvas.scale,
@@ -605,7 +662,7 @@ fn render_command_list(
                         style,
                         *blend_mode,
                         mask.as_deref().map(Vec::as_slice),
-                        tile.as_deref(),
+                        tile.as_ref(),
                         clips,
                         ctx.clip_arena,
                     )?;
@@ -801,8 +858,32 @@ fn invert_matrix_f64(m: Matrix) -> Option<[f64; 6]> {
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
-fn ensure_pattern_tile(
+fn ensure_pattern_sampler<'a>(
     id: PatternId,
+    ctx: RenderContext<'a>,
+    page_scale: f32,
+    caches: &mut BandCaches,
+    depth: usize,
+) -> Result<PatternSampler<'a>, DocsightError> {
+    let entry = ctx
+        .pattern_arena
+        .get(id)
+        .ok_or_else(|| DocsightError::BackendFailure {
+            backend: "docsight-pdf".to_owned(),
+            message: "pattern reference missing from arena".to_owned(),
+        })?;
+    match entry {
+        PatternEntry::Tiled(pat) => {
+            ensure_tiled_pattern_buffer(id, pat, ctx, page_scale, caches, depth)
+                .map(PatternSampler::Tiled)
+        }
+        PatternEntry::Shading(pat) => Ok(PatternSampler::Shading(pat)),
+    }
+}
+
+fn ensure_tiled_pattern_buffer(
+    id: PatternId,
+    pat: &TiledPattern,
     ctx: RenderContext<'_>,
     page_scale: f32,
     caches: &mut BandCaches,
@@ -814,13 +895,6 @@ fn ensure_pattern_tile(
             limit: MAX_FORM_XOBJECT_DEPTH as u64,
         });
     }
-    let pat = ctx
-        .pattern_arena
-        .get(id)
-        .ok_or_else(|| DocsightError::BackendFailure {
-            backend: "docsight-pdf".to_owned(),
-            message: "tiling pattern reference missing from arena".to_owned(),
-        })?;
     let sx = f64::from(pat.matrix.a).hypot(f64::from(pat.matrix.b))
         * f64::from(pat.page_transform.user_unit)
         * f64::from(page_scale);
@@ -1625,23 +1699,19 @@ impl Canvas {
                 if src_a <= 0.0 {
                     continue;
                 }
-                let rgb = match eval_shading_t(spec, sx, sy) {
-                    Some(t) => {
-                        spec.function.eval(t as f32, &mut fn_scratch, &mut fn_out)?;
-                        let rgba = color_space_to_rgba(&spec.color_space, &fn_out)?;
-                        if rgba[3] == 0 {
-                            continue;
-                        }
-                        [rgba[0], rgba[1], rgba[2]]
-                    }
-                    None => match spec.background {
-                        Some(bg) => [bg.red, bg.green, bg.blue],
-                        None => continue,
-                    },
+                let Some(rgba) =
+                    eval_shading_rgba(spec, sx, sy, false, &mut fn_scratch, &mut fn_out)?
+                else {
+                    continue;
                 };
+                if rgba[3] == 0 {
+                    continue;
+                }
+                let rgb = [rgba[0], rgba[1], rgba[2]];
+                let final_alpha = src_a * (f32::from(rgba[3]) / 255.0);
                 let index = (row_base + px as usize) * ch;
                 if let Some(slot) = self.pixels.get_mut(index..index + ch) {
-                    composite_pixel(slot, rgb, src_a, blend_mode);
+                    composite_pixel(slot, rgb, final_alpha, blend_mode);
                 }
             }
         }
@@ -1654,8 +1724,8 @@ impl Canvas {
         clip_arena: &ClipArena,
         outline_arena: &OutlineArena,
         mask: Option<&[u8]>,
-        fill_pattern: Option<&TileBuffer>,
-        stroke_pattern: Option<&TileBuffer>,
+        fill_pattern: Option<&PatternSampler<'_>>,
+        stroke_pattern: Option<&PatternSampler<'_>>,
     ) -> Result<(), DocsightError> {
         if matches!(run.render_mode, 3 | 7) || run.type3_rendered {
             return Ok(());
@@ -1719,8 +1789,8 @@ impl Canvas {
         fill_paint: Paint,
         stroke_paint: Paint,
         mask: Option<&[u8]>,
-        fill_pattern: Option<&TileBuffer>,
-        stroke_pattern: Option<&TileBuffer>,
+        fill_pattern: Option<&PatternSampler<'_>>,
+        stroke_pattern: Option<&PatternSampler<'_>>,
         clip_arena: &ClipArena,
         outline_arena: &OutlineArena,
     ) -> Result<(), DocsightError> {
@@ -1919,11 +1989,14 @@ impl Canvas {
                         clip_arena,
                     );
                     self.fill_scratch.stroke_path = path;
-                    result?;
+                    if let Err(error) = result {
+                        self.fill_scratch.contours = contours;
+                        return Err(error);
+                    }
                 }
             }
             if fill {
-                self.fill_polygons(
+                let fill_res = self.fill_polygons(
                     &contours,
                     fill_paint,
                     false,
@@ -1933,6 +2006,10 @@ impl Canvas {
                     &run.clips,
                     clip_arena,
                 );
+                if let Err(error) = fill_res {
+                    self.fill_scratch.contours = contours;
+                    return Err(error);
+                }
             }
             self.fill_scratch.contours = contours;
             match run.rotation {
@@ -1953,7 +2030,7 @@ impl Canvas {
         even_odd: bool,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
-        tile: Option<&TileBuffer>,
+        tile: Option<&PatternSampler<'_>>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
@@ -1984,14 +2061,16 @@ impl Canvas {
         }
         self.stroke_scratch.subpaths = subpaths;
         self.stroke_scratch.point_pool = point_pool;
-        if !polygons.is_empty() {
+        let fill_res = if !polygons.is_empty() {
             self.fill_polygons(
                 &polygons, paint, even_odd, blend_mode, mask, tile, clips, clip_arena,
-            );
-        }
+            )
+        } else {
+            Ok(())
+        };
         recycle_point_vecs(&mut polygons, &mut self.stroke_scratch.point_pool);
         self.fill_scratch.contours = polygons;
-        Ok(())
+        fill_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2002,7 +2081,7 @@ impl Canvas {
         style: &StrokeStyle,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
-        tile: Option<&TileBuffer>,
+        tile: Option<&PatternSampler<'_>>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
@@ -2017,7 +2096,7 @@ impl Canvas {
             self.stroke_scratch.point_pool = point_pool;
             return Err(error);
         }
-        if style.dash.is_empty() {
+        let stroke_res = if style.dash.is_empty() {
             let piece_refs: Vec<StrokePieceRef<'_>> = subpaths
                 .iter()
                 .filter(|points| points.len() >= 2)
@@ -2035,7 +2114,7 @@ impl Canvas {
                 tile,
                 clips,
                 clip_arena,
-            );
+            )
         } else {
             let mut pieces = std::mem::take(&mut self.stroke_scratch.pieces);
             for mut piece in pieces.drain(..) {
@@ -2061,7 +2140,7 @@ impl Canvas {
                     closed: piece.closed,
                 })
                 .collect();
-            self.stroke_pieces_refs(
+            let res = self.stroke_pieces_refs(
                 &piece_refs,
                 paint,
                 style,
@@ -2076,11 +2155,12 @@ impl Canvas {
                 point_pool.push(piece.points);
             }
             self.stroke_scratch.pieces = pieces;
-        }
+            res
+        };
         recycle_point_vecs(&mut subpaths, &mut point_pool);
         self.stroke_scratch.subpaths = subpaths;
         self.stroke_scratch.point_pool = point_pool;
-        Ok(())
+        stroke_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2091,16 +2171,16 @@ impl Canvas {
         even_odd: bool,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
-        tile: Option<&TileBuffer>,
+        tile: Option<&PatternSampler<'_>>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
-    ) {
+    ) -> Result<(), DocsightError> {
         if polygons.is_empty() || polygons.iter().all(|polygon| polygon.is_empty()) {
-            return;
+            return Ok(());
         }
         let resolved_clips = resolve_clips(clips, clip_arena);
         if matches!(resolved_clips, ResolvedClips::Empty) {
-            return;
+            return Ok(());
         }
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -2125,7 +2205,7 @@ impl Canvas {
             || min_x > max_x
             || min_y > max_y
         {
-            return;
+            return Ok(());
         }
         let x0 = self
             .pixel_floor_x(min_x)
@@ -2144,8 +2224,10 @@ impl Canvas {
             .saturating_add(1)
             .clamp(self.band_y0, self.band_y1());
         if x1 <= x0 || y1 <= y0 {
-            return;
+            return Ok(());
         }
+        let mut pat_fn_scratch = Vec::new();
+        let mut pat_fn_out = Vec::new();
         let raster_width = (x1 - x0) as usize;
         self.fill_scratch.edges.clear();
         for (ordinal, edge) in polygons
@@ -2324,8 +2406,13 @@ impl Canvas {
                             Some(t) => {
                                 let page_pt =
                                     sample_point_values(px, y, 0.5, 0.5, scale, offset_x, offset_y);
-                                let pdf_pt = t.page_transform.public_to_pdf(page_pt);
-                                let rgba = t.sample_rgba(pdf_pt.x, pdf_pt.y);
+                                let pdf_pt = t.page_transform().public_to_pdf(page_pt);
+                                let rgba = t.sample_rgba(
+                                    pdf_pt.x,
+                                    pdf_pt.y,
+                                    &mut pat_fn_scratch,
+                                    &mut pat_fn_out,
+                                )?;
                                 ([rgba[0], rgba[1], rgba[2]], f32::from(rgba[3]) / 255.0)
                             }
                             None => ([paint.color.red, paint.color.green, paint.color.blue], 1.0),
@@ -2344,6 +2431,7 @@ impl Canvas {
             }
             tile_y0 = tile_y1;
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2354,20 +2442,20 @@ impl Canvas {
         style: &StrokeStyle,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
-        tile: Option<&TileBuffer>,
+        tile: Option<&PatternSampler<'_>>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
-    ) {
+    ) -> Result<(), DocsightError> {
         if pieces.is_empty() {
-            return;
+            return Ok(());
         }
         let resolved_clips = resolve_clips(clips, clip_arena);
         if matches!(resolved_clips, ResolvedClips::Empty) {
-            return;
+            return Ok(());
         }
         let half_width = self.stroke_half_width(style);
         let Some(mut area) = self.stroke_area_refs(pieces, half_width, style) else {
-            return;
+            return Ok(());
         };
         if let Some([cx0, cy0, cx1, cy1]) = resolved_clips.bounds() {
             area.x0 = area.x0.max(self.pixel_floor_x(cx0).saturating_sub(1));
@@ -2375,9 +2463,11 @@ impl Canvas {
             area.x1 = area.x1.min(self.pixel_ceil_x(cx1).saturating_add(1));
             area.y1 = area.y1.min(self.pixel_ceil_y(cy1).saturating_add(1));
             if area.x1 <= area.x0 || area.y1 <= area.y0 {
-                return;
+                return Ok(());
             }
         }
+        let mut pat_fn_scratch = Vec::new();
+        let mut pat_fn_out = Vec::new();
         self.stroke_masks_into(pieces, &area, half_width, style);
         let area_width = (area.x1 - area.x0) as usize;
         let tile_row_cap = area_width.min(TILE_SIZE as usize);
@@ -2506,8 +2596,13 @@ impl Canvas {
                                     let page_pt = sample_point_values(
                                         x, y, 0.5, 0.5, scale, offset_x, offset_y,
                                     );
-                                    let pdf_pt = t.page_transform.public_to_pdf(page_pt);
-                                    let rgba = t.sample_rgba(pdf_pt.x, pdf_pt.y);
+                                    let pdf_pt = t.page_transform().public_to_pdf(page_pt);
+                                    let rgba = t.sample_rgba(
+                                        pdf_pt.x,
+                                        pdf_pt.y,
+                                        &mut pat_fn_scratch,
+                                        &mut pat_fn_out,
+                                    )?;
                                     ([rgba[0], rgba[1], rgba[2]], f32::from(rgba[3]) / 255.0)
                                 }
                                 None => {
@@ -2530,6 +2625,7 @@ impl Canvas {
             }
             tile_y0 = tile_y1;
         }
+        Ok(())
     }
 
     fn stroke_half_width(&self, style: &StrokeStyle) -> f32 {
@@ -2763,9 +2859,54 @@ fn composite_pixel(slot: &mut [u8], src_rgb: [u8; 3], src_alpha: f32, blend_mode
     }
 }
 
+fn eval_shading_rgba(
+    spec: &ShadingSpec,
+    sx: f64,
+    sy: f64,
+    apply_background: bool,
+    fn_scratch: &mut Vec<f32>,
+    fn_out: &mut Vec<f32>,
+) -> Result<Option<[u8; 4]>, DocsightError> {
+    let background = |apply: bool| {
+        if apply {
+            spec.background.map(|bg| [bg.red, bg.green, bg.blue, 255])
+        } else {
+            None
+        }
+    };
+    match spec.geometry {
+        ShadingGeometry::FunctionBased { inv_matrix, domain } => {
+            let dx = sx * inv_matrix[0] + sy * inv_matrix[2] + inv_matrix[4];
+            let dy = sx * inv_matrix[1] + sy * inv_matrix[3] + inv_matrix[5];
+            if !dx.is_finite()
+                || !dy.is_finite()
+                || dx < domain[0]
+                || dx > domain[1]
+                || dy < domain[2]
+                || dy > domain[3]
+            {
+                return Ok(background(apply_background));
+            }
+            spec.function
+                .eval_inputs(&[dx as f32, dy as f32], fn_scratch, fn_out)?;
+            color_space_to_rgba(&spec.color_space, fn_out).map(Some)
+        }
+        ShadingGeometry::Axial { .. } | ShadingGeometry::Radial { .. } => {
+            match eval_shading_t(spec, sx, sy) {
+                Some(t) => {
+                    spec.function.eval_inputs(&[t as f32], fn_scratch, fn_out)?;
+                    color_space_to_rgba(&spec.color_space, fn_out).map(Some)
+                }
+                None => Ok(background(apply_background)),
+            }
+        }
+    }
+}
+
 fn eval_shading_t(spec: &ShadingSpec, sx: f64, sy: f64) -> Option<f64> {
     let [t0, t1] = spec.domain;
     match spec.geometry {
+        ShadingGeometry::FunctionBased { .. } => None,
         ShadingGeometry::Axial { x0, y0, x1, y1 } => {
             let dx = x1 - x0;
             let dy = y1 - y0;
@@ -4293,7 +4434,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_outline_uses_fractional_pixel_coverage() {
+    fn embedded_outline_uses_fractional_pixel_coverage() -> Result<(), DocsightError> {
         let mut canvas = make_test_canvas(20, 20, 1.0, 0.0, 0.0);
         let glyph = GlyphOutline {
             contours: vec![vec![
@@ -4325,10 +4466,11 @@ mod tests {
             None,
             &[],
             &clip_arena,
-        );
+        )?;
         assert!(canvas.pixels.chunks_exact(3).any(|pixel| {
             pixel[0] > 0 && pixel[0] < 255 && pixel[0] == pixel[1] && pixel[1] == pixel[2]
         }));
+        Ok(())
     }
 
     #[test]
@@ -4962,7 +5104,7 @@ mod tests {
     {
         let mut pattern_arena = PatternArena::default();
         let make_pat = |arena: &mut PatternArena, red: u8| {
-            arena.push(crate::graphics::TiledPattern {
+            arena.push(PatternEntry::Tiled(crate::graphics::TiledPattern {
                 bbox: [0.0, 0.0, 10.0, 10.0],
                 x_step: 10.0,
                 y_step: 10.0,
@@ -4992,7 +5134,7 @@ mod tests {
                     visual_issues: Vec::new(),
                 }],
                 text_runs: Vec::new(),
-            })
+            }))
         };
         let p0 = make_pat(&mut pattern_arena, 200)?;
         let p1 = make_pat(&mut pattern_arena, 100)?;
@@ -5034,10 +5176,10 @@ mod tests {
             soft_mask_arena: &soft_mask_arena,
             max_raster_pixels: MAX_RASTER_PIXELS,
         };
-        let _ = ensure_pattern_tile(p0, ctx, 1.0, &mut rast.caches, 0)?;
+        let _ = ensure_pattern_sampler(p0, ctx, 1.0, &mut rast.caches, 0)?;
         assert_eq!(rast.caches.pattern_cache.len(), 1);
         assert_eq!(rast.glyph_cache_bytes(), single_tile_bytes);
-        let _ = ensure_pattern_tile(p1, ctx, 1.0, &mut rast.caches, 0)?;
+        let _ = ensure_pattern_sampler(p1, ctx, 1.0, &mut rast.caches, 0)?;
         assert_eq!(rast.caches.pattern_cache.len(), 1);
         assert_eq!(rast.caches.pattern_cache.evictions(), 1);
         assert_eq!(rast.glyph_cache_bytes(), single_tile_bytes);
@@ -5062,7 +5204,13 @@ mod tests {
             64,
             20,
         )?;
-        let tile = ensure_pattern_tile(p0, ctx, 1.0, &mut tiny.caches, 0)?;
+        let sampler = ensure_pattern_sampler(p0, ctx, 1.0, &mut tiny.caches, 0)?;
+        let PatternSampler::Tiled(tile) = sampler else {
+            return Err(DocsightError::BackendFailure {
+                backend: "docsight-pdf".to_owned(),
+                message: "expected tiled pattern sampler".to_owned(),
+            });
+        };
         assert_eq!((tile.width, tile.height), (10, 10));
         assert_eq!(tiny.caches.pattern_cache.len(), 0);
         assert_eq!(tiny.glyph_cache_bytes(), 0);

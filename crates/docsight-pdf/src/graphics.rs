@@ -95,19 +95,19 @@ pub(crate) enum ShadingFunction {
 }
 
 impl ShadingFunction {
-    pub(crate) fn eval(
+    pub(crate) fn eval_inputs(
         &self,
-        t: f32,
+        inputs: &[f32],
         scratch: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), DocsightError> {
         out.clear();
         match self {
-            Self::Single(func) => func.eval(&[t], out),
+            Self::Single(func) => func.eval(inputs, out),
             Self::Components(funcs) => {
                 out.reserve(funcs.len());
                 for func in funcs {
-                    func.eval(&[t], scratch)?;
+                    func.eval(inputs, scratch)?;
                     let value = scratch.first().copied().ok_or_else(|| {
                         DocsightError::MalformedDocument {
                             message: "PDF shading component function produced no output".to_owned(),
@@ -123,6 +123,10 @@ impl ShadingFunction {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShadingGeometry {
+    FunctionBased {
+        inv_matrix: [f64; 6],
+        domain: [f64; 4],
+    },
     Axial {
         x0: f64,
         y0: f64,
@@ -191,29 +195,44 @@ pub(crate) struct TiledPattern {
     pub text_runs: Vec<TextRun>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ShadingPattern {
+    pub shading: ShadingSpec,
+    pub inv_matrix: [f64; 6],
+    pub page_transform: PageTransform,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PatternEntry {
+    Tiled(TiledPattern),
+    Shading(Box<ShadingPattern>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PatternArena {
-    entries: Vec<TiledPattern>,
+    entries: Vec<PatternEntry>,
 }
 
 impl PatternArena {
-    pub(crate) fn push(&mut self, pattern: TiledPattern) -> Result<PatternId, DocsightError> {
+    pub(crate) fn push(&mut self, pattern: PatternEntry) -> Result<PatternId, DocsightError> {
         let raw_id =
             u32::try_from(self.entries.len()).map_err(|_| DocsightError::ResourceLimit {
-                resource: "PDF tiling pattern entries".to_owned(),
+                resource: "PDF pattern entries".to_owned(),
                 limit: u64::from(u32::MAX),
             })?;
         self.entries.push(pattern);
         Ok(PatternId(raw_id))
     }
 
-    pub(crate) fn get(&self, id: PatternId) -> Option<&TiledPattern> {
+    pub(crate) fn get(&self, id: PatternId) -> Option<&PatternEntry> {
         self.entries.get(id.0 as usize)
     }
 
     pub(crate) fn approx_bytes(&self) -> usize {
-        self.entries.iter().fold(0_usize, |acc, pat| {
-            acc.saturating_add(std::mem::size_of::<TiledPattern>())
+        self.entries.iter().fold(0_usize, |acc, entry| match entry {
+            PatternEntry::Tiled(pat) => acc
+                .saturating_add(std::mem::size_of::<PatternEntry>())
                 .saturating_add(
                     pat.commands
                         .len()
@@ -223,7 +242,10 @@ impl PatternArena {
                     pat.text_runs
                         .len()
                         .saturating_mul(std::mem::size_of::<TextRun>()),
-                )
+                ),
+            PatternEntry::Shading(_) => acc
+                .saturating_add(std::mem::size_of::<PatternEntry>())
+                .saturating_add(std::mem::size_of::<ShadingPattern>()),
         })
     }
 }

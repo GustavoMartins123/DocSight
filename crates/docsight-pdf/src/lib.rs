@@ -29,9 +29,9 @@ use docsight_core::{
     SourceSpan, validate_canonical,
 };
 use graphics::{
-    ColorSpaceResolution, ParseArenas, PatternResolution, RawSoftMask, ShadingFunction,
-    ShadingGeometry, ShadingResolution, ShadingSpec, SoftMaskResolution, SoftMaskSpec,
-    TiledPattern,
+    ColorSpaceResolution, ParseArenas, PatternEntry, PatternResolution, RawSoftMask,
+    ShadingFunction, ShadingGeometry, ShadingPattern, ShadingResolution, ShadingSpec,
+    SoftMaskResolution, SoftMaskSpec, TiledPattern,
 };
 use images::{ImageColorSpace, color_space_to_rgba};
 use raster::MIN_DPI;
@@ -1952,6 +1952,229 @@ impl PdfDocument {
         Ok(matrix)
     }
 
+    fn parse_shading_spec(
+        &self,
+        dict: &BTreeMap<String, Value>,
+        page_icc_alt: &Cell<bool>,
+    ) -> Result<Option<ShadingSpec>, DocsightError> {
+        let Some(shading_type) = self.resolve_int_field(dict, "ShadingType")? else {
+            return Ok(None);
+        };
+        if !(1..=3).contains(&shading_type) {
+            return Ok(None);
+        }
+        let Some(cs_value) = dict.get("ColorSpace") else {
+            return Ok(None);
+        };
+        let mut icc_alt = false;
+        let color_space = self.image_color_space(cs_value, &mut icc_alt, true)?;
+        if matches!(color_space, ImageColorSpace::Indexed { .. }) {
+            return Ok(None);
+        }
+        let expected_components = color_space.components();
+        let (geometry, domain, extend, expected_inputs) = if shading_type == 1 {
+            let domain_vec = match self.number_array_or(dict, "Domain", 4, &[0.0, 1.0, 0.0, 1.0]) {
+                Ok(values) => values,
+                Err(
+                    DocsightError::MalformedDocument { .. }
+                    | DocsightError::UnsupportedFeature { .. },
+                ) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if !domain_vec.iter().all(|v| v.is_finite())
+                || domain_vec[0] >= domain_vec[1]
+                || domain_vec[2] >= domain_vec[3]
+            {
+                return Ok(None);
+            }
+            let matrix = match self.parse_optional_matrix(dict, "shading") {
+                Ok(matrix) => matrix,
+                Err(
+                    DocsightError::MalformedDocument { .. }
+                    | DocsightError::UnsupportedFeature { .. },
+                ) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some(inv_matrix) = invert_matrix_f64_values(matrix) else {
+                return Ok(None);
+            };
+            (
+                ShadingGeometry::FunctionBased {
+                    inv_matrix,
+                    domain: [
+                        f64::from(domain_vec[0]),
+                        f64::from(domain_vec[1]),
+                        f64::from(domain_vec[2]),
+                        f64::from(domain_vec[3]),
+                    ],
+                },
+                [0.0, 1.0],
+                [false, false],
+                2_usize,
+            )
+        } else {
+            let Some(coords_val) = dict.get("Coords") else {
+                return Ok(None);
+            };
+            let geometry = if shading_type == 2 {
+                let coords = match self.resolved_number_array(coords_val, 4, "Shading Coords") {
+                    Ok(values) => values,
+                    Err(_) => return Ok(None),
+                };
+                if !coords.iter().all(|v| v.is_finite()) {
+                    return Ok(None);
+                }
+                ShadingGeometry::Axial {
+                    x0: f64::from(coords[0]),
+                    y0: f64::from(coords[1]),
+                    x1: f64::from(coords[2]),
+                    y1: f64::from(coords[3]),
+                }
+            } else {
+                let coords = match self.resolved_number_array(coords_val, 6, "Shading Coords") {
+                    Ok(values) => values,
+                    Err(_) => return Ok(None),
+                };
+                if !coords.iter().all(|v| v.is_finite()) || coords[2] < 0.0 || coords[5] < 0.0 {
+                    return Ok(None);
+                }
+                ShadingGeometry::Radial {
+                    x0: f64::from(coords[0]),
+                    y0: f64::from(coords[1]),
+                    r0: f64::from(coords[2]),
+                    x1: f64::from(coords[3]),
+                    y1: f64::from(coords[4]),
+                    r1: f64::from(coords[5]),
+                }
+            };
+            let domain_vec = match self.number_array_or(dict, "Domain", 2, &[0.0, 1.0]) {
+                Ok(values) => values,
+                Err(_) => return Ok(None),
+            };
+            if !domain_vec[0].is_finite()
+                || !domain_vec[1].is_finite()
+                || domain_vec[0] >= domain_vec[1]
+            {
+                return Ok(None);
+            }
+            let domain = [f64::from(domain_vec[0]), f64::from(domain_vec[1])];
+            let extend = match dict.get("Extend") {
+                None | Some(Value::Null) => [false, false],
+                Some(value) => match self.store.resolve(value)? {
+                    Value::Array(items) if items.len() == 2 => {
+                        let e0 = match self.store.resolve(&items[0])? {
+                            Value::Bool(flag) => flag,
+                            _ => return Ok(None),
+                        };
+                        let e1 = match self.store.resolve(&items[1])? {
+                            Value::Bool(flag) => flag,
+                            _ => return Ok(None),
+                        };
+                        [e0, e1]
+                    }
+                    _ => return Ok(None),
+                },
+            };
+            (geometry, domain, extend, 1_usize)
+        };
+        let Some(func_val) = dict.get("Function") else {
+            return Ok(None);
+        };
+        let resolved_func_val = self.store.resolve(func_val)?;
+        let function = match resolved_func_val {
+            Value::Array(items) => {
+                if items.len() != expected_components {
+                    return Ok(None);
+                }
+                let mut funcs = Vec::with_capacity(items.len());
+                for item in &items {
+                    let func = match function::PdfFunction::parse(
+                        item,
+                        &|value| self.store.resolve(value),
+                        &|stream| self.store.decode_stream(stream),
+                    ) {
+                        Ok(func) => func,
+                        Err(DocsightError::UnsupportedFeature { .. })
+                        | Err(DocsightError::MalformedDocument { .. }) => {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if func.input_count() != expected_inputs || func.output_count() != 1 {
+                        return Ok(None);
+                    }
+                    funcs.push(func);
+                }
+                ShadingFunction::Components(funcs)
+            }
+            _ => {
+                let func = match function::PdfFunction::parse(
+                    func_val,
+                    &|value| self.store.resolve(value),
+                    &|stream| self.store.decode_stream(stream),
+                ) {
+                    Ok(func) => func,
+                    Err(DocsightError::UnsupportedFeature { .. })
+                    | Err(DocsightError::MalformedDocument { .. }) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if func.input_count() != expected_inputs
+                    || func.output_count() != expected_components
+                {
+                    return Ok(None);
+                }
+                ShadingFunction::Single(func)
+            }
+        };
+        let bbox = match dict.get("BBox") {
+            None | Some(Value::Null) => None,
+            Some(value) => match parse_box(&self.store, value) {
+                Ok(b) => Some([
+                    f64::from(b.x0),
+                    f64::from(b.y0),
+                    f64::from(b.x1),
+                    f64::from(b.y1),
+                ]),
+                Err(_) => return Ok(None),
+            },
+        };
+        let background = match dict.get("Background") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let comps = match self.resolved_number_array(
+                    value,
+                    expected_components,
+                    "Shading Background",
+                ) {
+                    Ok(values) => values,
+                    Err(_) => return Ok(None),
+                };
+                match color_space_to_rgba(&color_space, &comps) {
+                    Ok(rgba) => Some(content::Color {
+                        red: rgba[0],
+                        green: rgba[1],
+                        blue: rgba[2],
+                    }),
+                    Err(_) => return Ok(None),
+                }
+            }
+        };
+        if icc_alt {
+            page_icc_alt.set(true);
+        }
+        Ok(Some(ShadingSpec {
+            geometry,
+            domain,
+            extend,
+            function,
+            color_space,
+            bbox,
+            background,
+        }))
+    }
+
     fn resolve_shading_entry(
         &self,
         name: &str,
@@ -1971,177 +2194,10 @@ impl PdfDocument {
             Value::Stream(stream) => stream.dict,
             _ => return Ok(ShadingResolution::Unsupported),
         };
-        let Some(shading_type) = self.resolve_int_field(&dict, "ShadingType")? else {
+        let Some(spec) = self.parse_shading_spec(&dict, page_icc_alt)? else {
             return Ok(ShadingResolution::Unsupported);
         };
-        if shading_type != 2 && shading_type != 3 {
-            return Ok(ShadingResolution::Unsupported);
-        }
-        let Some(cs_value) = dict.get("ColorSpace") else {
-            return Ok(ShadingResolution::Unsupported);
-        };
-        let mut icc_alt = false;
-        let color_space = self.image_color_space(cs_value, &mut icc_alt, true)?;
-        if matches!(color_space, ImageColorSpace::Indexed { .. }) {
-            return Ok(ShadingResolution::Unsupported);
-        }
-        let expected_components = color_space.components();
-        let Some(coords_val) = dict.get("Coords") else {
-            return Ok(ShadingResolution::Unsupported);
-        };
-        let geometry = if shading_type == 2 {
-            let coords = match self.resolved_number_array(coords_val, 4, "Shading Coords") {
-                Ok(values) => values,
-                Err(_) => return Ok(ShadingResolution::Unsupported),
-            };
-            if !coords.iter().all(|v| v.is_finite()) {
-                return Ok(ShadingResolution::Unsupported);
-            }
-            ShadingGeometry::Axial {
-                x0: f64::from(coords[0]),
-                y0: f64::from(coords[1]),
-                x1: f64::from(coords[2]),
-                y1: f64::from(coords[3]),
-            }
-        } else {
-            let coords = match self.resolved_number_array(coords_val, 6, "Shading Coords") {
-                Ok(values) => values,
-                Err(_) => return Ok(ShadingResolution::Unsupported),
-            };
-            if !coords.iter().all(|v| v.is_finite()) || coords[2] < 0.0 || coords[5] < 0.0 {
-                return Ok(ShadingResolution::Unsupported);
-            }
-            ShadingGeometry::Radial {
-                x0: f64::from(coords[0]),
-                y0: f64::from(coords[1]),
-                r0: f64::from(coords[2]),
-                x1: f64::from(coords[3]),
-                y1: f64::from(coords[4]),
-                r1: f64::from(coords[5]),
-            }
-        };
-        let domain_vec = match self.number_array_or(&dict, "Domain", 2, &[0.0, 1.0]) {
-            Ok(values) => values,
-            Err(_) => return Ok(ShadingResolution::Unsupported),
-        };
-        if !domain_vec[0].is_finite()
-            || !domain_vec[1].is_finite()
-            || domain_vec[0] >= domain_vec[1]
-        {
-            return Ok(ShadingResolution::Unsupported);
-        }
-        let domain = [f64::from(domain_vec[0]), f64::from(domain_vec[1])];
-        let extend = match dict.get("Extend") {
-            None | Some(Value::Null) => [false, false],
-            Some(value) => match self.store.resolve(value)? {
-                Value::Array(items) if items.len() == 2 => {
-                    let e0 = match self.store.resolve(&items[0])? {
-                        Value::Bool(flag) => flag,
-                        _ => return Ok(ShadingResolution::Unsupported),
-                    };
-                    let e1 = match self.store.resolve(&items[1])? {
-                        Value::Bool(flag) => flag,
-                        _ => return Ok(ShadingResolution::Unsupported),
-                    };
-                    [e0, e1]
-                }
-                _ => return Ok(ShadingResolution::Unsupported),
-            },
-        };
-        let Some(func_val) = dict.get("Function") else {
-            return Ok(ShadingResolution::Unsupported);
-        };
-        let resolved_func_val = self.store.resolve(func_val)?;
-        let function = match resolved_func_val {
-            Value::Array(items) => {
-                if items.len() != expected_components {
-                    return Ok(ShadingResolution::Unsupported);
-                }
-                let mut funcs = Vec::with_capacity(items.len());
-                for item in &items {
-                    let func = match function::PdfFunction::parse(
-                        item,
-                        &|value| self.store.resolve(value),
-                        &|stream| self.store.decode_stream(stream),
-                    ) {
-                        Ok(func) => func,
-                        Err(DocsightError::UnsupportedFeature { .. })
-                        | Err(DocsightError::MalformedDocument { .. }) => {
-                            return Ok(ShadingResolution::Unsupported);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    if func.input_count() != 1 || func.output_count() != 1 {
-                        return Ok(ShadingResolution::Unsupported);
-                    }
-                    funcs.push(func);
-                }
-                ShadingFunction::Components(funcs)
-            }
-            _ => {
-                let func = match function::PdfFunction::parse(
-                    func_val,
-                    &|value| self.store.resolve(value),
-                    &|stream| self.store.decode_stream(stream),
-                ) {
-                    Ok(func) => func,
-                    Err(DocsightError::UnsupportedFeature { .. })
-                    | Err(DocsightError::MalformedDocument { .. }) => {
-                        return Ok(ShadingResolution::Unsupported);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if func.input_count() != 1 || func.output_count() != expected_components {
-                    return Ok(ShadingResolution::Unsupported);
-                }
-                ShadingFunction::Single(func)
-            }
-        };
-        let bbox = match dict.get("BBox") {
-            None | Some(Value::Null) => None,
-            Some(value) => match parse_box(&self.store, value) {
-                Ok(b) => Some([
-                    f64::from(b.x0),
-                    f64::from(b.y0),
-                    f64::from(b.x1),
-                    f64::from(b.y1),
-                ]),
-                Err(_) => return Ok(ShadingResolution::Unsupported),
-            },
-        };
-        let background = match dict.get("Background") {
-            None | Some(Value::Null) => None,
-            Some(value) => {
-                let comps = match self.resolved_number_array(
-                    value,
-                    expected_components,
-                    "Shading Background",
-                ) {
-                    Ok(values) => values,
-                    Err(_) => return Ok(ShadingResolution::Unsupported),
-                };
-                match color_space_to_rgba(&color_space, &comps) {
-                    Ok(rgba) => Some(content::Color {
-                        red: rgba[0],
-                        green: rgba[1],
-                        blue: rgba[2],
-                    }),
-                    Err(_) => return Ok(ShadingResolution::Unsupported),
-                }
-            }
-        };
-        if icc_alt {
-            page_icc_alt.set(true);
-        }
-        let id = arenas.shading_arena.push(ShadingSpec {
-            geometry,
-            domain,
-            extend,
-            function,
-            color_space,
-            bbox,
-            background,
-        })?;
+        let id = arenas.shading_arena.push(spec)?;
         Ok(ShadingResolution::Resolved(id))
     }
 
@@ -2334,6 +2390,60 @@ impl PdfDocument {
         result
     }
 
+    fn parse_shading_pattern_ext_gstate_alpha(
+        &self,
+        dict: &BTreeMap<String, Value>,
+    ) -> Result<Option<f32>, DocsightError> {
+        let Some(gs_val) = dict.get("ExtGState") else {
+            return Ok(Some(1.0));
+        };
+        if matches!(gs_val, Value::Null) {
+            return Ok(Some(1.0));
+        }
+        let Value::Dict(gs_dict) = self.store.resolve(gs_val)? else {
+            return Ok(None);
+        };
+        let mut alpha = 1.0_f32;
+        for (key, value) in &gs_dict {
+            match key.as_str() {
+                "Type" => match self.store.resolve(value)? {
+                    Value::Name(name) if name == "ExtGState" => {}
+                    _ => return Ok(None),
+                },
+                "ca" => {
+                    let value = match pdf_number(&self.store.resolve(value)?) {
+                        Ok(v) if v.is_finite() => v.clamp(0.0, 1.0),
+                        _ => return Ok(None),
+                    };
+                    alpha = value;
+                }
+                "CA" => {
+                    let Ok(v) = pdf_number(&self.store.resolve(value)?) else {
+                        return Ok(None);
+                    };
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+                }
+                "BM" => match self.store.resolve(value)? {
+                    Value::Name(name) if name == "Normal" || name == "Compatible" => {}
+                    _ => return Ok(None),
+                },
+                "SMask" => match self.store.resolve(value)? {
+                    Value::Name(name) if name == "None" => {}
+                    _ => return Ok(None),
+                },
+                "AIS" | "OP" | "op" | "SA" | "TK" => {
+                    if !matches!(self.store.resolve(value)?, Value::Bool(_)) {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(alpha))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_pattern_entry(
         &self,
@@ -2376,8 +2486,54 @@ impl PdfDocument {
             visited.insert(reference);
         }
         let result = (|| -> Result<PatternResolution, DocsightError> {
-            let Value::Stream(stream) = self.store.resolve(entry_val)? else {
-                return Ok(PatternResolution::Unsupported);
+            let resolved_entry = self.store.resolve(entry_val)?;
+            let stream = match resolved_entry {
+                Value::Dict(dict) => {
+                    let Some(pattern_type) = self.resolve_int_field(&dict, "PatternType")? else {
+                        return Ok(PatternResolution::Unsupported);
+                    };
+                    if pattern_type != 2 {
+                        return Ok(PatternResolution::Unsupported);
+                    }
+                    let Some(shading_val) = dict.get("Shading") else {
+                        return Ok(PatternResolution::Unsupported);
+                    };
+                    let shading_dict = match self.store.resolve(shading_val)? {
+                        Value::Dict(d) => d,
+                        Value::Stream(s) => s.dict,
+                        _ => return Ok(PatternResolution::Unsupported),
+                    };
+                    let Some(shading) = self.parse_shading_spec(&shading_dict, page_icc_alt)?
+                    else {
+                        return Ok(PatternResolution::Unsupported);
+                    };
+                    let pat_matrix = match self.parse_optional_matrix(&dict, "shading pattern") {
+                        Ok(matrix) => matrix,
+                        Err(
+                            DocsightError::MalformedDocument { .. }
+                            | DocsightError::UnsupportedFeature { .. },
+                        ) => return Ok(PatternResolution::Unsupported),
+                        Err(error) => return Err(error),
+                    };
+                    let combined_matrix = pat_matrix.concat(parent_ctm);
+                    let Some(inv_matrix) = invert_matrix_f64_values(combined_matrix) else {
+                        return Ok(PatternResolution::Unsupported);
+                    };
+                    let Some(alpha) = self.parse_shading_pattern_ext_gstate_alpha(&dict)? else {
+                        return Ok(PatternResolution::Unsupported);
+                    };
+                    let id = arenas.pattern_arena.push(PatternEntry::Shading(Box::new(
+                        ShadingPattern {
+                            shading,
+                            inv_matrix,
+                            page_transform,
+                            alpha,
+                        },
+                    )))?;
+                    return Ok(PatternResolution::Resolved(id));
+                }
+                Value::Stream(stream) => stream,
+                _ => return Ok(PatternResolution::Unsupported),
             };
             let Some(pattern_type) = self.resolve_int_field(&stream.dict, "PatternType")? else {
                 return Ok(PatternResolution::Unsupported);
@@ -2487,20 +2643,22 @@ impl PdfDocument {
             if parsed_pattern.icc_alternate_used {
                 page_icc_alt.set(true);
             }
-            let id = arenas.pattern_arena.push(TiledPattern {
-                bbox: [
-                    f64::from(bbox.x0),
-                    f64::from(bbox.y0),
-                    f64::from(bbox.x1),
-                    f64::from(bbox.y1),
-                ],
-                x_step,
-                y_step,
-                matrix: combined_matrix,
-                page_transform,
-                commands: parsed_pattern.commands,
-                text_runs: parsed_pattern.text_runs,
-            })?;
+            let id = arenas
+                .pattern_arena
+                .push(PatternEntry::Tiled(TiledPattern {
+                    bbox: [
+                        f64::from(bbox.x0),
+                        f64::from(bbox.y0),
+                        f64::from(bbox.x1),
+                        f64::from(bbox.y1),
+                    ],
+                    x_step,
+                    y_step,
+                    matrix: combined_matrix,
+                    page_transform,
+                    commands: parsed_pattern.commands,
+                    text_runs: parsed_pattern.text_runs,
+                }))?;
             Ok(PatternResolution::Resolved(id))
         })();
         if let Some(reference) = pat_ref {
@@ -4528,6 +4686,29 @@ struct ContentSegment {
     start: u64,
     end: u64,
     object: String,
+}
+
+fn invert_matrix_f64_values(m: Matrix) -> Option<[f64; 6]> {
+    let a = f64::from(m.a);
+    let b = f64::from(m.b);
+    let c = f64::from(m.c);
+    let d = f64::from(m.d);
+    let e = f64::from(m.e);
+    let f = f64::from(m.f);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let out = [
+        d * inv,
+        -b * inv,
+        -c * inv,
+        a * inv,
+        (c * f - d * e) * inv,
+        (b * e - a * f) * inv,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 fn decrypt_value(

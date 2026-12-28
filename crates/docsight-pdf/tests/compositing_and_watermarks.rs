@@ -641,7 +641,163 @@ fn tiling_patterns_colored_uncolored_cycle_and_type_two() -> Result<(), Docsight
     let type2 =
         PdfDocument::open(&DocumentSource::from_bytes(type2_pdf)?)?.rasterize(1, 72, None)?;
     assert!(
-        type2
+        !type2
+            .warnings
+            .iter()
+            .any(|w| w.code == "PDF_PATTERN_PAINT_UNSUPPORTED")
+    );
+    let left = pixel_rgb(&type2.pixels, 20, 1, 10);
+    let mid = pixel_rgb(&type2.pixels, 20, 10, 10);
+    let right = pixel_rgb(&type2.pixels, 20, 18, 10);
+    assert!(left[0] > 210 && left[2] < 45, "type2 left={left:?}");
+    assert_rgb_near(mid, [128, 0, 128], 12, "type2 mid");
+    assert!(right[2] > 210 && right[0] < 45, "type2 right={right:?}");
+    Ok(())
+}
+
+#[test]
+fn shading_type_one_and_pattern_type_two_matrix_background_stroke_and_extgstate()
+-> Result<(), DocsightError> {
+    let ps_fn = b"{ 0.0 }";
+    let fn_extra = [
+        (
+            "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [40 0 0 40 0 0] /Function 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            format!(
+                "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length {} >>",
+                ps_fn.len()
+            ),
+            Some(ps_fn.to_vec()),
+        ),
+    ];
+    let fn_pdf = simple_page_pdf(
+        "[0 0 40 40]",
+        "/Shading << /Sh1 5 0 R >>",
+        b"/Sh1 sh",
+        &fn_extra,
+    );
+    let fn_raster =
+        PdfDocument::open(&DocumentSource::from_bytes(fn_pdf)?)?.rasterize(1, 72, None)?;
+    assert!(
+        !fn_raster
+            .warnings
+            .iter()
+            .any(|w| w.code == "PDF_SHADING_UNSUPPORTED")
+    );
+    let bottom_left = pixel_rgb(&fn_raster.pixels, 40, 2, 37);
+    let top_right = pixel_rgb(&fn_raster.pixels, 40, 37, 2);
+    let bottom_right = pixel_rgb(&fn_raster.pixels, 40, 37, 37);
+    assert!(
+        bottom_left[0] < 35 && bottom_left[1] < 35 && bottom_left[2] < 10,
+        "type1 bottom_left={bottom_left:?}"
+    );
+    assert!(
+        bottom_right[0] > 210 && bottom_right[1] < 35 && bottom_right[2] < 10,
+        "type1 bottom_right={bottom_right:?}"
+    );
+    assert!(
+        top_right[0] > 210 && top_right[1] > 210 && top_right[2] < 10,
+        "type1 top_right={top_right:?}"
+    );
+
+    let pat2_extra = [
+        (
+            "<< /Type /Pattern /PatternType 2 /Matrix [1 0 0 1 10 0] /ExtGState << /Type /ExtGState /ca 0.5 >> /Shading 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] /Extend [false false] /Background [0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_owned(),
+            None,
+        ),
+    ];
+    let pat2_pdf = simple_page_pdf(
+        "[0 0 40 40]",
+        "/Pattern << /PSh2 5 0 R >>",
+        b"/Pattern cs /PSh2 scn 0 0 40 20 re f /Pattern CS /PSh2 SCN 6 w 0 30 m 40 30 l S",
+        &pat2_extra,
+    );
+    let pat2 = PdfDocument::open(&DocumentSource::from_bytes(pat2_pdf)?)?.rasterize(1, 72, None)?;
+    assert!(
+        !pat2
+            .warnings
+            .iter()
+            .any(|w| w.code == "PDF_PATTERN_PAINT_UNSUPPORTED")
+    );
+    let bg_area = pixel_rgb(&pat2.pixels, 40, 4, 30);
+    assert_rgb_near(
+        bg_area,
+        [128, 255, 128],
+        10,
+        "pattern2 background with ca 0.5",
+    );
+    let grad_start = pixel_rgb(&pat2.pixels, 40, 11, 30);
+    assert_rgb_near(
+        grad_start,
+        [255, 128, 128],
+        15,
+        "pattern2 shifted red with ca 0.5",
+    );
+    let stroke_end = pixel_rgb(&pat2.pixels, 40, 29, 10);
+    assert_rgb_near(
+        stroke_end,
+        [128, 128, 255],
+        15,
+        "pattern2 stroked blue with ca 0.5",
+    );
+
+    let pat2_bbox_extra = [
+        (
+            "<< /Type /Pattern /PatternType 2 /ExtGState << /Type /ExtGState /ca 0.5 >> /Shading 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 40 0] /BBox [10 0 30 40] /Extend [true true] /Background [0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_owned(),
+            None,
+        ),
+    ];
+    let pat2_bbox_pdf = simple_page_pdf(
+        "[0 0 40 40]",
+        "/Pattern << /PShBBox 5 0 R >>",
+        b"/Pattern cs /PShBBox scn 0 0 40 40 re f",
+        &pat2_bbox_extra,
+    );
+    let pat2_bbox =
+        PdfDocument::open(&DocumentSource::from_bytes(pat2_bbox_pdf)?)?.rasterize(1, 72, None)?;
+    assert_rgb_near(
+        pixel_rgb(&pat2_bbox.pixels, 40, 4, 20),
+        [128, 255, 128],
+        10,
+        "pattern2 outside shading BBox uses Background with ca 0.5",
+    );
+    assert_rgb_near(
+        pixel_rgb(&pat2_bbox.pixels, 40, 20, 20),
+        [191, 128, 191],
+        15,
+        "pattern2 inside shading BBox paints shading with ca 0.5",
+    );
+
+    let unsupported_pat2_extra = [
+        (
+            "<< /Type /Pattern /PatternType 2 /ExtGState << /Type /ExtGState /BM /Multiply >> /Shading 6 0 R >>".to_owned(),
+            None,
+        ),
+        (
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_owned(),
+            None,
+        ),
+    ];
+    let unsupported_pat2_pdf = simple_page_pdf(
+        "[0 0 20 20]",
+        "/Pattern << /PBad 5 0 R >>",
+        b"/Pattern cs /PBad scn 0 0 20 20 re f",
+        &unsupported_pat2_extra,
+    );
+    let unsupported_pat2 = PdfDocument::open(&DocumentSource::from_bytes(unsupported_pat2_pdf)?)?
+        .rasterize(1, 72, None)?;
+    assert!(
+        unsupported_pat2
             .warnings
             .iter()
             .any(|w| w.code == "PDF_PATTERN_PAINT_UNSUPPORTED")
