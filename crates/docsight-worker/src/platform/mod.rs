@@ -7,7 +7,9 @@ use std::path::Path;
 mod posix;
 
 mod pressure;
-pub use pressure::{OsPressureProbe, process_rss_bytes};
+pub use pressure::{
+    OsPressureProbe, probe_active_os_limits, probe_sandbox_readiness, process_rss_bytes,
+};
 
 #[cfg(any(target_os = "linux", test))]
 mod seccomp_policy;

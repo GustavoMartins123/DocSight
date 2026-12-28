@@ -1,7 +1,36 @@
 #![allow(unsafe_code)]
 
+use crate::SandboxProbeReport;
 use docsight_core::{DiskSpaceSnapshot, PressureProbe, SystemMemorySnapshot};
 use std::path::Path;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActiveOsLimits {
+    pub address_space_bytes: Option<u64>,
+    pub cpu_time_secs: Option<u64>,
+    pub open_files_limit: Option<u64>,
+    pub cgroup_memory_max_bytes: Option<u64>,
+    pub cgroup_cpu_quota_us: Option<u64>,
+    pub cgroup_cpu_period_us: Option<u64>,
+    pub windows_in_job: Option<bool>,
+    pub windows_job_memory_limit_bytes: Option<u64>,
+    pub windows_app_container: Option<bool>,
+}
+
+pub fn probe_active_os_limits() -> ActiveOsLimits {
+    os_active_limits()
+}
+
+pub fn probe_sandbox_readiness(in_sandbox_worker: bool) -> SandboxProbeReport {
+    if in_sandbox_worker {
+        return SandboxProbeReport {
+            available: true,
+            active: true,
+            detail: "active_sandbox_worker".to_owned(),
+        };
+    }
+    os_sandbox_readiness()
+}
 
 pub struct OsPressureProbe;
 
@@ -83,6 +112,59 @@ pub(crate) fn parse_cgroup_v2_memory_value(contents: &str) -> Option<u64> {
         return None;
     }
     trimmed.parse::<u64>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_v2_cpu_max(contents: &str) -> Option<(u64, u64)> {
+    let mut parts = contents.split_whitespace();
+    let quota_raw = parts.next()?;
+    let period_raw = parts.next()?;
+    if quota_raw == "max" {
+        return None;
+    }
+    let quota = quota_raw.parse::<u64>().ok().filter(|v| *v > 0)?;
+    let period = period_raw.parse::<u64>().ok().filter(|v| *v > 0)?;
+    Some((quota, period))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_cgroup_v2_cpu_at(root: &Path, relative: &str) -> Option<(u64, u64)> {
+    let start = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let mut tightest: Option<(u64, u64)> = None;
+    let mut cursor = start.as_path();
+    loop {
+        if let Some((quota, period)) = std::fs::read_to_string(cursor.join("cpu.max"))
+            .ok()
+            .and_then(|text| parse_cgroup_v2_cpu_max(&text))
+        {
+            let replace = match tightest {
+                None => true,
+                Some((best_quota, best_period)) => {
+                    let lhs = u128::from(quota).saturating_mul(u128::from(best_period));
+                    let rhs = u128::from(best_quota).saturating_mul(u128::from(period));
+                    lhs < rhs || (lhs == rhs && quota < best_quota)
+                }
+            };
+            if replace {
+                tightest = Some((quota, period));
+            }
+        }
+        if cursor == root {
+            break;
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        cursor = parent;
+    }
+    tightest
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -312,6 +394,114 @@ fn os_disk_snapshot(path: &Path) -> Option<DiskSpaceSnapshot> {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn query_windows_app_container() -> Option<bool> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let size = u32::try_from(std::mem::size_of::<u32>()).ok()?;
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut is_app_container: u32 = 0;
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&mut is_app_container as *mut u32).cast::<c_void>(),
+            size,
+            &mut returned,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 || returned != size {
+        return None;
+    }
+    Some(is_app_container != 0)
+}
+
+#[cfg(target_os = "windows")]
+fn os_active_limits() -> ActiveOsLimits {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut out = ActiveOsLimits {
+        windows_app_container: query_windows_app_container(),
+        ..ActiveOsLimits::default()
+    };
+    let mut in_job = 0;
+    if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) } == 0 {
+        return out;
+    }
+    out.windows_in_job = Some(in_job != 0);
+    if in_job == 0 {
+        return out;
+    }
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut returned = 0_u32;
+    let Ok(size) = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+    else {
+        return out;
+    };
+    if unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+            size,
+            &mut returned,
+        )
+    } == 0
+    {
+        return out;
+    }
+    let flags = limits.BasicLimitInformation.LimitFlags;
+    let process_mem = if flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0 {
+        u64::try_from(limits.ProcessMemoryLimit)
+            .ok()
+            .filter(|v| *v > 0)
+    } else {
+        None
+    };
+    let job_mem = if flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 {
+        u64::try_from(limits.JobMemoryLimit).ok().filter(|v| *v > 0)
+    } else {
+        None
+    };
+    out.windows_job_memory_limit_bytes = match (process_mem, job_mem) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if flags & JOB_OBJECT_LIMIT_PROCESS_TIME != 0
+        && let Ok(ticks) = u64::try_from(limits.BasicLimitInformation.PerProcessUserTimeLimit)
+        && ticks > 0
+    {
+        out.cpu_time_secs = Some(ticks.div_ceil(10_000_000));
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn os_sandbox_readiness() -> SandboxProbeReport {
+    let app_container = query_windows_app_container().unwrap_or(false);
+    SandboxProbeReport {
+        available: true,
+        active: app_container,
+        detail: "appcontainer+job_object_available".to_owned(),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn os_memory_snapshot() -> Option<SystemMemorySnapshot> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -517,6 +707,131 @@ fn os_disk_snapshot(path: &Path) -> Option<DiskSpaceSnapshot> {
     })
 }
 
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))]
+type RlimitResource = libc::__rlimit_resource_t;
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        not(any(target_env = "gnu", target_env = "uclibc"))
+    )
+))]
+type RlimitResource = libc::c_int;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::useless_conversion)]
+fn read_soft_rlimit(resource: RlimitResource) -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+        return None;
+    }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    Some(u64::from(limit.rlim_cur))
+}
+
+#[cfg(target_os = "linux")]
+fn os_active_limits() -> ActiveOsLimits {
+    let (cgroup_memory_max_bytes, _) = read_cgroup_v2_memory();
+    let (cgroup_cpu_quota_us, cgroup_cpu_period_us) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .as_deref()
+        .and_then(crate::parse_cgroup_v2_path)
+        .and_then(|relative| read_cgroup_v2_cpu_at(Path::new("/sys/fs/cgroup"), relative))
+        .map_or((None, None), |(q, p)| (Some(q), Some(p)));
+    ActiveOsLimits {
+        address_space_bytes: read_soft_rlimit(libc::RLIMIT_AS),
+        cpu_time_secs: read_soft_rlimit(libc::RLIMIT_CPU),
+        open_files_limit: read_soft_rlimit(libc::RLIMIT_NOFILE),
+        cgroup_memory_max_bytes,
+        cgroup_cpu_quota_us,
+        cgroup_cpu_period_us,
+        windows_in_job: None,
+        windows_job_memory_limit_bytes: None,
+        windows_app_container: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn os_sandbox_readiness() -> SandboxProbeReport {
+    const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    let landlock_abi = unsafe {
+        libc::syscall(
+            LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0_usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    let seccomp = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+    match (landlock_abi >= 1, seccomp >= 0) {
+        (true, true) => SandboxProbeReport {
+            available: true,
+            active: seccomp == 2,
+            detail: format!("landlock_v{landlock_abi}+seccomp"),
+        },
+        (false, true) => SandboxProbeReport {
+            available: false,
+            active: false,
+            detail: "landlock_unavailable".to_owned(),
+        },
+        (true, false) => SandboxProbeReport {
+            available: false,
+            active: false,
+            detail: "seccomp_unavailable".to_owned(),
+        },
+        (false, false) => SandboxProbeReport {
+            available: false,
+            active: false,
+            detail: "landlock_and_seccomp_unavailable".to_owned(),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_active_limits() -> ActiveOsLimits {
+    ActiveOsLimits {
+        address_space_bytes: read_soft_rlimit(libc::RLIMIT_AS),
+        cpu_time_secs: read_soft_rlimit(libc::RLIMIT_CPU),
+        open_files_limit: read_soft_rlimit(libc::RLIMIT_NOFILE),
+        cgroup_memory_max_bytes: None,
+        cgroup_cpu_quota_us: None,
+        cgroup_cpu_period_us: None,
+        windows_in_job: None,
+        windows_job_memory_limit_bytes: None,
+        windows_app_container: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_sandbox_readiness() -> SandboxProbeReport {
+    SandboxProbeReport {
+        available: true,
+        active: false,
+        detail: "seatbelt_available".to_owned(),
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn os_active_limits() -> ActiveOsLimits {
+    ActiveOsLimits::default()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn os_sandbox_readiness() -> SandboxProbeReport {
+    SandboxProbeReport {
+        available: false,
+        active: false,
+        detail: "unsupported_platform".to_owned(),
+    }
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn os_memory_snapshot() -> Option<SystemMemorySnapshot> {
     None
@@ -535,11 +850,59 @@ fn os_disk_snapshot(_path: &Path) -> Option<DiskSpaceSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OsPressureProbe, parse_cgroup_v2_memory_value, parse_proc_meminfo,
-        parse_proc_statm_rss_bytes, parse_psi_some_avg10_millipct, process_rss_bytes,
+        OsPressureProbe, parse_cgroup_v2_cpu_max, parse_cgroup_v2_memory_value, parse_proc_meminfo,
+        parse_proc_statm_rss_bytes, parse_psi_some_avg10_millipct, probe_active_os_limits,
+        probe_sandbox_readiness, process_rss_bytes, read_cgroup_v2_cpu_at,
         read_cgroup_v2_memory_at,
     };
     use docsight_core::PressureProbe;
+
+    #[test]
+    fn parses_and_resolves_nested_cgroup_v2_cpu_quotas() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(
+            parse_cgroup_v2_cpu_max("50000 100000\n"),
+            Some((50_000, 100_000))
+        );
+        assert_eq!(parse_cgroup_v2_cpu_max("0 100000\n"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("50000 0\n"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max(""), None);
+
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("slice");
+        let child = parent.join("container");
+        std::fs::create_dir_all(&child)?;
+        std::fs::write(parent.join("cpu.max"), "200000 100000\n")?;
+        std::fs::write(child.join("cpu.max"), "max 100000\n")?;
+        assert_eq!(
+            read_cgroup_v2_cpu_at(root.path(), "slice/container"),
+            Some((200_000, 100_000))
+        );
+
+        std::fs::write(child.join("cpu.max"), "50000 100000\n")?;
+        assert_eq!(
+            read_cgroup_v2_cpu_at(root.path(), "slice/container"),
+            Some((50_000, 100_000))
+        );
+
+        std::fs::write(parent.join("cpu.max"), "25000 100000\n")?;
+        assert_eq!(
+            read_cgroup_v2_cpu_at(root.path(), "slice/container"),
+            Some((25_000, 100_000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_active_limits_and_sandbox_readiness_probes_succeed() {
+        let _limits = probe_active_os_limits();
+        let active_worker = probe_sandbox_readiness(true);
+        assert!(active_worker.available);
+        assert!(active_worker.active);
+        assert_eq!(active_worker.detail, "active_sandbox_worker");
+        let host_probe = probe_sandbox_readiness(false);
+        assert!(!host_probe.detail.is_empty());
+    }
 
     #[test]
     fn resolves_cgroup_v2_private_and_nested_ancestor_limits()

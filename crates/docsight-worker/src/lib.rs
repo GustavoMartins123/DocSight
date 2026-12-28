@@ -66,6 +66,160 @@ pub struct SandboxCapabilitiesReport {
     pub limits: SandboxLimitsReport,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentMemoryReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_current_bytes: Option<u64>,
+    pub pressure_level: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveProcessLimitsReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_space_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_time_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_files_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_quota_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_period_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_in_job: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_job_memory_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_app_container: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_cpu_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_wall_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_document_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_max_pages: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TempDirProbeReport {
+    pub writable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_disk_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxProbeReport {
+    pub available: bool,
+    pub active: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionEnvironmentReport {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub logical_cpus: usize,
+    pub in_sandbox_worker: bool,
+    pub memory: EnvironmentMemoryReport,
+    pub active_limits: ActiveProcessLimitsReport,
+    pub temp_dir: TempDirProbeReport,
+    pub sandbox_probe: SandboxProbeReport,
+}
+
+pub fn execution_environment(budget: &ResourceBudget) -> ExecutionEnvironmentReport {
+    use docsight_core::{PressureLevel, PressureProbe};
+
+    let in_sandbox_worker = std::env::var_os(SANDBOX_CHILD_ENV).is_some();
+    let logical_cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let probe = OsPressureProbe::new();
+    let memory = match probe.memory_snapshot() {
+        Some(snapshot) => {
+            let pressure_level = match snapshot.pressure_level() {
+                PressureLevel::Normal => "normal",
+                PressureLevel::Moderate => "moderate",
+                PressureLevel::Elevated => "elevated",
+                PressureLevel::Critical => "critical",
+            };
+            EnvironmentMemoryReport {
+                total_bytes: Some(snapshot.total_bytes),
+                available_bytes: Some(snapshot.available_bytes),
+                process_rss_bytes: snapshot.process_rss_bytes,
+                container_limit_bytes: snapshot.cgroup_limit_bytes,
+                container_current_bytes: snapshot.cgroup_current_bytes,
+                pressure_level: pressure_level.to_owned(),
+            }
+        }
+        None => EnvironmentMemoryReport {
+            total_bytes: None,
+            available_bytes: None,
+            process_rss_bytes: process_rss_bytes(std::process::id()),
+            container_limit_bytes: None,
+            container_current_bytes: None,
+            pressure_level: "unknown".to_owned(),
+        },
+    };
+    let os_limits = platform::probe_active_os_limits();
+    let active_limits = ActiveProcessLimitsReport {
+        address_space_bytes: os_limits.address_space_bytes,
+        cpu_time_secs: os_limits.cpu_time_secs,
+        open_files_limit: os_limits.open_files_limit,
+        cgroup_memory_max_bytes: os_limits.cgroup_memory_max_bytes,
+        cgroup_cpu_quota_us: os_limits.cgroup_cpu_quota_us,
+        cgroup_cpu_period_us: os_limits.cgroup_cpu_period_us,
+        windows_in_job: os_limits.windows_in_job,
+        windows_job_memory_limit_bytes: os_limits.windows_job_memory_limit_bytes,
+        windows_app_container: os_limits.windows_app_container,
+        configured_max_memory_bytes: budget.max_memory_bytes,
+        configured_max_cpu_secs: budget.max_cpu_secs,
+        configured_max_wall_secs: budget.max_wall_secs,
+        configured_max_output_bytes: budget.max_output_bytes,
+        configured_max_document_bytes: budget.max_document_bytes,
+        configured_max_pages: budget.max_pages,
+    };
+    let temp_path = std::env::temp_dir();
+    let writable = tempfile::NamedTempFile::new_in(&temp_path).is_ok();
+    let temp_disk = if in_sandbox_worker {
+        None
+    } else {
+        probe.disk_snapshot(&temp_path)
+    };
+    let temp_dir = TempDirProbeReport {
+        writable,
+        free_disk_bytes: temp_disk.map(|snap| snap.available_bytes),
+        total_disk_bytes: temp_disk.map(|snap| snap.total_bytes),
+    };
+    let sandbox_probe = platform::probe_sandbox_readiness(in_sandbox_worker);
+    ExecutionEnvironmentReport {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        logical_cpus,
+        in_sandbox_worker,
+        memory,
+        active_limits,
+        temp_dir,
+        sandbox_probe,
+    }
+}
+
 pub fn sandbox_capabilities() -> SandboxCapabilitiesReport {
     if cfg!(target_os = "linux") {
         SandboxCapabilitiesReport {

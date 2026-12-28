@@ -1,8 +1,12 @@
 use docsight_core::{DocsightError, PressureProbe, ResourceBudget};
 use docsight_layout::{
-    FontDoctorReport, FontDoctorRequest, default_font_requests, font_doctor_report,
+    FontDoctorReport, FontDoctorRequest, FontDoctorStatus, default_font_requests,
+    font_doctor_report,
 };
-use docsight_worker::{OsPressureProbe, SandboxCapabilitiesReport, sandbox_capabilities};
+use docsight_worker::{
+    ExecutionEnvironmentReport, OsPressureProbe, SandboxCapabilitiesReport, execution_environment,
+    sandbox_capabilities,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -12,10 +16,21 @@ pub(crate) struct CacheStatusReport {
     pub exists: bool,
     pub entry_count: u64,
     pub total_bytes: u64,
+    pub quarantined_count: u64,
+    pub temp_file_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_disk_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_disk_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct DoctorIntegrityReport {
+    pub ready: bool,
+    pub fonts_ok: bool,
+    pub sandbox_ok: bool,
+    pub temp_dir_ok: bool,
+    pub cache_status: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -24,6 +39,8 @@ pub(crate) struct DoctorResult {
     pub mode: &'static str,
     pub fonts: FontDoctorReport,
     pub sandbox: SandboxCapabilitiesReport,
+    pub environment: ExecutionEnvironmentReport,
+    pub integrity: DoctorIntegrityReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheStatusReport>,
 }
@@ -44,12 +61,35 @@ pub(crate) fn build_doctor_result(
     };
     let fonts = font_doctor_report(selected, budget)?;
     let sandbox = sandbox_capabilities();
+    let environment = execution_environment(budget);
     let cache = cache_dir.map(inspect_cache_dir).transpose()?;
+    let fonts_ok = !fonts.faces.is_empty()
+        && fonts
+            .resolutions
+            .iter()
+            .all(|entry| entry.status != FontDoctorStatus::Unavailable);
+    let sandbox_ok = sandbox.supported && environment.sandbox_probe.available;
+    let temp_dir_ok = environment.temp_dir.writable;
+    let cache_status = match &cache {
+        None => "not_configured",
+        Some(report) if !report.exists => "absent",
+        Some(report) if report.quarantined_count > 0 => "degraded",
+        Some(_) => "healthy",
+    };
+    let integrity = DoctorIntegrityReport {
+        ready: fonts_ok && sandbox_ok && temp_dir_ok && cache_status != "degraded",
+        fonts_ok,
+        sandbox_ok,
+        temp_dir_ok,
+        cache_status,
+    };
     Ok(DoctorResult {
         schema: "docsight.doctor/v1",
         mode,
         fonts,
         sandbox,
+        environment,
+        integrity,
         cache,
     })
 }
@@ -68,6 +108,8 @@ fn inspect_cache_dir(path: &Path) -> Result<CacheStatusReport, DocsightError> {
             exists: false,
             entry_count: 0,
             total_bytes: 0,
+            quarantined_count: 0,
+            temp_file_count: 0,
             free_disk_bytes: disk.map(|snap| snap.available_bytes),
             total_disk_bytes: disk.map(|snap| snap.total_bytes),
         });
@@ -83,17 +125,32 @@ fn inspect_cache_dir(path: &Path) -> Result<CacheStatusReport, DocsightError> {
     }
     let mut entry_count = 0_u64;
     let mut total_bytes = 0_u64;
-    let entries_dir = path.join("v1").join("entries");
-    let artifacts_dir = path.join("v1").join("artifacts");
-    if entries_dir.is_dir() || artifacts_dir.is_dir() {
+    let mut quarantined_count = 0_u64;
+    let mut temp_file_count = 0_u64;
+    let v1_dir = path.join("v1");
+    let entries_dir = v1_dir.join("entries");
+    let artifacts_dir = v1_dir.join("artifacts");
+    let quarantine_dir = v1_dir.join("quarantine");
+    let temp_dir = v1_dir.join("tmp");
+    if entries_dir.is_dir()
+        || artifacts_dir.is_dir()
+        || quarantine_dir.is_dir()
+        || temp_dir.is_dir()
+    {
         if entries_dir.is_dir() {
-            scan_dir_read_only(&entries_dir, &mut entry_count, &mut total_bytes)?;
+            scan_dir_read_only(&entries_dir, &mut entry_count, Some(&mut total_bytes))?;
         }
         if artifacts_dir.is_dir() {
-            scan_dir_read_only(&artifacts_dir, &mut entry_count, &mut total_bytes)?;
+            scan_dir_read_only(&artifacts_dir, &mut entry_count, Some(&mut total_bytes))?;
+        }
+        if quarantine_dir.is_dir() {
+            scan_dir_read_only(&quarantine_dir, &mut quarantined_count, None)?;
+        }
+        if temp_dir.is_dir() {
+            scan_dir_read_only(&temp_dir, &mut temp_file_count, None)?;
         }
     } else {
-        scan_dir_read_only(path, &mut entry_count, &mut total_bytes)?;
+        scan_dir_read_only(path, &mut entry_count, Some(&mut total_bytes))?;
     }
     let disk = probe.disk_snapshot(path);
     Ok(CacheStatusReport {
@@ -101,6 +158,8 @@ fn inspect_cache_dir(path: &Path) -> Result<CacheStatusReport, DocsightError> {
         exists: true,
         entry_count,
         total_bytes,
+        quarantined_count,
+        temp_file_count,
         free_disk_bytes: disk.map(|snap| snap.available_bytes),
         total_disk_bytes: disk.map(|snap| snap.total_bytes),
     })
@@ -109,7 +168,7 @@ fn inspect_cache_dir(path: &Path) -> Result<CacheStatusReport, DocsightError> {
 fn scan_dir_read_only(
     dir: &Path,
     entry_count: &mut u64,
-    total_bytes: &mut u64,
+    mut total_bytes: Option<&mut u64>,
 ) -> Result<(), DocsightError> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -132,12 +191,14 @@ fn scan_dir_read_only(
             if file_type.is_dir() {
                 stack.push(entry.path());
             } else if file_type.is_file() {
-                let meta = entry.metadata().map_err(|source| DocsightError::Io {
-                    path: entry.path(),
-                    source,
-                })?;
                 *entry_count = entry_count.saturating_add(1);
-                *total_bytes = total_bytes.saturating_add(meta.len());
+                if let Some(bytes) = total_bytes.as_deref_mut() {
+                    let meta = entry.metadata().map_err(|source| DocsightError::Io {
+                        path: entry.path(),
+                        source,
+                    })?;
+                    *bytes = bytes.saturating_add(meta.len());
+                }
             }
         }
     }
@@ -211,10 +272,58 @@ pub(crate) fn format_doctor_human(result: &DoctorResult) -> String {
             result.sandbox.advisory_controls.join(", ")
         ));
     }
+    out.push_str(&format!(
+        "\nEnvironment: {}/{} logical_cpus={} sandbox_worker={} sandbox_probe={} (available={} active={})\n",
+        result.environment.os,
+        result.environment.arch,
+        result.environment.logical_cpus,
+        result.environment.in_sandbox_worker,
+        result.environment.sandbox_probe.detail,
+        result.environment.sandbox_probe.available,
+        result.environment.sandbox_probe.active
+    ));
+    out.push_str(&format!(
+        "Memory pressure: {}",
+        result.environment.memory.pressure_level
+    ));
+    if let Some(avail) = result.environment.memory.available_bytes {
+        out.push_str(&format!(" available_bytes={avail}"));
+    }
+    if let Some(total) = result.environment.memory.total_bytes {
+        out.push_str(&format!(" total_bytes={total}"));
+    }
+    if let Some(rss) = result.environment.memory.process_rss_bytes {
+        out.push_str(&format!(" process_rss_bytes={rss}"));
+    }
+    if let Some(limit) = result.environment.memory.container_limit_bytes {
+        out.push_str(&format!(" container_limit_bytes={limit}"));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "Temp dir: writable={}",
+        result.environment.temp_dir.writable
+    ));
+    if let Some(free) = result.environment.temp_dir.free_disk_bytes {
+        out.push_str(&format!(" free_disk_bytes={free}"));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "Integrity: ready={} fonts_ok={} sandbox_ok={} temp_dir_ok={} cache_status={}\n",
+        result.integrity.ready,
+        result.integrity.fonts_ok,
+        result.integrity.sandbox_ok,
+        result.integrity.temp_dir_ok,
+        result.integrity.cache_status
+    ));
     if let Some(cache) = &result.cache {
         out.push_str(&format!(
-            "\nCache: exists={} path={} entries={} total_bytes={}",
-            cache.exists, cache.path, cache.entry_count, cache.total_bytes
+            "\nCache: exists={} path={} entries={} total_bytes={} quarantined={} temp_files={}",
+            cache.exists,
+            cache.path,
+            cache.entry_count,
+            cache.total_bytes,
+            cache.quarantined_count,
+            cache.temp_file_count
         ));
         if let Some(free) = cache.free_disk_bytes {
             out.push_str(&format!(" free_disk_bytes={free}"));

@@ -7,7 +7,9 @@
     "schema",
     "mode",
     "fonts",
-    "sandbox"
+    "sandbox",
+    "environment",
+    "integrity"
   ],
   "properties": {
     "schema": {
@@ -25,6 +27,12 @@
     },
     "sandbox": {
       "$ref": "#/$defs/sandbox_report"
+    },
+    "environment": {
+      "$ref": "#/$defs/environment_report"
+    },
+    "integrity": {
+      "$ref": "#/$defs/integrity_report"
     },
     "cache": {
       "$ref": "#/$defs/cache_report"
@@ -147,19 +155,121 @@
       },
       "additionalProperties": false
     },
+    "environment_report": {
+      "type": "object",
+      "required": [
+        "os",
+        "arch",
+        "logical_cpus",
+        "in_sandbox_worker",
+        "memory",
+        "active_limits",
+        "temp_dir",
+        "sandbox_probe"
+      ],
+      "properties": {
+        "os": { "type": "string", "minLength": 1 },
+        "arch": { "type": "string", "minLength": 1 },
+        "logical_cpus": { "type": "integer", "minimum": 1 },
+        "in_sandbox_worker": { "type": "boolean" },
+        "memory": {
+          "type": "object",
+          "required": ["pressure_level"],
+          "properties": {
+            "total_bytes": { "type": "integer", "minimum": 0 },
+            "available_bytes": { "type": "integer", "minimum": 0 },
+            "process_rss_bytes": { "type": "integer", "minimum": 0 },
+            "container_limit_bytes": { "type": "integer", "minimum": 0 },
+            "container_current_bytes": { "type": "integer", "minimum": 0 },
+            "pressure_level": {
+              "type": "string",
+              "enum": ["normal", "moderate", "elevated", "critical", "unknown"]
+            }
+          },
+          "additionalProperties": false
+        },
+        "active_limits": {
+          "type": "object",
+          "properties": {
+            "address_space_bytes": { "type": "integer", "minimum": 0 },
+            "cpu_time_secs": { "type": "integer", "minimum": 0 },
+            "open_files_limit": { "type": "integer", "minimum": 0 },
+            "cgroup_memory_max_bytes": { "type": "integer", "minimum": 0 },
+            "cgroup_cpu_quota_us": { "type": "integer", "minimum": 1 },
+            "cgroup_cpu_period_us": { "type": "integer", "minimum": 1 },
+            "windows_in_job": { "type": "boolean" },
+            "windows_job_memory_limit_bytes": { "type": "integer", "minimum": 1 },
+            "windows_app_container": { "type": "boolean" },
+            "configured_max_memory_bytes": { "type": "integer", "minimum": 1 },
+            "configured_max_cpu_secs": { "type": "integer", "minimum": 1 },
+            "configured_max_wall_secs": { "type": "integer", "minimum": 1 },
+            "configured_max_output_bytes": { "type": "integer", "minimum": 1 },
+            "configured_max_document_bytes": { "type": "integer", "minimum": 1 },
+            "configured_max_pages": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "temp_dir": {
+          "type": "object",
+          "required": ["writable"],
+          "properties": {
+            "writable": { "type": "boolean" },
+            "free_disk_bytes": { "type": "integer", "minimum": 0 },
+            "total_disk_bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "sandbox_probe": {
+          "type": "object",
+          "required": ["available", "active", "detail"],
+          "properties": {
+            "available": { "type": "boolean" },
+            "active": { "type": "boolean" },
+            "detail": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "integrity_report": {
+      "type": "object",
+      "required": [
+        "ready",
+        "fonts_ok",
+        "sandbox_ok",
+        "temp_dir_ok",
+        "cache_status"
+      ],
+      "properties": {
+        "ready": { "type": "boolean" },
+        "fonts_ok": { "type": "boolean" },
+        "sandbox_ok": { "type": "boolean" },
+        "temp_dir_ok": { "type": "boolean" },
+        "cache_status": {
+          "type": "string",
+          "enum": ["not_configured", "absent", "healthy", "degraded"]
+        }
+      },
+      "additionalProperties": false
+    },
     "cache_report": {
       "type": "object",
       "required": [
         "path",
         "exists",
         "entry_count",
-        "total_bytes"
+        "total_bytes",
+        "quarantined_count",
+        "temp_file_count"
       ],
       "properties": {
         "path": { "type": "string" },
         "exists": { "type": "boolean" },
         "entry_count": { "type": "integer", "minimum": 0 },
         "total_bytes": { "type": "integer", "minimum": 0 },
+        "quarantined_count": { "type": "integer", "minimum": 0 },
+        "temp_file_count": { "type": "integer", "minimum": 0 },
         "free_disk_bytes": { "type": "integer", "minimum": 0 },
         "total_disk_bytes": { "type": "integer", "minimum": 0 }
       },

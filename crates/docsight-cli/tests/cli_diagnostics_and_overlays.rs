@@ -28,6 +28,8 @@ fn doctor_human_json_and_fonts_with_document_and_cache() -> Result<(), Box<dyn s
     assert!(human_text.contains("Resolved"));
     assert!(human_text.contains("Status"));
     assert!(human_text.contains("Sandbox:"));
+    assert!(human_text.contains("Environment:"));
+    assert!(human_text.contains("Integrity:"));
 
     let json_out = docsight()
         .args(["--cache-dir", cache_str, "doctor", "--json"])
@@ -45,8 +47,60 @@ fn doctor_human_json_and_fonts_with_document_and_cache() -> Result<(), Box<dyn s
             .is_some_and(|a| !a.is_empty())
     );
     assert!(json_val["sandbox"]["platform"].is_string());
+    assert!(json_val["environment"]["os"].is_string());
+    assert!(json_val["environment"]["arch"].is_string());
+    assert!(
+        json_val["environment"]["logical_cpus"]
+            .as_u64()
+            .is_some_and(|cpus| cpus >= 1)
+    );
+    assert_eq!(json_val["environment"]["in_sandbox_worker"], false);
+    assert_eq!(json_val["environment"]["temp_dir"]["writable"], true);
+    assert!(json_val["environment"]["sandbox_probe"]["available"].is_boolean());
+    assert!(json_val["environment"]["active_limits"].is_object());
+    assert_eq!(json_val["integrity"]["ready"], true);
+    assert_eq!(json_val["integrity"]["fonts_ok"], true);
+    assert_eq!(json_val["integrity"]["sandbox_ok"], true);
+    assert_eq!(json_val["integrity"]["temp_dir_ok"], true);
+    assert_eq!(json_val["integrity"]["cache_status"], "absent");
     assert_eq!(json_val["cache"]["exists"], false);
+    assert_eq!(json_val["cache"]["quarantined_count"], 0);
+    assert_eq!(json_val["cache"]["temp_file_count"], 0);
     assert!(!cache_dir.exists());
+
+    let degraded_cache = dir.path().join("degraded-cache");
+    let quarantine_dir = degraded_cache.join("v1").join("quarantine");
+    std::fs::create_dir_all(&quarantine_dir)?;
+    std::fs::write(quarantine_dir.join("bad.entry"), b"corrupt")?;
+    let degraded_str = degraded_cache.to_str().ok_or("invalid degraded path")?;
+    let degraded_out = docsight()
+        .args(["--cache-dir", degraded_str, "doctor", "--json"])
+        .output()?;
+    assert_eq!(degraded_out.status.code(), Some(0));
+    let degraded_env: serde_json::Value = serde_json::from_slice(&degraded_out.stdout)?;
+    assert_eq!(degraded_env["result"]["cache"]["exists"], true);
+    assert_eq!(degraded_env["result"]["cache"]["quarantined_count"], 1);
+    assert_eq!(
+        degraded_env["result"]["integrity"]["cache_status"],
+        "degraded"
+    );
+    assert_eq!(degraded_env["result"]["integrity"]["ready"], false);
+
+    let healthy_cache = dir.path().join("healthy-cache");
+    std::fs::create_dir_all(healthy_cache.join("v1").join("entries"))?;
+    let healthy_str = healthy_cache.to_str().ok_or("invalid healthy path")?;
+    let healthy_out = docsight()
+        .args(["--cache-dir", healthy_str, "doctor", "--json"])
+        .output()?;
+    assert_eq!(healthy_out.status.code(), Some(0));
+    let healthy_env: serde_json::Value = serde_json::from_slice(&healthy_out.stdout)?;
+    assert_eq!(healthy_env["result"]["cache"]["exists"], true);
+    assert_eq!(healthy_env["result"]["cache"]["quarantined_count"], 0);
+    assert_eq!(
+        healthy_env["result"]["integrity"]["cache_status"],
+        "healthy"
+    );
+    assert_eq!(healthy_env["result"]["integrity"]["ready"], true);
 
     let ndjson_out = docsight().args(["--ndjson", "doctor"]).output()?;
     assert_eq!(ndjson_out.status.code(), Some(0));
