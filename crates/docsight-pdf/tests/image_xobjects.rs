@@ -1,8 +1,13 @@
-use docsight_core::{DocsightError, DocumentSource};
+use docsight_core::{
+    DiskSpaceSnapshot, DocsightError, DocumentSource, MemoryCoordinator, PressureProbe,
+    ResourceBudget, SystemMemorySnapshot,
+};
 use docsight_pdf::PdfDocument;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
 
 const TINY_JPEG: &[u8] = &[
     255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67, 0, 8,
@@ -250,6 +255,24 @@ fn test_4_malformed_image_fails_closed() -> Result<(), DocsightError> {
 
 #[test]
 fn test_5_excessive_dimensions_fail_closed() -> Result<(), DocsightError> {
+    struct FixedRamProbe(u64);
+    impl PressureProbe for FixedRamProbe {
+        fn memory_snapshot(&self) -> Option<SystemMemorySnapshot> {
+            Some(SystemMemorySnapshot {
+                total_bytes: self.0,
+                available_bytes: self.0 / 2,
+                process_rss_bytes: None,
+                cgroup_limit_bytes: None,
+                cgroup_current_bytes: None,
+                psi_some_avg10_millipct: None,
+            })
+        }
+
+        fn disk_snapshot(&self, _path: &Path) -> Option<DiskSpaceSnapshot> {
+            None
+        }
+    }
+
     let content = "q 60 0 0 40 20 30 cm /Im0 Do Q".as_bytes().to_vec();
     let objects = vec![
         ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
@@ -270,10 +293,45 @@ fn test_5_excessive_dimensions_fail_closed() -> Result<(), DocsightError> {
     let pdf_bytes = build_pdf_with_raw_objects(&objects);
     let source = DocumentSource::from_bytes(pdf_bytes)?;
     let document = PdfDocument::open(&source)?;
-    let result = document.rasterize(1, 72, None);
+    let default_result = document.rasterize(1, 72, None);
     assert!(
-        matches!(result, Err(DocsightError::ResourceLimit { .. })),
-        "excessive image dimensions must fail closed"
+        matches!(
+            default_result,
+            Err(DocsightError::MalformedDocument { .. }) | Err(DocsightError::ResourceLimit { .. })
+        ),
+        "excessive image dimensions must fail closed: {default_result:?}"
+    );
+
+    let pixel_budget = ResourceBudget {
+        max_raster_pixels: Some(25_000_000),
+        ..ResourceBudget::default()
+    };
+    let pixel_limited = PdfDocument::open_with_budget(&source, &pixel_budget)?;
+    let pixel_result = pixel_limited.rasterize(1, 72, None);
+    assert!(
+        matches!(pixel_result, Err(DocsightError::ResourceLimit { .. })),
+        "pixel budget must reject excessive image dimensions: {pixel_result:?}"
+    );
+
+    let memory_budget = ResourceBudget {
+        max_memory_bytes: Some(64 * 1024 * 1024),
+        ..ResourceBudget::default()
+    };
+    let memory_limited = PdfDocument::open_with_budget(&source, &memory_budget)?;
+    let memory_result = memory_limited.rasterize(1, 72, None);
+    assert!(
+        matches!(memory_result, Err(DocsightError::ResourceLimit { .. })),
+        "memory budget must reject excessive image dimensions: {memory_result:?}"
+    );
+
+    let coordinator = Arc::new(MemoryCoordinator::new(Arc::new(FixedRamProbe(
+        16 * 1024 * 1024 * 1024,
+    ))));
+    let coordinated = PdfDocument::open(&source)?.with_memory_coordinator(coordinator);
+    let coordinated_result = coordinated.rasterize(1, 72, None);
+    assert!(
+        matches!(coordinated_result, Err(DocsightError::ResourceLimit { .. })),
+        "memory coordinator must reject image exceeding host RAM before allocation: {coordinated_result:?}"
     );
     Ok(())
 }

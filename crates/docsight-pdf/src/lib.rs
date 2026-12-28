@@ -2738,6 +2738,41 @@ impl PdfDocument {
         }
     }
 
+    fn check_image_memory_fit(
+        &self,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u64,
+    ) -> Result<(), DocsightError> {
+        let required_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+            .ok_or_else(|| DocsightError::ResourceLimit {
+                resource: "PDF decoded image bytes".to_owned(),
+                limit: self.budget.max_memory_bytes.unwrap_or(u64::MAX),
+            })?;
+        if let Some(limit) = self.budget.max_memory_bytes
+            && required_bytes > limit
+        {
+            return Err(DocsightError::ResourceLimit {
+                resource: "PDF decoded image bytes".to_owned(),
+                limit,
+            });
+        }
+        if let Some(coordinator) = &self.coordinator
+            && let Some(snapshot) = coordinator.memory_snapshot()
+        {
+            let total = snapshot.effective_total_bytes();
+            if total > 0 && required_bytes > total {
+                return Err(DocsightError::ResourceLimit {
+                    resource: "PDF decoded image bytes".to_owned(),
+                    limit: total,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn decode_alpha_stream(
         &self,
         mask: &StreamValue,
@@ -2756,6 +2791,7 @@ impl PdfDocument {
             mask_height,
             self.budget.max_raster_pixels,
         )?;
+        self.check_image_memory_fit(mask_width, mask_height, 1)?;
         if mask_width != width || mask_height != height {
             return Err(images::image_error(format!(
                 "soft mask is {mask_width}x{mask_height}, image is {width}x{height}"
@@ -2956,6 +2992,7 @@ impl PdfDocument {
             mask_height,
             self.budget.max_raster_pixels,
         )?;
+        self.check_image_memory_fit(mask_width, mask_height, 1)?;
         if matches!(
             self.resolve_optional_field(&mask.dict, "ImageMask")?,
             Some(Value::Bool(false))
@@ -3099,6 +3136,7 @@ impl PdfDocument {
             .ok_or_else(|| malformed("image XObject has no Height"))?;
         let (width, height) =
             images::check_dimensions_with_limit(width, height, self.budget.max_raster_pixels)?;
+        self.check_image_memory_fit(width, height, if is_stencil_mask { 1 } else { 4 })?;
         let smask_alpha = match self.resolve_optional_field(dict, "SMask")? {
             None => None,
             Some(Value::Name(name)) if name == "None" => None,
