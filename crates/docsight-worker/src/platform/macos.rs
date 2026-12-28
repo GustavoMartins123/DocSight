@@ -46,6 +46,13 @@ const ALLOWED_MACH_SERVICES: [&str; 3] = [
 
 const SYSTEM_READ_DEVICES: [&str; 3] = ["/dev/null", "/dev/random", "/dev/urandom"];
 
+const SYSTEM_ROOT_SYMLINKS: [&str; 3] = ["/etc", "/tmp", "/var"];
+
+struct SeatbeltPath {
+    path: PathBuf,
+    is_dir: bool,
+}
+
 unsafe extern "C" {
     fn sandbox_init_with_parameters(
         profile: *const libc::c_char,
@@ -147,29 +154,67 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
     let read_paths = parse_paths(SANDBOX_READ_PATHS_ENV)?;
     let write_paths = parse_paths(SANDBOX_WRITE_PATHS_ENV)?;
     let temp_path = std::env::var_os(SANDBOX_TEMP_PATH_ENV).map(PathBuf::from);
+    build_seatbelt_profile(&read_paths, &write_paths, temp_path.as_deref())
+}
 
+fn build_seatbelt_profile(
+    read_paths: &[String],
+    write_paths: &[String],
+    temp_path: Option<&Path>,
+) -> Result<String, DocsightError> {
     let mut canonical_reads = Vec::with_capacity(read_paths.len());
-    for path in &read_paths {
-        canonical_reads.push(canonical_existing(Path::new(path))?);
+    for path in read_paths {
+        let canonical = canonical_existing(Path::new(path))?;
+        let is_dir = canonical.is_dir();
+        canonical_reads.push(SeatbeltPath {
+            path: canonical,
+            is_dir,
+        });
     }
 
-    let mut writable = Vec::new();
-    for path in &write_paths {
-        writable.push(writable_directory(Path::new(path))?);
+    let mut writable = std::collections::BTreeSet::new();
+    for path in write_paths {
+        writable.insert(writable_directory(Path::new(path))?);
     }
     if let Some(temp_path) = temp_path {
-        writable.push(canonical_existing(&temp_path)?);
+        writable.insert(canonical_existing(temp_path)?);
     }
 
+    let mut raw_paths =
+        Vec::with_capacity(read_paths.len() + write_paths.len() + usize::from(temp_path.is_some()));
+    for raw in read_paths.iter().chain(write_paths.iter()) {
+        raw_paths.push(Path::new(raw));
+    }
+    if let Some(temp_path) = temp_path {
+        raw_paths.push(temp_path);
+    }
+    let writable = writable.into_iter().collect::<Vec<_>>();
+    render_seatbelt_profile(&raw_paths, &canonical_reads, &writable)
+}
+
+fn render_seatbelt_profile(
+    raw_paths: &[&Path],
+    canonical_reads: &[SeatbeltPath],
+    writable: &[PathBuf],
+) -> Result<String, DocsightError> {
     let mut metadata_ancestors = std::collections::BTreeSet::new();
     metadata_ancestors.insert(PathBuf::from("/"));
+    for path in SYSTEM_ROOT_SYMLINKS {
+        metadata_ancestors.insert(PathBuf::from(path));
+    }
     for path in SYSTEM_READ_PATHS {
         collect_ancestors(Path::new(path), &mut metadata_ancestors);
     }
-    for raw in read_paths.iter().chain(write_paths.iter()) {
-        collect_ancestors(Path::new(raw), &mut metadata_ancestors);
+    for path in SYSTEM_READ_DEVICES {
+        collect_ancestors(Path::new(path), &mut metadata_ancestors);
     }
-    for path in canonical_reads.iter().chain(writable.iter()) {
+    for raw in raw_paths {
+        collect_ancestors(raw, &mut metadata_ancestors);
+    }
+    for entry in canonical_reads {
+        collect_ancestors(&entry.path, &mut metadata_ancestors);
+    }
+    for path in writable {
         collect_ancestors(path, &mut metadata_ancestors);
     }
 
@@ -191,8 +236,7 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
         profile.push_str(&format!("    (literal {})\n", quote_path(path)?));
     }
     for path in SYSTEM_READ_PATHS {
-        let path_ref = Path::new(path);
-        let rule = if path_ref.is_dir() {
+        let rule = if Path::new(path).is_dir() {
             "subpath"
         } else {
             "literal"
@@ -202,19 +246,18 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
     for path in SYSTEM_READ_DEVICES {
         profile.push_str(&format!("    (literal {})\n", quote(path)?));
     }
-    for canonical in &canonical_reads {
-        let rule = if canonical.is_dir() {
-            "subpath"
-        } else {
-            "literal"
-        };
-        profile.push_str(&format!("    ({rule} {})\n", quote_path(canonical)?));
+    for entry in canonical_reads {
+        let rule = if entry.is_dir { "subpath" } else { "literal" };
+        profile.push_str(&format!("    ({rule} {})\n", quote_path(&entry.path)?));
     }
-    for path in &writable {
+    for path in writable {
         profile.push_str(&format!("    (subpath {})\n", quote_path(path)?));
     }
     profile.push_str(")\n");
     profile.push_str("(allow file-read*\n");
+    for path in SYSTEM_ROOT_SYMLINKS {
+        profile.push_str(&format!("    (literal {})\n", quote(path)?));
+    }
     for path in SYSTEM_READ_PATHS {
         let rule = if Path::new(path).is_dir() {
             "subpath"
@@ -226,18 +269,17 @@ fn seatbelt_profile() -> Result<String, DocsightError> {
     for path in SYSTEM_READ_DEVICES {
         profile.push_str(&format!("    (literal {})\n", quote(path)?));
     }
-    for canonical in &canonical_reads {
-        let rule = if canonical.is_dir() {
-            "subpath"
-        } else {
-            "literal"
-        };
-        profile.push_str(&format!("    ({rule} {})\n", quote_path(canonical)?));
+    for entry in canonical_reads {
+        let rule = if entry.is_dir { "subpath" } else { "literal" };
+        profile.push_str(&format!("    ({rule} {})\n", quote_path(&entry.path)?));
+    }
+    for path in writable {
+        profile.push_str(&format!("    (subpath {})\n", quote_path(path)?));
     }
     profile.push_str(")\n");
     if !writable.is_empty() {
-        profile.push_str("(allow file-read* file-write*\n");
-        for path in &writable {
+        profile.push_str("(allow file-write*\n");
+        for path in writable {
             profile.push_str(&format!("    (subpath {})\n", quote_path(path)?));
         }
         profile.push_str(")\n");
@@ -301,4 +343,112 @@ fn quote(value: &str) -> Result<String, DocsightError> {
     }
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     Ok(format!("\"{escaped}\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SeatbeltPath, build_seatbelt_profile, render_seatbelt_profile};
+    use std::path::{Path, PathBuf};
+
+    fn profile_section<'a>(
+        profile: &'a str,
+        header: &str,
+    ) -> Result<&'a str, Box<dyn std::error::Error>> {
+        let start = profile
+            .find(header)
+            .ok_or_else(|| format!("missing profile section {header}"))?;
+        let body = &profile[start + header.len()..];
+        let end = body
+            .find("\n)\n")
+            .ok_or_else(|| format!("unterminated profile section {header}"))?;
+        Ok(&body[..end])
+    }
+
+    #[test]
+    fn seatbelt_profile_allows_root_symlinks_and_separate_write_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw_temp = Path::new("/var/folders/ab/cd/T/temp-dir");
+        let stage = PathBuf::from("/private/var/folders/ab/cd/T/stage-dir");
+        let canonical_temp = PathBuf::from("/private/var/folders/ab/cd/T/temp-dir");
+        let canonical_read = SeatbeltPath {
+            path: PathBuf::from("/Users/test/input.pdf"),
+            is_dir: false,
+        };
+
+        let profile = render_seatbelt_profile(
+            &[raw_temp],
+            &[canonical_read],
+            &[stage.clone(), canonical_temp.clone()],
+        )?;
+
+        assert!(profile.starts_with("(version 1)\n(deny default)\n(deny network*)\n"));
+        assert!(!profile.contains("(allow file-read* file-write*"));
+        for root_symlink in ["/etc", "/tmp", "/var"] {
+            assert!(!profile.contains(&format!("(subpath \"{root_symlink}\")")));
+        }
+
+        let metadata = profile_section(&profile, "(allow file-read-metadata\n")?;
+        for literal in [
+            "/",
+            "/dev",
+            "/etc",
+            "/tmp",
+            "/var",
+            "/var/folders/ab/cd/T/temp-dir",
+            "/private/var/folders/ab/cd/T/stage-dir",
+        ] {
+            assert!(
+                metadata.contains(&format!("(literal \"{literal}\")")),
+                "missing metadata literal {literal} in:\n{metadata}"
+            );
+        }
+
+        let read = profile_section(&profile, "(allow file-read*\n")?;
+        for expected in [
+            "(literal \"/etc\")",
+            "(literal \"/tmp\")",
+            "(literal \"/var\")",
+            "(literal \"/Users/test/input.pdf\")",
+            "(subpath \"/private/var/folders/ab/cd/T/stage-dir\")",
+            "(subpath \"/private/var/folders/ab/cd/T/temp-dir\")",
+        ] {
+            assert!(
+                read.contains(expected),
+                "missing read rule {expected} in:\n{read}"
+            );
+        }
+
+        let write = profile_section(&profile, "(allow file-write*\n")?;
+        for expected in [
+            "(subpath \"/private/var/folders/ab/cd/T/stage-dir\")",
+            "(subpath \"/private/var/folders/ab/cd/T/temp-dir\")",
+        ] {
+            assert!(
+                write.contains(expected),
+                "missing write rule {expected} in:\n{write}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_seatbelt_profile_resolves_temp_and_write_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stage = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let stage_canonical = stage.path().canonicalize()?;
+        let temp_canonical = temp.path().canonicalize()?;
+        let write_paths = vec![stage.path().to_string_lossy().into_owned()];
+
+        let profile = build_seatbelt_profile(&[], &write_paths, Some(temp.path()))?;
+        let metadata = profile_section(&profile, "(allow file-read-metadata\n")?;
+        let read = profile_section(&profile, "(allow file-read*\n")?;
+        let write = profile_section(&profile, "(allow file-write*\n")?;
+
+        assert!(metadata.contains("(literal \"/var\")"));
+        assert!(read.contains("(literal \"/var\")"));
+        assert!(write.contains(&format!("(subpath \"{}\")", stage_canonical.display())));
+        assert!(write.contains(&format!("(subpath \"{}\")", temp_canonical.display())));
+        Ok(())
+    }
 }
