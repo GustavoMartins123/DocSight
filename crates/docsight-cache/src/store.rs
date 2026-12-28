@@ -243,6 +243,47 @@ struct DirEntryInfo {
     regular: bool,
 }
 
+struct TeeCopyReader<R, W> {
+    reader: R,
+    writer: W,
+    bytes_copied: u64,
+    max_bytes: Option<u64>,
+    exceeded_limit: bool,
+    write_error: Option<io::Error>,
+}
+
+impl<R: Read, W: Write> TeeCopyReader<R, W> {
+    fn new(reader: R, writer: W, max_bytes: Option<u64>) -> Self {
+        Self {
+            reader,
+            writer,
+            bytes_copied: 0,
+            max_bytes,
+            exceeded_limit: false,
+            write_error: None,
+        }
+    }
+}
+
+impl<R: Read, W: Write> Read for TeeCopyReader<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if read > 0 {
+            let next = self.bytes_copied.saturating_add(read as u64);
+            if self.max_bytes.is_some_and(|cap| next > cap) {
+                self.exceeded_limit = true;
+                return Err(io::Error::other("cache handoff copy exceeded byte limit"));
+            }
+            if let Err(error) = self.writer.write_all(&buf[..read]) {
+                self.write_error = Some(error);
+                return Err(io::Error::other("cache handoff copy write failed"));
+            }
+            self.bytes_copied = next;
+        }
+        Ok(read)
+    }
+}
+
 impl DocumentCache {
     pub fn open(config: &CacheConfig, engine: EngineIdentity) -> Result<Self, DocsightError> {
         Self::open_with_kdf_iterations(config, engine, DEFAULT_PBKDF2_ITERATIONS)
@@ -416,66 +457,67 @@ impl DocumentCache {
                     }
                     Err(source) => return Err(DocsightError::Io { path, source }),
                 };
-                let size_bytes = file
-                    .metadata()
-                    .map_err(|source| DocsightError::Io {
-                        path: path.clone(),
+                let dest_dir = destination
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let staged = tempfile::NamedTempFile::new_in(dest_dir).map_err(|source| {
+                    DocsightError::Io {
+                        path: destination.to_path_buf(),
                         source,
-                    })?
-                    .len();
-                let mut verify_reader =
-                    BufReader::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut file);
-                match verify_entry_from_reader(&mut verify_reader, key) {
-                    Ok(_) => {
-                        use std::io::Seek;
-                        drop(verify_reader);
-                        file.seek(io::SeekFrom::Start(0))
-                            .map_err(|source| DocsightError::Io {
-                                path: path.clone(),
+                    }
+                })?;
+                let writer = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, staged);
+                let mut tee = TeeCopyReader::new(&mut file, writer, self.max_bytes);
+                let verify_result = {
+                    let mut verify_reader =
+                        BufReader::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut tee);
+                    verify_entry_from_reader(&mut verify_reader, key)
+                };
+                if let Some(source) = tee.write_error.take() {
+                    return Err(DocsightError::Io {
+                        path: destination.to_path_buf(),
+                        source,
+                    });
+                }
+                if tee.exceeded_limit {
+                    drop(tee);
+                    self.quarantine_file(&path, &digest, Evidence::Oversized)?
+                } else {
+                    match verify_result {
+                        Ok(_) => {
+                            let copied = tee.bytes_copied;
+                            let mut writer = tee.writer;
+                            writer.flush().map_err(|source| DocsightError::Io {
+                                path: destination.to_path_buf(),
                                 source,
                             })?;
-                        let mut out_opts = File::options();
-                        out_opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            out_opts.mode(0o600);
-                        }
-                        let mut out =
-                            out_opts
-                                .open(destination)
-                                .map_err(|source| DocsightError::Io {
+                            let staged =
+                                writer.into_inner().map_err(|error| DocsightError::Io {
                                     path: destination.to_path_buf(),
-                                    source,
+                                    source: error.into_error(),
                                 })?;
-                        let mut buffer = [0_u8; DEFAULT_IO_WINDOW_BYTES];
-                        loop {
-                            let read =
-                                file.read(&mut buffer).map_err(|source| DocsightError::Io {
-                                    path: path.clone(),
-                                    source,
-                                })?;
-                            if read == 0 {
-                                break;
-                            }
-                            out.write_all(&buffer[..read])
-                                .map_err(|source| DocsightError::Io {
+                            staged.persist_noclobber(destination).map_err(|error| {
+                                DocsightError::Io {
                                     path: destination.to_path_buf(),
-                                    source,
-                                })?;
+                                    source: error.error,
+                                }
+                            })?;
+                            self.record_access(digest_bytes, copied)?;
+                            return Ok(EntryLookup::Hit(Vec::new()));
                         }
-                        self.record_access(digest_bytes, size_bytes)?;
-                        return Ok(EntryLookup::Hit(Vec::new()));
-                    }
-                    Err(rejection) => {
-                        let Some((observed_len, observed_sha)) = stream_file_sha256(&path)? else {
-                            return Ok(EntryLookup::Miss);
-                        };
-                        self.quarantine_file(
-                            &path,
-                            &digest,
-                            Evidence::Digest(observed_len, observed_sha, rejection),
-                        )?
+                        Err(rejection) => {
+                            drop(tee);
+                            let Some((observed_len, observed_sha)) = stream_file_sha256(&path)?
+                            else {
+                                return Ok(EntryLookup::Miss);
+                            };
+                            self.quarantine_file(
+                                &path,
+                                &digest,
+                                Evidence::Digest(observed_len, observed_sha, rejection),
+                            )?
+                        }
                     }
                 }
             };
@@ -517,13 +559,54 @@ impl DocumentCache {
         if self.max_bytes.is_some_and(|cap| file_len > cap) {
             return Ok(Ok(StoreOutcome::ExceedsLimit));
         }
-        let opened = File::open(source_path).map_err(|source| DocsightError::Io {
+        let mut opened = File::open(source_path).map_err(|source| DocsightError::Io {
             path: source_path.to_path_buf(),
             source,
         })?;
-        let reader = BufReader::with_capacity(DEFAULT_IO_WINDOW_BYTES, opened);
-        match decode_untrusted_entry_from_reader(reader, key) {
+        let staged = tempfile::NamedTempFile::new_in(&self.temporary).map_err(|source| {
+            DocsightError::Io {
+                path: self.temporary.clone(),
+                source,
+            }
+        })?;
+        let writer = BufWriter::with_capacity(DEFAULT_IO_WINDOW_BYTES, staged);
+        let mut tee = TeeCopyReader::new(&mut opened, writer, self.max_bytes);
+        let decode_result = {
+            let reader = BufReader::with_capacity(DEFAULT_IO_WINDOW_BYTES, &mut tee);
+            decode_untrusted_entry_from_reader(reader, key)
+        };
+        if let Some(source) = tee.write_error.take() {
+            return Err(DocsightError::Io {
+                path: self.temporary.clone(),
+                source,
+            });
+        }
+        if tee.exceeded_limit {
+            return Ok(Ok(StoreOutcome::ExceedsLimit));
+        }
+        match decode_result {
             Ok(document) => {
+                let copied_len = tee.bytes_copied;
+                let mut writer = tee.writer;
+                writer.flush().map_err(|source| DocsightError::Io {
+                    path: self.temporary.clone(),
+                    source,
+                })?;
+                let staged = writer.into_inner().map_err(|error| DocsightError::Io {
+                    path: self.temporary.clone(),
+                    source: error.into_error(),
+                })?;
+                staged
+                    .as_file()
+                    .sync_all()
+                    .map_err(|source| DocsightError::Io {
+                        path: staged.path().to_path_buf(),
+                        source,
+                    })?;
+                let staged_path = staged.into_temp_path();
+                if self.max_bytes.is_some_and(|cap| copied_len > cap) {
+                    return Ok(Ok(StoreOutcome::ExceedsLimit));
+                }
                 let digest_bytes = key.digest_bytes();
                 let digest = hex(&digest_bytes);
                 let entry_path = self.entry_path(&digest);
@@ -533,7 +616,7 @@ impl DocumentCache {
                 let mut manifest = self.load_manifest_locked()?;
                 let mut evicted = 0_u64;
                 if let Some(outcome) =
-                    self.ensure_disk_space_locked(&mut manifest, file_len, &mut evicted)?
+                    self.ensure_disk_space_locked(&mut manifest, copied_len, &mut evicted)?
                 {
                     if evicted > 0 {
                         self.save_manifest_locked(&manifest)?;
@@ -570,51 +653,11 @@ impl DocumentCache {
                         |writer| SpatialSidecarIndex::build(&document)?.write_to(writer),
                     )?;
                 }
-                let entry_staging = self.temporary.join(STAGING_ENTRY_FILE);
-                remove_if_present(&entry_staging)?;
-                let mut src = File::open(source_path).map_err(|source| DocsightError::Io {
-                    path: source_path.to_path_buf(),
-                    source,
-                })?;
-                let mut dst_opts = File::options();
-                dst_opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    dst_opts.mode(0o600);
-                }
-                let mut dst =
-                    dst_opts
-                        .open(&entry_staging)
-                        .map_err(|source| DocsightError::Io {
-                            path: entry_staging.clone(),
-                            source,
-                        })?;
-                let mut buffer = [0_u8; DEFAULT_IO_WINDOW_BYTES];
-                loop {
-                    let read = src.read(&mut buffer).map_err(|source| DocsightError::Io {
-                        path: source_path.to_path_buf(),
-                        source,
-                    })?;
-                    if read == 0 {
-                        break;
-                    }
-                    dst.write_all(&buffer[..read])
-                        .map_err(|source| DocsightError::Io {
-                            path: entry_staging.clone(),
-                            source,
-                        })?;
-                }
-                dst.sync_all().map_err(|source| DocsightError::Io {
-                    path: entry_staging.clone(),
-                    source,
-                })?;
-                drop(dst);
-                let outcome = self.publish_staged_file_locked(&entry_staging, &entry_path)?;
+                let outcome = self.publish_staged_file_locked(staged_path.as_ref(), &entry_path)?;
                 let (existed, changed) = manifest.touch(digest_bytes);
                 let mut dirty = changed;
                 if !existed {
-                    manifest.upsert(digest_bytes, file_len);
+                    manifest.upsert(digest_bytes, copied_len);
                     dirty = true;
                 }
                 evicted = evicted.saturating_add(self.apply_evictions(&mut manifest)?);
@@ -626,6 +669,7 @@ impl DocumentCache {
                 Ok(Ok(outcome))
             }
             Err(rejection) => {
+                drop(tee);
                 let digest = key.digest()?;
                 let reason = QuarantineReason::Entry(rejection);
                 let name = quarantine_name(&digest, reason);

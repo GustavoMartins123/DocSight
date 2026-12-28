@@ -1023,3 +1023,92 @@ fn streaming_entry_and_sidecar_readers_match_in_memory_results() -> TestResult {
     rebuilt_spatial.verify_checksum()?;
     Ok(())
 }
+
+#[test]
+fn copy_entry_to_file_streams_verified_bytes_and_preserves_entry_on_destination_error() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let handoff = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(dir.path()), engine('a'))?;
+    let (source, document) = load("sample_headings.docx")?;
+    let key = CacheKey::document_ir(&source, cache.engine());
+    assert_eq!(store(&cache, &key, &document)?, StoreOutcome::Stored);
+
+    let stored_path = entry_path(dir.path(), &key)?;
+    let expected_bytes = fs::read(&stored_path)?;
+
+    let destination = handoff.path().join("entry.bin");
+    let EntryLookup::Hit(_) = cache.copy_entry_to_file(&key, &destination)? else {
+        return Err("expected entry copy hit".into());
+    };
+    assert_eq!(fs::read(&destination)?, expected_bytes);
+    assert_eq!(file_names(handoff.path())?, vec!["entry.bin".to_owned()]);
+
+    let collision = cache.copy_entry_to_file(&key, &destination);
+    assert!(matches!(
+        collision,
+        Err(docsight_core::DocsightError::Io { .. })
+    ));
+    assert_eq!(cache.stats()?.quarantined_files, 0);
+    assert!(matches!(cache.get(&key)?, Lookup::Hit(_)));
+    assert_eq!(file_names(handoff.path())?, vec!["entry.bin".to_owned()]);
+
+    let mut corrupted = expected_bytes;
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xFF;
+    fs::write(&stored_path, &corrupted)?;
+
+    let corrupt_destination = handoff.path().join("corrupt.bin");
+    let EntryLookup::Quarantined(record) = cache.copy_entry_to_file(&key, &corrupt_destination)?
+    else {
+        return Err("expected corrupt entry to be quarantined".into());
+    };
+    assert_eq!(
+        record.reason,
+        QuarantineReason::Entry(EntryRejection::PayloadDigest)
+    );
+    assert!(!corrupt_destination.exists());
+    assert_eq!(cache.stats()?.quarantined_files, 1);
+    assert_eq!(file_names(handoff.path())?, vec!["entry.bin".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn accept_entry_file_streams_valid_and_quarantines_corrupt_without_leftover_temps() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let handoff = tempfile::tempdir()?;
+    let cache = DocumentCache::open(&config(dir.path()), engine('a'))?;
+    let (source, document) = load("sample_headings.docx")?;
+    let key = CacheKey::document_ir(&source, cache.engine());
+    let encoded = encode_entry(&key, &document, EntryProducer::SandboxWorker)?;
+
+    let staged_source = handoff.path().join("worker-valid.bin");
+    fs::write(&staged_source, &encoded)?;
+    assert_eq!(
+        cache.accept_entry_file(&key, &staged_source)?,
+        Ok(StoreOutcome::Stored)
+    );
+    let Lookup::Hit(loaded) = cache.get(&key)? else {
+        return Err("expected accepted entry hit".into());
+    };
+    assert_eq!(*loaded, document);
+    assert!(file_names(&dir.path().join("v1").join("tmp"))?.is_empty());
+
+    let (other_source, other_document) = load("sample_tables.docx")?;
+    let bad_key = CacheKey::document_ir(&other_source, cache.engine());
+    let mut bad_bytes = encode_entry(&bad_key, &other_document, EntryProducer::SandboxWorker)?;
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0x55;
+    let corrupt_source = handoff.path().join("worker-corrupt.bin");
+    fs::write(&corrupt_source, &bad_bytes)?;
+    let Ok(Err(record)) = cache.accept_entry_file(&bad_key, &corrupt_source) else {
+        return Err("expected corrupt staged file to be quarantined".into());
+    };
+    assert_eq!(
+        record.reason,
+        QuarantineReason::Entry(EntryRejection::PayloadDigest)
+    );
+    assert_eq!(cache.stats()?.quarantined_files, 1);
+    assert!(file_names(&dir.path().join("v1").join("tmp"))?.is_empty());
+    Ok(())
+}
