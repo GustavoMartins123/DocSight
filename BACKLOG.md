@@ -44,10 +44,7 @@ Recorded 2026-09-20. The operation matrix, budgets and cost structure in `benchm
 
 ## post-v1
 
-- Filtered image scaling. Figure scaling is nearest-neighbour, chosen for determinism; a box or Lanczos filter would look closer to Word at the cost of explicit golden updates.
-- Remaining DOCX PNG variants: 1, 2, 4 and 16 bits per channel, and interlaced images. Each currently fails closed with a diagnostic naming the variant.
-- PDF AES-256 full interoperability (V5/R5-R6): `/Perms` integrity validation, encrypted object streams, per-object `/Crypt` overrides and AES-256 password normalization.
-- Shading (`sh`) painting. The operator no longer vetoes a document, but the shaded area is left unpainted and reported through `PDF_SHADING_UNSUPPORTED`.
+- Mesh shading (`ShadingType 4`–`7`) painting. Function-based (`ShadingType 1`), axial (`ShadingType 2`), radial (`ShadingType 3`) and shading patterns (`PatternType 2`) are painted; unsupported mesh shadings remain unpainted and reported through `PDF_SHADING_UNSUPPORTED`.
 - DOCX floating objects and shapes. Recognized DrawingML lines are preserved as `Shape` blocks, but their position, extent, stroke and pixels are not projected (`DOCX_SHAPE_VISUAL_OMITTED`); other Office shapes are not produced.
 - Page parity with restarted numbering. An `evenPage` or `oddPage` section break decides parity by physical page number, while even-page headers and footers follow the displayed page number; the two can disagree when a section restarts its numbering.
 - Complex DOCX numbering: multi-level list restarts, custom patterns and style-linked numbering.
@@ -128,3 +125,13 @@ overlays, per-revision DOCX tracked changes, Tagged PDF `Caption` DQL selection,
 non-IR content-addressed artifact caching (`raster`, `crop`, `trace`, `bundle`,
 `diff`) and opt-in AEAD cache encryption (`--cache-key-file`) are implemented on
 IR `1.6` and documented in `PRODUCT_SCOPE.md` and `AGENT_PROTOCOL.md`.
+
+Full PDF AES-256 V5/R5-R6 interoperability (`/Perms` verification, `/CF`
+`/StmF`/`/StrF`/`/EFF` crypt filters, `EncryptMetadata`, encrypted object
+streams, per-object `/Crypt` overrides and RFC 4013 SASLprep UTF-8 password
+normalization), PDF `ShadingType 1` (function-based 2D) and `PatternType 2`
+(shading patterns in fill and stroke paths), full PNG 1/2/4/8/16-bit and Adam7
+interlaced decoding with exact pre-scale `tRNS` matching, and deterministic
+premultiplied filtered figure scaling (area-weighted box downscaling and
+fixed-point/integer bilinear upscaling) are implemented and verified across
+`docsight-core`, `docsight-pdf`, `docsight-render` and `docsight-cli`.

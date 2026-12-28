@@ -201,3 +201,136 @@ fn identical_documents_render_within_the_declared_tolerance()
     );
     Ok(())
 }
+
+fn build_png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+    out
+}
+
+fn zlib_store(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 11);
+    out.extend_from_slice(&[0x78, 0x01, 0x01]);
+    let len = raw.len() as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(raw);
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &byte in raw {
+        s1 = (s1 + u32::from(byte)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+fn encode_custom_png(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    raw_scanlines: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(bit_depth);
+    ihdr.push(color_type);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(interlace);
+    let compressed = zlib_store(raw_scanlines);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&build_png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&build_png_chunk(b"IDAT", &compressed));
+    png.extend_from_slice(&build_png_chunk(b"IEND", &[]));
+    Ok(png)
+}
+
+#[test]
+fn renders_16bit_and_adam7_interlaced_png_figures_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rgb16_row: [u8; 13] = [
+        0, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff,
+    ];
+    let mut rgb16_raw = Vec::with_capacity(26);
+    rgb16_raw.extend_from_slice(&rgb16_row);
+    rgb16_raw.extend_from_slice(&rgb16_row);
+    let png16 = encode_custom_png(2, 2, 16, 2, 0, &rgb16_raw)?;
+    let rendered16 = render_document(
+        &DocumentSource::from_bytes(package_with_image("rgb16.png", &png16)?)?,
+        &RenderRequest {
+            target: RenderTarget::Page { page: 1 },
+            dpi: 72,
+        },
+    )?;
+    assert!(
+        !rendered16
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
+    );
+    let share16 = colour_share(rendered16.png(), [0, 128, 255])?;
+    let expected = (100.0 * 50.0) / (612.0 * 792.0);
+    assert!(
+        (share16 - expected).abs() < expected * 0.15,
+        "16-bit PNG share {share16} differed from expected {expected}"
+    );
+
+    let mut adam7_raw = Vec::new();
+    adam7_raw.extend_from_slice(&[0, 0, 128, 255]);
+    adam7_raw.extend_from_slice(&[0, 0, 128, 255]);
+    adam7_raw.extend_from_slice(&[0, 0, 128, 255, 0, 128, 255]);
+    let png_adam7 = encode_custom_png(2, 2, 8, 2, 1, &adam7_raw)?;
+    let rendered_adam7 = render_document(
+        &DocumentSource::from_bytes(package_with_image("adam7.png", &png_adam7)?)?,
+        &RenderRequest {
+            target: RenderTarget::Page { page: 1 },
+            dpi: 72,
+        },
+    )?;
+    assert!(
+        !rendered_adam7
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
+    );
+    assert_eq!(rendered_adam7.png(), rendered16.png());
+    Ok(())
+}
+
+#[test]
+fn upscaled_two_tone_png_produces_smooth_filtered_gradient()
+-> Result<(), Box<dyn std::error::Error>> {
+    let image = encode_png(2, 1, &[0, 0, 0, 255, 255, 255])?;
+    let rendered = render_page(package_with_image("gradient.png", &image)?)?;
+    let decoded = decode_png(&rendered)?;
+    let midtones = decoded
+        .rgba
+        .chunks_exact(4)
+        .filter(|pixel| {
+            pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[0] > 10 && pixel[0] < 245
+        })
+        .count();
+    assert!(
+        midtones > 100,
+        "filtered upscale must interpolate intermediate gray levels, found only {midtones}"
+    );
+    Ok(())
+}

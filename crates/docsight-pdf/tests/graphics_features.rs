@@ -850,7 +850,7 @@ fn inline_images_support_rgb_flate_gray_and_stencil_mask() -> Result<(), Docsigh
     assert_eq!(pixel_at(&raster, 20, 20), [200, 40, 20]);
     assert_eq!(pixel_at(&raster, 50, 20), [10, 200, 30]);
     assert_eq!(pixel_at(&raster, 80, 20), [100, 100, 100]);
-    assert_eq!(pixel_at(&raster, 105, 20), [0, 255, 0]);
+    assert_eq!(pixel_at(&raster, 104, 20), [0, 255, 0]);
     assert_eq!(pixel_at(&raster, 115, 20), [255, 255, 255]);
     Ok(())
 }
@@ -983,11 +983,11 @@ fn image_mask_and_explicit_stream_mask_render_transparent_regions() -> Result<()
     );
     let source = DocumentSource::from_bytes(pdf)?;
     let raster = PdfDocument::open(&source)?.rasterize(1, 72, None)?;
-    assert_eq!(pixel_at(&raster, 20, 50), [0, 255, 0]);
+    assert_eq!(pixel_at(&raster, 19, 50), [0, 255, 0]);
     assert_eq!(pixel_at(&raster, 40, 50), [255, 255, 255]);
-    assert_eq!(pixel_at(&raster, 60, 50), [255, 255, 255]);
+    assert_eq!(pixel_at(&raster, 59, 50), [255, 255, 255]);
     assert_eq!(pixel_at(&raster, 80, 50), [0, 0, 255]);
-    assert_eq!(pixel_at(&raster, 100, 50), [255, 0, 0]);
+    assert_eq!(pixel_at(&raster, 99, 50), [255, 0, 0]);
     assert_eq!(pixel_at(&raster, 120, 50), [255, 255, 255]);
     Ok(())
 }
@@ -1076,9 +1076,9 @@ fn non_identity_decode_applies_to_dct_and_jpx_images() -> Result<(), DocsightErr
         PdfDocument::open(&DocumentSource::from_bytes(jpx_id_pdf)?)?.rasterize(1, 72, None)?;
     let jpx_inv =
         PdfDocument::open(&DocumentSource::from_bytes(jpx_inv_pdf)?)?.rasterize(1, 72, None)?;
-    assert_ne!(pixel_at(&jpx_id, 5, 5), pixel_at(&jpx_inv, 5, 5));
-    assert_eq!(pixel_at(&jpx_id, 5, 5), [255, 255, 255]);
-    assert_eq!(pixel_at(&jpx_inv, 5, 5), [0, 0, 0]);
+    assert_ne!(pixel_at(&jpx_id, 4, 5), pixel_at(&jpx_inv, 4, 5));
+    assert_eq!(pixel_at(&jpx_id, 4, 5), [255, 255, 255]);
+    assert_eq!(pixel_at(&jpx_inv, 4, 5), [0, 0, 0]);
     Ok(())
 }
 

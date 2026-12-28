@@ -436,7 +436,26 @@ impl Canvas {
         if target_width == 0 || target_height == 0 || image.width == 0 || image.height == 0 {
             return;
         }
-        let downscale = target_width < image.width || target_height < image.height;
+        let scale_mode = match (
+            target_width.cmp(&image.width),
+            target_height.cmp(&image.height),
+        ) {
+            (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => ImageScaleMode::Exact,
+            (
+                std::cmp::Ordering::Less | std::cmp::Ordering::Equal,
+                std::cmp::Ordering::Less | std::cmp::Ordering::Equal,
+            ) => ImageScaleMode::Downscale,
+            (
+                std::cmp::Ordering::Greater | std::cmp::Ordering::Equal,
+                std::cmp::Ordering::Greater | std::cmp::Ordering::Equal,
+            ) => ImageScaleMode::Upscale,
+            (std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => {
+                ImageScaleMode::UpscaleXDownscaleY
+            }
+            (std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => {
+                ImageScaleMode::DownscaleXUpscaleY
+            }
+        };
         let top_i = top as i32;
         let left_i = left as i32;
         let y0 = top_i.max(self.band_y0);
@@ -460,38 +479,88 @@ impl Canvas {
                 for device_y in tile_y0..tile_y1 {
                     let row = (device_y - top_i) as u32;
                     let row_base = (device_y - self.band_y0) as usize * canvas_w;
-                    let sy0 = u64::from(row) * u64::from(image.height) / u64::from(target_height);
-                    let sy1 = (u64::from(row + 1) * u64::from(image.height))
-                        .div_ceil(u64::from(target_height))
-                        .max(sy0 + 1)
-                        .min(u64::from(image.height));
+                    let (sy0, sy1, by0, by1, bwy) = match scale_mode {
+                        ImageScaleMode::Exact => (row, row + 1, row, row, 0),
+                        ImageScaleMode::Downscale | ImageScaleMode::UpscaleXDownscaleY => {
+                            let sy0 =
+                                u64::from(row) * u64::from(image.height) / u64::from(target_height);
+                            let sy1 = (u64::from(row + 1) * u64::from(image.height))
+                                .div_ceil(u64::from(target_height))
+                                .max(sy0 + 1)
+                                .min(u64::from(image.height));
+                            (sy0 as u32, sy1 as u32, 0, 0, 0)
+                        }
+                        ImageScaleMode::Upscale | ImageScaleMode::DownscaleXUpscaleY => {
+                            let (by0, by1, bwy) =
+                                bilinear_axis_weights(row, target_height, image.height);
+                            (0, 0, by0, by1, bwy)
+                        }
+                    };
                     for device_x in tile_x0..tile_x1 {
                         let column = (device_x - left_i) as u32;
-                        let sample = if downscale {
-                            let sx0 = u64::from(column) * u64::from(image.width)
-                                / u64::from(target_width);
-                            let sx1 = (u64::from(column + 1) * u64::from(image.width))
-                                .div_ceil(u64::from(target_width))
-                                .max(sx0 + 1)
-                                .min(u64::from(image.width));
-                            area_sample_rgba(
-                                image,
-                                column,
-                                row,
-                                target_width,
-                                target_height,
-                                sx0 as u32,
-                                sy0 as u32,
-                                sx1 as u32,
-                                sy1 as u32,
-                            )
-                        } else {
-                            let sx = u64::from(column) * u64::from(image.width)
-                                / u64::from(target_width);
-                            let Some(sample) = image.pixel(sx as u32, sy0 as u32) else {
-                                continue;
-                            };
-                            sample
+                        let sample = match scale_mode {
+                            ImageScaleMode::Exact => {
+                                let Some(sample) = image.pixel(column, row) else {
+                                    continue;
+                                };
+                                sample
+                            }
+                            ImageScaleMode::Downscale => {
+                                let sx0 = u64::from(column) * u64::from(image.width)
+                                    / u64::from(target_width);
+                                let sx1 = (u64::from(column + 1) * u64::from(image.width))
+                                    .div_ceil(u64::from(target_width))
+                                    .max(sx0 + 1)
+                                    .min(u64::from(image.width));
+                                area_sample_rgba(
+                                    image,
+                                    column,
+                                    row,
+                                    target_width,
+                                    target_height,
+                                    sx0 as u32,
+                                    sy0,
+                                    sx1 as u32,
+                                    sy1,
+                                )
+                            }
+                            ImageScaleMode::Upscale => {
+                                let (bx0, bx1, bwx) =
+                                    bilinear_axis_weights(column, target_width, image.width);
+                                bilinear_sample_rgba(image, bx0, bx1, bwx, by0, by1, bwy)
+                            }
+                            ImageScaleMode::UpscaleXDownscaleY => {
+                                let (bx0, bx1, bwx) =
+                                    bilinear_axis_weights(column, target_width, image.width);
+                                upscale_x_downscale_y_rgba(
+                                    image,
+                                    bx0,
+                                    bx1,
+                                    bwx,
+                                    row,
+                                    target_height,
+                                    sy0,
+                                    sy1,
+                                )
+                            }
+                            ImageScaleMode::DownscaleXUpscaleY => {
+                                let sx0 = u64::from(column) * u64::from(image.width)
+                                    / u64::from(target_width);
+                                let sx1 = (u64::from(column + 1) * u64::from(image.width))
+                                    .div_ceil(u64::from(target_width))
+                                    .max(sx0 + 1)
+                                    .min(u64::from(image.width));
+                                downscale_x_upscale_y_rgba(
+                                    image,
+                                    column,
+                                    target_width,
+                                    sx0 as u32,
+                                    sx1 as u32,
+                                    by0,
+                                    by1,
+                                    bwy,
+                                )
+                            }
                         };
                         let alpha = u16::from(sample[3]);
                         if alpha == 0 {
@@ -606,6 +675,204 @@ fn blend_row_u8(dst_rgb: &mut [u8], color: Color, alphas: &[u8]) {
     }
 }
 
+const BILINEAR_SCALE: u64 = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageScaleMode {
+    Exact,
+    Downscale,
+    Upscale,
+    UpscaleXDownscaleY,
+    DownscaleXUpscaleY,
+}
+
+fn bilinear_axis_weights(dst_coord: u32, dst_len: u32, src_len: u32) -> (u32, u32, u64) {
+    if src_len <= 1 || dst_len == 0 {
+        return (0, 0, 0);
+    }
+    let tw = u128::from(dst_len);
+    let sw = u128::from(src_len);
+    let pos2 = (2 * u128::from(dst_coord) + 1) * sw;
+    if pos2 <= tw {
+        return (0, 0, 0);
+    }
+    let max_pos2 = (2 * sw - 1) * tw;
+    if pos2 >= max_pos2 {
+        let last = src_len - 1;
+        return (last, last, 0);
+    }
+    let shifted = pos2 - tw;
+    let den = 2 * tw;
+    let i0 = (shifted / den) as u32;
+    let rem = shifted % den;
+    let w1 = ((rem * u128::from(BILINEAR_SCALE) + tw) / den) as u64;
+    if w1 == 0 {
+        (i0, i0, 0)
+    } else if w1 >= BILINEAR_SCALE {
+        let next = i0 + 1;
+        (next, next, 0)
+    } else {
+        (i0, i0 + 1, w1)
+    }
+}
+
+fn finish_premultiplied_rgba(
+    red_sum: u128,
+    green_sum: u128,
+    blue_sum: u128,
+    alpha_sum: u128,
+    total_weight: u128,
+) -> [u8; 4] {
+    if total_weight == 0 || alpha_sum == 0 {
+        return [0, 0, 0, 0];
+    }
+    let alpha = ((alpha_sum + total_weight / 2) / total_weight) as u8;
+    let half = alpha_sum / 2;
+    [
+        ((red_sum + half) / alpha_sum) as u8,
+        ((green_sum + half) / alpha_sum) as u8,
+        ((blue_sum + half) / alpha_sum) as u8,
+        alpha,
+    ]
+}
+
+fn bilinear_sample_rgba(
+    image: &DecodedImage,
+    x0: u32,
+    x1: u32,
+    wx: u64,
+    y0: u32,
+    y1: u32,
+    wy: u64,
+) -> [u8; 4] {
+    if wx == 0 && wy == 0 {
+        return image.pixel(x0, y0).unwrap_or([0, 0, 0, 0]);
+    }
+    let wx0 = u128::from(BILINEAR_SCALE - wx);
+    let wx1 = u128::from(wx);
+    let wy0 = u128::from(BILINEAR_SCALE - wy);
+    let wy1 = u128::from(wy);
+    let taps = [
+        (x0, y0, wx0 * wy0),
+        (x1, y0, wx1 * wy0),
+        (x0, y1, wx0 * wy1),
+        (x1, y1, wx1 * wy1),
+    ];
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for (sx, sy, weight) in taps {
+        if weight == 0 {
+            continue;
+        }
+        if let Some(sample) = image.pixel(sx, sy) {
+            let a = weight * u128::from(sample[3]);
+            red_sum += u128::from(sample[0]) * a;
+            green_sum += u128::from(sample[1]) * a;
+            blue_sum += u128::from(sample[2]) * a;
+            alpha_sum += a;
+            total_weight += weight;
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upscale_x_downscale_y_rgba(
+    image: &DecodedImage,
+    x0: u32,
+    x1: u32,
+    wx: u64,
+    dy: u32,
+    target_height: u32,
+    sy0: u32,
+    sy1: u32,
+) -> [u8; 4] {
+    let th = u128::from(target_height);
+    let sh = u128::from(image.height);
+    let dst_y0 = u128::from(dy) * sh;
+    let dst_y1 = dst_y0 + sh;
+    let wx0 = u128::from(BILINEAR_SCALE - wx);
+    let wx1 = u128::from(wx);
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sy in sy0..sy1 {
+        let py0 = u128::from(sy) * th;
+        let py1 = py0 + th;
+        let wy = dst_y1.min(py1).saturating_sub(dst_y0.max(py0));
+        if wy == 0 {
+            continue;
+        }
+        for (sx, w_axis) in [(x0, wx0), (x1, wx1)] {
+            if w_axis == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = w_axis * wy;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downscale_x_upscale_y_rgba(
+    image: &DecodedImage,
+    dx: u32,
+    target_width: u32,
+    sx0: u32,
+    sx1: u32,
+    y0: u32,
+    y1: u32,
+    wy: u64,
+) -> [u8; 4] {
+    let tw = u128::from(target_width);
+    let sw = u128::from(image.width);
+    let dst_x0 = u128::from(dx) * sw;
+    let dst_x1 = dst_x0 + sw;
+    let wy0 = u128::from(BILINEAR_SCALE - wy);
+    let wy1 = u128::from(wy);
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sx in sx0..sx1 {
+        let px0 = u128::from(sx) * tw;
+        let px1 = px0 + tw;
+        let wx = dst_x1.min(px1).saturating_sub(dst_x0.max(px0));
+        if wx == 0 {
+            continue;
+        }
+        for (sy, w_axis) in [(y0, wy0), (y1, wy1)] {
+            if w_axis == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = wx * w_axis;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn area_sample_rgba(
     image: &DecodedImage,
@@ -656,17 +923,7 @@ fn area_sample_rgba(
             }
         }
     }
-    if total_weight == 0 || alpha_sum == 0 {
-        return [0, 0, 0, 0];
-    }
-    let alpha = ((alpha_sum + total_weight / 2) / total_weight) as u8;
-    let half = alpha_sum / 2;
-    [
-        ((red_sum + half) / alpha_sum) as u8,
-        ((green_sum + half) / alpha_sum) as u8,
-        ((blue_sum + half) / alpha_sum) as u8,
-        alpha,
-    ]
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
 }
 
 fn checked_dimension(points: f32, scale: f32, axis: &str) -> Result<u32, DocsightError> {
@@ -840,6 +1097,79 @@ mod tests {
         )?;
         assert_eq!(meta, full.metadata);
         assert_eq!(streamed_png, full.png);
+        Ok(())
+    }
+
+    fn make_test_canvas(
+        width: u32,
+        band_y0: i32,
+        band_h: u32,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Canvas {
+        Canvas {
+            width,
+            band_y0,
+            band_h,
+            pixels: vec![255_u8; width as usize * band_h as usize * 3],
+            scale,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    #[test]
+    fn filtered_figure_scaling_preserves_identity_smooths_upscale_and_keeps_alpha_clean()
+    -> Result<(), DocsightError> {
+        let source = DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255],
+        };
+        let mut exact = make_test_canvas(2, 0, 2, 1.0, 0.0, 0.0);
+        exact.draw_image(Rect::new(0.0, 0.0, 2.0, 2.0)?, &source);
+        assert_eq!(&exact.pixels[0..3], &[255, 0, 0]);
+        assert_eq!(&exact.pixels[3..6], &[255, 255, 255]);
+        assert_eq!(&exact.pixels[6..9], &[0, 0, 255]);
+        assert_eq!(&exact.pixels[9..12], &[0, 255, 0]);
+
+        let mut upscaled = make_test_canvas(4, 0, 1, 1.0, 0.0, 0.0);
+        let alpha_edge = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0],
+        };
+        upscaled.draw_image(Rect::new(0.0, 0.0, 4.0, 1.0)?, &alpha_edge);
+        assert_eq!(&upscaled.pixels[0..3], &[255, 0, 0]);
+        assert_eq!(&upscaled.pixels[3..6], &[255, 64, 64]);
+        assert_eq!(&upscaled.pixels[6..9], &[255, 191, 191]);
+        assert_eq!(&upscaled.pixels[9..12], &[255, 255, 255]);
+
+        let mixed_src = DecodedImage {
+            width: 2,
+            height: 4,
+            rgba: vec![
+                0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+                255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+            ],
+        };
+        let mut mixed = make_test_canvas(4, 0, 2, 1.0, 0.0, 0.0);
+        mixed.draw_image(Rect::new(0.0, 0.0, 4.0, 2.0)?, &mixed_src);
+        assert_eq!(mixed.pixels[0], 0);
+        assert!(mixed.pixels[3] > 0 && mixed.pixels[3] < 128);
+        assert!(mixed.pixels[6] > 128 && mixed.pixels[6] < 255);
+        assert_eq!(mixed.pixels[9], 255);
+
+        let mut full_band = make_test_canvas(8, 0, 8, 1.0, 0.0, 0.0);
+        full_band.draw_image(Rect::new(0.0, 0.0, 8.0, 8.0)?, &source);
+        let mut top_band = make_test_canvas(8, 0, 4, 1.0, 0.0, 0.0);
+        top_band.draw_image(Rect::new(0.0, 0.0, 8.0, 8.0)?, &source);
+        let mut bot_band = make_test_canvas(8, 4, 4, 1.0, 0.0, 0.0);
+        bot_band.draw_image(Rect::new(0.0, 0.0, 8.0, 8.0)?, &source);
+        let mut stitched = top_band.pixels;
+        stitched.extend_from_slice(&bot_band.pixels);
+        assert_eq!(stitched, full_band.pixels);
         Ok(())
     }
 }

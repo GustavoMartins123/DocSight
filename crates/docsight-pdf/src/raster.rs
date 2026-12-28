@@ -1394,11 +1394,12 @@ impl Canvas {
         clips: &[ClipId],
         clip_arena: &ClipArena,
     ) -> Result<(), DocsightError> {
-        if !fill_alpha.is_finite() || fill_alpha <= 0.0 {
+        if !fill_alpha.is_finite() || fill_alpha <= 0.0 || image.width == 0 || image.height == 0 {
             return Ok(());
         }
         let clamped_fill_alpha = fill_alpha.clamp(0.0, 1.0);
-        let det = matrix.a * matrix.d - matrix.b * matrix.c;
+        let det =
+            f64::from(matrix.a) * f64::from(matrix.d) - f64::from(matrix.b) * f64::from(matrix.c);
         if det.abs() <= 1e-6 || !det.is_finite() {
             return Ok(());
         }
@@ -1409,15 +1410,44 @@ impl Canvas {
         if px0 >= px1 || py0 >= py1 {
             return Ok(());
         }
-        let target_span_w = bbox.width() * self.scale;
-        let target_span_h = bbox.height() * self.scale;
-        let axis_aligned_downscale = clips.is_empty()
-            && page_transform.rotation == 0
+        let (u0, v0) = device_point_to_image_uv(
+            0.0,
+            0.0,
+            self.scale,
+            self.offset_x,
+            self.offset_y,
+            page_transform,
+            matrix,
+            det,
+        );
+        let (ux, vx) = device_point_to_image_uv(
+            1.0,
+            0.0,
+            self.scale,
+            self.offset_x,
+            self.offset_y,
+            page_transform,
+            matrix,
+            det,
+        );
+        let (uy, vy) = device_point_to_image_uv(
+            0.0,
+            1.0,
+            self.scale,
+            self.offset_x,
+            self.offset_y,
+            page_transform,
+            matrix,
+            det,
+        );
+        let footprint_x = ((ux - u0).abs() + (uy - u0).abs()) * f64::from(image.width);
+        let footprint_y = ((vx - v0).abs() + (vy - v0).abs()) * f64::from(image.height);
+        let axis_aligned_downscale = page_transform.rotation == 0
             && matrix.b == 0.0
             && matrix.c == 0.0
-            && matrix.a > 0.0
-            && matrix.d > 0.0
-            && (target_span_w < image.width as f32 || target_span_h < image.height as f32);
+            && matrix.a != 0.0
+            && matrix.d != 0.0
+            && (footprint_x > 1.0 + 1e-6 || footprint_y > 1.0 + 1e-6);
         let mut tile_y0 = py0;
         while tile_y0 < py1 {
             let tile_y1 = (tile_y0 + TILE_SIZE).min(py1);
@@ -1432,6 +1462,10 @@ impl Canvas {
                         clamped_fill_alpha,
                         blend_mode,
                         mask,
+                        clips,
+                        clip_arena,
+                        footprint_x > 1.0 + 1e-6,
+                        footprint_y > 1.0 + 1e-6,
                         tile_x0,
                         tile_y0,
                         tile_x1,
@@ -1448,6 +1482,8 @@ impl Canvas {
                         mask,
                         clips,
                         clip_arena,
+                        footprint_x,
+                        footprint_y,
                         tile_x0,
                         tile_y0,
                         tile_x1,
@@ -1470,57 +1506,125 @@ impl Canvas {
         clamped_fill_alpha: f32,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
+        clips: &[ClipId],
+        clip_arena: &ClipArena,
+        downscale_x: bool,
+        downscale_y: bool,
         tile_x0: i32,
         tile_y0: i32,
         tile_x1: i32,
         tile_y1: i32,
     ) {
-        let img_w = image.width as f32;
-        let img_h = image.height as f32;
-        let inv_a = 1.0 / matrix.a;
-        let inv_d = 1.0 / matrix.d;
+        let img_w = f64::from(image.width);
+        let img_h = f64::from(image.height);
+        let inv_a = 1.0 / f64::from(matrix.a);
+        let inv_d = 1.0 / f64::from(matrix.d);
+        let inv_scale = 1.0 / f64::from(self.scale);
+        let offset_x = f64::from(self.offset_x);
+        let offset_y = f64::from(self.offset_y);
+        let matrix_e = f64::from(matrix.e);
+        let matrix_f = f64::from(matrix.f);
         let ch = self.channels;
         let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none();
         for py in tile_y0..tile_y1 {
-            let top_pdf = page_transform.public_to_pdf(Point {
-                x: self.offset_x,
-                y: py as f32 / self.scale + self.offset_y,
-            });
-            let bot_pdf = page_transform.public_to_pdf(Point {
-                x: self.offset_x,
-                y: (py + 1) as f32 / self.scale + self.offset_y,
-            });
-            let v_top = (top_pdf.y - matrix.f) * inv_d;
-            let v_bot = (bot_pdf.y - matrix.f) * inv_d;
-            let sy_lo = (1.0 - v_top).clamp(0.0, 1.0);
-            let sy_hi = (1.0 - v_bot).clamp(0.0, 1.0);
+            let (_, top_pdf_y) = public_to_pdf_f64(
+                page_transform,
+                offset_x,
+                f64::from(py) * inv_scale + offset_y,
+            );
+            let (_, bot_pdf_y) = public_to_pdf_f64(
+                page_transform,
+                offset_x,
+                f64::from(py + 1) * inv_scale + offset_y,
+            );
+            let v_a = (top_pdf_y - matrix_f) * inv_d;
+            let v_b = (bot_pdf_y - matrix_f) * inv_d;
+            let sy_lo = (1.0 - v_a.max(v_b)).clamp(0.0, 1.0);
+            let sy_hi = (1.0 - v_a.min(v_b)).clamp(0.0, 1.0);
             if sy_hi <= sy_lo {
                 continue;
             }
-            let sy0 = ((sy_lo * img_h).floor() as u32).min(image.height.saturating_sub(1));
-            let sy1 = ((sy_hi * img_h).ceil() as u32)
-                .max(sy0.saturating_add(1))
-                .min(image.height);
+            let fy0 = quantize_box_edge_q16(sy_lo * img_h, image.height);
+            let fy1 = quantize_box_edge_q16(sy_hi * img_h, image.height);
+            if downscale_y && fy1 <= fy0 {
+                continue;
+            }
+            let (by0, by1, bwy) = if downscale_y {
+                (0, 0, 0)
+            } else {
+                let v_mid = 0.5 * (v_a + v_b);
+                if !(0.0..=1.0).contains(&v_mid) {
+                    continue;
+                }
+                bilinear_q16_axis((1.0 - v_mid) * img_h - 0.5, image.height)
+            };
             let row_base = (py - self.band_y0) as usize * self.width as usize;
             for px in tile_x0..tile_x1 {
-                let left_pdf = page_transform.public_to_pdf(Point {
-                    x: px as f32 / self.scale + self.offset_x,
-                    y: self.offset_y,
-                });
-                let right_pdf = page_transform.public_to_pdf(Point {
-                    x: (px + 1) as f32 / self.scale + self.offset_x,
-                    y: self.offset_y,
-                });
-                let sx_lo = ((left_pdf.x - matrix.e) * inv_a).clamp(0.0, 1.0);
-                let sx_hi = ((right_pdf.x - matrix.e) * inv_a).clamp(0.0, 1.0);
+                if !clips.is_empty() {
+                    let page_point = sample_point_values(
+                        px,
+                        py,
+                        0.5,
+                        0.5,
+                        self.scale,
+                        self.offset_x,
+                        self.offset_y,
+                    );
+                    if !all_clips_contain(clips, clip_arena, page_point) {
+                        continue;
+                    }
+                }
+                let (left_pdf_x, _) = public_to_pdf_f64(
+                    page_transform,
+                    f64::from(px) * inv_scale + offset_x,
+                    offset_y,
+                );
+                let (right_pdf_x, _) = public_to_pdf_f64(
+                    page_transform,
+                    f64::from(px + 1) * inv_scale + offset_x,
+                    offset_y,
+                );
+                let u_a = (left_pdf_x - matrix_e) * inv_a;
+                let u_b = (right_pdf_x - matrix_e) * inv_a;
+                let sx_lo = u_a.min(u_b).clamp(0.0, 1.0);
+                let sx_hi = u_a.max(u_b).clamp(0.0, 1.0);
                 if sx_hi <= sx_lo {
                     continue;
                 }
-                let sx0 = ((sx_lo * img_w).floor() as u32).min(image.width.saturating_sub(1));
-                let sx1 = ((sx_hi * img_w).ceil() as u32)
-                    .max(sx0.saturating_add(1))
-                    .min(image.width);
-                let sample = box_average_rgba(image, sx0, sy0, sx1, sy1);
+                let sample = match (downscale_x, downscale_y) {
+                    (true, true) => {
+                        let fx0 = quantize_box_edge_q16(sx_lo * img_w, image.width);
+                        let fx1 = quantize_box_edge_q16(sx_hi * img_w, image.width);
+                        if fx1 <= fx0 {
+                            continue;
+                        }
+                        area_box_sample_q16_rgba(image, fx0, fx1, fy0, fy1)
+                    }
+                    (false, true) => {
+                        let u_mid = 0.5 * (u_a + u_b);
+                        if !(0.0..=1.0).contains(&u_mid) {
+                            continue;
+                        }
+                        let (bx0, bx1, bwx) = bilinear_q16_axis(u_mid * img_w - 0.5, image.width);
+                        bilinear_x_box_y_q16_rgba(image, bx0, bx1, bwx, fy0, fy1)
+                    }
+                    (true, false) => {
+                        let fx0 = quantize_box_edge_q16(sx_lo * img_w, image.width);
+                        let fx1 = quantize_box_edge_q16(sx_hi * img_w, image.width);
+                        if fx1 <= fx0 {
+                            continue;
+                        }
+                        box_x_bilinear_y_q16_rgba(image, fx0, fx1, by0, by1, bwy)
+                    }
+                    (false, false) => {
+                        let u_mid = 0.5 * (u_a + u_b);
+                        if !(0.0..=1.0).contains(&u_mid) {
+                            continue;
+                        }
+                        let (bx0, bx1, bwx) = bilinear_q16_axis(u_mid * img_w - 0.5, image.width);
+                        bilinear_sample_q16_rgba(image, bx0, bx1, bwx, by0, by1, bwy)
+                    }
+                };
                 let index = (row_base + px as usize) * ch;
                 if fast {
                     let alpha = (f32::from(sample[3]) * clamped_fill_alpha * (256.0 / 255.0))
@@ -1554,13 +1658,15 @@ impl Canvas {
         &mut self,
         image: &docsight_core::DecodedImage,
         matrix: Matrix,
-        det: f32,
+        det: f64,
         page_transform: PageTransform,
         clamped_fill_alpha: f32,
         blend_mode: BlendMode,
         mask: Option<&[u8]>,
         clips: &[ClipId],
         clip_arena: &ClipArena,
+        footprint_x: f64,
+        footprint_y: f64,
         tile_x0: i32,
         tile_y0: i32,
         tile_x1: i32,
@@ -1568,28 +1674,86 @@ impl Canvas {
     ) {
         let ch = self.channels;
         let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none();
+        let img_w = f64::from(image.width);
+        let img_h = f64::from(image.height);
+        let downscale_x = footprint_x > 1.0 + 1e-6;
+        let downscale_y = footprint_y > 1.0 + 1e-6;
+        let half_fx = footprint_x * 0.5;
+        let half_fy = footprint_y * 0.5;
         for py in tile_y0..tile_y1 {
             let row_base = (py - self.band_y0) as usize * self.width as usize;
             for px in tile_x0..tile_x1 {
-                let page_point =
-                    sample_point_values(px, py, 0.5, 0.5, self.scale, self.offset_x, self.offset_y);
-                if !clips.is_empty() && !all_clips_contain(clips, clip_arena, page_point) {
-                    continue;
+                if !clips.is_empty() {
+                    let page_point = sample_point_values(
+                        px,
+                        py,
+                        0.5,
+                        0.5,
+                        self.scale,
+                        self.offset_x,
+                        self.offset_y,
+                    );
+                    if !all_clips_contain(clips, clip_arena, page_point) {
+                        continue;
+                    }
                 }
-                let pdf_point = page_transform.public_to_pdf(page_point);
-                let dx = pdf_point.x - matrix.e;
-                let dy = pdf_point.y - matrix.f;
-                let u = (matrix.d * dx - matrix.c * dy) / det;
-                let v = (-matrix.b * dx + matrix.a * dy) / det;
+                let (u, v) = device_point_to_image_uv(
+                    f64::from(px) + 0.5,
+                    f64::from(py) + 0.5,
+                    self.scale,
+                    self.offset_x,
+                    self.offset_y,
+                    page_transform,
+                    matrix,
+                    det,
+                );
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
-                let img_x =
-                    ((u * image.width as f32).floor() as u32).min(image.width.saturating_sub(1));
-                let img_y = (((1.0 - v) * image.height as f32).floor() as u32)
-                    .min(image.height.saturating_sub(1));
-                let Some(sample) = image.pixel(img_x, img_y) else {
-                    continue;
+                let cx = u * img_w;
+                let cy = (1.0 - v) * img_h;
+                let sample = match (downscale_x, downscale_y) {
+                    (false, false) => {
+                        let (x0, x1, wx) = bilinear_q16_axis(cx - 0.5, image.width);
+                        let (y0, y1, wy) = bilinear_q16_axis(cy - 0.5, image.height);
+                        bilinear_sample_q16_rgba(image, x0, x1, wx, y0, y1, wy)
+                    }
+                    (true, true) => {
+                        let fx0 =
+                            quantize_box_edge_q16((cx - half_fx).clamp(0.0, img_w), image.width);
+                        let fx1 =
+                            quantize_box_edge_q16((cx + half_fx).clamp(0.0, img_w), image.width);
+                        let fy0 =
+                            quantize_box_edge_q16((cy - half_fy).clamp(0.0, img_h), image.height);
+                        let fy1 =
+                            quantize_box_edge_q16((cy + half_fy).clamp(0.0, img_h), image.height);
+                        if fx1 <= fx0 || fy1 <= fy0 {
+                            continue;
+                        }
+                        area_box_sample_q16_rgba(image, fx0, fx1, fy0, fy1)
+                    }
+                    (false, true) => {
+                        let (x0, x1, wx) = bilinear_q16_axis(cx - 0.5, image.width);
+                        let fy0 =
+                            quantize_box_edge_q16((cy - half_fy).clamp(0.0, img_h), image.height);
+                        let fy1 =
+                            quantize_box_edge_q16((cy + half_fy).clamp(0.0, img_h), image.height);
+                        if fy1 <= fy0 {
+                            continue;
+                        }
+                        bilinear_x_box_y_q16_rgba(image, x0, x1, wx, fy0, fy1)
+                    }
+                    (true, false) => {
+                        let fx0 =
+                            quantize_box_edge_q16((cx - half_fx).clamp(0.0, img_w), image.width);
+                        let fx1 =
+                            quantize_box_edge_q16((cx + half_fx).clamp(0.0, img_w), image.width);
+                        if fx1 <= fx0 {
+                            continue;
+                        }
+                        let (y0, y1, wy) = bilinear_q16_axis(cy - 0.5, image.height);
+                        box_x_bilinear_y_q16_rgba(image, fx0, fx1, y0, y1, wy)
+                    }
                 };
                 let index = (row_base + px as usize) * ch;
                 if fast {
@@ -2990,34 +3154,89 @@ fn blend_row_u8(dst_rgb: &mut [u8], color: Color, alphas: &[u16]) {
     }
 }
 
-fn box_average_rgba(
-    image: &docsight_core::DecodedImage,
-    sx0: u32,
-    sy0: u32,
-    sx1: u32,
-    sy1: u32,
-) -> [u8; 4] {
-    let mut red_sum = 0_u64;
-    let mut green_sum = 0_u64;
-    let mut blue_sum = 0_u64;
-    let mut alpha_sum = 0_u64;
-    let mut count = 0_u64;
-    for sy in sy0..sy1 {
-        for sx in sx0..sx1 {
-            if let Some(sample) = image.pixel(sx, sy) {
-                let a = u64::from(sample[3]);
-                red_sum += u64::from(sample[0]) * a;
-                green_sum += u64::from(sample[1]) * a;
-                blue_sum += u64::from(sample[2]) * a;
-                alpha_sum += a;
-                count += 1;
-            }
-        }
+const IMAGE_Q16_SCALE: u64 = 65_536;
+
+fn public_to_pdf_f64(transform: PageTransform, x: f64, y: f64) -> (f64, f64) {
+    let width = f64::from(transform.scaled_width());
+    let height = f64::from(transform.scaled_height());
+    let (su, sv) = match transform.rotation {
+        90 => (y, x),
+        180 => (width - x, y),
+        270 => (width - y, height - x),
+        _ => (x, height - y),
+    };
+    let inv_unit = 1.0 / f64::from(transform.user_unit);
+    (
+        f64::from(transform.x0) + su * inv_unit,
+        f64::from(transform.y0) + sv * inv_unit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_point_to_image_uv(
+    dev_x: f64,
+    dev_y: f64,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    page_transform: PageTransform,
+    matrix: Matrix,
+    det: f64,
+) -> (f64, f64) {
+    let inv_scale = 1.0 / f64::from(scale);
+    let page_x = dev_x * inv_scale + f64::from(offset_x);
+    let page_y = dev_y * inv_scale + f64::from(offset_y);
+    let (pdf_x, pdf_y) = public_to_pdf_f64(page_transform, page_x, page_y);
+    let dx = pdf_x - f64::from(matrix.e);
+    let dy = pdf_y - f64::from(matrix.f);
+    let u = (f64::from(matrix.d) * dx - f64::from(matrix.c) * dy) / det;
+    let v = (-f64::from(matrix.b) * dx + f64::from(matrix.a) * dy) / det;
+    (u, v)
+}
+
+fn quantize_box_edge_q16(value: f64, len: u32) -> u64 {
+    let max_q = u64::from(len) << 16;
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
     }
-    if count == 0 || alpha_sum == 0 {
+    let scaled = value * IMAGE_Q16_SCALE as f64;
+    if scaled >= max_q as f64 {
+        return max_q;
+    }
+    ((scaled + 0.5).floor() as u64).min(max_q)
+}
+
+fn bilinear_q16_axis(pos: f64, len: u32) -> (u32, u32, u64) {
+    if len <= 1 || !pos.is_finite() || pos <= 0.0 {
+        return (0, 0, 0);
+    }
+    let last = len - 1;
+    let last_f = f64::from(last);
+    if pos >= last_f {
+        return (last, last, 0);
+    }
+    let max_q = u64::from(last) << 16;
+    let q = ((pos * IMAGE_Q16_SCALE as f64 + 0.5).floor() as u64).min(max_q);
+    let i0 = (q >> 16) as u32;
+    let w1 = q & 0xffff;
+    if w1 == 0 {
+        (i0, i0, 0)
+    } else {
+        (i0, i0 + 1, w1)
+    }
+}
+
+fn finish_premultiplied_rgba(
+    red_sum: u128,
+    green_sum: u128,
+    blue_sum: u128,
+    alpha_sum: u128,
+    total_weight: u128,
+) -> [u8; 4] {
+    if total_weight == 0 || alpha_sum == 0 {
         return [0, 0, 0, 0];
     }
-    let alpha = ((alpha_sum + count / 2) / count) as u8;
+    let alpha = ((alpha_sum + total_weight / 2) / total_weight) as u8;
     let half = alpha_sum / 2;
     [
         ((red_sum + half) / alpha_sum) as u8,
@@ -3025,6 +3244,177 @@ fn box_average_rgba(
         ((blue_sum + half) / alpha_sum) as u8,
         alpha,
     ]
+}
+
+fn bilinear_sample_q16_rgba(
+    image: &docsight_core::DecodedImage,
+    x0: u32,
+    x1: u32,
+    wx: u64,
+    y0: u32,
+    y1: u32,
+    wy: u64,
+) -> [u8; 4] {
+    if wx == 0 && wy == 0 {
+        return image.pixel(x0, y0).unwrap_or([0, 0, 0, 0]);
+    }
+    let wx0 = u128::from(IMAGE_Q16_SCALE - wx);
+    let wx1 = u128::from(wx);
+    let wy0 = u128::from(IMAGE_Q16_SCALE - wy);
+    let wy1 = u128::from(wy);
+    let taps = [
+        (x0, y0, wx0 * wy0),
+        (x1, y0, wx1 * wy0),
+        (x0, y1, wx0 * wy1),
+        (x1, y1, wx1 * wy1),
+    ];
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for (sx, sy, weight) in taps {
+        if weight == 0 {
+            continue;
+        }
+        if let Some(sample) = image.pixel(sx, sy) {
+            let a = weight * u128::from(sample[3]);
+            red_sum += u128::from(sample[0]) * a;
+            green_sum += u128::from(sample[1]) * a;
+            blue_sum += u128::from(sample[2]) * a;
+            alpha_sum += a;
+            total_weight += weight;
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
+fn area_box_sample_q16_rgba(
+    image: &docsight_core::DecodedImage,
+    fx0: u64,
+    fx1: u64,
+    fy0: u64,
+    fy1: u64,
+) -> [u8; 4] {
+    let sx0 = (fx0 >> 16) as u32;
+    let sx1 = ((fx1 + IMAGE_Q16_SCALE - 1) >> 16).min(u64::from(image.width)) as u32;
+    let sy0 = (fy0 >> 16) as u32;
+    let sy1 = ((fy1 + IMAGE_Q16_SCALE - 1) >> 16).min(u64::from(image.height)) as u32;
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sy in sy0..sy1 {
+        let py0 = u64::from(sy) << 16;
+        let py1 = py0 + IMAGE_Q16_SCALE;
+        let wy = u128::from(fy1.min(py1).saturating_sub(fy0.max(py0)));
+        if wy == 0 {
+            continue;
+        }
+        for sx in sx0..sx1 {
+            let px0 = u64::from(sx) << 16;
+            let px1 = px0 + IMAGE_Q16_SCALE;
+            let wx = u128::from(fx1.min(px1).saturating_sub(fx0.max(px0)));
+            if wx == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = wx * wy;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
+fn bilinear_x_box_y_q16_rgba(
+    image: &docsight_core::DecodedImage,
+    x0: u32,
+    x1: u32,
+    wx: u64,
+    fy0: u64,
+    fy1: u64,
+) -> [u8; 4] {
+    let sy0 = (fy0 >> 16) as u32;
+    let sy1 = ((fy1 + IMAGE_Q16_SCALE - 1) >> 16).min(u64::from(image.height)) as u32;
+    let wx0 = u128::from(IMAGE_Q16_SCALE - wx);
+    let wx1 = u128::from(wx);
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sy in sy0..sy1 {
+        let py0 = u64::from(sy) << 16;
+        let py1 = py0 + IMAGE_Q16_SCALE;
+        let wy = u128::from(fy1.min(py1).saturating_sub(fy0.max(py0)));
+        if wy == 0 {
+            continue;
+        }
+        for (sx, w_axis) in [(x0, wx0), (x1, wx1)] {
+            if w_axis == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = w_axis * wy;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
+}
+
+fn box_x_bilinear_y_q16_rgba(
+    image: &docsight_core::DecodedImage,
+    fx0: u64,
+    fx1: u64,
+    y0: u32,
+    y1: u32,
+    wy: u64,
+) -> [u8; 4] {
+    let sx0 = (fx0 >> 16) as u32;
+    let sx1 = ((fx1 + IMAGE_Q16_SCALE - 1) >> 16).min(u64::from(image.width)) as u32;
+    let wy0 = u128::from(IMAGE_Q16_SCALE - wy);
+    let wy1 = u128::from(wy);
+    let mut red_sum = 0_u128;
+    let mut green_sum = 0_u128;
+    let mut blue_sum = 0_u128;
+    let mut alpha_sum = 0_u128;
+    let mut total_weight = 0_u128;
+    for sx in sx0..sx1 {
+        let px0 = u64::from(sx) << 16;
+        let px1 = px0 + IMAGE_Q16_SCALE;
+        let wx = u128::from(fx1.min(px1).saturating_sub(fx0.max(px0)));
+        if wx == 0 {
+            continue;
+        }
+        for (sy, w_axis) in [(y0, wy0), (y1, wy1)] {
+            if w_axis == 0 {
+                continue;
+            }
+            if let Some(sample) = image.pixel(sx, sy) {
+                let weight = wx * w_axis;
+                let a = weight * u128::from(sample[3]);
+                red_sum += u128::from(sample[0]) * a;
+                green_sum += u128::from(sample[1]) * a;
+                blue_sum += u128::from(sample[2]) * a;
+                alpha_sum += a;
+                total_weight += weight;
+            }
+        }
+    }
+    finish_premultiplied_rgba(red_sum, green_sum, blue_sum, alpha_sum, total_weight)
 }
 
 fn rasterize_glyph_bitmap(
@@ -4548,6 +4938,90 @@ mod tests {
             &clip_arena,
         )?;
         assert!(transparent.pixels.iter().all(|channel| *channel == 255));
+        Ok(())
+    }
+
+    #[test]
+    fn draw_image_uses_filtered_premultiplied_upscale_area_downscale_and_exact_identity()
+    -> Result<(), DocsightError> {
+        let clip_arena = ClipArena::default();
+        let alpha_edge = docsight_core::DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0],
+        };
+        let mut upscaled = make_test_canvas(4, 1, 1.0, 0.0, 0.0);
+        upscaled.draw_image(
+            &alpha_edge,
+            Rect::new(0.0, 0.0, 4.0, 1.0)?,
+            Matrix {
+                a: 4.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            PageTransform::from_box(0.0, 0.0, 4.0, 1.0, 0, 1.0),
+            1.0,
+            BlendMode::Normal,
+            None,
+            &[],
+            &clip_arena,
+        )?;
+        assert_eq!(&upscaled.pixels[0..3], &[255, 0, 0]);
+        assert_eq!(&upscaled.pixels[3..6], &[255, 64, 64]);
+        assert_eq!(&upscaled.pixels[6..9], &[255, 191, 191]);
+        assert_eq!(&upscaled.pixels[9..12], &[255, 255, 255]);
+
+        let weighted_src = docsight_core::DecodedImage {
+            width: 3,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        };
+        let mut downscaled = make_test_canvas(2, 1, 1.0, 0.0, 0.0);
+        downscaled.draw_image(
+            &weighted_src,
+            Rect::new(0.0, 0.0, 2.0, 1.0)?,
+            Matrix {
+                a: 2.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            PageTransform::from_box(0.0, 0.0, 2.0, 1.0, 0, 1.0),
+            1.0,
+            BlendMode::Normal,
+            None,
+            &[],
+            &clip_arena,
+        )?;
+        assert_eq!(&downscaled.pixels[0..3], &[85, 85, 85]);
+        assert_eq!(&downscaled.pixels[3..6], &[255, 255, 255]);
+
+        let mut rotated_down = make_test_canvas(1, 2, 1.0, 0.0, 0.0);
+        rotated_down.draw_image(
+            &weighted_src,
+            Rect::new(0.0, 0.0, 1.0, 2.0)?,
+            Matrix {
+                a: 0.0,
+                b: 2.0,
+                c: -1.0,
+                d: 0.0,
+                e: 1.0,
+                f: 0.0,
+            },
+            PageTransform::from_box(0.0, 0.0, 1.0, 2.0, 0, 1.0),
+            1.0,
+            BlendMode::Normal,
+            None,
+            &[],
+            &clip_arena,
+        )?;
+        assert_eq!(&rotated_down.pixels[0..3], &[255, 255, 255]);
+        assert_eq!(&rotated_down.pixels[3..6], &[85, 85, 85]);
         Ok(())
     }
 
