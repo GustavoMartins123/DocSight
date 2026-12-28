@@ -467,10 +467,49 @@ impl DecodedImage {
 struct ImageHeader {
     width: u32,
     height: u32,
+    bit_depth: u8,
     color_type: u8,
+    interlace: u8,
     channels: usize,
+    filter_bpp: usize,
     row_bytes: usize,
     rgba_row_bytes: usize,
+}
+
+const ADAM7_PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+fn png_row_bytes(width: u32, channels: usize, bit_depth: u8) -> Result<usize, DocsightError> {
+    let bits_per_pixel = u64::try_from(channels)
+        .ok()
+        .and_then(|c| c.checked_mul(u64::from(bit_depth)))
+        .ok_or_else(png_limit)?;
+    let row_bits = u64::from(width)
+        .checked_mul(bits_per_pixel)
+        .ok_or_else(png_limit)?;
+    usize::try_from(row_bits.div_ceil(8)).map_err(|_| png_limit())
+}
+
+fn adam7_pass_dimensions(width: u32, height: u32, pass: (u32, u32, u32, u32)) -> (u32, u32) {
+    let (x_start, y_start, x_step, y_step) = pass;
+    let pass_w = if width > x_start {
+        (width - x_start).div_ceil(x_step)
+    } else {
+        0
+    };
+    let pass_h = if height > y_start {
+        (height - y_start).div_ceil(y_step)
+    } else {
+        0
+    };
+    (pass_w, pass_h)
 }
 
 fn read_exact_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
@@ -605,15 +644,10 @@ fn parse_ihdr_data(
     if filter != 0 {
         return Err(malformed_image("unsupported PNG filter method"));
     }
-    if interlace != 0 {
-        return Err(DocsightError::UnsupportedFeature {
-            feature: "interlaced PNG image".to_owned(),
-        });
-    }
-    if bit_depth != 8 {
-        return Err(DocsightError::UnsupportedFeature {
-            feature: format!("PNG bit depth {bit_depth}"),
-        });
+    if interlace > 1 {
+        return Err(malformed_image(format!(
+            "unsupported PNG interlace method {interlace}"
+        )));
     }
     let channels = match color_type {
         0 => 1_usize,
@@ -627,14 +661,44 @@ fn parse_ihdr_data(
             });
         }
     };
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth {
+        return Err(malformed_image(format!(
+            "invalid PNG bit depth {bit_depth} for color type {color_type}"
+        )));
+    }
     let width_usize = usize::try_from(width).map_err(|_| png_limit())?;
     let height_usize = usize::try_from(height).map_err(|_| png_limit())?;
-    let row_bytes = width_usize.checked_mul(channels).ok_or_else(png_limit)?;
-    let expected_raw_bytes = u64::try_from(row_bytes)
-        .ok()
-        .and_then(|value| value.checked_add(1))
-        .and_then(|stride| stride.checked_mul(u64::from(height)))
-        .ok_or_else(png_limit)?;
+    let filter_bpp = (channels * usize::from(bit_depth)).div_ceil(8);
+    let row_bytes = png_row_bytes(width, channels, bit_depth)?;
+    let expected_raw_bytes = if interlace == 0 {
+        u64::try_from(row_bytes)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .and_then(|stride| stride.checked_mul(u64::from(height)))
+            .ok_or_else(png_limit)?
+    } else {
+        let mut total = 0_u64;
+        for pass in ADAM7_PASSES {
+            let (pass_w, pass_h) = adam7_pass_dimensions(width, height, pass);
+            if pass_w == 0 || pass_h == 0 {
+                continue;
+            }
+            let pass_row = png_row_bytes(pass_w, channels, bit_depth)?;
+            let pass_bytes = u64::try_from(pass_row)
+                .ok()
+                .and_then(|value| value.checked_add(1))
+                .and_then(|stride| stride.checked_mul(u64::from(pass_h)))
+                .ok_or_else(png_limit)?;
+            total = total.checked_add(pass_bytes).ok_or_else(png_limit)?;
+        }
+        total
+    };
     if let Some(limit) = max_raw_bytes
         && expected_raw_bytes > limit
     {
@@ -647,8 +711,11 @@ fn parse_ihdr_data(
     Ok(ImageHeader {
         width,
         height,
+        bit_depth,
         color_type,
+        interlace,
         channels,
+        filter_bpp,
         row_bytes,
         rgba_row_bytes,
     })
@@ -869,12 +936,37 @@ where
     decode_png_rows_impl(reader, max_pixels, max_raw_bytes, |_| Ok(()), on_row)
 }
 
+enum PngOutput<'a, F> {
+    Rows(&'a mut F),
+    Buffer(&'a mut Vec<u8>),
+}
+
 fn decode_png_rows_impl<R: Read, H, F>(
-    mut reader: R,
+    reader: R,
     max_pixels: Option<u64>,
     max_raw_bytes: Option<u64>,
     on_header: H,
     mut on_row: F,
+) -> Result<PngInfo, DocsightError>
+where
+    H: FnOnce(&PngInfo) -> Result<(), DocsightError>,
+    F: FnMut(u32, &[u8]) -> Result<(), DocsightError>,
+{
+    decode_png_output_impl(
+        reader,
+        max_pixels,
+        max_raw_bytes,
+        on_header,
+        PngOutput::Rows(&mut on_row),
+    )
+}
+
+fn decode_png_output_impl<R: Read, H, F>(
+    mut reader: R,
+    max_pixels: Option<u64>,
+    max_raw_bytes: Option<u64>,
+    on_header: H,
+    mut output: PngOutput<'_, F>,
 ) -> Result<PngInfo, DocsightError>
 where
     H: FnOnce(&PngInfo) -> Result<(), DocsightError>,
@@ -972,8 +1064,16 @@ where
         }
     };
 
-    if header.color_type == 3 && palette.is_empty() {
-        return Err(malformed_image("indexed PNG has no palette"));
+    if header.color_type == 3 {
+        if palette.is_empty() {
+            return Err(malformed_image("indexed PNG has no palette"));
+        }
+        let max_entries = 1_usize << usize::from(header.bit_depth);
+        if palette.len() > max_entries {
+            return Err(malformed_image(
+                "PLTE chunk has more entries than the indexed bit depth allows",
+            ));
+        }
     }
 
     let transparency = match transparency_kind {
@@ -993,55 +1093,163 @@ where
         max_raw_bytes.map(|limit| limit.saturating_add((limit / 16_383).saturating_mul(5) + 64));
     let idat_reader = IdatChainStreamReader::new(reader, first_idat, max_compressed_bytes)?;
     let mut decoder = flate2::read::ZlibDecoder::new(idat_reader);
-    let mut previous = Vec::new();
-    previous
-        .try_reserve_exact(header.row_bytes)
-        .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
-    previous.resize(header.row_bytes, 0);
-    let mut current = Vec::new();
-    current
-        .try_reserve_exact(header.row_bytes)
-        .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
-    current.resize(header.row_bytes, 0);
-    let mut rgba_row = Vec::new();
-    rgba_row
-        .try_reserve_exact(header.rgba_row_bytes)
-        .map_err(|_| image_limit("PNG row bytes", header.rgba_row_bytes as u64))?;
     let mut filter = [0_u8; 1];
 
-    for row in 0..header.height {
-        if let Err(error) = decoder.read_exact(&mut filter) {
-            return Err(decoder_error(decoder.get_mut(), &error));
-        }
-        if let Err(error) = decoder.read_exact(&mut current) {
-            return Err(decoder_error(decoder.get_mut(), &error));
-        }
-        unfilter_row(filter[0], &mut current, &previous, header.channels)?;
-        rgba_row.clear();
-        expand_row(
-            &current,
-            header.color_type,
-            header.channels,
-            &palette,
-            transparency,
-            &mut rgba_row,
-        )?;
-        on_row(row, &rgba_row)?;
-        std::mem::swap(&mut previous, &mut current);
-    }
+    if header.interlace == 0 {
+        let mut previous = Vec::new();
+        previous
+            .try_reserve_exact(header.row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+        previous.resize(header.row_bytes, 0);
+        let mut current = Vec::new();
+        current
+            .try_reserve_exact(header.row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+        current.resize(header.row_bytes, 0);
+        let mut rgba_row = Vec::new();
+        rgba_row
+            .try_reserve_exact(header.rgba_row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.rgba_row_bytes as u64))?;
 
-    let mut extra = [0_u8; 1];
-    match decoder.read(&mut extra) {
-        Ok(0) => {}
-        Ok(_) => {
-            return Err(malformed_image(
-                "PNG image data exceeds the declared dimensions",
-            ));
+        for row in 0..header.height {
+            if let Err(error) = decoder.read_exact(&mut filter) {
+                return Err(decoder_error(decoder.get_mut(), &error));
+            }
+            if let Err(error) = decoder.read_exact(&mut current) {
+                return Err(decoder_error(decoder.get_mut(), &error));
+            }
+            unfilter_row(filter[0], &mut current, &previous, header.filter_bpp)?;
+            rgba_row.clear();
+            expand_row(
+                &current,
+                header.width,
+                header.color_type,
+                header.bit_depth,
+                &palette,
+                transparency,
+                &mut rgba_row,
+            )?;
+            match &mut output {
+                PngOutput::Rows(on_row) => on_row(row, &rgba_row)?,
+                PngOutput::Buffer(full_rgba) => {
+                    if row == 0 {
+                        let total_rgba_bytes = header
+                            .rgba_row_bytes
+                            .checked_mul(usize::try_from(header.height).map_err(|_| png_limit())?)
+                            .ok_or_else(png_limit)?;
+                        full_rgba.try_reserve_exact(total_rgba_bytes).map_err(|_| {
+                            image_limit("PNG decoded bytes", total_rgba_bytes as u64)
+                        })?;
+                    }
+                    full_rgba.extend_from_slice(&rgba_row);
+                }
+            }
+            std::mem::swap(&mut previous, &mut current);
         }
-        Err(error) => return Err(decoder_error(decoder.get_mut(), &error)),
+
+        let mut extra = [0_u8; 1];
+        match decoder.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(malformed_image(
+                    "PNG image data exceeds the declared dimensions",
+                ));
+            }
+            Err(error) => return Err(decoder_error(decoder.get_mut(), &error)),
+        }
+        let consumed = decoder.total_in();
+        decoder.into_inner().finish_chunks(consumed)?;
+    } else {
+        let total_rgba_bytes = header
+            .rgba_row_bytes
+            .checked_mul(usize::try_from(header.height).map_err(|_| png_limit())?)
+            .ok_or_else(png_limit)?;
+        let mut owned_rgba = Vec::new();
+        let full_rgba: &mut Vec<u8> = match &mut output {
+            PngOutput::Buffer(target) => target,
+            PngOutput::Rows(_) => &mut owned_rgba,
+        };
+        full_rgba
+            .try_reserve_exact(total_rgba_bytes)
+            .map_err(|_| image_limit("PNG decoded bytes", total_rgba_bytes as u64))?;
+        full_rgba.resize(total_rgba_bytes, 0);
+
+        let mut previous = Vec::new();
+        previous
+            .try_reserve_exact(header.row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+        let mut current = Vec::new();
+        current
+            .try_reserve_exact(header.row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.row_bytes as u64))?;
+        let mut pass_rgba = Vec::new();
+        pass_rgba
+            .try_reserve_exact(header.rgba_row_bytes)
+            .map_err(|_| image_limit("PNG row bytes", header.rgba_row_bytes as u64))?;
+
+        for pass in ADAM7_PASSES {
+            let (x_start, y_start, x_step, y_step) = pass;
+            let (pass_w, pass_h) = adam7_pass_dimensions(header.width, header.height, pass);
+            if pass_w == 0 || pass_h == 0 {
+                continue;
+            }
+            let pass_row_bytes = png_row_bytes(pass_w, header.channels, header.bit_depth)?;
+            previous.clear();
+            previous.resize(pass_row_bytes, 0);
+            current.clear();
+            current.resize(pass_row_bytes, 0);
+
+            for pass_y in 0..pass_h {
+                if let Err(error) = decoder.read_exact(&mut filter) {
+                    return Err(decoder_error(decoder.get_mut(), &error));
+                }
+                if let Err(error) = decoder.read_exact(&mut current) {
+                    return Err(decoder_error(decoder.get_mut(), &error));
+                }
+                unfilter_row(filter[0], &mut current, &previous, header.filter_bpp)?;
+                pass_rgba.clear();
+                expand_row(
+                    &current,
+                    pass_w,
+                    header.color_type,
+                    header.bit_depth,
+                    &palette,
+                    transparency,
+                    &mut pass_rgba,
+                )?;
+                let dst_y = (y_start + pass_y * y_step) as usize;
+                let dst_row_base = dst_y * header.rgba_row_bytes;
+                for pass_x in 0..pass_w {
+                    let src_idx = pass_x as usize * 4;
+                    let dst_x = (x_start + pass_x * x_step) as usize;
+                    let dst_idx = dst_row_base + dst_x * 4;
+                    full_rgba[dst_idx..dst_idx + 4]
+                        .copy_from_slice(&pass_rgba[src_idx..src_idx + 4]);
+                }
+                std::mem::swap(&mut previous, &mut current);
+            }
+        }
+
+        let mut extra = [0_u8; 1];
+        match decoder.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(malformed_image(
+                    "PNG image data exceeds the declared dimensions",
+                ));
+            }
+            Err(error) => return Err(decoder_error(decoder.get_mut(), &error)),
+        }
+        let consumed = decoder.total_in();
+        decoder.into_inner().finish_chunks(consumed)?;
+
+        if let PngOutput::Rows(on_row) = &mut output {
+            for row in 0..header.height {
+                let start = row as usize * header.rgba_row_bytes;
+                on_row(row, &owned_rgba[start..start + header.rgba_row_bytes])?;
+            }
+        }
     }
-    let consumed = decoder.total_in();
-    decoder.into_inner().finish_chunks(consumed)?;
 
     Ok(PngInfo {
         width: header.width,
@@ -1068,35 +1276,12 @@ pub fn decode_png_reader_with_limits<R: Read>(
     max_raw_bytes: Option<u64>,
 ) -> Result<DecodedImage, DocsightError> {
     let mut rgba = Vec::new();
-    let planned_remaining = std::cell::Cell::new(0_usize);
-    let info = decode_png_rows_impl(
+    let info = decode_png_output_impl::<_, _, fn(u32, &[u8]) -> Result<(), DocsightError>>(
         reader,
         max_pixels,
         max_raw_bytes,
-        |header| {
-            let row_bytes = usize::try_from(header.width)
-                .ok()
-                .and_then(|width| width.checked_mul(4))
-                .ok_or_else(png_limit)?;
-            let total = row_bytes
-                .checked_mul(usize::try_from(header.height).map_err(|_| png_limit())?)
-                .ok_or_else(png_limit)?;
-            planned_remaining.set(total.checked_sub(row_bytes).ok_or_else(png_limit)?);
-            Ok(())
-        },
-        |row, row_rgba| {
-            rgba.extend_from_slice(row_rgba);
-            let remaining = planned_remaining.get();
-            if row == 0 && remaining > 0 {
-                rgba.try_reserve_exact(remaining).map_err(|_| {
-                    image_limit(
-                        "PNG decoded bytes",
-                        (row_rgba.len().saturating_add(remaining)) as u64,
-                    )
-                })?;
-            }
-            Ok(())
-        },
+        |_| Ok(()),
+        PngOutput::Buffer(&mut rgba),
     )?;
     Ok(DecodedImage {
         width: info.width,
@@ -1119,13 +1304,13 @@ fn unfilter_row(
     filter: u8,
     row: &mut [u8],
     previous: &[u8],
-    channels: usize,
+    bpp: usize,
 ) -> Result<(), DocsightError> {
     match filter {
         0 => {}
         1 => {
-            for index in channels..row.len() {
-                row[index] = row[index].wrapping_add(row[index - channels]);
+            for index in bpp..row.len() {
+                row[index] = row[index].wrapping_add(row[index - bpp]);
             }
         }
         2 => {
@@ -1135,8 +1320,8 @@ fn unfilter_row(
         }
         3 => {
             for index in 0..row.len() {
-                let left = if index >= channels {
-                    u16::from(row[index - channels])
+                let left = if index >= bpp {
+                    u16::from(row[index - bpp])
                 } else {
                     0
                 };
@@ -1146,14 +1331,10 @@ fn unfilter_row(
         }
         4 => {
             for index in 0..row.len() {
-                let left = if index >= channels {
-                    row[index - channels]
-                } else {
-                    0
-                };
+                let left = if index >= bpp { row[index - bpp] } else { 0 };
                 let above = previous[index];
-                let upper_left = if index >= channels {
-                    previous[index - channels]
+                let upper_left = if index >= bpp {
+                    previous[index - bpp]
                 } else {
                     0
                 };
@@ -1183,28 +1364,76 @@ enum Transparency<'a> {
     RgbKey([u16; 3]),
 }
 
+fn scale_sample_to_u8(sample: u16, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => (sample as u8) * 255,
+        2 => (sample as u8) * 85,
+        4 => (sample as u8) * 17,
+        8 => sample as u8,
+        16 => ((u32::from(sample) + 128) / 257) as u8,
+        _ => 0,
+    }
+}
+
+fn unpack_sub_byte_sample(row: &[u8], pixel_index: usize, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => (row[pixel_index / 8] >> (7 - (pixel_index % 8))) & 0x01,
+        2 => (row[pixel_index / 4] >> (6 - 2 * (pixel_index % 4))) & 0x03,
+        4 => (row[pixel_index / 2] >> (4 - 4 * (pixel_index % 2))) & 0x0F,
+        _ => 0,
+    }
+}
+
 fn expand_row(
     row: &[u8],
+    width: u32,
     color_type: u8,
-    channels: usize,
+    bit_depth: u8,
     palette: &[[u8; 3]],
     transparency: Transparency<'_>,
     rgba: &mut Vec<u8>,
 ) -> Result<(), DocsightError> {
-    for pixel in row.chunks_exact(channels) {
-        match color_type {
-            0 => {
+    let pixel_count = width as usize;
+    match (color_type, bit_depth) {
+        (0, 1 | 2 | 4) => {
+            for pixel_index in 0..pixel_count {
+                let raw = u16::from(unpack_sub_byte_sample(row, pixel_index, bit_depth));
+                let gray = scale_sample_to_u8(raw, bit_depth);
+                let alpha = if matches!(transparency, Transparency::GrayKey(key) if raw == key) {
+                    0
+                } else {
+                    255
+                };
+                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        (0, 8) => {
+            for &sample in &row[..pixel_count] {
                 let alpha = if matches!(
                     transparency,
-                    Transparency::GrayKey(key) if u16::from(pixel[0]) == key
+                    Transparency::GrayKey(key) if u16::from(sample) == key
                 ) {
                     0
                 } else {
                     255
                 };
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], alpha]);
+                rgba.extend_from_slice(&[sample, sample, sample, alpha]);
             }
-            2 => {
+        }
+        (0, 16) => {
+            for pixel in row.chunks_exact(2).take(pixel_count) {
+                let raw = u16::from_be_bytes([pixel[0], pixel[1]]);
+                let gray = scale_sample_to_u8(raw, 16);
+                let alpha = if matches!(transparency, Transparency::GrayKey(key) if raw == key) {
+                    0
+                } else {
+                    255
+                };
+                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        (2, 8) => {
+            for pixel in row.chunks_exact(3).take(pixel_count) {
                 let alpha = if matches!(
                     transparency,
                     Transparency::RgbKey(keys)
@@ -1216,8 +1445,29 @@ fn expand_row(
                 };
                 rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
             }
-            3 => {
-                let index = usize::from(pixel[0]);
+        }
+        (2, 16) => {
+            for pixel in row.chunks_exact(6).take(pixel_count) {
+                let r16 = u16::from_be_bytes([pixel[0], pixel[1]]);
+                let g16 = u16::from_be_bytes([pixel[2], pixel[3]]);
+                let b16 = u16::from_be_bytes([pixel[4], pixel[5]]);
+                let alpha = if matches!(transparency, Transparency::RgbKey(keys) if [r16, g16, b16] == keys)
+                {
+                    0
+                } else {
+                    255
+                };
+                rgba.extend_from_slice(&[
+                    scale_sample_to_u8(r16, 16),
+                    scale_sample_to_u8(g16, 16),
+                    scale_sample_to_u8(b16, 16),
+                    alpha,
+                ]);
+            }
+        }
+        (3, 1 | 2 | 4) => {
+            for pixel_index in 0..pixel_count {
+                let index = usize::from(unpack_sub_byte_sample(row, pixel_index, bit_depth));
                 let color = palette.get(index).ok_or_else(|| {
                     malformed_image("indexed PNG references a missing palette entry")
                 })?;
@@ -1227,13 +1477,51 @@ fn expand_row(
                 };
                 rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
             }
-            4 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]),
-            6 => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], pixel[3]]),
-            other => {
-                return Err(DocsightError::UnsupportedFeature {
-                    feature: format!("PNG color type {other}"),
-                });
+        }
+        (3, 8) => {
+            for &raw_index in &row[..pixel_count] {
+                let index = usize::from(raw_index);
+                let color = palette.get(index).ok_or_else(|| {
+                    malformed_image("indexed PNG references a missing palette entry")
+                })?;
+                let alpha = match transparency {
+                    Transparency::Palette(table) => table.get(index).copied().unwrap_or(255),
+                    _ => 255,
+                };
+                rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
             }
+        }
+        (4, 8) => {
+            for pixel in row.chunks_exact(2).take(pixel_count) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        (4, 16) => {
+            for pixel in row.chunks_exact(4).take(pixel_count) {
+                let gray = scale_sample_to_u8(u16::from_be_bytes([pixel[0], pixel[1]]), 16);
+                let alpha = scale_sample_to_u8(u16::from_be_bytes([pixel[2], pixel[3]]), 16);
+                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        (6, 8) => {
+            for pixel in row.chunks_exact(4).take(pixel_count) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], pixel[3]]);
+            }
+        }
+        (6, 16) => {
+            for pixel in row.chunks_exact(8).take(pixel_count) {
+                rgba.extend_from_slice(&[
+                    scale_sample_to_u8(u16::from_be_bytes([pixel[0], pixel[1]]), 16),
+                    scale_sample_to_u8(u16::from_be_bytes([pixel[2], pixel[3]]), 16),
+                    scale_sample_to_u8(u16::from_be_bytes([pixel[4], pixel[5]]), 16),
+                    scale_sample_to_u8(u16::from_be_bytes([pixel[6], pixel[7]]), 16),
+                ]);
+            }
+        }
+        (other, _) => {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: format!("PNG color type {other}"),
+            });
         }
     }
     Ok(())
@@ -1636,17 +1924,37 @@ mod tests {
             }
         }
 
-        for bit_depth in [1_u8, 2, 4, 16] {
-            let unsupported = build_png(&[
-                (b"IHDR", &build_ihdr(1, 1, bit_depth, 0)),
+        for (bit_depth, color_type) in [
+            (3_u8, 0_u8),
+            (1, 2),
+            (2, 2),
+            (4, 2),
+            (16, 3),
+            (4, 4),
+            (4, 6),
+        ] {
+            let invalid_pair = build_png(&[
+                (b"IHDR", &build_ihdr(1, 1, bit_depth, color_type)),
                 (b"IDAT", &super::deflate(&[0, 0])?),
                 (b"IEND", &[]),
             ])?;
             assert!(matches!(
-                super::decode_png(&unsupported),
-                Err(crate::DocsightError::UnsupportedFeature { .. })
+                super::decode_png(&invalid_pair),
+                Err(crate::DocsightError::MalformedDocument { .. })
             ));
         }
+
+        let mut bad_interlace_ihdr = build_ihdr(1, 1, 8, 0);
+        bad_interlace_ihdr[12] = 2;
+        let bad_interlace = build_png(&[
+            (b"IHDR", &bad_interlace_ihdr),
+            (b"IDAT", &super::deflate(&[0, 0])?),
+            (b"IEND", &[]),
+        ])?;
+        assert!(matches!(
+            super::decode_png(&bad_interlace),
+            Err(crate::DocsightError::MalformedDocument { .. })
+        ));
 
         let bad_color = build_png(&[
             (b"IHDR", &build_ihdr(1, 1, 8, 5)),
@@ -1657,6 +1965,233 @@ mod tests {
             super::decode_png(&bad_color),
             Err(crate::DocsightError::UnsupportedFeature { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_1_2_4_16_bit_depths_with_exact_trns_matching()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gray1_png = build_split_idat_png(
+            &build_ihdr(5, 1, 1, 0),
+            &[(b"tRNS", &1_u16.to_be_bytes())],
+            &[0, 0b1011_0000],
+            16,
+        )?;
+        let gray1 = super::decode_png(&gray1_png)?;
+        assert_eq!(gray1.pixel(0, 0), Some([255, 255, 255, 0]));
+        assert_eq!(gray1.pixel(1, 0), Some([0, 0, 0, 255]));
+        assert_eq!(gray1.pixel(2, 0), Some([255, 255, 255, 0]));
+        assert_eq!(gray1.pixel(3, 0), Some([255, 255, 255, 0]));
+        assert_eq!(gray1.pixel(4, 0), Some([0, 0, 0, 255]));
+
+        let gray2_png = build_split_idat_png(
+            &build_ihdr(4, 1, 2, 0),
+            &[(b"tRNS", &2_u16.to_be_bytes())],
+            &[0, 0b00_01_10_11],
+            16,
+        )?;
+        let gray2 = super::decode_png(&gray2_png)?;
+        assert_eq!(gray2.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(gray2.pixel(1, 0), Some([85, 85, 85, 255]));
+        assert_eq!(gray2.pixel(2, 0), Some([170, 170, 170, 0]));
+        assert_eq!(gray2.pixel(3, 0), Some([255, 255, 255, 255]));
+
+        let gray4_png = build_split_idat_png(
+            &build_ihdr(3, 1, 4, 0),
+            &[(b"tRNS", &0x000A_u16.to_be_bytes())],
+            &[0, 0x0A, 0xF0],
+            16,
+        )?;
+        let gray4 = super::decode_png(&gray4_png)?;
+        assert_eq!(gray4.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(gray4.pixel(1, 0), Some([170, 170, 170, 0]));
+        assert_eq!(gray4.pixel(2, 0), Some([255, 255, 255, 255]));
+
+        let palette_4: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let indexed1_png = build_split_idat_png(
+            &build_ihdr(3, 1, 1, 3),
+            &[(b"PLTE", &palette_4[..6]), (b"tRNS", &[255, 64])],
+            &[0, 0b010_00000],
+            16,
+        )?;
+        let indexed1 = super::decode_png(&indexed1_png)?;
+        assert_eq!(indexed1.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(indexed1.pixel(1, 0), Some([0, 255, 0, 64]));
+        assert_eq!(indexed1.pixel(2, 0), Some([255, 0, 0, 255]));
+
+        let indexed2_png = build_split_idat_png(
+            &build_ihdr(4, 1, 2, 3),
+            &[(b"PLTE", &palette_4), (b"tRNS", &[10, 20, 30, 40])],
+            &[0, 0b00_01_10_11],
+            16,
+        )?;
+        let indexed2 = super::decode_png(&indexed2_png)?;
+        assert_eq!(indexed2.pixel(0, 0), Some([255, 0, 0, 10]));
+        assert_eq!(indexed2.pixel(1, 0), Some([0, 255, 0, 20]));
+        assert_eq!(indexed2.pixel(2, 0), Some([0, 0, 255, 30]));
+        assert_eq!(indexed2.pixel(3, 0), Some([255, 255, 0, 40]));
+
+        let indexed4_png = build_split_idat_png(
+            &build_ihdr(3, 1, 4, 3),
+            &[(b"PLTE", &palette_4), (b"tRNS", &[255, 128])],
+            &[0, 0x31, 0x20],
+            16,
+        )?;
+        let indexed4 = super::decode_png(&indexed4_png)?;
+        assert_eq!(indexed4.pixel(0, 0), Some([255, 255, 0, 255]));
+        assert_eq!(indexed4.pixel(1, 0), Some([0, 255, 0, 128]));
+        assert_eq!(indexed4.pixel(2, 0), Some([0, 0, 255, 255]));
+
+        let gray16_rows = vec![
+            vec![0x00, 0x00, 0x12, 0x34, 0x12, 0x35, 0xFF, 0xFF],
+            vec![0x80, 0x80, 0x40, 0x40, 0x01, 0x01, 0xFE, 0xFE],
+        ];
+        let gray16_png = build_split_idat_png(
+            &build_ihdr(4, 2, 16, 0),
+            &[(b"tRNS", &0x1234_u16.to_be_bytes())],
+            &filtered_rows(&gray16_rows, &[1, 4], 2),
+            11,
+        )?;
+        let gray16 = super::decode_png(&gray16_png)?;
+        assert_eq!(gray16.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(gray16.pixel(1, 0), Some([0x12, 0x12, 0x12, 0]));
+        assert_eq!(gray16.pixel(2, 0), Some([0x12, 0x12, 0x12, 255]));
+        assert_eq!(gray16.pixel(3, 0), Some([255, 255, 255, 255]));
+        assert_eq!(gray16.pixel(0, 1), Some([0x80, 0x80, 0x80, 255]));
+        assert_eq!(gray16.pixel(2, 1), Some([1, 1, 1, 255]));
+
+        let rgb16_rows = vec![vec![
+            0x10, 0x10, 0x20, 0x20, 0x30, 0x30, 0x10, 0x11, 0x20, 0x20, 0x30, 0x30,
+        ]];
+        let rgb16_trns = [0x10, 0x10, 0x20, 0x20, 0x30, 0x30];
+        let rgb16_png = build_split_idat_png(
+            &build_ihdr(2, 1, 16, 2),
+            &[(b"tRNS", &rgb16_trns)],
+            &filtered_rows(&rgb16_rows, &[1], 6),
+            13,
+        )?;
+        let rgb16 = super::decode_png(&rgb16_png)?;
+        assert_eq!(rgb16.pixel(0, 0), Some([0x10, 0x20, 0x30, 0]));
+        assert_eq!(rgb16.pixel(1, 0), Some([0x10, 0x20, 0x30, 255]));
+
+        let ga16_rows = vec![vec![0x80, 0x80, 0x40, 0x40, 0xFF, 0xFF, 0x00, 0x00]];
+        let ga16_png = build_split_idat_png(
+            &build_ihdr(2, 1, 16, 4),
+            &[],
+            &filtered_rows(&ga16_rows, &[3], 4),
+            13,
+        )?;
+        let ga16 = super::decode_png(&ga16_png)?;
+        assert_eq!(ga16.pixel(0, 0), Some([0x80, 0x80, 0x80, 0x40]));
+        assert_eq!(ga16.pixel(1, 0), Some([255, 255, 255, 0]));
+
+        let rgba16_rows = vec![vec![
+            0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0xAA, 0xAA, 0xBB, 0xBB, 0xCC, 0xCC,
+            0xDD, 0xDD,
+        ]];
+        let rgba16_png = build_split_idat_png(
+            &build_ihdr(2, 1, 16, 6),
+            &[],
+            &filtered_rows(&rgba16_rows, &[4], 8),
+            13,
+        )?;
+        let rgba16 = super::decode_png(&rgba16_png)?;
+        assert_eq!(rgba16.pixel(0, 0), Some([0x11, 0x22, 0x33, 0x44]));
+        assert_eq!(rgba16.pixel(1, 0), Some([0xAA, 0xBB, 0xCC, 0xDD]));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_adam7_interlaced_pngs_across_dimensions_and_bit_depths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (width, height) in [(1_u32, 1_u32), (3, 5), (9, 11), (17, 13)] {
+            let rgba: Vec<u8> = (0..(width * height) as usize)
+                .flat_map(|i| {
+                    [
+                        ((i * 37) % 256) as u8,
+                        ((i * 73 + 11) % 256) as u8,
+                        ((i * 19 + 5) % 256) as u8,
+                        ((i * 53 + 29) % 256) as u8,
+                    ]
+                })
+                .collect();
+            let mut raw = Vec::new();
+            for (pass_idx, pass) in super::ADAM7_PASSES.iter().enumerate() {
+                let (x_start, y_start, x_step, y_step) = *pass;
+                let (pass_w, pass_h) = super::adam7_pass_dimensions(width, height, *pass);
+                if pass_w == 0 || pass_h == 0 {
+                    continue;
+                }
+                let mut rows = Vec::with_capacity(pass_h as usize);
+                for py in 0..pass_h {
+                    let y = y_start + py * y_step;
+                    let mut row = Vec::with_capacity(pass_w as usize * 4);
+                    for px in 0..pass_w {
+                        let x = x_start + px * x_step;
+                        let idx = (y * width + x) as usize * 4;
+                        row.extend_from_slice(&rgba[idx..idx + 4]);
+                    }
+                    rows.push(row);
+                }
+                let filters: Vec<u8> = (0..pass_h as usize)
+                    .map(|r| ((r + pass_idx) % 5) as u8)
+                    .collect();
+                raw.extend_from_slice(&filtered_rows(&rows, &filters, 4));
+            }
+            let mut ihdr = build_ihdr(width, height, 8, 6);
+            ihdr[12] = 1;
+            let png = build_split_idat_png(&ihdr, &[], &raw, 23)?;
+            let decoded = super::decode_png(&png)?;
+            assert_eq!((decoded.width, decoded.height), (width, height));
+            assert_eq!(decoded.rgba, rgba);
+
+            let mut streamed = Vec::with_capacity(rgba.len());
+            super::decode_png_rows(std::io::Cursor::new(&png), |_, row| {
+                streamed.extend_from_slice(row);
+                Ok(())
+            })?;
+            assert_eq!(streamed, rgba);
+        }
+
+        let width = 7_u32;
+        let height = 5_u32;
+        let samples: Vec<u8> = (0..(width * height) as usize)
+            .map(|i| (i % 4) as u8)
+            .collect();
+        let mut raw_2bit = Vec::new();
+        for pass in super::ADAM7_PASSES {
+            let (x_start, y_start, x_step, y_step) = pass;
+            let (pass_w, pass_h) = super::adam7_pass_dimensions(width, height, pass);
+            if pass_w == 0 || pass_h == 0 {
+                continue;
+            }
+            let row_len = (pass_w as usize * 2).div_ceil(8);
+            for py in 0..pass_h {
+                raw_2bit.push(0);
+                let mut row = vec![0_u8; row_len];
+                let y = y_start + py * y_step;
+                for px in 0..pass_w {
+                    let x = x_start + px * x_step;
+                    let val = samples[(y * width + x) as usize];
+                    let shift = 6 - 2 * (px as usize % 4);
+                    row[px as usize / 4] |= val << shift;
+                }
+                raw_2bit.extend_from_slice(&row);
+            }
+        }
+        let mut ihdr2 = build_ihdr(width, height, 2, 0);
+        ihdr2[12] = 1;
+        let png2 = build_split_idat_png(&ihdr2, &[], &raw_2bit, 17)?;
+        let decoded2 = super::decode_png(&png2)?;
+        for y in 0..height {
+            for x in 0..width {
+                let expected = samples[(y * width + x) as usize] * 85;
+                assert_eq!(
+                    decoded2.pixel(x, y),
+                    Some([expected, expected, expected, 255])
+                );
+            }
+        }
         Ok(())
     }
 
