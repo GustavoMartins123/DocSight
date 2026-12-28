@@ -85,7 +85,7 @@
       "minimum_objects_per_second": 25.0,
       "minimum_pages_per_second": 25.0,
       "maximum_alloc_count": 36000,
-      "maximum_total_allocated_bytes": 33000000,
+      "maximum_total_allocated_bytes": 20000000,
       "maximum_peak_live_bytes": 2000000
     },
     {
@@ -101,7 +101,7 @@
       "minimum_objects_per_second": 50.0,
       "minimum_pages_per_second": 50.0,
       "maximum_alloc_count": 360000,
-      "maximum_total_allocated_bytes": 750000000,
+      "maximum_total_allocated_bytes": 200000000,
       "maximum_peak_live_bytes": 10000000
     },
     {

@@ -36,3 +36,22 @@ jobs:
           name: ds9-performance-linux-x86_64
           path: target/ds9-performance.json
           if-no-files-found: error
+
+  ds18-operations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: "1.96.0"
+      - run: cargo build --locked --release -p docsight-cli --bin docsight
+      - run: cargo run --locked --release -p xtask --bin xtask -- benchmark operations --check --output target/ds18-operations.json
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ds18-operations-linux-x86_64
+          path: target/ds18-operations.json
+          if-no-files-found: error

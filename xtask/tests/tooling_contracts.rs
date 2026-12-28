@@ -1143,5 +1143,14 @@ fn continuous_workflows_trigger_on_push_and_pull_request_with_fuzz_campaign_gate
             "cargo run --locked --release -p xtask --bin xtask -- benchmark --check --output target/ds9-performance.json"
         )
     );
+    let operations = perf_jobs
+        .get("ds18-operations")
+        .ok_or("performance ds18-operations job missing")?;
+    assert!(
+        operations.contains("cargo build --locked --release -p docsight-cli --bin docsight")
+            && operations.contains(
+                "cargo run --locked --release -p xtask --bin xtask -- benchmark operations --check --output target/ds18-operations.json"
+            )
+    );
     Ok(())
 }
