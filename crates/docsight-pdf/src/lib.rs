@@ -42,8 +42,8 @@ use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{
-    ObjectRef, StreamValue, Value, Xref, XrefEntry, malformed, parse_object_from_source_with_limit,
-    parse_xref_from_source,
+    ObjectRef, StreamValue, Value, WindowCursor, Xref, XrefEntry, malformed,
+    parse_object_from_cursor_with_limit, parse_xref_with_cursor,
 };
 
 pub const ENGINE_NAME: &str = "docsight-pdf-native";
@@ -580,7 +580,8 @@ impl PdfDocument {
         let image_cache_bytes = budget.image_cache_bytes.unwrap_or(usize::MAX);
         let object_stream_cache_bytes = budget.object_stream_cache_bytes.unwrap_or(usize::MAX);
         let font_cache_bytes = budget.font_cache_bytes.unwrap_or(usize::MAX);
-        let xref = parse_xref_from_source(Arc::clone(&shifted), max_objects)?;
+        let mut cursor = WindowCursor::new(Arc::clone(&shifted));
+        let xref = parse_xref_with_cursor(&mut cursor, max_objects)?;
         let root = match xref.trailer.get("Root") {
             Some(Value::Ref(reference)) => *reference,
             _ => return Err(malformed("trailer has no indirect Root reference")),
@@ -588,6 +589,7 @@ impl PdfDocument {
         let mut store = ObjectStore {
             source: shifted,
             xref,
+            cursor: RefCell::new(Some(cursor)),
             object_streams: RefCell::new(ByteLru::new(object_stream_cache_bytes)),
             decryptor: None,
             max_objects,
@@ -4720,6 +4722,7 @@ struct ObjectStreamIndex {
 pub(crate) struct ObjectStore {
     pub(crate) source: Arc<dyn ByteSource>,
     xref: Xref,
+    cursor: RefCell<Option<WindowCursor>>,
     object_streams: RefCell<ByteLru<u32, Rc<ObjectStreamIndex>>>,
     decryptor: Option<Decryptor>,
     max_objects: usize,
@@ -4778,6 +4781,28 @@ impl ObjectStore {
         filters::read_stream_to_vec(&mut reader)
     }
 
+    fn parse_indirect_object(
+        &self,
+        offset: u64,
+        reference: ObjectRef,
+    ) -> Result<Value, DocsightError> {
+        let mut cursor = self
+            .cursor
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| WindowCursor::new(Arc::clone(&self.source)));
+        let result = parse_object_from_cursor_with_limit(
+            &mut cursor,
+            offset,
+            reference,
+            &self.xref.entries,
+            &self.xref.normalizations,
+            self.max_objects,
+        );
+        *self.cursor.borrow_mut() = Some(cursor);
+        result
+    }
+
     fn object(&self, reference: ObjectRef) -> Result<Value, DocsightError> {
         let entry = self.xref.entries.get(&reference).copied().ok_or_else(|| {
             malformed(format!(
@@ -4787,14 +4812,7 @@ impl ObjectStore {
         })?;
         match entry {
             XrefEntry::Offset(offset) => {
-                let mut value = parse_object_from_source_with_limit(
-                    Arc::clone(&self.source),
-                    offset,
-                    reference,
-                    &self.xref.entries,
-                    &self.xref.normalizations,
-                    self.max_objects,
-                )?;
+                let mut value = self.parse_indirect_object(offset, reference)?;
                 if let Some(decryptor) = &self.decryptor {
                     decrypt_value(decryptor, reference, &mut value, 0)?;
                 }
@@ -4861,14 +4879,7 @@ impl ObjectStore {
                 )));
             }
         };
-        let mut value = parse_object_from_source_with_limit(
-            Arc::clone(&self.source),
-            offset,
-            reference,
-            &self.xref.entries,
-            &self.xref.normalizations,
-            self.max_objects,
-        )?;
+        let mut value = self.parse_indirect_object(offset, reference)?;
         if let Some(decryptor) = &self.decryptor {
             decrypt_value(decryptor, reference, &mut value, 0)?;
         }
@@ -6100,6 +6111,7 @@ mod image_tests {
                 trailer: BTreeMap::new(),
                 normalizations: Normalizations::default(),
             },
+            cursor: RefCell::new(None),
             object_streams: RefCell::new(ByteLru::new(usize::MAX)),
             decryptor: None,
             max_objects: usize::MAX,
@@ -6126,6 +6138,7 @@ mod image_tests {
                 trailer: BTreeMap::new(),
                 normalizations: Normalizations::default(),
             },
+            cursor: RefCell::new(None),
             object_streams: RefCell::new(ByteLru::new(usize::MAX)),
             decryptor: None,
             max_objects: usize::MAX,

@@ -183,10 +183,11 @@ fn verify_trailing_space(source: &dyn ByteSource, start: u64) -> Result<(), Docs
     Ok(())
 }
 
-pub(crate) fn parse_xref_from_source(
-    source: Arc<dyn ByteSource>,
+pub(crate) fn parse_xref_with_cursor(
+    cursor: &mut WindowCursor,
     max_objects: usize,
 ) -> Result<Xref, DocsightError> {
+    let source = Arc::clone(&cursor.source);
     let total_len = source.len();
     if total_len < 9 {
         return Err(malformed("missing PDF header"));
@@ -206,8 +207,9 @@ pub(crate) fn parse_xref_from_source(
     let marker_offset = rfind_marker(&*source, eof_offset, marker)?
         .ok_or_else(|| malformed("missing startxref"))?;
     let normalizations = Normalizations::default();
-    let mut start_parser = Parser::from_source(
-        Arc::clone(&source),
+    cursor.clear_error();
+    let mut start_parser = Parser::from_cursor(
+        cursor,
         marker_offset + marker.len() as u64,
         &normalizations,
         max_objects,
@@ -225,12 +227,12 @@ pub(crate) fn parse_xref_from_source(
         if !visited.insert(offset) {
             return Err(malformed("PDF xref chain revisits the same section"));
         }
-        let section = parse_xref_section(&source, offset, &normalizations, max_objects)?;
+        let section = parse_xref_section(cursor, &source, offset, &normalizations, max_objects)?;
         merge_xref_entries(&mut entries, section.entries, max_objects)?;
         if let Some(hybrid) = section.hybrid
             && visited.insert(hybrid)
         {
-            let stream = parse_xref_section(&source, hybrid, &normalizations, max_objects)?;
+            let stream = parse_xref_section(cursor, &source, hybrid, &normalizations, max_objects)?;
             merge_xref_entries(&mut entries, stream.entries, max_objects)?;
         }
         if trailer.is_none() {
@@ -255,6 +257,15 @@ pub(crate) fn parse_xref_from_source(
     })
 }
 
+#[cfg(test)]
+pub(crate) fn parse_xref_from_source(
+    source: Arc<dyn ByteSource>,
+    max_objects: usize,
+) -> Result<Xref, DocsightError> {
+    let mut cursor = WindowCursor::new(source);
+    parse_xref_with_cursor(&mut cursor, max_objects)
+}
+
 fn merge_xref_entries(
     into: &mut BTreeMap<ObjectRef, XrefEntry>,
     from: BTreeMap<ObjectRef, XrefEntry>,
@@ -270,6 +281,7 @@ fn merge_xref_entries(
 }
 
 fn parse_xref_section(
+    cursor: &mut WindowCursor,
     source: &Arc<dyn ByteSource>,
     offset: u64,
     normalizations: &Normalizations,
@@ -278,11 +290,17 @@ fn parse_xref_section(
     if offset >= source.len() {
         return Err(malformed("xref section points outside the document"));
     }
-    let mut parser = Parser::from_source(Arc::clone(source), offset, normalizations, max_objects);
-    if parser.consume_keyword(b"xref") {
-        return parse_xref_table(parser, source.len());
+    cursor.clear_error();
+    {
+        let mut parser = Parser::from_cursor(cursor, offset, normalizations, max_objects);
+        if parser.consume_keyword(b"xref") {
+            return parse_xref_table(parser, source.len());
+        }
     }
-    parse_xref_stream(source, offset, normalizations, max_objects)
+    if let Some(error) = cursor.io_error.take() {
+        return Err(error);
+    }
+    parse_xref_stream(cursor, source, offset, normalizations, max_objects)
 }
 
 fn parse_xref_table(mut parser: Parser<'_>, total_len: u64) -> Result<XrefSection, DocsightError> {
@@ -340,12 +358,14 @@ fn parse_xref_table(mut parser: Parser<'_>, total_len: u64) -> Result<XrefSectio
 }
 
 fn parse_xref_stream(
+    cursor: &mut WindowCursor,
     source: &Arc<dyn ByteSource>,
     offset: u64,
     normalizations: &Normalizations,
     max_objects: usize,
 ) -> Result<XrefSection, DocsightError> {
-    let mut parser = Parser::from_source(Arc::clone(source), offset, normalizations, max_objects);
+    cursor.clear_error();
+    let mut parser = Parser::from_cursor(cursor, offset, normalizations, max_objects);
     let number = parser.parse_u32()?;
     let generation = parser.parse_u16()?;
     parser.object = Some(ObjectRef { number, generation });
@@ -565,16 +585,17 @@ pub(crate) fn parse_object_stream_value_with_limit(
     Ok(value)
 }
 
-pub(crate) fn parse_object_from_source_with_limit(
-    source: Arc<dyn ByteSource>,
+pub(crate) fn parse_object_from_cursor_with_limit(
+    cursor: &mut WindowCursor,
     offset: u64,
     expected: ObjectRef,
     entries: &BTreeMap<ObjectRef, XrefEntry>,
     normalizations: &Normalizations,
     max_objects: usize,
 ) -> Result<Value, DocsightError> {
+    cursor.clear_error();
     let mut parser =
-        Parser::from_source_with_entries(source, offset, entries, normalizations, max_objects);
+        Parser::from_cursor_with_entries(cursor, offset, entries, normalizations, max_objects);
     parser.object = Some(expected);
     let number = parser.parse_u32()?;
     let generation = parser.parse_u16()?;
@@ -589,17 +610,19 @@ pub(crate) fn parse_object_from_source_with_limit(
     Ok(value)
 }
 
-struct WindowCursor {
+pub(crate) struct WindowCursor {
     source: Arc<dyn ByteSource>,
     len: u64,
     window: Vec<u8>,
     window_start: u64,
     filled: usize,
     io_error: Option<DocsightError>,
+    #[cfg(test)]
+    refills: usize,
 }
 
 impl WindowCursor {
-    fn new(source: Arc<dyn ByteSource>) -> Self {
+    pub(crate) fn new(source: Arc<dyn ByteSource>) -> Self {
         let len = source.len();
         Self {
             source,
@@ -608,7 +631,18 @@ impl WindowCursor {
             window_start: 0,
             filled: 0,
             io_error: None,
+            #[cfg(test)]
+            refills: 0,
         }
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.io_error = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refills(&self) -> usize {
+        self.refills
     }
 
     fn refill(&mut self, pos: u64) -> bool {
@@ -626,6 +660,10 @@ impl WindowCursor {
                 Ok(read) => {
                     self.window_start = pos;
                     self.filled = read;
+                    #[cfg(test)]
+                    {
+                        self.refills += 1;
+                    }
                     return true;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -688,22 +726,18 @@ impl WindowCursor {
         }
         Ok(true)
     }
-
-    fn clone_source(&self) -> Arc<dyn ByteSource> {
-        Arc::clone(&self.source)
-    }
 }
 
 enum ParserInput<'a> {
     Slice(&'a [u8]),
-    Source(WindowCursor),
+    Cursor(&'a mut WindowCursor),
 }
 
 impl ParserInput<'_> {
     fn len(&self) -> u64 {
         match self {
             Self::Slice(slice) => slice.len() as u64,
-            Self::Source(cursor) => cursor.len,
+            Self::Cursor(cursor) => cursor.len,
         }
     }
 
@@ -712,14 +746,14 @@ impl ParserInput<'_> {
             Self::Slice(slice) => usize::try_from(pos)
                 .ok()
                 .and_then(|idx| slice.get(idx).copied()),
-            Self::Source(cursor) => cursor.byte_at(pos),
+            Self::Cursor(cursor) => cursor.byte_at(pos),
         }
     }
 
     fn take_io_error(&mut self) -> Option<DocsightError> {
         match self {
             Self::Slice(_) => None,
-            Self::Source(cursor) => cursor.io_error.take(),
+            Self::Cursor(cursor) => cursor.io_error.take(),
         }
     }
 
@@ -746,13 +780,13 @@ impl ParserInput<'_> {
                     .ok_or_else(|| malformed("range out of bounds"))?;
                 Ok(a == b)
             }
-            Self::Source(cursor) => cursor.ranges_equal(a_start, a_end, b_start, b_end),
+            Self::Cursor(cursor) => cursor.ranges_equal(a_start, a_end, b_start, b_end),
         }
     }
 
     fn make_stream_data(&self, offset: u64, len: u64) -> Result<StreamData, DocsightError> {
         match self {
-            Self::Source(_) => Ok(StreamData::Source { offset, len }),
+            Self::Cursor(_) => Ok(StreamData::Source { offset, len }),
             Self::Slice(slice) => {
                 let start =
                     usize::try_from(offset).map_err(|_| malformed("stream offset overflow"))?;
@@ -798,14 +832,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn from_source(
-        source: Arc<dyn ByteSource>,
+    fn from_cursor(
+        window: &'a mut WindowCursor,
         cursor: u64,
         normalizations: &'a Normalizations,
         max_objects: usize,
     ) -> Self {
         Self {
-            input: ParserInput::Source(WindowCursor::new(source)),
+            input: ParserInput::Cursor(window),
             cursor,
             entries: None,
             normalizations,
@@ -815,15 +849,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn from_source_with_entries(
-        source: Arc<dyn ByteSource>,
+    fn from_cursor_with_entries(
+        window: &'a mut WindowCursor,
         cursor: u64,
         entries: &'a BTreeMap<ObjectRef, XrefEntry>,
         normalizations: &'a Normalizations,
         max_objects: usize,
     ) -> Self {
         Self {
-            input: ParserInput::Source(WindowCursor::new(source)),
+            input: ParserInput::Cursor(window),
             cursor,
             entries: Some(entries),
             normalizations,
@@ -961,7 +995,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_indirect_length(&self, reference: ObjectRef) -> Result<u64, DocsightError> {
+    fn parse_indirect_length(&mut self, reference: ObjectRef) -> Result<u64, DocsightError> {
         let entries = self
             .entries
             .ok_or_else(|| malformed("indirect stream length cannot be resolved here"))?;
@@ -979,35 +1013,39 @@ impl<'a> Parser<'a> {
                 )));
             }
         };
-        let mut parser = match &self.input {
-            ParserInput::Source(cursor) => Parser::from_source(
-                cursor.clone_source(),
-                offset,
-                self.normalizations,
-                self.max_objects,
-            ),
-            ParserInput::Slice(slice) => {
-                Parser::from_slice(slice, offset, self.normalizations, self.max_objects)
-            }
-        };
-        let number = parser.parse_u32()?;
-        let generation = parser.parse_u16()?;
-        if number != reference.number || generation != reference.generation {
-            return Err(malformed(
-                "stream length xref entry does not match object header",
-            ));
-        }
-        parser.require_keyword(b"obj")?;
-        let length = match parser.parse_value(0)? {
-            Value::Int(value) if value >= 0 => value as u64,
-            _ => {
+        let saved_cursor = self.cursor;
+        let saved_entries = self.entries;
+        let saved_origin = self.origin;
+        let saved_object = self.object;
+        self.cursor = offset;
+        self.entries = None;
+        self.origin = SyntaxOrigin::File;
+        self.object = None;
+        let result = (|| -> Result<u64, DocsightError> {
+            let number = self.parse_u32()?;
+            let generation = self.parse_u16()?;
+            if number != reference.number || generation != reference.generation {
                 return Err(malformed(
-                    "indirect stream length must resolve to an integer",
+                    "stream length xref entry does not match object header",
                 ));
             }
-        };
-        parser.require_keyword(b"endobj")?;
-        Ok(length)
+            self.require_keyword(b"obj")?;
+            let length = match self.parse_value(0)? {
+                Value::Int(value) if value >= 0 => value as u64,
+                _ => {
+                    return Err(malformed(
+                        "indirect stream length must resolve to an integer",
+                    ));
+                }
+            };
+            self.require_keyword(b"endobj")?;
+            Ok(length)
+        })();
+        self.cursor = saved_cursor;
+        self.entries = saved_entries;
+        self.origin = saved_origin;
+        self.object = saved_object;
+        result
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, DocsightError> {
@@ -1486,8 +1524,8 @@ mod dictionary_normalization_tests {
         let source: Arc<dyn ByteSource> =
             Arc::new(docsight_core::MemByteSource::from(bytes.into_bytes()));
         let records = Normalizations::default();
-        let value =
-            Parser::from_source(Arc::clone(&source), 0, &records, MAX_OBJECTS).parse_value(0)?;
+        let mut cursor = WindowCursor::new(Arc::clone(&source));
+        let value = Parser::from_cursor(&mut cursor, 0, &records, MAX_OBJECTS).parse_value(0)?;
         let Value::Stream(stream) = value else {
             return Err(malformed("expected stream"));
         };
@@ -1543,13 +1581,88 @@ mod dictionary_normalization_tests {
         let source: Arc<dyn ByteSource> = Arc::new(docsight_core::MemByteSource::from(
             b"<48 65 6c6c6f>".to_vec(),
         ));
-        let even = Parser::from_source(source, 0, &records, MAX_OBJECTS).parse_value(0)?;
+        let mut even_cursor = WindowCursor::new(source);
+        let even =
+            Parser::from_cursor(&mut even_cursor, 0, &records, MAX_OBJECTS).parse_value(0)?;
         assert_eq!(even, Value::String(b"Hello".to_vec()));
 
         let odd_source: Arc<dyn ByteSource> =
             Arc::new(docsight_core::MemByteSource::from(b"<4 8 6>".to_vec()));
-        let odd = Parser::from_source(odd_source, 0, &records, MAX_OBJECTS).parse_value(0)?;
+        let mut odd_cursor = WindowCursor::new(odd_source);
+        let odd = Parser::from_cursor(&mut odd_cursor, 0, &records, MAX_OBJECTS).parse_value(0)?;
         assert_eq!(odd, Value::String(vec![0x48, 0x60]));
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_window_cursor_reuses_window_across_indirect_objects_and_lengths()
+    -> Result<(), DocsightError> {
+        let payload = b"BT (Pooled) Tj ET";
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let stream_offset = pdf.len() as u64;
+        pdf.extend_from_slice(b"1 0 obj\n<< /Length 2 0 R >>\nstream\n");
+        pdf.extend_from_slice(payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let len_offset = pdf.len() as u64;
+        pdf.extend_from_slice(format!("2 0 obj\n{}\nendobj\n", payload.len()).as_bytes());
+        let dict_offset = pdf.len() as u64;
+        pdf.extend_from_slice(b"3 0 obj\n<< /Answer 42 >>\nendobj\n");
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            ObjectRef {
+                number: 1,
+                generation: 0,
+            },
+            XrefEntry::Offset(stream_offset),
+        );
+        entries.insert(
+            ObjectRef {
+                number: 2,
+                generation: 0,
+            },
+            XrefEntry::Offset(len_offset),
+        );
+        entries.insert(
+            ObjectRef {
+                number: 3,
+                generation: 0,
+            },
+            XrefEntry::Offset(dict_offset),
+        );
+        let source: Arc<dyn ByteSource> = Arc::new(docsight_core::MemByteSource::from(pdf));
+        let normalizations = Normalizations::default();
+        let mut cursor = WindowCursor::new(Arc::clone(&source));
+        let first = parse_object_from_cursor_with_limit(
+            &mut cursor,
+            stream_offset,
+            ObjectRef {
+                number: 1,
+                generation: 0,
+            },
+            &entries,
+            &normalizations,
+            MAX_OBJECTS,
+        )?;
+        let Value::Stream(stream) = first else {
+            return Err(malformed("expected indirect-length stream"));
+        };
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut stream.data.open_reader(&source)?, &mut decoded)
+            .map_err(|error| malformed(error.to_string()))?;
+        assert_eq!(decoded, payload);
+        let second = parse_object_from_cursor_with_limit(
+            &mut cursor,
+            dict_offset,
+            ObjectRef {
+                number: 3,
+                generation: 0,
+            },
+            &entries,
+            &normalizations,
+            MAX_OBJECTS,
+        )?;
+        assert!(matches!(second, Value::Dict(dict) if dict.get("Answer") == Some(&Value::Int(42))));
+        assert_eq!(cursor.refills(), 1);
         Ok(())
     }
 }

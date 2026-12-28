@@ -232,6 +232,101 @@ pub(crate) enum PathSegment {
 pub(crate) struct ClipRegion {
     pub polygons: Vec<Vec<Point>>,
     pub even_odd: bool,
+    pub axis_rect: Option<[f32; 4]>,
+    pub bounds: Option<[f32; 4]>,
+}
+
+impl ClipRegion {
+    pub(crate) fn new(polygons: Vec<Vec<Point>>, even_odd: bool) -> Self {
+        let bounds = clip_polygons_bounds(&polygons);
+        let axis_rect = detect_axis_rect(&polygons);
+        Self {
+            polygons,
+            even_odd,
+            axis_rect,
+            bounds,
+        }
+    }
+}
+
+fn clip_polygons_bounds(polygons: &[Vec<Point>]) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut has_point = false;
+    for point in polygons.iter().flatten() {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+        has_point = true;
+    }
+    has_point.then_some([min_x, min_y, max_x, max_y])
+}
+
+fn detect_axis_rect(polygons: &[Vec<Point>]) -> Option<[f32; 4]> {
+    if polygons.len() != 1 {
+        return None;
+    }
+    let poly = &polygons[0];
+    if poly.len() != 5 || poly[0] != poly[4] {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in &poly[..4] {
+        if !point.x.is_finite()
+            || !point.y.is_finite()
+            || point.x.abs() > 1e12
+            || point.y.abs() > 1e12
+        {
+            return None;
+        }
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    if max_x - min_x < 1e-4 || max_y - min_y < 1e-4 {
+        return None;
+    }
+    let mut corners = 0_u8;
+    for point in &poly[..4] {
+        let x_bit = if point.x == min_x {
+            0
+        } else if point.x == max_x {
+            1
+        } else {
+            return None;
+        };
+        let y_bit = if point.y == min_y {
+            0
+        } else if point.y == max_y {
+            2
+        } else {
+            return None;
+        };
+        corners |= 1_u8 << (x_bit | y_bit);
+    }
+    if corners != 0b1111 {
+        return None;
+    }
+    for edge in poly.windows(2) {
+        let a = edge[0];
+        let b = edge[1];
+        let horizontal = a.y == b.y && a.x != b.x;
+        let vertical = a.x == b.x && a.y != b.y;
+        if !(horizontal || vertical) {
+            return None;
+        }
+    }
+    Some([min_x, min_y, max_x, max_y])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3140,10 +3235,7 @@ fn form_bbox_clip(
         public_point(matrix.transform(bbox[0], bbox[3]), page_transform)?,
     ];
     close_polygon(&mut polygon);
-    Ok(ClipRegion {
-        polygons: vec![polygon],
-        even_odd: false,
-    })
+    Ok(ClipRegion::new(vec![polygon], false))
 }
 
 fn validate_text_matrix(matrix: &Matrix) -> Result<(), DocsightError> {
@@ -4131,7 +4223,7 @@ fn clip_region_from_path(
         .into_iter()
         .filter(|polygon| polygon.len() >= 3)
         .collect::<Vec<_>>();
-    Ok(ClipRegion { polygons, even_odd })
+    Ok(ClipRegion::new(polygons, even_odd))
 }
 
 fn flatten_clip_path(path: &[PathSegment]) -> Result<Vec<Vec<Point>>, DocsightError> {
@@ -5864,19 +5956,16 @@ endbfchar
         assert!(parse_to_unicode(duplicate).is_err());
 
         let mut clip_arena = ClipArena::default();
-        let clip_a = ClipRegion {
-            polygons: vec![vec![
+        let clip_a = ClipRegion::new(
+            vec![vec![
                 Point { x: 0.0, y: 0.0 },
                 Point { x: 1.0, y: 0.0 },
                 Point { x: 0.0, y: 1.0 },
             ]],
-            even_odd: false,
-        };
+            false,
+        );
         let clip_b = clip_a.clone();
-        let clip_c = ClipRegion {
-            polygons: clip_a.polygons.clone(),
-            even_odd: true,
-        };
+        let clip_c = ClipRegion::new(clip_a.polygons.clone(), true);
         let id_a = clip_arena.intern(clip_a)?;
         let id_b = clip_arena.intern(clip_b)?;
         let id_c = clip_arena.intern(clip_c)?;

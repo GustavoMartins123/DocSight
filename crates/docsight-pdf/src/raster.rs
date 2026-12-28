@@ -17,9 +17,6 @@ pub const MAX_DPI: u16 = 600;
 pub const MAX_RASTER_PIXELS: u64 = 25_000_000;
 pub const DEFAULT_BAND_HEIGHT: u32 = 256;
 const TILE_SIZE: i32 = 256;
-const GLYPH_CACHE_MAX_DPI: u16 = 300;
-const GLYPH_CACHE_MAX_PIXELS: usize = 65_536;
-const GLYPH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const COVERAGE_SAMPLES: [(f32, f32); 16] = [
     (0.125, 0.125),
     (0.375, 0.125),
@@ -78,7 +75,7 @@ pub(crate) fn rasterize(
         dpi,
         emit_png,
         MAX_RASTER_PIXELS,
-        GLYPH_CACHE_MAX_BYTES,
+        usize::MAX,
     )
 }
 
@@ -1204,7 +1201,7 @@ struct GlyphBitmapCache {
 
 impl Default for GlyphBitmapCache {
     fn default() -> Self {
-        Self::with_max_bytes(GLYPH_CACHE_MAX_BYTES)
+        Self::with_max_bytes(usize::MAX)
     }
 }
 
@@ -1213,6 +1210,10 @@ impl GlyphBitmapCache {
         Self {
             lru: ByteLru::new(max_bytes),
         }
+    }
+
+    fn max_bytes(&self) -> usize {
+        self.lru.max_bytes()
     }
 
     fn get(&mut self, key: &GlyphCacheKey) -> Option<&GlyphBitmap> {
@@ -1757,13 +1758,21 @@ impl Canvas {
             && run.blend_mode == BlendMode::Normal
             && mask.is_none()
             && fill_pattern.is_none()
-            && self.dpi <= GLYPH_CACHE_MAX_DPI
             && fill
             && !stroke
             && run.render_mode == 0
             && !run.mirrored_x
             && run.rotation == 0
             && run.clips.is_empty();
+        let max_glyph_bitmap_bytes = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| w.checked_mul(self.band_h as usize))
+            .unwrap_or(0)
+            .min(
+                self.glyph_cache
+                    .max_bytes()
+                    .saturating_sub(std::mem::size_of::<GlyphBitmap>()),
+            );
         let (mut cursor_x, mut cursor_y) = if run.rotation == 0 {
             (
                 if run.mirrored_x {
@@ -1840,6 +1849,7 @@ impl Canvas {
                         sub_y as f32 * 0.25,
                         scale_x_px,
                         scale_y_px,
+                        max_glyph_bitmap_bytes,
                         &mut self.fill_scratch,
                     ) {
                         blit_glyph_bitmap(
@@ -2088,6 +2098,10 @@ impl Canvas {
         if polygons.is_empty() || polygons.iter().all(|polygon| polygon.is_empty()) {
             return;
         }
+        let resolved_clips = resolve_clips(clips, clip_arena);
+        if matches!(resolved_clips, ResolvedClips::Empty) {
+            return;
+        }
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -2098,6 +2112,12 @@ impl Canvas {
             max_x = max_x.max(point.x);
             max_y = max_y.max(point.y);
         }
+        if let Some([cx0, cy0, cx1, cy1]) = resolved_clips.bounds() {
+            min_x = min_x.max(cx0);
+            min_y = min_y.max(cy0);
+            max_x = max_x.min(cx1);
+            max_y = max_y.min(cy1);
+        }
         if !min_x.is_finite()
             || !min_y.is_finite()
             || !max_x.is_finite()
@@ -2107,12 +2127,22 @@ impl Canvas {
         {
             return;
         }
-        let x0 = self.pixel_floor_x(min_x).clamp(0, self.width as i32);
+        let x0 = self
+            .pixel_floor_x(min_x)
+            .saturating_sub(1)
+            .clamp(0, self.width as i32);
         let y0 = self
             .pixel_floor_y(min_y)
+            .saturating_sub(1)
             .clamp(self.band_y0, self.band_y1());
-        let x1 = self.pixel_ceil_x(max_x).clamp(0, self.width as i32);
-        let y1 = self.pixel_ceil_y(max_y).clamp(self.band_y0, self.band_y1());
+        let x1 = self
+            .pixel_ceil_x(max_x)
+            .saturating_add(1)
+            .clamp(0, self.width as i32);
+        let y1 = self
+            .pixel_ceil_y(max_y)
+            .saturating_add(1)
+            .clamp(self.band_y0, self.band_y1());
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -2147,7 +2177,6 @@ impl Canvas {
         let clamped_paint_alpha = paint.alpha.clamp(0.0, 1.0);
         let paint_alpha_256 = (clamped_paint_alpha * 256.0).round() as u16;
         let width_usize = self.width as usize;
-        let has_clips = !clips.is_empty();
         let ch = self.channels;
         let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none() && tile.is_none();
         let FillScratch {
@@ -2167,6 +2196,11 @@ impl Canvas {
                 coverage[..raster_width].fill(0);
                 for sample_y in [0.125, 0.375, 0.625, 0.875] {
                     let scan_y = (y as f32 + sample_y) / scale + offset_y;
+                    if let ResolvedClips::AxisRect([_, cy0, _, cy1]) = resolved_clips
+                        && (scan_y < cy0 || scan_y >= cy1)
+                    {
+                        continue;
+                    }
                     while *next_edge < edges.len()
                         && (edges[*next_edge].min_y.is_nan() || edges[*next_edge].min_y <= scan_y)
                     {
@@ -2180,25 +2214,72 @@ impl Canvas {
                     if spans.is_empty() {
                         continue;
                     }
-                    let mut span_index = 0usize;
-                    for x in x0..x1 {
-                        for sample_x in [0.125, 0.375, 0.625, 0.875] {
-                            let point = sample_point_values(
-                                x, y, sample_x, sample_y, scale, offset_x, offset_y,
+                    match resolved_clips {
+                        ResolvedClips::None => {
+                            accumulate_spans_row(
+                                spans,
+                                None,
+                                x0,
+                                x1,
+                                scale,
+                                offset_x,
+                                &mut coverage[..raster_width],
                             );
-                            while span_index < spans.len() && point.x >= spans[span_index].1 {
-                                span_index += 1;
-                            }
-                            if span_index == spans.len() {
-                                break;
-                            }
-                            if point.x >= spans[span_index].0
-                                && (!has_clips || all_clips_contain(clips, clip_arena, point))
-                            {
-                                let local_x = (x - x0) as usize;
-                                coverage[local_x] = coverage[local_x].saturating_add(1);
+                        }
+                        ResolvedClips::AxisRect([cx0, _, cx1, _]) => {
+                            accumulate_spans_row(
+                                spans,
+                                Some((cx0, cx1)),
+                                x0,
+                                x1,
+                                scale,
+                                offset_x,
+                                &mut coverage[..raster_width],
+                            );
+                        }
+                        ResolvedClips::General { .. } => {
+                            let x0_f = f64::from(x0);
+                            let x1_f = f64::from(x1);
+                            let scale_f = f64::from(scale);
+                            let offset_f = f64::from(offset_x);
+                            for &(s0, s1) in spans.iter() {
+                                if s0.is_nan() || s1.is_nan() || s0 >= s1 {
+                                    continue;
+                                }
+                                let mut px_start = (((f64::from(s0) - offset_f) * scale_f).floor()
+                                    - 1.0)
+                                    .clamp(x0_f, x1_f)
+                                    as i32;
+                                let mut px_end = (((f64::from(s1) - offset_f) * scale_f).ceil()
+                                    + 1.0)
+                                    .clamp(x0_f, x1_f)
+                                    as i32;
+                                while px_start > x0
+                                    && ((px_start - 1) as f32 + 0.875) / scale + offset_x >= s0
+                                {
+                                    px_start -= 1;
+                                }
+                                while px_end < x1 && (px_end as f32 + 0.125) / scale + offset_x < s1
+                                {
+                                    px_end += 1;
+                                }
+                                for x in px_start..px_end {
+                                    for sample_x in [0.125, 0.375, 0.625, 0.875] {
+                                        let point = sample_point_values(
+                                            x, y, sample_x, sample_y, scale, offset_x, offset_y,
+                                        );
+                                        if point.x >= s0
+                                            && point.x < s1
+                                            && all_clips_contain(clips, clip_arena, point)
+                                        {
+                                            let local_x = (x - x0) as usize;
+                                            coverage[local_x] = coverage[local_x].saturating_add(1);
+                                        }
+                                    }
+                                }
                             }
                         }
+                        ResolvedClips::Empty => {}
                     }
                 }
                 let mask_row_base = (y - self.band_y0) as usize * width_usize;
@@ -2280,10 +2361,23 @@ impl Canvas {
         if pieces.is_empty() {
             return;
         }
+        let resolved_clips = resolve_clips(clips, clip_arena);
+        if matches!(resolved_clips, ResolvedClips::Empty) {
+            return;
+        }
         let half_width = self.stroke_half_width(style);
-        let Some(area) = self.stroke_area_refs(pieces, half_width, style) else {
+        let Some(mut area) = self.stroke_area_refs(pieces, half_width, style) else {
             return;
         };
+        if let Some([cx0, cy0, cx1, cy1]) = resolved_clips.bounds() {
+            area.x0 = area.x0.max(self.pixel_floor_x(cx0).saturating_sub(1));
+            area.y0 = area.y0.max(self.pixel_floor_y(cy0).saturating_sub(1));
+            area.x1 = area.x1.min(self.pixel_ceil_x(cx1).saturating_add(1));
+            area.y1 = area.y1.min(self.pixel_ceil_y(cy1).saturating_add(1));
+            if area.x1 <= area.x0 || area.y1 <= area.y0 {
+                return;
+            }
+        }
         self.stroke_masks_into(pieces, &area, half_width, style);
         let area_width = (area.x1 - area.x0) as usize;
         let tile_row_cap = area_width.min(TILE_SIZE as usize);
@@ -2291,7 +2385,6 @@ impl Canvas {
         let clamped_paint_alpha = paint.alpha.clamp(0.0, 1.0);
         let paint_alpha_256 = (clamped_paint_alpha * 256.0).round() as u16;
         let width_usize = self.width as usize;
-        let has_clips = !clips.is_empty();
         let ch = self.channels;
         let fast = ch == 3 && blend_mode == BlendMode::Normal && mask.is_none() && tile.is_none();
         let scale = self.scale;
@@ -2307,6 +2400,16 @@ impl Canvas {
                 let tile_x1 = (tile_x0 + TILE_SIZE).min(area.x1);
                 let chunk_len = (tile_x1 - tile_x0) as usize;
                 for y in tile_y0..tile_y1 {
+                    let axis_row_mask = match resolved_clips {
+                        ResolvedClips::AxisRect([_, cy0, _, cy1]) => {
+                            let row_mask = axis_row_clip_mask(y, cy0, cy1, scale, offset_y);
+                            if row_mask == 0 {
+                                continue;
+                            }
+                            Some(row_mask)
+                        }
+                        _ => None,
+                    };
                     let row_mask_base =
                         (y - area.y0) as usize * area_width + (tile_x0 - area.x0) as usize;
                     let band_row_base = (y - self.band_y0) as usize * width_usize;
@@ -2318,11 +2421,15 @@ impl Canvas {
                                 *dst = 0;
                                 continue;
                             }
-                            let covered = if !has_clips {
-                                sample_mask.count_ones() as u16
-                            } else {
-                                let x = tile_x0 + offset as i32;
-                                COVERAGE_SAMPLES
+                            let x = tile_x0 + offset as i32;
+                            let covered = match resolved_clips {
+                                ResolvedClips::None => sample_mask.count_ones() as u16,
+                                ResolvedClips::AxisRect([cx0, _, cx1, _]) => {
+                                    let row_mask = axis_row_mask.unwrap_or(0);
+                                    let col_mask = axis_col_clip_mask(x, cx0, cx1, scale, offset_x);
+                                    (sample_mask & row_mask & col_mask).count_ones() as u16
+                                }
+                                ResolvedClips::General { .. } => COVERAGE_SAMPLES
                                     .iter()
                                     .enumerate()
                                     .filter(|(bit, (sample_x, sample_y))| {
@@ -2336,7 +2443,9 @@ impl Canvas {
                                                 ),
                                             )
                                     })
-                                    .count() as u16
+                                    .count()
+                                    as u16,
+                                ResolvedClips::Empty => 0,
                             };
                             if covered == 0 {
                                 *dst = 0;
@@ -2360,10 +2469,14 @@ impl Canvas {
                                 continue;
                             }
                             let x = tile_x0 + offset as i32;
-                            let covered = if !has_clips {
-                                sample_mask.count_ones() as u16
-                            } else {
-                                COVERAGE_SAMPLES
+                            let covered = match resolved_clips {
+                                ResolvedClips::None => sample_mask.count_ones() as u16,
+                                ResolvedClips::AxisRect([cx0, _, cx1, _]) => {
+                                    let row_mask = axis_row_mask.unwrap_or(0);
+                                    let col_mask = axis_col_clip_mask(x, cx0, cx1, scale, offset_x);
+                                    (sample_mask & row_mask & col_mask).count_ones() as u16
+                                }
+                                ResolvedClips::General { .. } => COVERAGE_SAMPLES
                                     .iter()
                                     .enumerate()
                                     .filter(|(bit, (sample_x, sample_y))| {
@@ -2377,7 +2490,9 @@ impl Canvas {
                                                 ),
                                             )
                                     })
-                                    .count() as u16
+                                    .count()
+                                    as u16,
+                                ResolvedClips::Empty => 0,
                             };
                             if covered == 0 {
                                 continue;
@@ -2466,14 +2581,22 @@ impl Canvas {
         let offset_y = self.offset_y;
         let margin = 1.0 / scale;
         let strip_reach = half_width + margin;
-        let vertex_reach = half_width * style.miter_limit.max(1.5) + margin;
+        let round_reach = half_width + margin;
+        let square_reach = half_width * 1.5 + margin;
         let masks = &mut self.stroke_scratch.masks;
         for piece in pieces {
             for pair in piece.points.windows(2) {
-                let bounds = PointBounds::around(&[pair[0], pair[1]], strip_reach);
-                mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
-                    point_in_segment_strip(point, pair[0], pair[1], half_width)
-                });
+                mark_segment_strip_samples(
+                    masks,
+                    area,
+                    pair[0],
+                    pair[1],
+                    half_width,
+                    strip_reach,
+                    scale,
+                    offset_x,
+                    offset_y,
+                );
             }
             let vertices = if piece.closed && piece.points.len() > 2 {
                 &piece.points[..piece.points.len() - 1]
@@ -2485,28 +2608,58 @@ impl Canvas {
                     let previous = vertices[(index + vertices.len() - 1) % vertices.len()];
                     let current = vertices[index];
                     let next = vertices[(index + 1) % vertices.len()];
-                    let bounds = PointBounds::around(&[current], vertex_reach);
-                    mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
-                        point_in_join(point, previous, current, next, half_width, style)
-                    });
+                    mark_prepared_join(
+                        masks, area, previous, current, next, half_width, style, margin, scale,
+                        offset_x, offset_y,
+                    );
                 }
             } else {
                 for window in vertices.windows(3) {
-                    let bounds = PointBounds::around(&[window[1]], vertex_reach);
-                    mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
-                        point_in_join(point, window[0], window[1], window[2], half_width, style)
-                    });
+                    mark_prepared_join(
+                        masks, area, window[0], window[1], window[2], half_width, style, margin,
+                        scale, offset_x, offset_y,
+                    );
                 }
-                if vertices.len() >= 2 {
+                if vertices.len() >= 2 && style.cap != LineCap::Butt {
                     let last = vertices.len() - 1;
                     for (endpoint, adjacent) in [
                         (vertices[0], vertices[1]),
                         (vertices[last], vertices[last - 1]),
                     ] {
-                        let bounds = PointBounds::around(&[endpoint], vertex_reach);
-                        mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
-                            point_in_cap(point, endpoint, adjacent, half_width, style.cap)
-                        });
+                        match style.cap {
+                            LineCap::Butt => {}
+                            LineCap::Round => {
+                                let bounds = PointBounds::around(&[endpoint], round_reach);
+                                mark_samples_at(
+                                    masks,
+                                    area,
+                                    bounds,
+                                    scale,
+                                    offset_x,
+                                    offset_y,
+                                    |point| distance(point, endpoint) <= half_width,
+                                );
+                            }
+                            LineCap::Square => {
+                                let direction = normalize(subtract(endpoint, adjacent));
+                                let bounds = PointBounds::around(&[endpoint], square_reach);
+                                mark_samples_at(
+                                    masks,
+                                    area,
+                                    bounds,
+                                    scale,
+                                    offset_x,
+                                    offset_y,
+                                    |point| {
+                                        let relative = subtract(point, endpoint);
+                                        let along = dot(relative, direction);
+                                        let perpendicular = cross(direction, relative).abs();
+                                        (0.0..=half_width).contains(&along)
+                                            && perpendicular <= half_width
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2739,6 +2892,7 @@ fn rasterize_glyph_bitmap(
     baseline_y: f32,
     scale_x: f32,
     scale_y: f32,
+    max_bitmap_bytes: usize,
     scratch: &mut FillScratch,
 ) -> Option<GlyphBitmap> {
     let mut contours = std::mem::take(&mut scratch.contours);
@@ -2822,11 +2976,18 @@ fn rasterize_glyph_bitmap(
         scratch.contour_pool = pool;
         return None;
     };
-    if pixel_len > GLYPH_CACHE_MAX_PIXELS {
+    if pixel_len > max_bitmap_bytes {
         scratch.contours = contours;
         scratch.contour_pool = pool;
         return None;
     }
+    let mut alpha = Vec::new();
+    if alpha.try_reserve_exact(pixel_len).is_err() {
+        scratch.contours = contours;
+        scratch.contour_pool = pool;
+        return None;
+    }
+    alpha.resize(pixel_len, 0);
     let px0 = left;
     let py0 = top;
     let px1 = px1_i64 as i32;
@@ -2852,7 +3013,6 @@ fn rasterize_glyph_bitmap(
     });
     scratch.active_edges.clear();
     scratch.next_edge = 0;
-    let mut alpha = vec![0_u8; pixel_len];
     for y in py0..py1 {
         let row_base = (y - py0) as usize * width;
         for sample_y in [0.125, 0.375, 0.625, 0.875] {
@@ -2880,23 +3040,15 @@ fn rasterize_glyph_bitmap(
             if scratch.spans.is_empty() {
                 continue;
             }
-            let mut span_index = 0_usize;
-            for x in px0..px1 {
-                for sample_x in [0.125, 0.375, 0.625, 0.875] {
-                    let point_x = x as f32 + sample_x;
-                    while span_index < scratch.spans.len() && point_x >= scratch.spans[span_index].1
-                    {
-                        span_index += 1;
-                    }
-                    if span_index == scratch.spans.len() {
-                        break;
-                    }
-                    if point_x >= scratch.spans[span_index].0 {
-                        let local_x = (x - px0) as usize;
-                        alpha[row_base + local_x] = alpha[row_base + local_x].saturating_add(1);
-                    }
-                }
-            }
+            accumulate_spans_row(
+                &scratch.spans,
+                None,
+                px0,
+                px1,
+                1.0,
+                0.0,
+                &mut alpha[row_base..row_base + width],
+            );
         }
     }
     scratch.contours = contours;
@@ -2980,6 +3132,337 @@ fn blit_glyph_bitmap(
             offset += chunk;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedClips {
+    None,
+    Empty,
+    AxisRect([f32; 4]),
+    General { bounds: Option<[f32; 4]> },
+}
+
+impl ResolvedClips {
+    fn bounds(self) -> Option<[f32; 4]> {
+        match self {
+            Self::AxisRect(rect) => Some(rect),
+            Self::General { bounds } => bounds,
+            Self::None | Self::Empty => None,
+        }
+    }
+}
+
+fn resolve_clips(clips: &[ClipId], clip_arena: &ClipArena) -> ResolvedClips {
+    if clips.is_empty() {
+        return ResolvedClips::None;
+    }
+    let mut all_axis_rect = true;
+    let mut intersected: Option<[f32; 4]> = None;
+    for &id in clips {
+        let Some(clip) = clip_arena.get(id) else {
+            return ResolvedClips::Empty;
+        };
+        if clip.polygons.is_empty() {
+            return ResolvedClips::Empty;
+        }
+        if let Some([x0, y0, x1, y1]) = clip.bounds {
+            intersected = Some(match intersected {
+                Some([ix0, iy0, ix1, iy1]) => [ix0.max(x0), iy0.max(y0), ix1.min(x1), iy1.min(y1)],
+                None => [x0, y0, x1, y1],
+            });
+        }
+        all_axis_rect &= clip.axis_rect.is_some();
+    }
+    if let Some([x0, y0, x1, y1]) = intersected
+        && (x0 >= x1 || y0 >= y1)
+    {
+        return ResolvedClips::Empty;
+    }
+    if all_axis_rect && let Some(rect) = intersected {
+        return ResolvedClips::AxisRect(rect);
+    }
+    ResolvedClips::General {
+        bounds: intersected,
+    }
+}
+
+fn accumulate_spans_row(
+    spans: &[(f32, f32)],
+    clip_x: Option<(f32, f32)>,
+    x0: i32,
+    x1: i32,
+    scale: f32,
+    offset_x: f32,
+    coverage: &mut [u8],
+) {
+    let x0_f = f64::from(x0);
+    let x1_f = f64::from(x1);
+    let scale_f = f64::from(scale);
+    let offset_f = f64::from(offset_x);
+    for &(raw_s0, raw_s1) in spans {
+        if raw_s0.is_nan() || raw_s1.is_nan() {
+            continue;
+        }
+        let (s0, s1) = match clip_x {
+            Some((cx0, cx1)) => (raw_s0.max(cx0), raw_s1.min(cx1)),
+            None => (raw_s0, raw_s1),
+        };
+        if s0.is_nan() || s1.is_nan() || s0 >= s1 {
+            continue;
+        }
+        let mut px_start =
+            (((f64::from(s0) - offset_f) * scale_f).floor() - 1.0).clamp(x0_f, x1_f) as i32;
+        let mut px_end =
+            (((f64::from(s1) - offset_f) * scale_f).ceil() + 1.0).clamp(x0_f, x1_f) as i32;
+        while px_start > x0 && ((px_start - 1) as f32 + 0.875) / scale + offset_x >= s0 {
+            px_start -= 1;
+        }
+        while px_end < x1 && (px_end as f32 + 0.125) / scale + offset_x < s1 {
+            px_end += 1;
+        }
+        if px_start >= px_end {
+            continue;
+        }
+        let mut full_start = px_start;
+        while full_start < px_end && (full_start as f32 + 0.125) / scale + offset_x < s0 {
+            let mut hits = 0_u8;
+            for sample_x in [0.125_f32, 0.375, 0.625, 0.875] {
+                let px = (full_start as f32 + sample_x) / scale + offset_x;
+                if px >= s0 && px < s1 {
+                    hits += 1;
+                }
+            }
+            if hits != 0 {
+                let idx = (full_start - x0) as usize;
+                coverage[idx] = coverage[idx].saturating_add(hits);
+            }
+            full_start += 1;
+        }
+        let mut full_end = px_end;
+        while full_end > full_start && ((full_end - 1) as f32 + 0.875) / scale + offset_x >= s1 {
+            full_end -= 1;
+            let mut hits = 0_u8;
+            for sample_x in [0.125_f32, 0.375, 0.625, 0.875] {
+                let px = (full_end as f32 + sample_x) / scale + offset_x;
+                if px >= s0 && px < s1 {
+                    hits += 1;
+                }
+            }
+            if hits != 0 {
+                let idx = (full_end - x0) as usize;
+                coverage[idx] = coverage[idx].saturating_add(hits);
+            }
+        }
+        if full_start < full_end {
+            let start_idx = (full_start - x0) as usize;
+            let end_idx = (full_end - x0) as usize;
+            for slot in &mut coverage[start_idx..end_idx] {
+                *slot = slot.saturating_add(4);
+            }
+        }
+    }
+}
+
+fn axis_row_clip_mask(y: i32, cy0: f32, cy1: f32, scale: f32, offset_y: f32) -> u16 {
+    let mut row_mask = 0_u16;
+    for (row, sample_y) in [0.125_f32, 0.375, 0.625, 0.875].iter().enumerate() {
+        let py = (y as f32 + *sample_y) / scale + offset_y;
+        if py >= cy0 && py < cy1 {
+            row_mask |= 0x000f_u16 << (row * 4);
+        }
+    }
+    row_mask
+}
+
+fn axis_col_clip_mask(x: i32, cx0: f32, cx1: f32, scale: f32, offset_x: f32) -> u16 {
+    let left = (x as f32 + 0.125) / scale + offset_x;
+    let right = (x as f32 + 0.875) / scale + offset_x;
+    if left >= cx0 && right < cx1 {
+        return u16::MAX;
+    }
+    if right < cx0 || left >= cx1 {
+        return 0;
+    }
+    let mut col_mask = 0_u16;
+    for (col, sample_x) in [0.125_f32, 0.375, 0.625, 0.875].iter().enumerate() {
+        let px = (x as f32 + *sample_x) / scale + offset_x;
+        if px >= cx0 && px < cx1 {
+            col_mask |= 0x1111_u16 << col;
+        }
+    }
+    col_mask
+}
+
+fn pixel_bound_floor(value: f32, offset: f32, scale: f32) -> i32 {
+    if value.is_finite() {
+        ((value - offset) * scale).floor() as i32
+    } else {
+        0
+    }
+}
+
+fn pixel_bound_ceil(value: f32, offset: f32, scale: f32) -> i32 {
+    if value.is_finite() {
+        ((value - offset) * scale).ceil() as i32
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_segment_strip_samples(
+    masks: &mut [u16],
+    area: &PixelArea,
+    start: Point,
+    end: Point,
+    half_width: f32,
+    strip_reach: f32,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+) {
+    let direction = subtract(end, start);
+    let squared_length = dot(direction, direction);
+    if squared_length <= f32::EPSILON {
+        return;
+    }
+    let length = squared_length.sqrt();
+    let bounds = PointBounds::around(&[start, end], strip_reach);
+    let x0 = pixel_bound_floor(bounds.min_x, offset_x, scale).max(area.x0);
+    let y0 = pixel_bound_floor(bounds.min_y, offset_y, scale).max(area.y0);
+    let x1 = pixel_bound_ceil(bounds.max_x, offset_x, scale).min(area.x1);
+    let y1 = pixel_bound_ceil(bounds.max_y, offset_y, scale).min(area.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let inv_dir_y = if direction.y.abs() > 1e-4 {
+        let dir_x = f64::from(direction.x);
+        let dir_y = f64::from(direction.y);
+        let slope_x = dir_x / dir_y;
+        let x_pad =
+            (f64::from(half_width) * f64::from(length)) / dir_y.abs() + 1.0 / f64::from(scale);
+        (slope_x.is_finite() && x_pad.is_finite()).then_some((slope_x, x_pad))
+    } else {
+        None
+    };
+    let start_x_f = f64::from(start.x);
+    let start_y_f = f64::from(start.y);
+    let scale_f = f64::from(scale);
+    let offset_y_f = f64::from(offset_y);
+    let area_width = (area.x1 - area.x0) as usize;
+    for y in y0..y1 {
+        let (row_x0, row_x1) = if let Some((slope_x, x_pad)) = inv_dir_y {
+            let py_lo = (f64::from(y) + 0.125) / scale_f + offset_y_f;
+            let py_hi = (f64::from(y) + 0.875) / scale_f + offset_y_f;
+            let cx_lo = start_x_f + slope_x * (py_lo - start_y_f);
+            let cx_hi = start_x_f + slope_x * (py_hi - start_y_f);
+            let min_x = (cx_lo.min(cx_hi) - x_pad) as f32;
+            let max_x = (cx_lo.max(cx_hi) + x_pad) as f32;
+            (
+                pixel_bound_floor(min_x, offset_x, scale).max(x0),
+                pixel_bound_ceil(max_x, offset_x, scale).min(x1),
+            )
+        } else {
+            (x0, x1)
+        };
+        if row_x0 >= row_x1 {
+            continue;
+        }
+        let sample_ys = [
+            (y as f32 + 0.125) / scale + offset_y,
+            (y as f32 + 0.375) / scale + offset_y,
+            (y as f32 + 0.625) / scale + offset_y,
+            (y as f32 + 0.875) / scale + offset_y,
+        ];
+        let row_base = (y - area.y0) as usize * area_width;
+        for x in row_x0..row_x1 {
+            let index = row_base + (x - area.x0) as usize;
+            let mut mask = masks[index];
+            if mask == u16::MAX {
+                continue;
+            }
+            let sample_xs = [
+                (x as f32 + 0.125) / scale + offset_x,
+                (x as f32 + 0.375) / scale + offset_x,
+                (x as f32 + 0.625) / scale + offset_x,
+                (x as f32 + 0.875) / scale + offset_x,
+            ];
+            for (row_idx, &py) in sample_ys.iter().enumerate() {
+                let ry = py - start.y;
+                for (col_idx, &px) in sample_xs.iter().enumerate() {
+                    let bit = row_idx * 4 + col_idx;
+                    if mask & (1 << bit) != 0 {
+                        continue;
+                    }
+                    let rx = px - start.x;
+                    let projection = (rx * direction.x + ry * direction.y) / squared_length;
+                    if (0.0..=1.0).contains(&projection)
+                        && (direction.x * ry - direction.y * rx).abs() / length <= half_width
+                    {
+                        mask |= 1 << bit;
+                    }
+                }
+            }
+            masks[index] = mask;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_prepared_join(
+    masks: &mut [u16],
+    area: &PixelArea,
+    previous: Point,
+    current: Point,
+    next: Point,
+    half_width: f32,
+    style: &StrokeStyle,
+    margin: f32,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+) {
+    let incoming = normalize(subtract(current, previous));
+    let outgoing = normalize(subtract(next, current));
+    let turn = cross(incoming, outgoing);
+    if turn.abs() <= 0.000_001 {
+        return;
+    }
+    if style.join == LineJoin::Round {
+        let bounds = PointBounds::around(&[current], half_width + margin);
+        mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
+            distance(point, current) <= half_width
+        });
+        return;
+    }
+    let side = -turn.signum();
+    let outer_incoming = add(
+        current,
+        scale_point(left_normal(incoming), side * half_width),
+    );
+    let outer_outgoing = add(
+        current,
+        scale_point(left_normal(outgoing), side * half_width),
+    );
+    let mut polygon = [current; 5];
+    polygon[1] = outer_incoming;
+    let mut len = 2_usize;
+    if style.join == LineJoin::Miter {
+        let denominator = cross(incoming, outgoing);
+        let parameter = cross(subtract(outer_outgoing, outer_incoming), outgoing) / denominator;
+        let miter = add(outer_incoming, scale_point(incoming, parameter));
+        if distance(current, miter) <= half_width * style.miter_limit {
+            polygon[len] = miter;
+            len += 1;
+        }
+    }
+    polygon[len] = outer_outgoing;
+    polygon[len + 1] = current;
+    len += 2;
+    let bounds = PointBounds::around(&polygon[..len], margin);
+    mark_samples_at(masks, area, bounds, scale, offset_x, offset_y, |point| {
+        winding_number(point, &polygon[..len]) != 0
+    });
 }
 
 fn mark_samples_at(
@@ -3067,6 +3550,14 @@ fn all_clips_contain(clips: &[ClipId], clip_arena: &ClipArena, point: Point) -> 
 }
 
 fn clip_contains(clip: &ClipRegion, point: Point) -> bool {
+    if let Some([min_x, min_y, max_x, max_y]) = clip.axis_rect {
+        return point.x >= min_x && point.x < max_x && point.y >= min_y && point.y < max_y;
+    }
+    if let Some([min_x, min_y, max_x, max_y]) = clip.bounds
+        && (point.x < min_x || point.x > max_x || point.y < min_y || point.y > max_y)
+    {
+        return false;
+    }
     if clip.even_odd {
         clip.polygons
             .iter()
@@ -3353,6 +3844,7 @@ fn stroke_contains(
     false
 }
 
+#[cfg(test)]
 fn point_in_segment_strip(point: Point, start: Point, end: Point, half_width: f32) -> bool {
     let direction = subtract(end, start);
     let squared_length = dot(direction, direction);
@@ -3367,6 +3859,7 @@ fn point_in_segment_strip(point: Point, start: Point, end: Point, half_width: f3
     cross(direction, relative).abs() / squared_length.sqrt() <= half_width
 }
 
+#[cfg(test)]
 fn point_in_cap(
     point: Point,
     endpoint: Point,
@@ -3387,6 +3880,7 @@ fn point_in_cap(
     }
 }
 
+#[cfg(test)]
 fn point_in_join(
     point: Point,
     previous: Point,
@@ -3405,15 +3899,21 @@ fn point_in_join(
         return distance(point, current) <= half_width;
     }
     let side = -turn.signum();
-    let outer_incoming = add(current, scale(left_normal(incoming), side * half_width));
-    let outer_outgoing = add(current, scale(left_normal(outgoing), side * half_width));
+    let outer_incoming = add(
+        current,
+        scale_point(left_normal(incoming), side * half_width),
+    );
+    let outer_outgoing = add(
+        current,
+        scale_point(left_normal(outgoing), side * half_width),
+    );
     let mut polygon = [current; 5];
     polygon[1] = outer_incoming;
     let mut len = 2_usize;
     if style.join == LineJoin::Miter {
         let denominator = cross(incoming, outgoing);
         let parameter = cross(subtract(outer_outgoing, outer_incoming), outgoing) / denominator;
-        let miter = add(outer_incoming, scale(incoming, parameter));
+        let miter = add(outer_incoming, scale_point(incoming, parameter));
         if distance(current, miter) <= half_width * style.miter_limit {
             polygon[len] = miter;
             len += 1;
@@ -3458,7 +3958,7 @@ fn subtract(first: Point, second: Point) -> Point {
     }
 }
 
-fn scale(point: Point, factor: f32) -> Point {
+fn scale_point(point: Point, factor: f32) -> Point {
     Point {
         x: point.x * factor,
         y: point.y * factor,
@@ -3967,7 +4467,10 @@ mod tests {
             advance: 1000.0,
             units_per_em: 1000.0,
         };
-        assert!(rasterize_glyph_bitmap(&extreme, 0.0, 0.0, 1.0, 1.0, &mut scratch).is_none());
+        assert!(
+            rasterize_glyph_bitmap(&extreme, 0.0, 0.0, 1.0, 1.0, usize::MAX, &mut scratch)
+                .is_none()
+        );
 
         let huge = GlyphOutline {
             contours: vec![vec![
@@ -3980,7 +4483,14 @@ mod tests {
             advance: 300.0,
             units_per_em: 300.0,
         };
-        assert!(rasterize_glyph_bitmap(&huge, 0.0, 0.0, 1.0, 1.0, &mut scratch).is_none());
+        assert!(rasterize_glyph_bitmap(&huge, 0.0, 0.0, 1.0, 1.0, 40 * 40, &mut scratch).is_none());
+        assert!(
+            rasterize_glyph_bitmap(&huge, 0.0, 0.0, 1.0, 1.0, 300 * 300 - 1, &mut scratch)
+                .is_none()
+        );
+        assert!(
+            rasterize_glyph_bitmap(&huge, 0.0, 0.0, 1.0, 1.0, 300 * 300, &mut scratch).is_some()
+        );
 
         let mut outline_arena = OutlineArena::default();
         let font_id = outline_arena.font_id("huge-font")?;
@@ -4385,7 +4895,7 @@ mod tests {
             page,
             72,
             MAX_RASTER_PIXELS,
-            GLYPH_CACHE_MAX_BYTES,
+            usize::MAX,
             600,
         )?;
         let full_pixels = full_rast.render_band(0, 600)?.to_vec();
@@ -4405,7 +4915,7 @@ mod tests {
             page,
             72,
             MAX_RASTER_PIXELS,
-            GLYPH_CACHE_MAX_BYTES,
+            usize::MAX,
             band_h,
         )?;
         let mut stitched = Vec::with_capacity(full_pixels.len());
@@ -4438,7 +4948,7 @@ mod tests {
             page,
             72,
             MAX_RASTER_PIXELS,
-            GLYPH_CACHE_MAX_BYTES,
+            usize::MAX,
             band_h,
             png_out,
         )?;
