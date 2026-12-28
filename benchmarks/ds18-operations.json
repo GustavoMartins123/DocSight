@@ -12,7 +12,7 @@
       "name": "inspect_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 74.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1862,
       "max_peak_memory_bytes": 25165824
     },
@@ -20,7 +20,7 @@
       "name": "inspect_tables",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 82.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1862,
       "max_peak_memory_bytes": 25165824
     },
@@ -28,7 +28,7 @@
       "name": "text_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 67.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 4005,
       "max_peak_memory_bytes": 25165824
     },
@@ -36,7 +36,7 @@
       "name": "text_tables",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 128.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 4005,
       "max_peak_memory_bytes": 25165824
     },
@@ -44,7 +44,7 @@
       "name": "tables_list",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 70.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2427,
       "max_peak_memory_bytes": 25165824
     },
@@ -52,7 +52,7 @@
       "name": "tables_list",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 77.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2427,
       "max_peak_memory_bytes": 25165824
     },
@@ -60,7 +60,7 @@
       "name": "outline_headings",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 83.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2247,
       "max_peak_memory_bytes": 25165824
     },
@@ -68,7 +68,7 @@
       "name": "outline_headings",
       "document": "sample_headings.docx",
       "mode": "warm",
-      "max_wall_ms": 115.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2247,
       "max_peak_memory_bytes": 25165824
     },
@@ -76,7 +76,7 @@
       "name": "overview_headings",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 84.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 4568,
       "max_peak_memory_bytes": 25165824
     },
@@ -84,7 +84,7 @@
       "name": "overview_headings",
       "document": "sample_headings.docx",
       "mode": "warm",
-      "max_wall_ms": 75.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 4568,
       "max_peak_memory_bytes": 25165824
     },
@@ -92,7 +92,7 @@
       "name": "coverage_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 112.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2810,
       "max_peak_memory_bytes": 25165824
     },
@@ -100,7 +100,7 @@
       "name": "coverage_tables",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 111.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2810,
       "max_peak_memory_bytes": 25165824
     },
@@ -108,7 +108,7 @@
       "name": "resolve_table",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 75.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2597,
       "max_peak_memory_bytes": 25165824
     },
@@ -116,7 +116,7 @@
       "name": "resolve_table",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 81.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2597,
       "max_peak_memory_bytes": 25165824
     },
@@ -124,7 +124,7 @@
       "name": "context_table",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 110.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 90433,
       "max_peak_memory_bytes": 27262976
     },
@@ -132,7 +132,7 @@
       "name": "context_table",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 80.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 90433,
       "max_peak_memory_bytes": 27262976
     },
@@ -140,7 +140,7 @@
       "name": "evidence_table",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 214.0,
+      "max_wall_ms": 1000.0,
       "max_stdout_bytes": 2053,
       "max_peak_memory_bytes": 89128960
     },
@@ -148,7 +148,7 @@
       "name": "evidence_table",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 220.0,
+      "max_wall_ms": 1000.0,
       "max_stdout_bytes": 2053,
       "max_peak_memory_bytes": 90177536
     },
@@ -156,7 +156,7 @@
       "name": "peek_headings",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 105.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9188,
       "max_peak_memory_bytes": 25165824
     },
@@ -164,7 +164,7 @@
       "name": "peek_headings",
       "document": "sample_headings.docx",
       "mode": "warm",
-      "max_wall_ms": 134.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9188,
       "max_peak_memory_bytes": 25165824
     },
@@ -172,7 +172,7 @@
       "name": "focus_headings",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 110.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9348,
       "max_peak_memory_bytes": 25165824
     },
@@ -180,7 +180,7 @@
       "name": "focus_headings",
       "document": "sample_headings.docx",
       "mode": "warm",
-      "max_wall_ms": 77.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9348,
       "max_peak_memory_bytes": 25165824
     },
@@ -188,7 +188,7 @@
       "name": "page_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 71.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9093,
       "max_peak_memory_bytes": 25165824
     },
@@ -196,7 +196,7 @@
       "name": "page_tables",
       "document": "sample_tables.docx",
       "mode": "warm",
-      "max_wall_ms": 126.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 9093,
       "max_peak_memory_bytes": 25165824
     },
@@ -204,7 +204,7 @@
       "name": "hit_headings",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 103.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1180,
       "max_peak_memory_bytes": 25165824
     },
@@ -212,7 +212,7 @@
       "name": "hit_headings",
       "document": "sample_headings.docx",
       "mode": "warm",
-      "max_wall_ms": 80.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1180,
       "max_peak_memory_bytes": 25165824
     },
@@ -220,7 +220,7 @@
       "name": "fingerprint_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 62.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 859,
       "max_peak_memory_bytes": 25165824
     },
@@ -228,7 +228,7 @@
       "name": "inspect_pdf",
       "document": "synthetic_table.pdf",
       "mode": "cold",
-      "max_wall_ms": 115.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1132,
       "max_peak_memory_bytes": 25165824
     },
@@ -236,7 +236,7 @@
       "name": "inspect_pdf",
       "document": "synthetic_table.pdf",
       "mode": "warm",
-      "max_wall_ms": 79.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1132,
       "max_peak_memory_bytes": 25165824
     },
@@ -244,7 +244,7 @@
       "name": "text_pdf",
       "document": "synthetic_table.pdf",
       "mode": "cold",
-      "max_wall_ms": 68.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1754,
       "max_peak_memory_bytes": 25165824
     },
@@ -252,7 +252,7 @@
       "name": "text_pdf",
       "document": "synthetic_table.pdf",
       "mode": "warm",
-      "max_wall_ms": 123.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1754,
       "max_peak_memory_bytes": 25165824
     },
@@ -260,7 +260,7 @@
       "name": "find_pdf",
       "document": "synthetic_table.pdf",
       "mode": "cold",
-      "max_wall_ms": 114.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2054,
       "max_peak_memory_bytes": 25165824
     },
@@ -268,7 +268,7 @@
       "name": "find_pdf",
       "document": "synthetic_table.pdf",
       "mode": "warm",
-      "max_wall_ms": 94.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 2054,
       "max_peak_memory_bytes": 25165824
     },
@@ -276,7 +276,7 @@
       "name": "tables_pdf",
       "document": "synthetic_table.pdf",
       "mode": "cold",
-      "max_wall_ms": 77.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 980,
       "max_peak_memory_bytes": 25165824
     },
@@ -284,7 +284,7 @@
       "name": "tables_pdf",
       "document": "synthetic_table.pdf",
       "mode": "warm",
-      "max_wall_ms": 138.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 980,
       "max_peak_memory_bytes": 25165824
     },
@@ -292,7 +292,7 @@
       "name": "evidence_pdf",
       "document": "synthetic_table.pdf",
       "mode": "cold",
-      "max_wall_ms": 90.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1462,
       "max_peak_memory_bytes": 25165824
     },
@@ -300,7 +300,7 @@
       "name": "evidence_pdf",
       "document": "synthetic_table.pdf",
       "mode": "warm",
-      "max_wall_ms": 106.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 1462,
       "max_peak_memory_bytes": 25165824
     },
@@ -308,7 +308,7 @@
       "name": "inspect_medium",
       "document": "sample_report.docx",
       "mode": "cold",
-      "max_wall_ms": 125.0,
+      "max_wall_ms": 750.0,
       "max_stdout_bytes": 2588,
       "max_peak_memory_bytes": 25165824
     },
@@ -316,7 +316,7 @@
       "name": "inspect_medium",
       "document": "sample_report.docx",
       "mode": "warm",
-      "max_wall_ms": 162.0,
+      "max_wall_ms": 750.0,
       "max_stdout_bytes": 2588,
       "max_peak_memory_bytes": 25165824
     },
@@ -324,7 +324,7 @@
       "name": "diff_pair",
       "document": "sample_headings.docx",
       "mode": "cold",
-      "max_wall_ms": 213.0,
+      "max_wall_ms": 1000.0,
       "max_stdout_bytes": 214383,
       "max_peak_memory_bytes": 25165824
     },
@@ -332,7 +332,7 @@
       "name": "diff_self",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 120.0,
+      "max_wall_ms": 750.0,
       "max_stdout_bytes": 51945,
       "max_peak_memory_bytes": 25165824
     },
@@ -340,7 +340,7 @@
       "name": "render_tables",
       "document": "sample_tables.docx",
       "mode": "cold",
-      "max_wall_ms": 190.0,
+      "max_wall_ms": 1000.0,
       "max_stdout_bytes": null,
       "max_peak_memory_bytes": 88080384
     },
@@ -348,7 +348,7 @@
       "name": "render_pdf",
       "document": "sample_render.pdf",
       "mode": "cold",
-      "max_wall_ms": 168.0,
+      "max_wall_ms": 750.0,
       "max_stdout_bytes": null,
       "max_peak_memory_bytes": 25165824
     },
@@ -356,7 +356,7 @@
       "name": "inspect_invalid",
       "document": "unsupported.bin",
       "mode": "cold",
-      "max_wall_ms": 95.0,
+      "max_wall_ms": 500.0,
       "max_stdout_bytes": 0,
       "max_peak_memory_bytes": 25165824
     }

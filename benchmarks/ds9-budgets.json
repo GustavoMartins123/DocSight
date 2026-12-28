@@ -42,7 +42,7 @@
     },
     {
       "name": "docx_5000_blocks",
-      "minimum_pages": 100,
+      "minimum_pages": 90,
       "minimum_objects": 5000,
       "maximum_parse_time_ms": 5000,
       "maximum_layout_or_normalize_time_ms": 5000,

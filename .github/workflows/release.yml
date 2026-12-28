@@ -92,10 +92,10 @@ jobs:
           codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$SIGNING_IDENTITY" "target/$TARGET/release/$BINARY"
       - name: Enforce DS9 budgets on the canonical host
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo run --locked --release -p xtask --bin xtask --features alloc-stats -- benchmark --check --output target/ds9-performance.json
+        run: cargo run --locked --release --target "$TARGET" -p xtask --bin xtask --features alloc-stats -- benchmark --check --output target/ds9-performance.json
       - name: Enforce operation budgets on the Windows host
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: cargo run --locked --release -p xtask --bin xtask -- benchmark operations --check --output target/ds18-operations.json
+        run: cargo run --locked --release --target "$TARGET" -p xtask --bin xtask -- benchmark operations --check --output target/ds18-operations.json
       - name: Collect dependency notices
         run: |
           cargo metadata --locked --format-version 1 --all-features --filter-platform "$TARGET" > target/release-metadata.json
@@ -132,6 +132,7 @@ jobs:
             dist/corpus-*.json
             dist/signature-*.json
             target/ds9-performance.json
+            target/ds18-operations.json
           if-no-files-found: ignore
 
   assemble:
