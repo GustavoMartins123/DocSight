@@ -834,3 +834,184 @@ fn session_supports_configurable_observation_and_tables_and_coverage_signals() -
     assert!(session.observe_at(&document, 0, 72).is_err());
     Ok(())
 }
+
+#[test]
+fn graded_quality_metrics_score_text_similarity_pixel_tolerance_and_multipage_drift() -> TestResult
+{
+    let exact =
+        xtask::quality::compare_text_similarity("Alpha beta gamma", "  alpha   BETA gamma ")?;
+    assert!(exact.exact_match);
+    assert_eq!(exact.combined_similarity, 1.0);
+
+    let close = xtask::quality::compare_text_similarity(
+        "Quarterly revenue reached 120 million in north region",
+        "Quarterly revenue reached 121 million in north region",
+    )?;
+    assert!(!close.exact_match);
+    assert!(close.token_jaccard > 0.7 && close.token_jaccard < 1.0);
+    assert!(close.bigram_dice > 0.9);
+    assert!(close.combined_similarity > 0.85);
+
+    let unrelated = xtask::quality::compare_text_similarity("alpha beta", "omega delta")?;
+    assert!(unrelated.combined_similarity < 0.25);
+
+    let base_rgb = vec![200_u8; 10 * 10 * 3];
+    let mut slight_rgb = base_rgb.clone();
+    slight_rgb[0] = 202;
+    let mut drifted_rgb = base_rgb.clone();
+    for value in drifted_rgb.iter_mut().take(30) {
+        *value = 40;
+    }
+    let base_png = docsight_core::encode_png(10, 10, &base_rgb)?;
+    let slight_png = docsight_core::encode_png(10, 10, &slight_rgb)?;
+    let drifted_png = docsight_core::encode_png(10, 10, &drifted_rgb)?;
+    let small_png = docsight_core::encode_png(4, 4, &[200_u8; 4 * 4 * 3])?;
+
+    let slight_cmp = xtask::quality::compare_rendered_png(&base_png, &slight_png, 2, 0.99)?;
+    assert!(slight_cmp.dimensions_match);
+    assert_eq!(slight_cmp.mismatched_pixels, 0);
+    assert_eq!(slight_cmp.max_channel_delta, 2);
+    assert!(slight_cmp.within_tolerance);
+
+    let strict_cmp = xtask::quality::compare_rendered_png(&base_png, &slight_png, 0, 1.0)?;
+    assert_eq!(strict_cmp.mismatched_pixels, 1);
+    assert!(!strict_cmp.within_tolerance);
+
+    let drifted_cmp = xtask::quality::compare_rendered_png(&base_png, &drifted_png, 2, 0.99)?;
+    assert!(!drifted_cmp.within_tolerance);
+    assert!(drifted_cmp.mismatched_pixels >= 10);
+
+    let size_mismatch = xtask::quality::compare_rendered_png(&base_png, &small_png, 2, 0.99)?;
+    assert!(!size_mismatch.dimensions_match);
+    assert!(!size_mismatch.within_tolerance);
+    assert!(xtask::quality::compare_rendered_png(b"not-a-png", &base_png, 2, 0.99).is_err());
+
+    let bench = Bench::new()?;
+    let document = bench.fixture.root.join("doc.docx");
+    let make_runner = |p2_shade: u8, p3_shade: u8, p3_height: f64| {
+        Callback(
+            move |arguments: &[std::ffi::OsString],
+                  _: &std::path::Path,
+                  _: &ProcessLimits,
+                  _: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>| {
+                let has = |flag: &str| arguments.iter().any(|arg| arg == flag);
+                if has("--version") {
+                    return Ok(version());
+                }
+                if has("render") {
+                    let page_idx = arguments
+                        .iter()
+                        .position(|arg| arg == "--page")
+                        .ok_or_else(|| {
+                            xtask::tooling::common::ToolError::new("TEST_ARG", "page")
+                        })?;
+                    let page_num: u32 = arguments[page_idx + 1]
+                        .to_string_lossy()
+                        .parse()
+                        .map_err(|_| xtask::tooling::common::ToolError::new("TEST_ARG", "num"))?;
+                    let out_idx = arguments
+                        .iter()
+                        .position(|arg| arg == "--out")
+                        .ok_or_else(|| xtask::tooling::common::ToolError::new("TEST_ARG", "out"))?;
+                    let shade = match page_num {
+                        1 => 200_u8,
+                        2 => p2_shade,
+                        _ => p3_shade,
+                    };
+                    let height_px = if page_num == 3 {
+                        p3_height.round() as u32
+                    } else {
+                        20_u32
+                    };
+                    let pixels = vec![shade; (10 * height_px * 3) as usize];
+                    let png = docsight_core::encode_png(10, height_px, &pixels)
+                        .map_err(|_| xtask::tooling::common::ToolError::new("TEST_PNG", "png"))?;
+                    std::fs::write(&arguments[out_idx + 1], png)?;
+                    return agent(json!({
+                        "page": page_num,
+                        "dpi": 72,
+                        "width_px": 10,
+                        "height_px": height_px
+                    }));
+                }
+                if has("page") {
+                    let page_num: u32 = arguments
+                        .last()
+                        .and_then(|arg| arg.to_str())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    let height_pt = if page_num == 3 { p3_height } else { 20.0 };
+                    return agent(json!({
+                        "number": page_num,
+                        "width_pt": 10.0,
+                        "height_pt": height_pt,
+                        "spans": [{}]
+                    }));
+                }
+                if has("text") {
+                    return agent(json!({
+                        "blocks": [{"id": "p_1", "kind": "paragraph", "text": "Multi page report body"}]
+                    }));
+                }
+                agent(json!({
+                    "format": "docx",
+                    "pages": 3,
+                    "paragraphs": 1,
+                    "headings": 0,
+                    "tables": 0,
+                    "figures": 0,
+                    "blocks_by_kind": {"paragraph": 1}
+                }))
+            },
+        )
+    };
+
+    let mut base_runner = make_runner(200, 200, 20.0);
+    let mut base_session = xtask::quality::EngineSession::open(&bench.archive, &mut base_runner)?;
+    let baseline = base_session.observe_all_pages(&document, 72)?;
+    assert_eq!(baseline.pages.len(), 3);
+
+    let mut tolerant_runner = make_runner(201, 200, 20.0);
+    let mut tolerant_session =
+        xtask::quality::EngineSession::open(&bench.archive, &mut tolerant_runner)?;
+    let within_tol = tolerant_session.observe_all_pages(&document, 72)?;
+    let thresholds = xtask::quality::GradedThresholds::default();
+    let pass_grade = xtask::quality::grade_multi_page(&baseline, &within_tol, &thresholds)?;
+    assert!(pass_grade.passed);
+    assert_eq!(pass_grade.pages_measured, 3);
+    assert_eq!(pass_grade.pages_geometry_passed, 3);
+    assert_eq!(pass_grade.pages_render_passed, 3);
+    assert_eq!(pass_grade.worst_channel_delta, 1);
+
+    let mut page3_drift_runner = make_runner(200, 120, 25.0);
+    let mut page3_drift_session =
+        xtask::quality::EngineSession::open(&bench.archive, &mut page3_drift_runner)?;
+    let drifted = page3_drift_session.observe_all_pages(&document, 72)?;
+    let fail_grade = xtask::quality::grade_multi_page(&baseline, &drifted, &thresholds)?;
+    assert!(!fail_grade.passed);
+    assert!(fail_grade.pages[0].passed);
+    assert!(fail_grade.pages[1].passed);
+    assert!(!fail_grade.pages[2].passed);
+    assert!(!fail_grade.pages[2].geometry_passed);
+    assert!(
+        fail_grade.pages[2]
+            .detail
+            .iter()
+            .any(|item| item.contains("page:3:height_pt"))
+    );
+
+    let mut stream_runner = make_runner(200, 200, 20.0);
+    let mut stream_session =
+        xtask::quality::EngineSession::open(&bench.archive, &mut stream_runner)?;
+    let streamed_grade = stream_session.grade_documents_streaming(
+        &document,
+        &document,
+        &[1, 2, 3],
+        72,
+        &thresholds,
+    )?;
+    assert!(streamed_grade.passed);
+    assert_eq!(streamed_grade.pages_measured, 3);
+    assert_eq!(streamed_grade.pages_render_passed, 3);
+    Ok(())
+}

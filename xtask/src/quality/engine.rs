@@ -1,3 +1,4 @@
+use super::graded::{MultiPageObservation, PageObservation};
 use crate::release::{
     archive::{extract_verified, verify_archive},
     native_target,
@@ -250,6 +251,177 @@ impl<'a, R: Runner> EngineSession<'a, R> {
         })
     }
 
+    pub fn observe_single_page(
+        &mut self,
+        document: &Path,
+        page_number: u32,
+        dpi: u32,
+    ) -> Result<PageObservation> {
+        require(
+            page_number >= 1 && dpi >= 1,
+            "QUALITY_INVALID_ARGUMENT",
+            "Page observation requires positive page number and dpi",
+        )?;
+        let path: OsString = document.as_os_str().to_owned();
+        let page = self.agent(&["page".into(), path.clone(), page_number.to_string().into()])?;
+        let output = self
+            .work
+            .join(format!("quality-render-page-{page_number}.png"));
+        if output.try_exists()? {
+            fs::remove_file(&output)?;
+        }
+        let render = self.agent(&[
+            "render".into(),
+            path,
+            "--page".into(),
+            page_number.to_string().into(),
+            "--dpi".into(),
+            dpi.to_string().into(),
+            "--out".into(),
+            output.as_os_str().to_owned(),
+        ])?;
+        let png = read_bytes(&output, MAX_PNG_BYTES)?;
+        validate_png_bytes(&png)?;
+        fs::remove_file(&output)?;
+        Ok(PageObservation {
+            geometry: geometry(&page)?,
+            render: RenderSummary {
+                page: page_number,
+                dpi,
+                width_px: count(&render, "/result/width_px")?,
+                height_px: count(&render, "/result/height_px")?,
+                png_sha256: digest(&png),
+            },
+            png_bytes: png,
+        })
+    }
+
+    pub fn grade_documents_streaming(
+        &mut self,
+        expected_document: &Path,
+        observed_document: &Path,
+        pages: &[u32],
+        dpi: u32,
+        thresholds: &super::graded::GradedThresholds,
+    ) -> Result<super::graded::GradedAssessment> {
+        super::graded::validate_graded_thresholds(thresholds)?;
+        require(
+            !pages.is_empty() && dpi >= 1,
+            "QUALITY_INVALID_ARGUMENT",
+            "Streaming multi-page grading requires at least one page and positive dpi",
+        )?;
+        let exp_path: OsString = expected_document.as_os_str().to_owned();
+        let obs_path: OsString = observed_document.as_os_str().to_owned();
+        let exp_inspect = self.agent(&["inspect".into(), exp_path.clone()])?;
+        let obs_inspect = self.agent(&["inspect".into(), obs_path.clone()])?;
+        let exp_pages = structure(&exp_inspect)?.pages;
+        let obs_pages = structure(&obs_inspect)?.pages;
+        let (_, exp_text) = text_summary_with_canonical(&self.agent(&["text".into(), exp_path])?)?;
+        let (_, obs_text) = text_summary_with_canonical(&self.agent(&["text".into(), obs_path])?)?;
+        let mut outcomes = Vec::with_capacity(pages.len());
+        let mut seen = BTreeSet::new();
+        for &page_number in pages {
+            require(
+                page_number >= 1 && seen.insert(page_number),
+                "QUALITY_INVALID_ARGUMENT",
+                "Graded page numbers must be positive and unique",
+            )?;
+            let in_exp = u64::from(page_number) <= exp_pages;
+            let in_obs = u64::from(page_number) <= obs_pages;
+            let outcome = match (in_exp, in_obs) {
+                (true, true) => {
+                    let exp_obs = self.observe_single_page(expected_document, page_number, dpi)?;
+                    let act_obs = self.observe_single_page(observed_document, page_number, dpi)?;
+                    super::graded::grade_page_pair(page_number, &exp_obs, &act_obs, thresholds)?
+                }
+                (true, false) => super::graded::PageGradedOutcome {
+                    page: page_number,
+                    geometry_passed: false,
+                    render_covers_page: false,
+                    render: None,
+                    passed: false,
+                    detail: vec![format!("page:{page_number}:missing")],
+                },
+                (false, true) => {
+                    let act_obs = self.observe_single_page(observed_document, page_number, dpi)?;
+                    super::graded::PageGradedOutcome {
+                        page: page_number,
+                        geometry_passed: false,
+                        render_covers_page: render_covers_page(&act_obs.render, &act_obs.geometry),
+                        render: None,
+                        passed: false,
+                        detail: vec![format!("page:{page_number}:unexpected")],
+                    }
+                }
+                (false, false) => {
+                    return Err(ToolError::new(
+                        "QUALITY_INVALID_ARGUMENT",
+                        "Requested page number exceeds both documents",
+                    ));
+                }
+            };
+            outcomes.push(outcome);
+        }
+        super::graded::aggregate_graded_assessment(&exp_text, &obs_text, outcomes, thresholds)
+    }
+
+    pub fn observe_pages(
+        &mut self,
+        document: &Path,
+        pages: &[u32],
+        dpi: u32,
+    ) -> Result<MultiPageObservation> {
+        require(
+            !pages.is_empty() && dpi >= 1,
+            "QUALITY_INVALID_ARGUMENT",
+            "Multi-page quality observation requires at least one page and positive dpi",
+        )?;
+        let path: OsString = document.as_os_str().to_owned();
+        let inspect = self.agent(&["inspect".into(), path.clone()])?;
+        let doc_structure = structure(&inspect)?;
+        let listing = self.agent(&["text".into(), path])?;
+        let (text, canonical_text) = text_summary_with_canonical(&listing)?;
+        let diagnostics = warning_codes(&inspect)?;
+        let mut observed_pages = Vec::with_capacity(pages.len());
+        let mut seen = BTreeSet::new();
+        for &page_number in pages {
+            require(
+                page_number >= 1
+                    && u64::from(page_number) <= doc_structure.pages
+                    && seen.insert(page_number),
+                "QUALITY_INVALID_ARGUMENT",
+                "Observed page numbers must be unique and within the document page count",
+            )?;
+            observed_pages.push(self.observe_single_page(document, page_number, dpi)?);
+        }
+        Ok(MultiPageObservation {
+            structure: doc_structure,
+            text,
+            canonical_text,
+            diagnostics,
+            pages: observed_pages,
+        })
+    }
+
+    pub fn observe_all_pages(&mut self, document: &Path, dpi: u32) -> Result<MultiPageObservation> {
+        require(
+            dpi >= 1,
+            "QUALITY_INVALID_ARGUMENT",
+            "Quality observation dpi must be positive",
+        )?;
+        let path: OsString = document.as_os_str().to_owned();
+        let inspect = self.agent(&["inspect".into(), path])?;
+        let total = structure(&inspect)?.pages;
+        let total_u32 = u32::try_from(total).map_err(|_| protocol_error())?;
+        require(
+            total_u32 >= 1,
+            "QUALITY_PROTOCOL",
+            "Document reported zero pages during multi-page observation",
+        )?;
+        let page_numbers: Vec<u32> = (1..=total_u32).collect();
+        self.observe_pages(document, &page_numbers, dpi)
+    }
+
     pub fn observe_tables(&mut self, document: &Path) -> Result<TablesSummary> {
         let value = self.agent(&["tables".into(), document.as_os_str().to_owned()])?;
         let tables = value
@@ -359,11 +531,16 @@ fn structure(inspect: &Value) -> Result<Structure> {
 }
 
 fn text_summary(listing: &Value) -> Result<TextSummary> {
+    Ok(text_summary_with_canonical(listing)?.0)
+}
+
+fn text_summary_with_canonical(listing: &Value) -> Result<(TextSummary, String)> {
     let blocks = listing
         .pointer("/result/blocks")
         .and_then(Value::as_array)
         .ok_or_else(protocol_error)?;
     let mut canonical = String::new();
+    let mut plain_text = String::new();
     let mut characters = 0u64;
     for block in blocks {
         let kind = block
@@ -374,17 +551,27 @@ fn text_summary(listing: &Value) -> Result<TextSummary> {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(protocol_error)?;
-        characters = characters.saturating_add(content.chars().count() as u64);
+        let char_count = u64::try_from(content.chars().count()).map_err(|_| protocol_error())?;
+        characters = characters
+            .checked_add(char_count)
+            .ok_or_else(protocol_error)?;
         canonical.push_str(kind);
         canonical.push('\t');
         canonical.push_str(content);
         canonical.push('\n');
+        if !plain_text.is_empty() {
+            plain_text.push('\n');
+        }
+        plain_text.push_str(content);
     }
-    Ok(TextSummary {
-        blocks: blocks.len() as u64,
-        characters,
-        sha256: digest(canonical.as_bytes()),
-    })
+    Ok((
+        TextSummary {
+            blocks: u64::try_from(blocks.len()).map_err(|_| protocol_error())?,
+            characters,
+            sha256: digest(canonical.as_bytes()),
+        },
+        plain_text,
+    ))
 }
 
 fn geometry(page: &Value) -> Result<Geometry> {
