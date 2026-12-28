@@ -45,14 +45,11 @@ Recorded 2026-09-20. The operation matrix, budgets and cost structure in `benchm
 ## post-v1
 
 - Mesh shading (`ShadingType 4`–`7`) painting. Function-based (`ShadingType 1`), axial (`ShadingType 2`), radial (`ShadingType 3`) and shading patterns (`PatternType 2`) are painted; unsupported mesh shadings remain unpainted and reported through `PDF_SHADING_UNSUPPORTED`.
-- DOCX floating objects and shapes. Recognized DrawingML lines are preserved as `Shape` blocks, but their position, extent, stroke and pixels are not projected (`DOCX_SHAPE_VISUAL_OMITTED`); other Office shapes are not produced.
+- Complex DOCX DrawingML shapes and floating text reflow. Basic DrawingML shapes (`line`, `rect`, `roundRect`, `ellipse`) and `<wps:txbx>/<w:txbxContent>` textboxes are projected with canonical geometry, fill, stroke, raster/SVG and trace output; custom geometries, non-basic presets, rotations, gradients/effects (`DOCX_SHAPE_VISUAL_OMITTED`) and true text wrapping around floating anchors (`DOCX_FLOATING_WRAP_APPROXIMATED`) remain partial.
 - Page parity with restarted numbering. An `evenPage` or `oddPage` section break decides parity by physical page number, while even-page headers and footers follow the displayed page number; the two can disagree when a section restarts its numbering.
-- Complex DOCX numbering: multi-level list restarts, custom patterns and style-linked numbering.
-- Advanced table row policies: repeated header rows (`w:tblHeader`), `w:cantSplit`, exact row heights and cell vertical alignment (`w:vAlign`); unequal-width and balanced section columns.
+- Unequal-width and balanced section columns in DOCX. Style-cascaded and direct table row policies (`w:tblHeader`, `w:cantSplit`, exact/minimum `w:trHeight`, `w:vAlign`, `val="0"` overrides) and multilevel numbering (`<w:pStyle>`, `<w:isLgl/>`, `numId="0"` suppression, and 16 OOXML `ST_NumberFormat` formats: `decimal`, `decimalZero`, `upperRoman`, `lowerRoman`, `upperLetter`, `lowerLetter`, `bullet`, `none`, `ordinal`, `cardinalText`, `ordinalText`, `hex`, `chicago`, `decimalEnclosedCircle`, `decimalEnclosedParen`, `decimalEnclosedFullstop`) are implemented.
 - Untagged PDF caption reconstruction. Tagged PDF `Caption` structure elements are already resolved by the `caption` DQL selector; untagged PDFs still fail closed.
 - Table detection quality: calibrated confidence for unruled and partially-ruled tables, and a second detector with declared provenance.
-- Richer `diff` lineage across versions, reducing `DIFF_LINEAGE_AMBIGUOUS`.
-- Graded quality metrics: text similarity instead of digest equality, pixel-tolerance render comparison instead of PNG digest equality, and geometry and render measured beyond page one.
 - Quality measurement of real documents from private registers across all five native targets, with per-class comparisons between release candidates.
 - Distribution authentication: signing and macOS notarization, with maintainer credentials and clean-machine validation. Native package generation, checksums, installation instructions and a five-target validation workflow are implemented; their existence does not prove a release has been built or published.
 
@@ -135,3 +132,17 @@ interlaced decoding with exact pre-scale `tRNS` matching, and deterministic
 premultiplied filtered figure scaling (area-weighted box downscaling and
 fixed-point/integer bilinear upscaling) are implemented and verified across
 `docsight-core`, `docsight-pdf`, `docsight-render` and `docsight-cli`.
+
+DOCX style-cascaded table row policies (`w:tblHeader` repeating headers without
+orphaning or duplication, `w:cantSplit`, exact/minimum `w:trHeight`, `w:vAlign`,
+and `val="0"` overrides), multilevel DOCX numbering (`<w:pStyle>` style links,
+`<w:isLgl/>`, `numId="0"` suppression, and 16 OOXML `ST_NumberFormat` formats
+with fail-closed `UnsupportedFeature` for others), DrawingML basic shapes
+(`line`, `rect`, `roundRect`, `ellipse`) and textboxes (`<wps:txbx>/<w:txbxContent>`)
+projected through IR, layout, raster, SVG and trace/replay, structural-context
+lineage disambiguation in `docsight-diff` (enclosing heading chain, section index,
+table headers, and distinct neighbor anchors while preserving fail-closed
+`DIFF_LINEAGE_AMBIGUOUS` on true ties), and graduated quality metrics in `xtask`
+(normalized text similarity, pixel-tolerance PNG comparison, and streaming
+multi-page geometry and render observation/grading) are implemented and verified
+across the workspace.

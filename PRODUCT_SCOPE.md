@@ -32,10 +32,10 @@ Behaviour in this section is implemented, tested and source-faithful unless a do
 
 ### DOCX
 
-- Paragraphs, headings, list items, structural tables, figures, footnotes and endnotes.
+- Paragraphs, headings, list items, structural tables, figures, DrawingML basic shapes (`line`, `rect`, `roundRect`, `ellipse` and `<wps:txbx>/<w:txbxContent>` textboxes), footnotes and endnotes.
 - Source run fonts, sizes, bold, italic, underline and explicit colors, including paragraph/character style inheritance and document defaults. The `docx-normalized-v1` visual profile uses bundled DejaVu Sans, Liberation Serif and Liberation Mono; original font names remain in the IR. Shaping and rasterization share effective font bytes and resources carry their digests.
-- Equal-width multi-column body flow and binding gutters. Contextual paragraph spacing, automatic/exact/minimum line height, hanging list markers and independent numbering sequences with start overrides.
-- Row-level table pagination, including legal line cuts in oversized rows, per-cell page continuations, structural child geometry, nested content, source grid widths, margins, fills and single-line borders.
+- Equal-width multi-column body flow and binding gutters. Contextual paragraph spacing, automatic/exact/minimum line height, hanging list markers and independent numbering sequences with start overrides, style-linked numbering (`<w:pStyle>`), `<w:isLgl/>` decimal inheritance, `<w:numId w:val="0"/>` suppression, and OOXML `ST_NumberFormat` labels (`decimal`, `decimalZero`, `upperRoman`, `lowerRoman`, `upperLetter`, `lowerLetter`, `bullet`, `none`, `ordinal`, `cardinalText`, `ordinalText`, `hex`, `chicago`, `decimalEnclosedCircle`, `decimalEnclosedParen`, `decimalEnclosedFullstop`; unsupported formats fail closed with `UnsupportedFeature`).
+- Row-level table pagination, including style-cascaded and direct `w:tblHeader` repeating header rows, `w:cantSplit`, exact/minimum `w:trHeight`, `w:vAlign`, `val="0"` row-policy overrides, legal line cuts in oversized rows, per-cell page continuations, structural child geometry, nested content, source grid widths, margins, fills and single-line borders.
 - Formatted header/footer paragraphs and tables reserve body space. Page-dependent fields are stabilized by bounded iterative pagination. Unsupported numbering formats and out-of-page headers/footers fail explicitly rather than changing their meaning.
 - Table grid with row and column spans, nested tables, cell text and cell geometry.
 - Style definitions with `basedOn` inheritance, including the default paragraph style and document defaults for `keepNext`, `keepLines`, `pageBreakBefore` and `widowControl`.
@@ -105,12 +105,12 @@ Behaviour in this section works, but is not source-faithful. Each item is report
 | A block taller than the content area overflows the page | `DOCX_BLOCK_TALLER_THAN_PAGE` |
 | Anchored footnotes exceed available page height and are clamped to the page margins | `DOCX_FOOTNOTE_OVERFLOW` |
 | Table cell content exceeds an exact `trHeight` row height and is clipped to the row bounds | `DOCX_ROW_CONTENT_CLIPPED` |
-| A floating DrawingML anchor places an image at its anchored offset, approximating text wrap around the figure | `DOCX_FLOATING_WRAP_APPROXIMATED` |
+| A floating DrawingML anchor places an image or basic shape at its anchored offset, approximating text wrap around the object | `DOCX_FLOATING_WRAP_APPROXIMATED` |
 | A body complex field starts with `begin` without a closing `end`; buffered instruction-phase text is preserved | `DOCX_COMPLEX_FIELD_UNCLOSED` |
 | A font family resolved through a declared `fontTable.xml` `altName` substitute instead of its primary name | `DOCX_FONT_ALT_NAME_USED` |
 | A header or footer reference cannot be resolved to an available package part | `DOCX_HEADER_FOOTER_UNRESOLVED` |
 | Unsupported header or footer fields retain their cached source result, which can be stale | `DOCX_HEADER_FOOTER_FIELD_CACHED` |
-| Recognized DrawingML lines are preserved as `Shape` blocks, but their floating position, extent, stroke, and pixels are not projected | `DOCX_SHAPE_VISUAL_OMITTED` |
+| Unsupported complex DrawingML shapes (custom geometry, non-basic presets, rotations, flips, missing/invalid dimensions, unsupported color transforms, or non-empty fills/effects) are preserved as `Shape` blocks without visual projection | `DOCX_SHAPE_VISUAL_OMITTED` |
 | Layout is computed from source formatting and normalized bundled fonts, not validated as identical to an authoring application | `DOCX_LAYOUT_PAGINATED` |
 | Source fonts are projected into fixed bundled roles; source names remain in the IR, while appearance, pagination and coordinates belong to the normalized view | `DOCX_FONT_NORMALIZED` |
 | An embedded image is neither a supported PNG nor JPEG, or its bytes fail strict decoding, so rendering fails explicitly without replacement pixels; the diagnostic names the detected format or decoding failure | `DOCX_IMAGE_RASTER_UNAVAILABLE` |
@@ -186,7 +186,7 @@ Figure scaling in the canonical `v1` visual profile is deterministic fixed-point
 
 ### Cross-cutting
 
-- Recognized DrawingML lines produce `Shape` blocks; DOCX header VML/DrawingML watermarks and PDF watermark annotations, `/Artifact /Watermark` marked content, and inferred watermarks produce `Watermark` overlays with provenance and confidence.
+- DrawingML basic shapes (`line`, `rect`, `roundRect`, `ellipse`) and `<wps:txbx>/<w:txbxContent>` textboxes project into canonical `Shape` blocks with geometry, fill, stroke, textbox text, raster/SVG output and display-list traces, while complex/custom/rotated shapes preserve structural identity with `DOCX_SHAPE_VISUAL_OMITTED`; DOCX header VML/DrawingML watermarks and PDF watermark annotations, `/Artifact /Watermark` marked content, and inferred watermarks produce `Watermark` overlays with provenance and confidence.
 - Headers, footers and comment markers are DOCX-only and come from layout; `Annotation` overlays are PDF-only and come from page annotations.
 - Annotation normal appearance streams (`/AP /N`, respecting `/AS` and `/F` Hidden/NoView flags) are rendered into annotation `/Rect` bounds in addition to contributing annotation geometry and text to the IR.
 - Resource coverage counts figures and declared resources. A PDF whose content lives in an untraversed Form XObject therefore reports reduced resource coverage rather than silently reporting none.
