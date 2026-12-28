@@ -493,6 +493,7 @@ fn macos_available_bytes() -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::useless_conversion)]
 fn os_disk_snapshot(path: &Path) -> Option<DiskSpaceSnapshot> {
     use std::os::unix::ffi::OsStrExt;
 

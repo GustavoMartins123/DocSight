@@ -1694,6 +1694,7 @@ fn should_check_startup_updates(cli: &Cli) -> bool {
         )
 }
 
+#[cfg(windows)]
 #[inline(never)]
 fn parse_cli() -> Result<Result<Box<Cli>, clap::Error>, DocsightError> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -1709,6 +1710,12 @@ fn parse_cli() -> Result<Result<Box<Cli>, clap::Error>, DocsightError> {
         backend: "docsight-cli".to_owned(),
         message: "CLI parser thread panicked".to_owned(),
     })
+}
+
+#[cfg(not(windows))]
+#[inline(never)]
+fn parse_cli() -> Result<Result<Box<Cli>, clap::Error>, DocsightError> {
+    Ok(Cli::try_parse_from(std::env::args_os()).map(Box::new))
 }
 
 #[inline(never)]

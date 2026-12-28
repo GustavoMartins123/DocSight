@@ -28,6 +28,7 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) -> Result<SandboxLimitsRepo
         ));
     }
 
+    enable_no_new_privs()?;
     install_filesystem_filter()?;
     install_seccomp_filter()?;
     Ok(SandboxLimitsReport {
@@ -44,6 +45,15 @@ fn apply_address_space_limit(limit_bytes: u64) -> bool {
         rlim_max: limit_bytes as libc::rlim_t,
     };
     unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 }
+}
+
+fn enable_no_new_privs() -> Result<(), DocsightError> {
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(sandbox_failure(
+            "failed to disable privilege escalation before sandboxing",
+        ));
+    }
+    Ok(())
 }
 
 fn install_seccomp_filter() -> Result<(), DocsightError> {
@@ -64,11 +74,6 @@ fn install_seccomp_filter() -> Result<(), DocsightError> {
         len,
         filter: filter.as_mut_ptr(),
     };
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(sandbox_failure(
-            "failed to disable privilege escalation before sandboxing",
-        ));
-    }
     if unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
