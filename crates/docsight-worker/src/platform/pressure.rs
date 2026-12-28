@@ -463,6 +463,8 @@ fn macos_hw_memsize() -> Option<u64> {
 #[cfg(target_os = "macos")]
 fn macos_available_bytes() -> Option<u64> {
     unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
         fn mach_port_deallocate(
             task: libc::mach_port_t,
             name: libc::mach_port_t,
@@ -471,7 +473,7 @@ fn macos_available_bytes() -> Option<u64> {
 
     let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page_size = u64::try_from(raw_page_size).ok().filter(|size| *size > 0)?;
-    let host = unsafe { libc::mach_host_self() };
+    let host = unsafe { mach_host_self() };
     let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
     let status = unsafe {
@@ -483,7 +485,7 @@ fn macos_available_bytes() -> Option<u64> {
         )
     };
     unsafe {
-        let _ = mach_port_deallocate(libc::mach_task_self(), host);
+        let _ = mach_port_deallocate(mach_task_self_, host);
     }
     if status != libc::KERN_SUCCESS {
         return None;

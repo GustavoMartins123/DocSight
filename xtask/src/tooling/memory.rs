@@ -519,13 +519,12 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use super::{OsPressureProbe, read_self_peak_memory, supports_peak_memory};
-    use docsight_core::PressureProbe;
-
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_peak_memory_is_positive_on_supported_hosts() -> Result<(), Box<dyn std::error::Error>>
     {
+        use super::{read_self_peak_memory, supports_peak_memory};
+
         assert!(supports_peak_memory());
         let peak = read_self_peak_memory()?;
         assert!(peak > 0);
@@ -535,6 +534,9 @@ mod tests {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
     fn pressure_probe_returns_live_memory_snapshot() {
+        use super::OsPressureProbe;
+        use docsight_core::PressureProbe;
+
         let probe = OsPressureProbe::new();
         let snapshot = probe.memory_snapshot();
         assert!(snapshot.is_some());
