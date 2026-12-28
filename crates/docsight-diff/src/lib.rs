@@ -765,6 +765,9 @@ struct CachedText {
 struct Neighborhood {
     previous: Option<Arc<CachedText>>,
     next: Option<Arc<CachedText>>,
+    heading_path: Option<Arc<CachedText>>,
+    section_index: Option<u32>,
+    table_header: Option<Arc<CachedText>>,
 }
 
 struct DocumentBlockCache {
@@ -807,6 +810,7 @@ struct CandidatePair {
     after_index: usize,
     exact: bool,
     signals: PairSignals,
+    rank_score: f32,
 }
 
 struct Alignment {
@@ -1051,6 +1055,431 @@ fn text_similarity(before: &str, after: &str) -> f32 {
     token_similarity(&cached_text(before).tokens, &cached_text(after).tokens)
 }
 
+const CONTEXT_DISAMBIGUATION_MIN_SCORE: f32 = 0.50;
+const CONTEXT_DISAMBIGUATION_MARGIN: f32 = 0.20;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct ExactContextKey {
+    heading_digest: Option<[u8; 32]>,
+    section_index: Option<u32>,
+    table_header_digest: Option<[u8; 32]>,
+    prev_distinct_digest: Option<[u8; 32]>,
+    next_distinct_digest: Option<[u8; 32]>,
+}
+
+impl ExactContextKey {
+    fn has_structural_anchor(self) -> bool {
+        self.heading_digest.is_some() || self.table_header_digest.is_some()
+    }
+}
+
+fn is_in_contiguous_duplicate_run(item: &AlignItem) -> bool {
+    item.neighborhood
+        .previous
+        .as_ref()
+        .is_some_and(|neighbor| neighbor.digest == item.key_digest)
+        || item
+            .neighborhood
+            .next
+            .as_ref()
+            .is_some_and(|neighbor| neighbor.digest == item.key_digest)
+}
+
+fn distinct_neighbor<'a>(
+    neighbor: &'a Option<Arc<CachedText>>,
+    self_digest: &[u8; 32],
+) -> Option<&'a Arc<CachedText>> {
+    let text = neighbor.as_ref()?;
+    if text.tokens.is_empty() || &text.digest == self_digest {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn exact_context_key(item: &AlignItem) -> Option<ExactContextKey> {
+    let heading_digest = item.neighborhood.heading_path.as_ref().map(|t| t.digest);
+    let section_index = item.neighborhood.section_index;
+    let table_header_digest = item.neighborhood.table_header.as_ref().map(|t| t.digest);
+    let in_contiguous_run = is_in_contiguous_duplicate_run(item);
+    let prev_distinct_digest = if in_contiguous_run {
+        None
+    } else {
+        distinct_neighbor(&item.neighborhood.previous, &item.key_digest).map(|t| t.digest)
+    };
+    let next_distinct_digest = if in_contiguous_run {
+        None
+    } else {
+        distinct_neighbor(&item.neighborhood.next, &item.key_digest).map(|t| t.digest)
+    };
+    if heading_digest.is_none()
+        && section_index.is_none()
+        && table_header_digest.is_none()
+        && prev_distinct_digest.is_none()
+        && next_distinct_digest.is_none()
+    {
+        return None;
+    }
+    Some(ExactContextKey {
+        heading_digest,
+        section_index,
+        table_header_digest,
+        prev_distinct_digest,
+        next_distinct_digest,
+    })
+}
+
+fn structural_anchor_similarity(before: &AlignItem, after: &AlignItem) -> Option<f32> {
+    if before.neighborhood.heading_path.is_none()
+        && after.neighborhood.heading_path.is_none()
+        && before.neighborhood.table_header.is_none()
+        && after.neighborhood.table_header.is_none()
+    {
+        return None;
+    }
+    let mut total_weight = 0.0_f32;
+    let mut weighted = 0.0_f32;
+    match (
+        &before.neighborhood.heading_path,
+        &after.neighborhood.heading_path,
+    ) {
+        (Some(bh), Some(ah)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                token_similarity(&bh.tokens, &ah.tokens),
+                0.55,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.55);
+        }
+        (None, None) => {}
+    }
+    match (
+        &before.neighborhood.table_header,
+        &after.neighborhood.table_header,
+    ) {
+        (Some(bt), Some(at)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                token_similarity(&bt.tokens, &at.tokens),
+                0.35,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.35);
+        }
+        (None, None) => {}
+    }
+    match (
+        before.neighborhood.section_index,
+        after.neighborhood.section_index,
+    ) {
+        (Some(bs), Some(as_)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                if bs == as_ { 1.0 } else { 0.0 },
+                0.10,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.10);
+        }
+        (None, None) => {}
+    }
+    (total_weight > 0.0).then_some(weighted / total_weight)
+}
+
+fn alignment_rank_score(before: &AlignItem, after: &AlignItem, signals: PairSignals) -> f32 {
+    let Some(anchor_score) = structural_anchor_similarity(before, after) else {
+        return signals.score;
+    };
+    let mut total_weight = 0.0_f32;
+    let mut weighted = 0.0_f32;
+    if let Some(score) = signals.normalized_text {
+        add_weight(&mut total_weight, &mut weighted, score, 0.45);
+    }
+    if let Some(score) = signals.table_shape {
+        add_weight(&mut total_weight, &mut weighted, score, 0.25);
+    }
+    if let Some(score) = signals.image_digest {
+        add_weight(&mut total_weight, &mut weighted, score, 0.40);
+    }
+    add_weight(&mut total_weight, &mut weighted, anchor_score, 0.30);
+    if let Some(score) = signals.style {
+        add_weight(&mut total_weight, &mut weighted, score, 0.06);
+    }
+    if let Some(score) = signals.source_path {
+        add_weight(&mut total_weight, &mut weighted, score, 0.04);
+    }
+    if let Some(score) = signals.geometry {
+        add_weight(&mut total_weight, &mut weighted, score, 0.04);
+    }
+    add_weight(
+        &mut total_weight,
+        &mut weighted,
+        signals.object_confidence,
+        0.05,
+    );
+    if total_weight <= 0.0 {
+        0.0
+    } else {
+        weighted / total_weight
+    }
+}
+
+fn structural_context_similarity(before: &AlignItem, after: &AlignItem) -> Option<f32> {
+    let mut total_weight = 0.0_f32;
+    let mut weighted = 0.0_f32;
+    match (
+        &before.neighborhood.heading_path,
+        &after.neighborhood.heading_path,
+    ) {
+        (Some(bh), Some(ah)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                token_similarity(&bh.tokens, &ah.tokens),
+                0.45,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.45);
+        }
+        (None, None) => {}
+    }
+    match (
+        before.neighborhood.section_index,
+        after.neighborhood.section_index,
+    ) {
+        (Some(bs), Some(as_)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                if bs == as_ { 1.0 } else { 0.0 },
+                0.15,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.15);
+        }
+        (None, None) => {}
+    }
+    match (
+        &before.neighborhood.table_header,
+        &after.neighborhood.table_header,
+    ) {
+        (Some(bt), Some(at)) => {
+            add_weight(
+                &mut total_weight,
+                &mut weighted,
+                token_similarity(&bt.tokens, &at.tokens),
+                0.30,
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            add_weight(&mut total_weight, &mut weighted, 0.0, 0.30);
+        }
+        (None, None) => {}
+    }
+    if !is_in_contiguous_duplicate_run(before) && !is_in_contiguous_duplicate_run(after) {
+        let bp = distinct_neighbor(&before.neighborhood.previous, &before.key_digest);
+        let ap = distinct_neighbor(&after.neighborhood.previous, &after.key_digest);
+        match (bp, ap) {
+            (Some(b), Some(a)) => {
+                add_weight(
+                    &mut total_weight,
+                    &mut weighted,
+                    token_similarity(&b.tokens, &a.tokens),
+                    0.15,
+                );
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                add_weight(&mut total_weight, &mut weighted, 0.0, 0.15);
+            }
+            (None, None) => {}
+        }
+        let bn = distinct_neighbor(&before.neighborhood.next, &before.key_digest);
+        let an = distinct_neighbor(&after.neighborhood.next, &after.key_digest);
+        match (bn, an) {
+            (Some(b), Some(a)) => {
+                add_weight(
+                    &mut total_weight,
+                    &mut weighted,
+                    token_similarity(&b.tokens, &a.tokens),
+                    0.15,
+                );
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                add_weight(&mut total_weight, &mut weighted, 0.0, 0.15);
+            }
+            (None, None) => {}
+        }
+    }
+    (total_weight > 0.0).then_some(weighted / total_weight)
+}
+
+fn disambiguate_exact_group(
+    before: &[AlignItem],
+    after: &[AlignItem],
+    before_indices: &[usize],
+    after_indices: &[usize],
+) -> (Vec<CandidatePair>, Vec<usize>, Vec<usize>) {
+    let any_context = before_indices
+        .iter()
+        .any(|&bi| exact_context_key(&before[bi]).is_some())
+        || after_indices
+            .iter()
+            .any(|&ai| exact_context_key(&after[ai]).is_some());
+    if !any_context {
+        return (Vec::new(), before_indices.to_vec(), after_indices.to_vec());
+    }
+
+    let mut before_by_ctx: FxHashMap<ExactContextKey, Vec<usize>> = FxHashMap::default();
+    let mut after_by_ctx: FxHashMap<ExactContextKey, Vec<usize>> = FxHashMap::default();
+    for &bi in before_indices {
+        if let Some(key) = exact_context_key(&before[bi]) {
+            before_by_ctx.entry(key).or_default().push(bi);
+        }
+    }
+    for &ai in after_indices {
+        if let Some(key) = exact_context_key(&after[ai]) {
+            after_by_ctx.entry(key).or_default().push(ai);
+        }
+    }
+
+    let mut matched = Vec::new();
+    let mut used_before: BTreeSet<usize> = BTreeSet::new();
+    let mut used_after: BTreeSet<usize> = BTreeSet::new();
+
+    let mut seen_keys: FxHashMap<ExactContextKey, ()> = FxHashMap::default();
+    for &bi in before_indices {
+        let Some(key) = exact_context_key(&before[bi]) else {
+            continue;
+        };
+        if seen_keys.insert(key, ()).is_some() {
+            continue;
+        }
+        let Some(b_list) = before_by_ctx.get(&key) else {
+            continue;
+        };
+        let Some(a_list) = after_by_ctx.get(&key) else {
+            continue;
+        };
+        if b_list.len() == 1 && a_list.len() == 1 {
+            let ai = a_list[0];
+            if let Some(pair) =
+                candidate_pair(bi, ai, &before[bi], &after[ai]).filter(|candidate| candidate.exact)
+            {
+                used_before.insert(bi);
+                used_after.insert(ai);
+                matched.push(pair);
+            }
+        } else if key.has_structural_anchor() && b_list.len() == a_list.len() {
+            let group: Option<Vec<CandidatePair>> = b_list
+                .iter()
+                .zip(a_list)
+                .map(|(&group_bi, &group_ai)| {
+                    candidate_pair(group_bi, group_ai, &before[group_bi], &after[group_ai])
+                        .filter(|candidate| candidate.exact)
+                })
+                .collect();
+            if let Some(group) = group {
+                for &group_bi in b_list {
+                    used_before.insert(group_bi);
+                }
+                for &group_ai in a_list {
+                    used_after.insert(group_ai);
+                }
+                matched.extend(group);
+            }
+        }
+    }
+
+    let mut rem_before: Vec<usize> = before_indices
+        .iter()
+        .copied()
+        .filter(|bi| !used_before.contains(bi))
+        .collect();
+    let mut rem_after: Vec<usize> = after_indices
+        .iter()
+        .copied()
+        .filter(|ai| !used_after.contains(ai))
+        .collect();
+
+    if !rem_before.is_empty() && !rem_after.is_empty() {
+        let mut best_for_before: Vec<(Option<usize>, f32, f32)> =
+            vec![(None, -1.0, -1.0); rem_before.len()];
+        let mut best_for_after: Vec<(Option<usize>, f32, f32)> =
+            vec![(None, -1.0, -1.0); rem_after.len()];
+        for (b_pos, &bi) in rem_before.iter().enumerate() {
+            for (a_pos, &ai) in rem_after.iter().enumerate() {
+                let score = structural_context_similarity(&before[bi], &after[ai]).unwrap_or(-1.0);
+                if score < 0.0 {
+                    continue;
+                }
+                let b_entry = &mut best_for_before[b_pos];
+                if score > b_entry.1 {
+                    b_entry.2 = b_entry.1;
+                    b_entry.1 = score;
+                    b_entry.0 = Some(a_pos);
+                } else if score > b_entry.2 {
+                    b_entry.2 = score;
+                }
+                let a_entry = &mut best_for_after[a_pos];
+                if score > a_entry.1 {
+                    a_entry.2 = a_entry.1;
+                    a_entry.1 = score;
+                    a_entry.0 = Some(b_pos);
+                } else if score > a_entry.2 {
+                    a_entry.2 = score;
+                }
+            }
+        }
+        for (b_pos, &bi) in rem_before.iter().enumerate() {
+            let (Some(a_pos), b_best, b_second) = best_for_before[b_pos] else {
+                continue;
+            };
+            let (Some(back_b_pos), a_best, a_second) = best_for_after[a_pos] else {
+                continue;
+            };
+            if back_b_pos != b_pos {
+                continue;
+            }
+            let b_margin = if b_second < 0.0 {
+                b_best
+            } else {
+                b_best - b_second
+            };
+            let a_margin = if a_second < 0.0 {
+                a_best
+            } else {
+                a_best - a_second
+            };
+            if b_best >= CONTEXT_DISAMBIGUATION_MIN_SCORE
+                && b_margin > CONTEXT_DISAMBIGUATION_MARGIN
+                && a_margin > CONTEXT_DISAMBIGUATION_MARGIN
+            {
+                let ai = rem_after[a_pos];
+                if let Some(pair) = candidate_pair(bi, ai, &before[bi], &after[ai])
+                    .filter(|candidate| candidate.exact)
+                {
+                    used_before.insert(bi);
+                    used_after.insert(ai);
+                    matched.push(pair);
+                }
+            }
+        }
+        rem_before.retain(|bi| !used_before.contains(bi));
+        rem_after.retain(|ai| !used_after.contains(ai));
+    }
+
+    (matched, rem_before, rem_after)
+}
+
 fn partition_exact_matches(
     before: &[AlignItem],
     after: &[AlignItem],
@@ -1071,10 +1500,36 @@ fn partition_exact_matches(
         let Some(after_indices) = after_groups.get(&key) else {
             continue;
         };
-        if before_indices.len() == after_indices.len() {
-            let group: Option<Vec<CandidatePair>> = before_indices
+        if before_indices.len() == 1 && after_indices.len() == 1 {
+            let bi = before_indices[0];
+            let ai = after_indices[0];
+            if let Some(pair) =
+                candidate_pair(bi, ai, &before[bi], &after[ai]).filter(|candidate| candidate.exact)
+            {
+                handled_before[bi] = true;
+                handled_after[ai] = true;
+                pairs.push(pair);
+            }
+            continue;
+        }
+        if before_indices.is_empty() || after_indices.is_empty() {
+            continue;
+        }
+        let equal_original_counts = before_indices.len() == after_indices.len();
+        let (resolved, rem_before, rem_after) =
+            disambiguate_exact_group(before, after, &before_indices, after_indices);
+        for pair in resolved {
+            handled_before[pair.before_index] = true;
+            handled_after[pair.after_index] = true;
+            pairs.push(pair);
+        }
+        if rem_before.is_empty() || rem_after.is_empty() {
+            continue;
+        }
+        if equal_original_counts && rem_before.len() == rem_after.len() {
+            let group: Option<Vec<CandidatePair>> = rem_before
                 .iter()
-                .zip(after_indices)
+                .zip(&rem_after)
                 .map(|(&before_index, &after_index)| {
                     candidate_pair(
                         before_index,
@@ -1086,24 +1541,24 @@ fn partition_exact_matches(
                 })
                 .collect();
             if let Some(group) = group {
-                for &b in &before_indices {
+                for &b in &rem_before {
                     handled_before[b] = true;
                 }
-                for &a in after_indices {
+                for &a in &rem_after {
                     handled_after[a] = true;
                 }
                 pairs.extend(group);
             }
-        } else if !before_indices.is_empty() && !after_indices.is_empty() {
-            for &b in &before_indices {
+        } else {
+            for &b in &rem_before {
                 handled_before[b] = true;
             }
-            for &a in after_indices {
+            for &a in &rem_after {
                 handled_after[a] = true;
             }
             exact_groups.push(AlignmentAmbiguity::ExactGroup {
-                before_indices,
-                after_indices: after_indices.clone(),
+                before_indices: rem_before,
+                after_indices: rem_after,
             });
         }
     }
@@ -1482,9 +1937,9 @@ fn align_items_with_pruning(
     );
     candidates.sort_by(|left, right| {
         right
-            .signals
-            .score
-            .total_cmp(&left.signals.score)
+            .rank_score
+            .total_cmp(&left.rank_score)
+            .then_with(|| right.signals.score.total_cmp(&left.signals.score))
             .then_with(|| {
                 before[left.before_index]
                     .object_id
@@ -1593,14 +2048,14 @@ fn competing_candidates_from_adj(
 ) -> Option<Vec<CandidatePair>> {
     let &first_index = adj.first()?;
     let &second_index = adj.get(1)?;
-    let best_score = candidates[first_index].signals.score;
-    if best_score - candidates[second_index].signals.score > AMBIGUITY_MARGIN {
+    let best_score = candidates[first_index].rank_score;
+    if best_score - candidates[second_index].rank_score > AMBIGUITY_MARGIN {
         return None;
     }
     let contenders: Vec<CandidatePair> = adj
         .iter()
         .map(|&pair_index| candidates[pair_index])
-        .take_while(|candidate| best_score - candidate.signals.score <= AMBIGUITY_MARGIN)
+        .take_while(|candidate| best_score - candidate.rank_score <= AMBIGUITY_MARGIN)
         .collect();
     (contenders.len() > 1).then_some(contenders)
 }
@@ -1612,16 +2067,40 @@ fn add_weight(total: &mut f32, weighted: &mut f32, score: f32, weight: f32) {
 
 fn neighborhood_score(before: &Neighborhood, after: &Neighborhood) -> Option<f32> {
     let mut total = 0.0_f32;
-    let mut count = 0.0_f32;
+    let mut weight = 0.0_f32;
     if let (Some(before_previous), Some(after_previous)) = (&before.previous, &after.previous) {
         total += token_similarity(&before_previous.tokens, &after_previous.tokens);
-        count += 1.0;
+        weight += 1.0;
     }
     if let (Some(before_next), Some(after_next)) = (&before.next, &after.next) {
         total += token_similarity(&before_next.tokens, &after_next.tokens);
-        count += 1.0;
+        weight += 1.0;
     }
-    (count > 0.0).then_some(total / count)
+    match (&before.heading_path, &after.heading_path) {
+        (Some(bh), Some(ah)) => {
+            total += token_similarity(&bh.tokens, &ah.tokens) * 3.0;
+            weight += 3.0;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            weight += 3.0;
+        }
+        (None, None) => {}
+    }
+    if let (Some(bs), Some(as_)) = (before.section_index, after.section_index) {
+        total += if bs == as_ { 1.0 } else { 0.0 };
+        weight += 1.0;
+    }
+    match (&before.table_header, &after.table_header) {
+        (Some(bt), Some(at)) => {
+            total += token_similarity(&bt.tokens, &at.tokens) * 2.0;
+            weight += 2.0;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            weight += 2.0;
+        }
+        (None, None) => {}
+    }
+    (weight > 0.0).then_some(total / weight)
 }
 
 fn pair_signals(before: &AlignItem, after: &AlignItem) -> PairSignals {
@@ -1729,13 +2208,14 @@ fn candidate_pair(
     after: &AlignItem,
 ) -> Option<CandidatePair> {
     let signals = pair_signals(before, after);
+    let rank_score = alignment_rank_score(before, after, signals);
     let threshold =
         if signals.exact || before.table_shape.is_some() || before.image_digest.is_some() {
             STRUCTURAL_SIMILARITY_THRESHOLD
         } else {
             TEXT_SIMILARITY_THRESHOLD
         };
-    if signals.score < threshold {
+    if signals.score.max(rank_score) < threshold {
         return None;
     }
     Some(CandidatePair {
@@ -1743,6 +2223,7 @@ fn candidate_pair(
         after_index,
         exact: signals.exact,
         signals,
+        rank_score,
     })
 }
 
@@ -3508,13 +3989,42 @@ fn cached_text_from_block(block: &Block, token_cache: &mut FxHashMap<String, u12
                 .unwrap_or_default(),
             token_cache,
         ),
-        BlockContent::Shape(b) => {
-            cached_text_with_cache(b.label.as_deref().unwrap_or_default(), token_cache)
-        }
+        BlockContent::Shape(_) => cached_text_with_cache(&block.text(), token_cache),
         BlockContent::Note(b) => cached_text_with_cache(&b.text, token_cache),
         BlockContent::Unknown(b) => {
             cached_text_with_cache(b.details.as_deref().unwrap_or_default(), token_cache)
         }
+    }
+}
+
+fn table_header_cached_text(
+    table: &TableBlock,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> Option<Arc<CachedText>> {
+    if table.header_rows == 0 {
+        return None;
+    }
+    let mut parts: Vec<(u32, u32, String)> = table
+        .cells
+        .iter()
+        .filter(|cell| cell.row < table.header_rows)
+        .map(|cell| (cell.row, cell.column, normalize_text(&cell.text)))
+        .filter(|(_, _, text)| !text.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by_key(|(row, col, _)| (*row, *col));
+    let combined = parts
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let cached = cached_text_from_normalized(combined, token_cache);
+    if cached.tokens.is_empty() {
+        None
+    } else {
+        Some(Arc::new(cached))
     }
 }
 
@@ -3550,14 +4060,70 @@ fn document_block_cache(
             following = value.clone();
         }
     }
+    let mut page_sections: FxHashMap<u32, u32> = FxHashMap::default();
+    for page in &document.pages {
+        if let Some(section_index) = page.section_index {
+            page_sections.insert(page.number, section_index);
+        }
+    }
+    let mut heading_stack: Vec<(u8, String)> = Vec::new();
+    let mut heading_cache: FxHashMap<String, Arc<CachedText>> = FxHashMap::default();
     let mut neighborhoods = FxHashMap::with_capacity_and_hasher(block_count, Default::default());
     let mut block_text = FxHashMap::with_capacity_and_hasher(block_count, Default::default());
     for (index, block) in document.blocks.iter().enumerate() {
+        let heading_path = {
+            let parent_len = match &block.content {
+                BlockContent::Heading(heading) => heading_stack
+                    .iter()
+                    .take_while(|(level, _)| *level < heading.level)
+                    .count(),
+                _ => heading_stack.len(),
+            };
+            if parent_len == 0 {
+                None
+            } else {
+                let joined = heading_stack[..parent_len]
+                    .iter()
+                    .map(|(_, title)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" > ");
+                let cached = heading_cache
+                    .entry(joined.clone())
+                    .or_insert_with(|| Arc::new(cached_text_from_normalized(joined, token_cache)));
+                if cached.tokens.is_empty() {
+                    None
+                } else {
+                    Some(Arc::clone(cached))
+                }
+            }
+        };
+        if let BlockContent::Heading(heading) = &block.content {
+            while heading_stack
+                .last()
+                .is_some_and(|(level, _)| *level >= heading.level)
+            {
+                heading_stack.pop();
+            }
+            let title = normalize_text(&heading.text);
+            if !title.is_empty() {
+                heading_stack.push((heading.level, title));
+            }
+        }
+        let section_index = block
+            .page
+            .and_then(|page| page_sections.get(&page).copied());
+        let table_header = match &block.content {
+            BlockContent::Table(table) => table_header_cached_text(table, token_cache),
+            _ => None,
+        };
         neighborhoods.insert(
             block.id,
             Neighborhood {
                 previous: previous[index].take(),
                 next: next[index].take(),
+                heading_path,
+                section_index,
+                table_header,
             },
         );
         block_text.insert(block.id, Arc::clone(&all_text[index]));
@@ -6895,6 +7461,7 @@ mod extended_diff_tests {
                 BlockContent::Shape(ShapeBlock {
                     shape_type: "rect".to_owned(),
                     label: Some("Primary workflow box".to_owned()),
+                    ..Default::default()
                 }),
             )?,
             make_block(
@@ -6951,6 +7518,7 @@ mod extended_diff_tests {
                 BlockContent::Shape(ShapeBlock {
                     shape_type: "rect".to_owned(),
                     label: Some("Primary workflow box".to_owned()),
+                    ..Default::default()
                 }),
             )?,
             make_block(
@@ -7234,6 +7802,7 @@ mod extended_diff_tests {
             BlockContent::Shape(ShapeBlock {
                 shape_type: "rect".to_owned(),
                 label: Some("corner".to_owned()),
+                ..Default::default()
             }),
         )?;
         let lower_block = make_block(
@@ -7245,6 +7814,7 @@ mod extended_diff_tests {
             BlockContent::Shape(ShapeBlock {
                 shape_type: "rect".to_owned(),
                 label: Some("lower".to_owned()),
+                ..Default::default()
             }),
         )?;
         let before_only = make_block(
@@ -7256,6 +7826,7 @@ mod extended_diff_tests {
             BlockContent::Shape(ShapeBlock {
                 shape_type: "rect".to_owned(),
                 label: Some("orig".to_owned()),
+                ..Default::default()
             }),
         )?;
         let corner_id = corner_block.id.to_string();
@@ -7498,6 +8069,522 @@ mod extended_diff_tests {
             .map(|px| quantize_rgb_to_palette(px[0], px[1], px[2]))
             .collect();
         assert_eq!(frame_pixels[1], expected_after);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod structural_lineage_precision_tests {
+    use super::{ChangeKind, LineageStatus, diff_semantic};
+    use docsight_core::{
+        Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, HeadingBlock,
+        IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan,
+        TableBlock, TableCell, TrackedChanges,
+    };
+
+    fn make_structured_doc(
+        digest_char: char,
+        doc_id: &str,
+        items: &[(Option<u8>, &str, u32, u32)],
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let digest = digest_char.to_string().repeat(64);
+        let mut blocks = Vec::with_capacity(items.len());
+        let mut page_sections = std::collections::BTreeMap::new();
+        for (index, &(heading_level, text, page, section_index)) in items.iter().enumerate() {
+            page_sections.insert(page, section_index);
+            let order = (index + 1) as u32;
+            let (kind, prefix, content) = match heading_level {
+                Some(level) => (
+                    BlockKind::Heading,
+                    "h",
+                    BlockContent::Heading(HeadingBlock {
+                        level,
+                        text: text.to_owned(),
+                        style_id: Some(format!("Heading{level}")),
+                    }),
+                ),
+                None => (
+                    BlockKind::Paragraph,
+                    "p",
+                    BlockContent::Paragraph(ParagraphBlock {
+                        text: text.to_owned(),
+                        style_id: Some("Normal".to_owned()),
+                    }),
+                ),
+            };
+            let source_path = format!("/word/document.xml::body/{prefix}[{order}]");
+            blocks.push(Block {
+                id: ObjectId::new(prefix, &digest, &source_path)?,
+                kind,
+                page: Some(page),
+                bbox: Some(Rect::new(
+                    72.0,
+                    72.0 + index as f32 * 20.0,
+                    500.0,
+                    88.0 + index as f32 * 20.0,
+                )?),
+                z_index: 0,
+                reading_order: order,
+                source: SourceSpan::new(source_path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content,
+            });
+        }
+        let sections: Vec<Section> = page_sections
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|section_index| Section {
+                id: ObjectId::new("sec", &digest, &format!("/body/sect[{section_index}]"))
+                    .unwrap_or(ObjectId::EMPTY),
+                section_index,
+                page_width_pt: Some(612.0),
+                page_height_pt: Some(792.0),
+                margin_top_pt: Some(72.0),
+                margin_right_pt: Some(72.0),
+                margin_bottom_pt: Some(72.0),
+                margin_left_pt: Some(72.0),
+                header_text: None,
+                footer_text: None,
+                start: Default::default(),
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: None,
+                footer_distance_pt: None,
+                columns: 1,
+                column_spacing_pt: None,
+                column_widths_pt: None,
+                column_spacings_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: Vec::new(),
+                last_block_id: None,
+            })
+            .collect();
+        let pages = page_sections
+            .into_iter()
+            .map(|(number, section_index)| Page {
+                number,
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation: 0,
+                user_unit: 1.0,
+                section_index: Some(section_index),
+                block_ids: blocks
+                    .iter()
+                    .filter(|b| b.page == Some(number))
+                    .map(|b| b.id)
+                    .collect(),
+                continued_block_ids: Vec::new(),
+                overlays: Vec::new(),
+            })
+            .collect();
+        Ok(Document {
+            version: IrVersion::current(),
+            id: doc_id.to_owned(),
+            sha256: digest,
+            format: DocumentFormat::Docx,
+            size_bytes: 1,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections,
+            pages,
+            blocks,
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
+        })
+    }
+
+    fn make_table_doc(
+        digest_char: char,
+        doc_id: &str,
+        entries: &[(&str, &str, &str)],
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let digest = digest_char.to_string().repeat(64);
+        let mut blocks = Vec::new();
+        let mut order = 0_u32;
+        for (idx, &(heading, header_label, value_text)) in entries.iter().enumerate() {
+            order += 1;
+            let h_path = format!("/word/document.xml::body/h[{order}]");
+            blocks.push(Block {
+                id: ObjectId::new("h", &digest, &h_path)?,
+                kind: BlockKind::Heading,
+                page: Some(1),
+                bbox: Some(Rect::new(
+                    72.0,
+                    72.0 + idx as f32 * 100.0,
+                    500.0,
+                    88.0 + idx as f32 * 100.0,
+                )?),
+                z_index: 0,
+                reading_order: order,
+                source: SourceSpan::new(h_path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Heading(HeadingBlock {
+                    level: 1,
+                    text: heading.to_owned(),
+                    style_id: Some("Heading1".to_owned()),
+                }),
+            });
+            order += 1;
+            let t_path = format!("/word/document.xml::body/tbl[{order}]");
+            let cells = vec![
+                TableCell {
+                    id: ObjectId::new("cell", &digest, &format!("{t_path}/r0c0"))?,
+                    row: 0,
+                    column: 0,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: None,
+                    page: Some(1),
+                    continuations: Vec::new(),
+                    format: Default::default(),
+                    text: header_label.to_owned(),
+                    blocks: Vec::new(),
+                    source: SourceSpan::new(format!("{t_path}/r0c0")),
+                },
+                TableCell {
+                    id: ObjectId::new("cell", &digest, &format!("{t_path}/r1c0"))?,
+                    row: 1,
+                    column: 0,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: None,
+                    page: Some(1),
+                    continuations: Vec::new(),
+                    format: Default::default(),
+                    text: value_text.to_owned(),
+                    blocks: Vec::new(),
+                    source: SourceSpan::new(format!("{t_path}/r1c0")),
+                },
+            ];
+            blocks.push(Block {
+                id: ObjectId::new("tbl", &digest, &t_path)?,
+                kind: BlockKind::Table,
+                page: Some(1),
+                bbox: Some(Rect::new(
+                    72.0,
+                    92.0 + idx as f32 * 100.0,
+                    500.0,
+                    140.0 + idx as f32 * 100.0,
+                )?),
+                z_index: 0,
+                reading_order: order,
+                source: SourceSpan::new(t_path),
+                confidence: 1.0,
+                flags: LayoutFlags::default(),
+                format: Default::default(),
+                continuations: Vec::new(),
+                inline_runs: Vec::new(),
+                content: BlockContent::Table(TableBlock {
+                    rows: 2,
+                    columns: 1,
+                    header_rows: 1,
+                    cells,
+                    column_widths_pt: Some(vec![428.0]),
+                    row_heights_pt: Vec::new(),
+                    cant_split_rows: Vec::new(),
+                    detector: None,
+                }),
+            });
+        }
+        let block_ids = blocks.iter().map(|b| b.id).collect();
+        Ok(Document {
+            version: IrVersion::current(),
+            id: doc_id.to_owned(),
+            sha256: digest.clone(),
+            format: DocumentFormat::Docx,
+            size_bytes: 1,
+            metadata: DocumentMetadata::default(),
+            styles: Vec::new(),
+            sections: vec![Section {
+                id: ObjectId::new("sec", &digest, "/body/sect[1]")?,
+                section_index: 1,
+                page_width_pt: Some(612.0),
+                page_height_pt: Some(792.0),
+                margin_top_pt: Some(72.0),
+                margin_right_pt: Some(72.0),
+                margin_bottom_pt: Some(72.0),
+                margin_left_pt: Some(72.0),
+                header_text: None,
+                footer_text: None,
+                start: Default::default(),
+                title_page: false,
+                even_and_odd_headers: false,
+                header_distance_pt: None,
+                footer_distance_pt: None,
+                columns: 1,
+                column_spacing_pt: None,
+                column_widths_pt: None,
+                column_spacings_pt: None,
+                gutter_pt: 0.0,
+                page_number_start: None,
+                page_number_format: None,
+                headers_footers: Vec::new(),
+                last_block_id: None,
+            }],
+            pages: vec![Page {
+                number: 1,
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation: 0,
+                user_unit: 1.0,
+                section_index: Some(1),
+                block_ids,
+                continued_block_ids: Vec::new(),
+                overlays: Vec::new(),
+            }],
+            blocks,
+            resources: Vec::new(),
+            links: Vec::new(),
+            comments: Vec::new(),
+            tracked_changes: TrackedChanges::default(),
+            warnings: Vec::new(),
+            outlines: Vec::new(),
+            page_labels: Vec::new(),
+            structure_tree: Vec::new(),
+            form_fields: Vec::new(),
+            xmp_metadata: None,
+            attachments: Vec::new(),
+            bookmarks: Vec::new(),
+            font_table: Vec::new(),
+            custom_xml_parts: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn disambiguates_repeated_paragraphs_across_distinct_heading_contexts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before = make_structured_doc(
+            'a',
+            "doc_before_ctx",
+            &[
+                (Some(1), "Revenue Overview", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (Some(1), "Operating Expenses", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+            ],
+        )?;
+        let after = make_structured_doc(
+            'b',
+            "doc_after_ctx",
+            &[
+                (Some(1), "Revenue Overview", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (Some(1), "Cash Flow Summary", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (Some(1), "Operating Expenses", 2, 2),
+                (None, "See appendix for calculation notes.", 2, 2),
+            ],
+        )?;
+        let outcome = diff_semantic(&before, &after)?;
+        assert_eq!(outcome.semantic.lineage_ambiguous, 0);
+        assert!(
+            !outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "DIFF_LINEAGE_AMBIGUOUS")
+        );
+        let added_paragraphs: Vec<_> = outcome
+            .semantic
+            .records
+            .iter()
+            .filter(|rec| rec.target_type == "paragraph" && rec.kind == ChangeKind::Added)
+            .collect();
+        assert_eq!(added_paragraphs.len(), 1);
+        assert_eq!(
+            added_paragraphs[0].after.as_deref(),
+            Some("See appendix for calculation notes.")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_ambiguous_lineage_when_duplicate_contexts_truly_collide()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before = make_structured_doc(
+            'c',
+            "doc_before_tie",
+            &[
+                (Some(1), "Revenue Overview", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+            ],
+        )?;
+        let after = make_structured_doc(
+            'd',
+            "doc_after_tie",
+            &[
+                (Some(1), "Revenue Overview", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+                (None, "See appendix for calculation notes.", 1, 1),
+            ],
+        )?;
+        let outcome = diff_semantic(&before, &after)?;
+        assert_eq!(outcome.semantic.lineage_ambiguous, 1);
+        let ambiguous_records: Vec<_> = outcome
+            .semantic
+            .lineage
+            .iter()
+            .filter(|rec| rec.status == LineageStatus::Ambiguous)
+            .collect();
+        assert_eq!(ambiguous_records.len(), 1);
+        let warning = super::lineage_ambiguity_warning(ambiguous_records[0])
+            .ok_or("expected ambiguity warning")?;
+        assert_eq!(warning.code, "DIFF_LINEAGE_AMBIGUOUS");
+        assert!(
+            outcome
+                .semantic
+                .records
+                .iter()
+                .any(|rec| rec.target_type == "paragraph" && !rec.authoritative)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disambiguates_modified_paragraphs_with_identical_boilerplate_neighbors_using_heading_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before = make_structured_doc(
+            'e',
+            "doc_before_mod",
+            &[
+                (Some(1), "North Region", 1, 1),
+                (None, "Summary note:", 1, 1),
+                (
+                    None,
+                    "Total target value reached 100 units this quarter.",
+                    1,
+                    1,
+                ),
+                (None, "End of note.", 1, 1),
+                (Some(1), "South Region", 2, 2),
+                (None, "Summary note:", 2, 2),
+                (
+                    None,
+                    "Total target value reached 100 units this quarter.",
+                    2,
+                    2,
+                ),
+                (None, "End of note.", 2, 2),
+            ],
+        )?;
+        let after = make_structured_doc(
+            'f',
+            "doc_after_mod",
+            &[
+                (Some(1), "South Region", 1, 2),
+                (None, "Summary note:", 1, 2),
+                (
+                    None,
+                    "Total target value reached 125 units this quarter.",
+                    1,
+                    2,
+                ),
+                (None, "End of note.", 1, 2),
+                (Some(1), "North Region", 2, 1),
+                (None, "Summary note:", 2, 1),
+                (
+                    None,
+                    "Total target value reached 110 units this quarter.",
+                    2,
+                    1,
+                ),
+                (None, "End of note.", 2, 1),
+            ],
+        )?;
+        let before_north_id = before.blocks[2].id.to_string();
+        let before_south_id = before.blocks[6].id.to_string();
+        let after_south_id = after.blocks[2].id.to_string();
+        let after_north_id = after.blocks[6].id.to_string();
+        let outcome = diff_semantic(&before, &after)?;
+        assert_eq!(outcome.semantic.lineage_ambiguous, 0);
+        let modified: Vec<_> = outcome
+            .semantic
+            .records
+            .iter()
+            .filter(|rec| rec.target_type == "paragraph" && rec.kind == ChangeKind::Modified)
+            .collect();
+        assert_eq!(modified.len(), 2);
+        assert!(modified.iter().all(|rec| rec.authoritative));
+        let pairs: Vec<(Option<&str>, Option<&str>)> = modified
+            .iter()
+            .filter_map(|rec| rec.lineage.as_ref())
+            .map(|lin| (lin.before_object.as_deref(), lin.after_object.as_deref()))
+            .collect();
+        assert!(pairs.contains(&(
+            Some(before_north_id.as_str()),
+            Some(after_north_id.as_str())
+        )));
+        assert!(pairs.contains(&(
+            Some(before_south_id.as_str()),
+            Some(after_south_id.as_str())
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn disambiguates_tables_with_identical_structure_using_table_header_signature()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before = make_table_doc(
+            '1',
+            "tbl_before",
+            &[
+                ("Quarter One", "Revenue USD", "1000"),
+                ("Quarter Two", "Cost USD", "1000"),
+            ],
+        )?;
+        let after = make_table_doc(
+            '2',
+            "tbl_after",
+            &[
+                ("Quarter Two", "Cost USD", "1150"),
+                ("Quarter One", "Revenue USD", "1250"),
+            ],
+        )?;
+        let before_q1_id = before.blocks[1].id.to_string();
+        let before_q2_id = before.blocks[3].id.to_string();
+        let after_q2_id = after.blocks[1].id.to_string();
+        let after_q1_id = after.blocks[3].id.to_string();
+        let outcome = diff_semantic(&before, &after)?;
+        assert_eq!(outcome.semantic.lineage_ambiguous, 0);
+        let modified_tables: Vec<_> = outcome
+            .semantic
+            .records
+            .iter()
+            .filter(|rec| rec.target_type == "table" && rec.kind == ChangeKind::Modified)
+            .collect();
+        assert_eq!(modified_tables.len(), 2);
+        let pairs: Vec<(Option<&str>, Option<&str>)> = modified_tables
+            .iter()
+            .filter_map(|rec| rec.lineage.as_ref())
+            .map(|lin| (lin.before_object.as_deref(), lin.after_object.as_deref()))
+            .collect();
+        assert!(pairs.contains(&(Some(before_q1_id.as_str()), Some(after_q1_id.as_str()))));
+        assert!(pairs.contains(&(Some(before_q2_id.as_str()), Some(after_q2_id.as_str()))));
         Ok(())
     }
 }
