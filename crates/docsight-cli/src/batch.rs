@@ -1417,12 +1417,6 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
             stage_json,
         ));
     }
-    if !read_grants.is_empty() {
-        environment.push((
-            docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(),
-            serde_json::to_string(&read_grants).map_err(crate::output_serialization_error)?,
-        ));
-    }
     for credential in [
         &cli.password_file,
         &cli.password_before_file,
@@ -1435,11 +1429,14 @@ fn execute_sandboxed(cli: &crate::Cli) -> Result<u8, DocsightError> {
             && let Ok(canonical) = credential.canonicalize()
             && let Some(text) = canonical.to_str()
         {
-            environment.push((
-                docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(),
-                serde_json::to_string(&[text]).map_err(crate::output_serialization_error)?,
-            ));
+            read_grants.push(text.to_owned());
         }
+    }
+    if !read_grants.is_empty() {
+        environment.push((
+            docsight_worker::SANDBOX_READ_PATHS_ENV.to_owned(),
+            serde_json::to_string(&read_grants).map_err(crate::output_serialization_error)?,
+        ));
     }
     crate::append_font_dir_read_grant(cli, &mut environment)?;
     let exe = std::env::current_exe().map_err(|source| DocsightError::Io {

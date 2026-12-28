@@ -41,7 +41,17 @@
     "warnings": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/diagnostic"
+        "oneOf": [
+          {
+            "$ref": "#/$defs/diagnostic"
+          },
+          {
+            "$ref": "#/$defs/warning_summary"
+          },
+          {
+            "$ref": "#/$defs/warning_code"
+          }
+        ]
       }
     },
     "limits": {
@@ -148,6 +158,67 @@
           "type": "integer",
           "minimum": 2,
           "description": "number of identical diagnostics merged into this record; absent when the diagnostic occurred once"
+        }
+      },
+      "additionalProperties": false
+    },
+    "warning_summary": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "count",
+        "sample_message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sample_message": {
+          "type": "string"
+        },
+        "sample_object": {
+          "type": "string"
+        },
+        "sample_page": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "warning_code": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "count"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "additionalProperties": false

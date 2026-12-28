@@ -1591,6 +1591,17 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
+    if cli.sandbox && matches!(cli.command, Command::Completions { .. }) {
+        let error = DocsightError::InvalidArgument {
+            message: "completions emits a shell script for human setup and cannot be combined with --agent, --ndjson, --sandbox or machine-output limits"
+                .to_owned(),
+        };
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::from(40)
+        };
+    }
     if cli.sandbox && matches!(cli.command, Command::Update { .. }) {
         let error = DocsightError::InvalidArgument {
             message: "update is an interactive human utility and cannot be combined with --agent, --ndjson, --sandbox or machine-output limits"
@@ -2200,6 +2211,7 @@ fn validate_cache_arguments(cli: &Cli) -> Result<(), DocsightError> {
 fn validate_password_flags(cli: &Cli) -> Result<(), DocsightError> {
     let is_diff = matches!(cli.command, Command::Diff { .. });
     let is_mcp = matches!(cli.command, Command::Mcp { .. });
+    let is_batch = matches!(cli.command, Command::Batch);
     if is_diff && cli.password_file.is_some() {
         return Err(DocsightError::InvalidArgument {
             message: "diff requires --password-before-file and --password-after-file instead of --password-file"
@@ -2208,10 +2220,11 @@ fn validate_password_flags(cli: &Cli) -> Result<(), DocsightError> {
     }
     if !is_diff
         && !is_mcp
+        && !is_batch
         && (cli.password_before_file.is_some() || cli.password_after_file.is_some())
     {
         return Err(DocsightError::InvalidArgument {
-            message: "--password-before-file and --password-after-file apply only to diff or MCP host configuration"
+            message: "--password-before-file and --password-after-file apply only to diff, batch or MCP host configuration"
                 .to_owned(),
         });
     }
@@ -2251,7 +2264,8 @@ fn read_invocation_passwords(cli: &Cli) -> Result<InvocationPasswords, DocsightE
     validate_password_flags(cli)?;
     let is_diff = matches!(cli.command, Command::Diff { .. });
     let is_mcp = matches!(cli.command, Command::Mcp { .. });
-    if is_mcp {
+    let is_batch = matches!(cli.command, Command::Batch);
+    if is_mcp || is_batch {
         Ok(InvocationPasswords {
             primary: None,
             before: None,
@@ -2786,10 +2800,13 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
         });
     }
     if matches!(cli.command, Command::Completions { .. })
-        && (cli.is_agent_json(false) || cli.ndjson)
+        && (cli.is_agent_json(false)
+            || cli.ndjson
+            || cli.sandbox
+            || cli.has_resource_budget_flags())
     {
         return Err(DocsightError::InvalidArgument {
-            message: "completions emits a shell script for human setup and cannot be combined with --agent, --ndjson or machine-output limits"
+            message: "completions emits a shell script for human setup and cannot be combined with --agent, --ndjson, --sandbox or machine-output limits"
                 .to_owned(),
         });
     }
@@ -3468,7 +3485,7 @@ const SUMMARY_PAGE: &str = "return page geometry, spans and overlays";
 const SUMMARY_IMAGES: &str = "list figure resources and placements";
 const SUMMARY_LINKS: &str = "list link metadata without fetching targets";
 const SUMMARY_RENDER: &str =
-    "write a PNG artifact with provenance metadata and optional deterministic trace";
+    "write a PNG or SVG artifact with provenance metadata and optional deterministic trace";
 const SUMMARY_CONTACT_SHEET: &str =
     "write a bounded deterministic PNG contact sheet for selected pages";
 const SUMMARY_CROP: &str = "write a page or object crop with provenance metadata";
@@ -3506,6 +3523,12 @@ const NO_DOCUMENT_FORMATS: &[&str] = &[];
 const OUTPUT_MODES: &[&str] = &["json", "ndjson"];
 const AGENT_LIMITS: &[&str] = &[
     "--max-document-bytes",
+    "--max-memory",
+    "--max-cpu-secs",
+    "--max-wall-secs",
+    "--max-output-bytes",
+    "--max-font-bytes",
+    "--max-pages",
     "--max-bytes",
     "--max-items",
     "--text-limit",
@@ -3528,8 +3551,8 @@ fn bounded_machine_limits(limits: &QueryLimits, default_max_items: usize) -> Que
     effective
 }
 
-fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
-    let result = AgentCapabilitiesResult {
+fn build_capabilities() -> AgentCapabilitiesResult {
+    AgentCapabilitiesResult {
         profile: "agent-first-v1",
         protocol: docsight_agent::AGENT_SCHEMA,
         projection_schema: "https://docsight.dev/schemas/v2/projected-result.json",
@@ -3763,7 +3786,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "diff",
                 summary: SUMMARY_DIFF,
-                invocation: "diff <before> <after> [--password-before-file <path>] [--password-after-file <path>] [--visual] [--visual-heatmap] [--blink-gif] [--dpi <dpi>] [--threshold <0..255>] [--out-dir <directory>]",
+                invocation: "diff <before> <after> [--summary] [--password-before-file <path>] [--password-after-file <path>] [--visual] [--visual-heatmap] [--blink-gif] [--dpi <dpi>] [--threshold <0..255>] [--out-dir <directory>]",
                 formats: DOCX_PDF_FORMATS,
                 ndjson: true,
                 ndjson_events: &[
@@ -3934,7 +3957,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
             CommandCapability {
                 name: "cache",
                 summary: SUMMARY_CACHE,
-                invocation: "cache <stats|verify|prune|clear> --cache-dir <path>",
+                invocation: "cache <stats|verify|prune|clear> --cache-dir <path> [--cache-key-file <path>] [--cache-max-bytes <bytes>] [--cache-max-entries <count>]",
                 formats: NO_DOCUMENT_FORMATS,
                 ndjson: true,
                 ndjson_events: &["cache"],
@@ -3972,7 +3995,7 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
                 ndjson: true,
                 ndjson_events: &["result", "error"],
                 bounded: false,
-                result_schema: None,
+                result_schema: Some("https://docsight.dev/schemas/v2/batch-result.json"),
                 result_root: None,
             },
             CommandCapability {
@@ -3987,7 +4010,11 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
                 result_root: None,
             },
         ],
-    };
+    }
+}
+
+fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
+    let result = build_capabilities();
 
     if ndjson {
         let stdout = io::stdout();
@@ -8805,6 +8832,189 @@ mod tests {
         assert_eq!(environment.len(), 1);
         let deduped: Vec<String> = serde_json::from_str(&environment[0].1)?;
         assert_eq!(deduped, vec!["/existing/cache".to_owned(), font_text]);
+        Ok(())
+    }
+
+    #[test]
+    fn clap_surface_matches_capabilities_and_published_schemas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let capabilities = build_capabilities();
+        let schema_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas/v2");
+
+        let clap_subcommands: BTreeSet<String> = command
+            .get_subcommands()
+            .map(|sub| sub.get_name().to_owned())
+            .filter(|name| name != "help")
+            .collect();
+        let cap_commands: BTreeSet<String> = capabilities
+            .commands
+            .iter()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        assert_eq!(capabilities.commands.len(), cap_commands.len());
+        assert_eq!(clap_subcommands, cap_commands);
+
+        let clap_globals: BTreeSet<String> = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .filter_map(|arg| arg.get_long())
+            .filter(|name| !matches!(*name, "help" | "version"))
+            .map(|name| format!("--{name}"))
+            .collect();
+        let mut expected_globals = BTreeSet::new();
+        assert!(capabilities.invocation_prefix.contains("--agent"));
+        expected_globals.insert("--agent".to_owned());
+        expected_globals.insert(capabilities.sandbox.flag.to_owned());
+        assert!(capabilities.output_modes.contains(&"ndjson"));
+        expected_globals.insert("--ndjson".to_owned());
+        for limit in capabilities.limits {
+            expected_globals.insert((*limit).to_owned());
+        }
+        expected_globals.insert(capabilities.pdf_password.flag.to_owned());
+        for flag in capabilities.pdf_password.diff_flags {
+            expected_globals.insert((*flag).to_owned());
+        }
+        expected_globals.insert(capabilities.cache.flag.to_owned());
+        for flag in capabilities.cache.limit_flags {
+            expected_globals.insert((*flag).to_owned());
+        }
+        expected_globals.insert(capabilities.cache.key_file_flag.to_owned());
+        for aux in [
+            "--json-errors",
+            "--quiet",
+            "--font-dir",
+            "--no-update-check",
+        ] {
+            expected_globals.insert(aux.to_owned());
+        }
+        assert_eq!(clap_globals, expected_globals);
+
+        for sub in command.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            let cap = capabilities
+                .commands
+                .iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| format!("missing capability for subcommand {name}"))?;
+            assert!(
+                cap.invocation.starts_with(name),
+                "invocation for {name} must start with subcommand name: {}",
+                cap.invocation
+            );
+            for arg in sub.get_arguments().filter(|arg| !arg.is_global_set()) {
+                if let Some(long) = arg.get_long()
+                    && !matches!(long, "help" | "version" | "json")
+                {
+                    let flag = format!("--{long}");
+                    assert!(
+                        cap.invocation.contains(&flag),
+                        "subcommand {name} invocation omits {flag}: {}",
+                        cap.invocation
+                    );
+                }
+            }
+            for nested in sub.get_subcommands() {
+                let nested_name = nested.get_name();
+                if nested_name == "help" {
+                    continue;
+                }
+                assert!(
+                    cap.invocation.contains(nested_name),
+                    "subcommand {name} invocation omits nested command {nested_name}: {}",
+                    cap.invocation
+                );
+                for arg in nested.get_arguments().filter(|arg| !arg.is_global_set()) {
+                    if let Some(long) = arg.get_long()
+                        && !matches!(long, "help" | "version" | "json")
+                    {
+                        let flag = format!("--{long}");
+                        assert!(
+                            cap.invocation.contains(&flag),
+                            "nested subcommand {name} {nested_name} omits {flag}: {}",
+                            cap.invocation
+                        );
+                    }
+                }
+            }
+        }
+
+        let ndjson_schema: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(schema_dir.join("ndjson-event.json"))?)?;
+        let schema_events: BTreeSet<String> = ndjson_schema["properties"]["type"]["enum"]
+            .as_array()
+            .ok_or("ndjson-event.json missing type enum")?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let mut declared_stream_events = BTreeSet::new();
+        for cap in &capabilities.commands {
+            if !cap.ndjson {
+                assert!(
+                    cap.ndjson_events.is_empty(),
+                    "{} has ndjson=false but declares events",
+                    cap.name
+                );
+            } else {
+                assert!(
+                    !cap.ndjson_events.is_empty(),
+                    "{} has ndjson=true but declares no events",
+                    cap.name
+                );
+                if cap.name != "batch" {
+                    for event in cap.ndjson_events {
+                        assert!(
+                            schema_events.contains(*event),
+                            "command {} declares NDJSON event {event} missing from ndjson-event.json",
+                            cap.name
+                        );
+                        declared_stream_events.insert((*event).to_owned());
+                    }
+                }
+            }
+            if let Some(schema_url) = cap.result_schema {
+                let file = schema_url
+                    .strip_prefix("https://docsight.dev/schemas/v2/")
+                    .ok_or_else(|| format!("unexpected schema url {schema_url}"))?;
+                let schema_path = schema_dir.join(file);
+                let schema_doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&schema_path)?)?;
+                assert_eq!(
+                    schema_doc["$id"].as_str(),
+                    Some(schema_url),
+                    "schema $id mismatch for {}",
+                    cap.name
+                );
+                if let Some(root) = cap.result_root {
+                    assert!(
+                        schema_doc["properties"][root].is_object(),
+                        "schema {file} missing result_root property {root}"
+                    );
+                }
+            }
+        }
+        let framing_events: BTreeSet<String> = ["meta", "done", "warning"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let expected_schema_events: BTreeSet<String> = declared_stream_events
+            .union(&framing_events)
+            .cloned()
+            .collect();
+        assert_eq!(schema_events, expected_schema_events);
+
+        let batch_request_schema: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(schema_dir.join("batch-request.json"))?)?;
+        assert_eq!(
+            batch_request_schema["$id"].as_str(),
+            Some("https://docsight.dev/schemas/v2/batch-request.json")
+        );
         Ok(())
     }
 }

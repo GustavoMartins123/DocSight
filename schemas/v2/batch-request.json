@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docsight.dev/schemas/v2/batch-request.json",
+  "title": "BatchRequest",
+  "type": "object",
+  "required": [
+    "command"
+  ],
+  "properties": {
+    "id": {},
+    "command": {
+      "type": "string",
+      "enum": [
+        "inspect",
+        "text",
+        "outline",
+        "tables",
+        "table",
+        "images",
+        "links",
+        "find",
+        "overview",
+        "focus",
+        "peek",
+        "resolve",
+        "render",
+        "diff"
+      ]
+    },
+    "args": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false
+}

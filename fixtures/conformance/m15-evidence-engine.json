@@ -656,7 +656,17 @@
     {
       "file": "agent-envelope.json",
       "id": "https://docsight.dev/schemas/v2/agent-envelope.json",
-      "sha256": "e659c9165bf53625b5d6f18671260ffcc9e0485091a4de1594605e50d8ff27b9"
+      "sha256": "f1cf3cf3f6fafe08f6d714e67db3527df1371d17fdc645da2b0f02f93ca7e070"
+    },
+    {
+      "file": "batch-request.json",
+      "id": "https://docsight.dev/schemas/v2/batch-request.json",
+      "sha256": "c83b489fd4e3960cf62ff73caa5d6b8a2c9d4b48339af45031d736b50786c81d"
+    },
+    {
+      "file": "batch-result.json",
+      "id": "https://docsight.dev/schemas/v2/batch-result.json",
+      "sha256": "15cb6462592c310582d6d7a6188cd4a967bb7af82b6aba12832bab345bc3efd4"
     },
     {
       "file": "bundle-result.json",
@@ -776,7 +786,7 @@
     {
       "file": "ndjson-event.json",
       "id": "https://docsight.dev/schemas/v2/ndjson-event.json",
-      "sha256": "a2dd73519808207a4cedd2010e09d697ff62ca8a97bf519f9cf5edd9f2e19a19"
+      "sha256": "fa6e8d1fc16a55d1a9d14868afe0b09633ba56f9cab0d0a7a9f8f189883894f3"
     },
     {
       "file": "outline-result.json",

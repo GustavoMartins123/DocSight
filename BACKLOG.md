@@ -16,14 +16,10 @@ Classification:
 
 ### Operability
 
-The 2026-09-23 architecture and real-use audit reopened the following v1-blocking families. They are summarized below and tracked in `release/known-gaps.json`.
+The 2026-09-23 architecture and real-use audit reopened five v1-blocking families tracked in `release/known-gaps.json`. Four (`artifact-output-safety`, `mcp-security-boundary`, `diff-ndjson-continuation`, and `agent-contract-alignment`) are now implemented, verified, and reconciled below. One family remains open:
 
 | Item | Current state |
 | --- | --- |
-| Artifact output safety | `render` and `bundle` can overwrite the source document; grouped artifacts are not published atomically. |
-| MCP security boundary | Request/output limits, strict arguments, roots, warnings, structured errors and sandbox stdio are incomplete. |
-| Diff NDJSON continuation | A valid continuation token re-emits the same event sequence instead of advancing. |
-| Agent contract alignment | Password transports, output-limit discovery, projected schemas, page validation and cache handoff disagree across code, capabilities and docs. |
 | DOCX visual fidelity | The canonical bundled-font normalized profile, shaping, antialiased rasterization, formatted runs/headers and paginated tables are implemented; normalized output is not Word parity, and reviewed real-document accuracy gates remain open. |
 
 ### Evidence that requires people
@@ -48,22 +44,17 @@ Recorded 2026-09-20. The operation matrix, budgets and cost structure in `benchm
 
 ## post-v1
 
-- Filtered image scaling. Figure scaling is nearest-neighbour, chosen for determinism; a box or Lanczos filter would look closer to Word at the cost of a defined tolerance in the visual goldens.
-- Remaining PNG variants: 1, 2, 4 and 16 bits per channel, and interlaced images. Each currently fails closed with a diagnostic naming the variant.
+- Filtered image scaling. Figure scaling is nearest-neighbour, chosen for determinism; a box or Lanczos filter would look closer to Word at the cost of explicit golden updates.
+- Remaining DOCX PNG variants: 1, 2, 4 and 16 bits per channel, and interlaced images. Each currently fails closed with a diagnostic naming the variant.
+- PDF AES-256 full interoperability (V5/R5-R6): `/Perms` integrity validation, encrypted object streams, per-object `/Crypt` overrides and AES-256 password normalization.
 - Shading (`sh`) painting. The operator no longer vetoes a document, but the shaded area is left unpainted and reported through `PDF_SHADING_UNSUPPORTED`.
-- Remaining PDF Image XObject formats (JBIG2Decode, CCITTFaxDecode, JPXDecode, non-8-bit depths, DeviceCMYK, image masks). DCTDecode/JPEG and 8-bit FlateDecode (DeviceRGB, DeviceGray) are decoded natively; other formats fail closed and emit `PDF_XOBJECT_PLACEHOLDER`. OCR remains strictly out of scope.
-- Annotation appearance streams: an annotation currently contributes geometry and text to the IR, not its rendered pixels.
-- `Watermark` overlays in the IR. The entity exists but no parser produces it.
 - DOCX floating objects and shapes. Recognized DrawingML lines are preserved as `Shape` blocks, but their position, extent, stroke and pixels are not projected (`DOCX_SHAPE_VISUAL_OMITTED`); other Office shapes are not produced.
 - Page parity with restarted numbering. An `evenPage` or `oddPage` section break decides parity by physical page number, while even-page headers and footers follow the displayed page number; the two can disagree when a section restarts its numbering.
-- Per-revision tracked changes: authorship, timestamp and content, rather than insertion and deletion counts.
 - Complex DOCX numbering: multi-level list restarts, custom patterns and style-linked numbering.
-- Advanced table row policies: repeated header rows, `cantSplit`, exact row heights and cell vertical alignment; unequal-width and balanced section columns.
-- PDF caption reconstruction, which would let the `caption` DQL selector work for PDF instead of failing closed.
+- Advanced table row policies: repeated header rows (`w:tblHeader`), `w:cantSplit`, exact row heights and cell vertical alignment (`w:vAlign`); unequal-width and balanced section columns.
+- Untagged PDF caption reconstruction. Tagged PDF `Caption` structure elements are already resolved by the `caption` DQL selector; untagged PDFs still fail closed.
 - Table detection quality: calibrated confidence for unruled and partially-ruled tables, and a second detector with declared provenance.
 - Richer `diff` lineage across versions, reducing `DIFF_LINEAGE_AMBIGUOUS`.
-- Caching beyond the document IR: raster output, crops, traces, proof bundles and diff results are recomputed on every invocation.
-- Encrypted cache entries, which would allow caching the IR of password-protected PDFs and protect cached content at rest.
 - Graded quality metrics: text similarity instead of digest equality, pixel-tolerance render comparison instead of PNG digest equality, and geometry and render measured beyond page one.
 - Quality measurement of real documents from private registers across all five native targets, with per-class comparisons between release candidates.
 - Distribution authentication: signing and macOS notarization, with maintainer credentials and clean-machine validation. Native package generation, checksums, installation instructions and a five-target validation workflow are implemented; their existence does not prove a release has been built or published.
@@ -119,3 +110,21 @@ The line-ending guard for byte-asserted and tracked text files is implemented
 in `xtask/src/architecture.rs`. The `cargo xtask rust-only` gate verifies that
 no tracked text or schema files contain CRLF line endings, enforcing strict
 LF endings across the repository.
+
+Artifact output safety, MCP security boundary v2, diff NDJSON continuation and
+agent contract alignment are implemented and verified across
+`crates/docsight-cli/tests/artifact_safety_cli.rs`,
+`crates/docsight-cli/tests/mcp_cli.rs`,
+`crates/docsight-cli/tests/m8_diff_cli.rs`,
+`crates/docsight-cli/tests/agent_protocol_cli.rs`,
+`crates/docsight-cli/tests/contract_batch_cli.rs` and
+`crates/docsight-cli/tests/m15_conformance_cli.rs`, and are recorded as
+`resolved` in `release/known-gaps.json`.
+
+PDF Image XObjects (`JBIG2Decode`, `CCITTFaxDecode`, `JPXDecode`, 1/2/4/8/16-bit
+depths, `DeviceCMYK`, `Indexed`, `CalGray`, `CalRGB`, `Lab`, colour-key and soft
+masks), PDF annotation appearance streams (`/AP /N`), DOCX/PDF `Watermark`
+overlays, per-revision DOCX tracked changes, Tagged PDF `Caption` DQL selection,
+non-IR content-addressed artifact caching (`raster`, `crop`, `trace`, `bundle`,
+`diff`) and opt-in AEAD cache encryption (`--cache-key-file`) are implemented on
+IR `1.6` and documented in `PRODUCT_SCOPE.md` and `AGENT_PROTOCOL.md`.

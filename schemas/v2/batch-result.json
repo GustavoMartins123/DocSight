@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docsight.dev/schemas/v2/batch-result.json",
+  "title": "BatchResult",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "id",
+        "ok",
+        "result",
+        "warnings"
+      ],
+      "properties": {
+        "id": {},
+        "ok": {
+          "const": true
+        },
+        "result": {
+          "type": "object"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/diagnostic"
+              },
+              {
+                "$ref": "#/$defs/warning_summary"
+              },
+              {
+                "$ref": "#/$defs/warning_code"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "id",
+        "ok",
+        "error",
+        "exit_code"
+      ],
+      "properties": {
+        "id": {},
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "$ref": "#/$defs/agent_error"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "diagnostic": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "message",
+        "effect"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "effect": {
+          "type": "string"
+        },
+        "object": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "number of identical diagnostics merged into this record; absent when the diagnostic occurred once"
+        }
+      },
+      "additionalProperties": false
+    },
+    "warning_summary": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "count",
+        "sample_message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sample_message": {
+          "type": "string"
+        },
+        "sample_object": {
+          "type": "string"
+        },
+        "sample_page": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "warning_code": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "count"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent_error": {
+      "type": "object",
+      "required": [
+        "code",
+        "exit_code",
+        "message",
+        "effect"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "message": {
+          "type": "string"
+        },
+        "effect": {
+          "type": "string"
+        },
+        "object": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "object": {
+              "type": "string",
+              "minLength": 1
+            },
+            "operator": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        },
+        "required_font": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "family",
+            "bold",
+            "italic"
+          ],
+          "properties": {
+            "family": {
+              "type": "string",
+              "minLength": 1
+            },
+            "bold": {
+              "type": "boolean"
+            },
+            "italic": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

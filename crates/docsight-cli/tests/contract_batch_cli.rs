@@ -1,5 +1,6 @@
 #[path = "../../../fixtures/pdf_fixture.rs"]
 mod pdf_fixture;
+mod support;
 
 use serde_json::{Map, Value, json};
 use sha2::Digest;
@@ -7,6 +8,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use support::encrypted_pdf;
 
 fn docsight() -> Command {
     Command::new(env!("CARGO_BIN_EXE_docsight"))
@@ -127,6 +129,10 @@ fn matches_pattern(text: &str, pattern: &str) -> Result<bool, String> {
             .strip_prefix("diff_p")
             .and_then(|rest| rest.strip_suffix(".png"))
             .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit()))),
+        "^blink_p[0-9]{4,}\\.gif$" => Ok(text
+            .strip_prefix("blink_p")
+            .and_then(|rest| rest.strip_suffix(".gif"))
+            .is_some_and(|digits| digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit()))),
         "^p\\. [0-9]+$" => Ok(text.strip_prefix("p. ").is_some_and(|digits| {
             !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         })),
@@ -151,6 +157,29 @@ fn validate_schema(
             Err(err) => errors.push(format!("{pointer}: {err}")),
         }
         return;
+    }
+    if let Some(variants) = schema.get("allOf").and_then(Value::as_array) {
+        for variant in variants {
+            validate_schema(root, variant, value, pointer, errors);
+        }
+    }
+    if let Some(condition) = schema.get("if") {
+        let mut cond_errors = Vec::new();
+        validate_schema(root, condition, value, pointer, &mut cond_errors);
+        if cond_errors.is_empty() {
+            if let Some(then_schema) = schema.get("then") {
+                validate_schema(root, then_schema, value, pointer, errors);
+            }
+        } else if let Some(else_schema) = schema.get("else") {
+            validate_schema(root, else_schema, value, pointer, errors);
+        }
+    }
+    if let Some(forbidden) = schema.get("not") {
+        let mut probe = Vec::new();
+        validate_schema(root, forbidden, value, pointer, &mut probe);
+        if probe.is_empty() {
+            errors.push(format!("{pointer}: matched forbidden not schema"));
+        }
     }
     if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
         let mut matched = 0usize;
@@ -230,20 +259,44 @@ fn validate_schema(
         {
             errors.push(format!("{pointer}: {num} < {min}"));
         }
+        if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
+            && num <= ex_min
+        {
+            errors.push(format!("{pointer}: {num} <= {ex_min}"));
+        }
         if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
             && num > max
         {
             errors.push(format!("{pointer}: {num} > {max}"));
         }
     }
-    if let Some(items) = value.as_array()
-        && let Some(item_schema) = schema.get("items")
-    {
-        for (idx, item) in items.iter().enumerate() {
-            validate_schema(root, item_schema, item, &format!("{pointer}/{idx}"), errors);
+    if let Some(items) = value.as_array() {
+        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64)
+            && (items.len() as u64) < min_items
+        {
+            errors.push(format!("{pointer}: array shorter than {min_items}"));
+        }
+        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+            for (idx, item) in items.iter().enumerate() {
+                if items[idx + 1..].contains(item) {
+                    errors.push(format!("{pointer}/{idx}: duplicate item {item}"));
+                }
+            }
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (idx, item) in items.iter().enumerate() {
+                validate_schema(root, item_schema, item, &format!("{pointer}/{idx}"), errors);
+            }
         }
     }
     if let Some(object) = value.as_object() {
+        if let Some(min_props) = schema.get("minProperties").and_then(Value::as_u64)
+            && (object.len() as u64) < min_props
+        {
+            errors.push(format!(
+                "{pointer}: object has fewer than {min_props} properties"
+            ));
+        }
         validate_object(root, schema, object, pointer, errors);
     }
 }
@@ -1427,5 +1480,811 @@ fn batch_render_accepts_dpi_above_600_and_diff_rejects_dpi_below_36()
     assert_eq!(rows[1]["id"], "diff-low-dpi");
     assert_eq!(rows[1]["ok"], false, "{}", rows[1]);
     assert_eq!(rows[1]["error"]["code"], "USAGE");
+    Ok(())
+}
+
+fn load_published_schema(file: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let path = schema_dir().join(file);
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+fn assert_conforms_to_schema(
+    schema_file: &str,
+    value: &Value,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = load_published_schema(schema_file)?;
+    let mut errors = Vec::new();
+    validate_schema(&schema, &schema, value, label, &mut errors);
+    assert!(
+        errors.is_empty(),
+        "{label} failed {schema_file}:\n{}\nvalue={value}",
+        errors.join("\n")
+    );
+    Ok(())
+}
+
+fn assert_ndjson_stream_conforms(
+    args: &[&str],
+    expected_event: &str,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let output = docsight().args(args).output()?;
+    assert!(
+        output.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{args:?} wrote unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event_schema = load_published_schema("ndjson-event.json")?;
+    let records: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(records.len() >= 2, "{args:?} emitted too few records");
+    assert_eq!(records.first().ok_or("meta")?["type"], "meta");
+    assert_eq!(records.last().ok_or("done")?["type"], "done");
+    for (index, record) in records.iter().enumerate() {
+        let mut errors = Vec::new();
+        validate_schema(
+            &event_schema,
+            &event_schema,
+            record,
+            &format!("{expected_event}[{index}]"),
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "{args:?} record {index} failed ndjson-event.json:\n{}\nrecord={record}",
+            errors.join("\n")
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .any(|record| record["type"] == expected_event),
+        "{args:?} did not emit {expected_event}"
+    );
+    Ok(records)
+}
+
+#[test]
+fn cli_machine_commands_conform_to_published_v2_schemas_in_json_and_ndjson()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let headings = fixture("sample_headings.docx");
+    let tables_doc = fixture("sample_tables.docx");
+    let features = fixture("sample_features.docx");
+    let pdf = fixture("sample_render.pdf");
+    let headings_str = headings.to_str().ok_or("headings path")?;
+    let tables_str = tables_doc.to_str().ok_or("tables path")?;
+    let features_str = features.to_str().ok_or("features path")?;
+    let pdf_str = pdf.to_str().ok_or("pdf path")?;
+
+    let caps_out = docsight().args(["--agent", "capabilities"]).output()?;
+    assert!(caps_out.status.success());
+    assert!(caps_out.stderr.is_empty());
+    let caps_val: Value = serde_json::from_slice(&caps_out.stdout)?;
+    assert_conforms_to_schema("capabilities-envelope.json", &caps_val, "capabilities")?;
+    assert_conforms_to_schema(
+        "capabilities-result.json",
+        &caps_val["result"],
+        "capabilities.result",
+    )?;
+    assert_ndjson_stream_conforms(&["--agent", "--ndjson", "capabilities"], "capabilities")?;
+
+    let table_list_out = docsight()
+        .args(["--agent", "tables", tables_str])
+        .output()?;
+    assert!(table_list_out.status.success());
+    let table_list_val: Value = serde_json::from_slice(&table_list_out.stdout)?;
+    let table_id = table_list_val["result"]["tables"][0]["id"]
+        .as_str()
+        .ok_or("table id")?
+        .to_owned();
+
+    let outline_out = docsight()
+        .args(["--agent", "outline", headings_str])
+        .output()?;
+    assert!(outline_out.status.success());
+    let outline_val: Value = serde_json::from_slice(&outline_out.stdout)?;
+    let heading_id = outline_val["result"]["headings"][0]["id"]
+        .as_str()
+        .ok_or("heading id")?
+        .to_owned();
+
+    let render_png = dir.path().join("page.png");
+    let render_trace = dir.path().join("page.dstrace");
+    let render_svg = dir.path().join("page.svg");
+    let render_svg_ndjson = dir.path().join("page-ndjson.svg");
+    let contact_png = dir.path().join("sheet.png");
+    let contact_png_ndjson = dir.path().join("sheet-ndjson.png");
+    let crop_png = dir.path().join("crop.png");
+    let bundle_path = dir.path().join("proof.dse");
+    let diff_dir = dir.path().join("diff-visual");
+    let diff_ndjson_dir = dir.path().join("diff-visual-ndjson");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir(&cache_dir)?;
+
+    let render_png_str = render_png.to_str().ok_or("png")?;
+    let render_trace_str = render_trace.to_str().ok_or("trace")?;
+    let render_svg_str = render_svg.to_str().ok_or("svg")?;
+    let render_svg_ndjson_str = render_svg_ndjson.to_str().ok_or("svg ndjson")?;
+    let contact_png_str = contact_png.to_str().ok_or("sheet")?;
+    let contact_png_ndjson_str = contact_png_ndjson.to_str().ok_or("sheet ndjson")?;
+    let crop_png_str = crop_png.to_str().ok_or("crop")?;
+    let bundle_str = bundle_path.to_str().ok_or("bundle")?;
+    let diff_dir_str = diff_dir.to_str().ok_or("diff dir")?;
+    let diff_ndjson_dir_str = diff_ndjson_dir.to_str().ok_or("diff ndjson dir")?;
+    let cache_dir_str = cache_dir.to_str().ok_or("cache dir")?;
+
+    let warnings_pdf = dir.path().join("warnings_contract.pdf");
+    std::fs::write(&warnings_pdf, build_multi_warning_pdf(3))?;
+    let warnings_pdf_str = warnings_pdf.to_str().ok_or("warnings pdf")?;
+
+    let envelope_cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        (
+            "inspect",
+            vec!["--agent", "inspect", headings_str],
+            "inspect-result.json",
+        ),
+        (
+            "inspect-warning-summary",
+            vec![
+                "--agent",
+                "--warning-mode",
+                "summary",
+                "inspect",
+                warnings_pdf_str,
+            ],
+            "inspect-result.json",
+        ),
+        (
+            "inspect-warning-codes",
+            vec![
+                "--agent",
+                "--warning-mode",
+                "codes",
+                "inspect",
+                warnings_pdf_str,
+            ],
+            "inspect-result.json",
+        ),
+        (
+            "outline",
+            vec!["--agent", "outline", headings_str],
+            "outline-result.json",
+        ),
+        (
+            "text",
+            vec!["--agent", "text", headings_str],
+            "text-result.json",
+        ),
+        (
+            "tables",
+            vec!["--agent", "tables", tables_str],
+            "tables-result.json",
+        ),
+        (
+            "table",
+            vec![
+                "--agent", "table", tables_str, &table_id, "--format", "json",
+            ],
+            "table-result.json",
+        ),
+        (
+            "page",
+            vec!["--agent", "page", headings_str, "1"],
+            "page-result.json",
+        ),
+        (
+            "images",
+            vec!["--agent", "images", features_str],
+            "images-result.json",
+        ),
+        (
+            "links",
+            vec!["--agent", "links", features_str],
+            "links-result.json",
+        ),
+        (
+            "render-png-trace",
+            vec![
+                "--agent",
+                "render",
+                pdf_str,
+                "--page",
+                "1",
+                "--dpi",
+                "36",
+                "--out",
+                render_png_str,
+                "--trace",
+                render_trace_str,
+            ],
+            "render-result.json",
+        ),
+        (
+            "render-svg",
+            vec![
+                "--agent",
+                "render",
+                pdf_str,
+                "--page",
+                "1",
+                "--dpi",
+                "72",
+                "--format",
+                "svg",
+                "--out",
+                render_svg_str,
+            ],
+            "render-result.json",
+        ),
+        (
+            "contact-sheet",
+            vec![
+                "--agent",
+                "contact-sheet",
+                pdf_str,
+                "--pages",
+                "1",
+                "--dpi",
+                "36",
+                "--out",
+                contact_png_str,
+            ],
+            "contact-sheet-result.json",
+        ),
+        (
+            "crop",
+            vec![
+                "--agent",
+                "crop",
+                pdf_str,
+                "--page",
+                "1",
+                "--bbox",
+                "0,0,100,100",
+                "--dpi",
+                "36",
+                "--out",
+                crop_png_str,
+            ],
+            "render-result.json",
+        ),
+        (
+            "diff-summary",
+            vec!["--agent", "diff", headings_str, features_str, "--summary"],
+            "diff-result.json",
+        ),
+        (
+            "diff-visual-heatmap-blink",
+            vec![
+                "--agent",
+                "diff",
+                headings_str,
+                features_str,
+                "--visual",
+                "--visual-heatmap",
+                "--blink-gif",
+                "--dpi",
+                "36",
+                "--out-dir",
+                diff_dir_str,
+            ],
+            "diff-result.json",
+        ),
+        (
+            "fingerprint",
+            vec!["--agent", "fingerprint", headings_str],
+            "fingerprint-result.json",
+        ),
+        (
+            "evidence",
+            vec![
+                "--agent",
+                "evidence",
+                headings_str,
+                &heading_id,
+                "--render-dpi",
+                "36",
+            ],
+            "evidence-record.json",
+        ),
+        (
+            "bundle",
+            vec![
+                "--agent",
+                "bundle",
+                headings_str,
+                "--object",
+                &heading_id,
+                "--include-crop",
+                "--dpi",
+                "36",
+                "--out",
+                bundle_str,
+            ],
+            "bundle-result.json",
+        ),
+        (
+            "replay",
+            vec!["--agent", "replay", render_trace_str, "--verify"],
+            "replay-result.json",
+        ),
+        (
+            "verify",
+            vec!["--agent", "verify", bundle_str],
+            "verify-result.json",
+        ),
+        (
+            "coverage",
+            vec!["--agent", "coverage", headings_str, "--regions"],
+            "coverage-report.json",
+        ),
+        (
+            "hit",
+            vec![
+                "--agent",
+                "hit",
+                headings_str,
+                "--page",
+                "1",
+                "--point",
+                "100,80",
+            ],
+            "hit-result.json",
+        ),
+        (
+            "query",
+            vec!["--agent", "query", headings_str, "heading"],
+            "spatial-query-result.json",
+        ),
+        (
+            "find",
+            vec!["--agent", "find", headings_str, "Dados"],
+            "find-result.json",
+        ),
+        (
+            "overview",
+            vec!["--agent", "overview", headings_str],
+            "overview-result.json",
+        ),
+        (
+            "focus",
+            vec!["--agent", "focus", headings_str, "--pages", "1..1"],
+            "semantic-viewport.json",
+        ),
+        (
+            "peek",
+            vec!["--agent", "peek", headings_str, "--page", "1"],
+            "peek-result.json",
+        ),
+        (
+            "context",
+            vec!["--agent", "context", headings_str, &heading_id],
+            "context-result.json",
+        ),
+        (
+            "resolve",
+            vec!["--agent", "resolve", headings_str, "--text", "Dados"],
+            "resolve-result.json",
+        ),
+        (
+            "explain",
+            vec!["--agent", "explain", headings_str, &heading_id, "--layout"],
+            "explain-result.json",
+        ),
+    ];
+
+    for (label, args, result_schema) in envelope_cases {
+        let output = docsight().args(&args).output()?;
+        assert!(
+            output.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{label} wrote unexpected stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout)?;
+        assert_conforms_to_schema("agent-envelope.json", &value, &format!("{label}.envelope"))?;
+        assert_conforms_to_schema(result_schema, &value["result"], &format!("{label}.result"))?;
+        if label == "inspect-warning-summary" {
+            let warnings = value["warnings"].as_array().ok_or("summary warnings")?;
+            assert!(!warnings.is_empty());
+            assert!(warnings[0].get("sample_message").is_some());
+        }
+        if label == "inspect-warning-codes" {
+            let warnings = value["warnings"].as_array().ok_or("codes warnings")?;
+            assert!(!warnings.is_empty());
+            assert!(warnings[0].get("count").is_some());
+            assert!(warnings[0].get("sample_message").is_none());
+        }
+    }
+
+    let svg_text = std::fs::read_to_string(&render_svg)?;
+    assert!(svg_text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg "));
+    assert!(svg_text.trim_end().ends_with("</svg>"));
+    assert!(diff_dir.join("diff_p0001.png").is_file());
+    assert!(diff_dir.join("blink_p0001.gif").is_file());
+
+    let doctor_out = docsight()
+        .args(["--agent", "doctor", "--cache-dir", cache_dir_str])
+        .output()?;
+    assert!(doctor_out.status.success());
+    assert!(doctor_out.stderr.is_empty());
+    let doctor_val: Value = serde_json::from_slice(&doctor_out.stdout)?;
+    assert_conforms_to_schema("doctor-result.json", &doctor_val["result"], "doctor.result")?;
+
+    for action in ["stats", "verify", "prune", "clear"] {
+        let out = docsight()
+            .args(["--agent", "cache", action, "--cache-dir", cache_dir_str])
+            .output()?;
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        let val: Value = serde_json::from_slice(&out.stdout)?;
+        assert_conforms_to_schema(
+            "cache-result.json",
+            &val["result"],
+            &format!("cache.{action}"),
+        )?;
+    }
+
+    assert_ndjson_stream_conforms(
+        &[
+            "--agent",
+            "--ndjson",
+            "contact-sheet",
+            pdf_str,
+            "--pages",
+            "1",
+            "--dpi",
+            "36",
+            "--out",
+            contact_png_ndjson_str,
+        ],
+        "contact-sheet",
+    )?;
+    assert_ndjson_stream_conforms(
+        &[
+            "--agent",
+            "--ndjson",
+            "render",
+            pdf_str,
+            "--page",
+            "1",
+            "--dpi",
+            "72",
+            "--format",
+            "svg",
+            "--out",
+            render_svg_ndjson_str,
+        ],
+        "render",
+    )?;
+    assert_ndjson_stream_conforms(
+        &[
+            "--agent",
+            "--ndjson",
+            "diff",
+            headings_str,
+            features_str,
+            "--summary",
+        ],
+        "diff.summary",
+    )?;
+    let visual_ndjson = assert_ndjson_stream_conforms(
+        &[
+            "--agent",
+            "--ndjson",
+            "diff",
+            headings_str,
+            features_str,
+            "--visual",
+            "--visual-heatmap",
+            "--blink-gif",
+            "--dpi",
+            "36",
+            "--out-dir",
+            diff_ndjson_dir_str,
+        ],
+        "diff.visual.page",
+    )?;
+    assert!(
+        visual_ndjson
+            .iter()
+            .any(|record| record["type"] == "diff.visual")
+    );
+    assert!(diff_ndjson_dir.join("blink_p0001.gif").is_file());
+
+    for (label, args, expected_exit) in [
+        ("usage-error", vec!["--agent", "unknown-command"], 2),
+        (
+            "missing-file",
+            vec!["--agent", "inspect", "missing_contract_fixture.docx"],
+            40,
+        ),
+        (
+            "object-not-found",
+            vec![
+                "--agent",
+                "evidence",
+                headings_str,
+                "p_00000000000000000000000000000000",
+            ],
+            21,
+        ),
+        (
+            "resource-limit",
+            vec!["--agent", "--max-pages", "1", "inspect", headings_str],
+            13,
+        ),
+    ] {
+        let out = docsight().args(&args).output()?;
+        assert_eq!(out.status.code(), Some(expected_exit), "{label}");
+        assert!(out.stdout.is_empty(), "{label} wrote stdout on error");
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_conforms_to_schema("error-envelope.json", &err, label)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_requests_responses_warning_modes_and_encrypted_sandbox_conform_to_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let sample = fixture("sample_features.docx");
+    let headings = fixture("sample_headings.docx");
+    let protected_before = dir.path().join("protected_before.pdf");
+    let protected_after = dir.path().join("protected_after.pdf");
+    let pass_before = dir.path().join("pass_before.txt");
+    let pass_after = dir.path().join("pass_after.txt");
+    std::fs::write(&protected_before, encrypted_pdf::build(b"alpha-secret"))?;
+    std::fs::write(&protected_after, encrypted_pdf::build(b"beta-secret"))?;
+    std::fs::write(&pass_before, b"alpha-secret\n")?;
+    std::fs::write(&pass_after, b"beta-secret\n")?;
+
+    let warnings_pdf = dir.path().join("batch_warnings.pdf");
+    std::fs::write(&warnings_pdf, build_multi_warning_pdf(3))?;
+
+    let valid_requests = [
+        json!({"id": "req-full", "command": "inspect", "args": {"path": warnings_pdf}}),
+        json!({
+            "id": "req-summary",
+            "command": "inspect",
+            "args": {"path": warnings_pdf, "warning_mode": "summary"}
+        }),
+        json!({
+            "id": "req-codes",
+            "command": "inspect",
+            "args": {"path": warnings_pdf, "warning_mode": "codes"}
+        }),
+        json!({
+            "id": "req-diff",
+            "command": "diff",
+            "args": {"before": sample, "after": headings, "summary": true}
+        }),
+    ];
+    for (idx, req) in valid_requests.iter().enumerate() {
+        assert_conforms_to_schema("batch-request.json", req, &format!("batch-request[{idx}]"))?;
+    }
+
+    let mut raw_lines: Vec<String> = valid_requests.iter().map(Value::to_string).collect();
+    raw_lines.push("{malformed".to_owned());
+    raw_lines.push(json!({"id": "req-unknown", "command": "nope", "args": {}}).to_string());
+
+    let mut child = docsight()
+        .args(["--agent", "batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{}\n", raw_lines.join("\n")).as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let rows: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), raw_lines.len());
+    for (idx, row) in rows.iter().enumerate() {
+        assert_conforms_to_schema("batch-result.json", row, &format!("batch-result[{idx}]"))?;
+    }
+    assert_eq!(rows[0]["ok"], true);
+    assert!(
+        rows[0]["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty() && warnings[0].get("effect").is_some())
+    );
+    assert_eq!(rows[1]["ok"], true);
+    assert!(rows[1]["warnings"].as_array().is_some_and(|warnings| {
+        !warnings.is_empty() && warnings[0].get("sample_message").is_some()
+    }));
+    assert_eq!(rows[2]["ok"], true);
+    assert!(rows[2]["warnings"].as_array().is_some_and(|warnings| {
+        !warnings.is_empty()
+            && warnings[0].get("count").is_some()
+            && warnings[0].get("sample_message").is_none()
+    }));
+    assert_eq!(rows[3]["ok"], true);
+    assert_eq!(rows[4]["ok"], false);
+    assert_eq!(rows[5]["ok"], false);
+
+    let enc_requests = [
+        json!({
+            "id": "enc-inspect",
+            "command": "inspect",
+            "args": {"path": protected_before}
+        })
+        .to_string(),
+        json!({
+            "id": "enc-diff",
+            "command": "diff",
+            "args": {"before": protected_before, "after": protected_after, "summary": true}
+        })
+        .to_string(),
+    ];
+    for sandbox in [false, true] {
+        let mut cmd = docsight();
+        cmd.arg("--agent");
+        if sandbox {
+            cmd.arg("--sandbox");
+        }
+        cmd.arg("--password-file")
+            .arg(&pass_before)
+            .arg("--password-before-file")
+            .arg(&pass_before)
+            .arg("--password-after-file")
+            .arg(&pass_after)
+            .arg("batch")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut enc_child = cmd.spawn()?;
+        if let Some(mut stdin) = enc_child.stdin.take() {
+            stdin.write_all(format!("{}\n", enc_requests.join("\n")).as_bytes())?;
+        }
+        let enc_out = enc_child.wait_with_output()?;
+        assert!(
+            enc_out.status.success(),
+            "sandbox={sandbox} failed: {}",
+            String::from_utf8_lossy(&enc_out.stderr)
+        );
+        assert!(enc_out.stderr.is_empty());
+        let enc_rows: Vec<Value> = std::str::from_utf8(&enc_out.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(enc_rows.len(), 2);
+        for (idx, row) in enc_rows.iter().enumerate() {
+            assert_conforms_to_schema(
+                "batch-result.json",
+                row,
+                &format!("enc-batch(sandbox={sandbox})[{idx}]"),
+            )?;
+            assert_eq!(row["ok"], true, "sandbox={sandbox} row {idx}: {row}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn global_limit_boundaries_and_continuation_replay_guards_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let headings = fixture("sample_headings.docx");
+    let headings_str = headings.to_str().ok_or("headings path")?;
+    let exact_bytes = std::fs::metadata(&headings)?.len();
+
+    let inspect_ok = docsight()
+        .args([
+            "--agent",
+            "--max-document-bytes",
+            &exact_bytes.to_string(),
+            "--max-pages",
+            "4",
+            "inspect",
+            headings_str,
+        ])
+        .output()?;
+    assert!(
+        inspect_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_ok.stderr)
+    );
+
+    let below_bytes = docsight()
+        .args([
+            "--agent",
+            "--max-document-bytes",
+            &(exact_bytes - 1).to_string(),
+            "inspect",
+            headings_str,
+        ])
+        .output()?;
+    assert_eq!(below_bytes.status.code(), Some(13));
+    assert!(below_bytes.stdout.is_empty());
+    let err_bytes: Value = serde_json::from_slice(&below_bytes.stderr)?;
+    assert_eq!(err_bytes["error"]["code"], "RESOURCE_LIMIT");
+    assert_conforms_to_schema("error-envelope.json", &err_bytes, "max-document-bytes")?;
+
+    let below_pages = docsight()
+        .args(["--agent", "--max-pages", "3", "inspect", headings_str])
+        .output()?;
+    assert_eq!(below_pages.status.code(), Some(13));
+    assert!(below_pages.stdout.is_empty());
+    let err_pages: Value = serde_json::from_slice(&below_pages.stderr)?;
+    assert_eq!(err_pages["error"]["code"], "RESOURCE_LIMIT");
+    assert_conforms_to_schema("error-envelope.json", &err_pages, "max-pages")?;
+
+    let first_text = docsight()
+        .args(["--agent", "--max-items", "1", "text", headings_str])
+        .output()?;
+    assert!(first_text.status.success());
+    let first_val: Value = serde_json::from_slice(&first_text.stdout)?;
+    let token = first_val["limits"]["continuation_token"]
+        .as_str()
+        .ok_or("text continuation token")?;
+
+    let cross_command = docsight()
+        .args(["--agent", "outline", headings_str, "--continue", token])
+        .output()?;
+    assert_eq!(cross_command.status.code(), Some(2));
+    assert!(cross_command.stdout.is_empty());
+    let err_cmd: Value = serde_json::from_slice(&cross_command.stderr)?;
+    assert_eq!(err_cmd["error"]["code"], "USAGE");
+    assert_conforms_to_schema("error-envelope.json", &err_cmd, "cross-command-continue")?;
+
+    let cross_mode = docsight()
+        .args([
+            "--agent",
+            "--ndjson",
+            "text",
+            headings_str,
+            "--continue",
+            token,
+        ])
+        .output()?;
+    assert_eq!(cross_mode.status.code(), Some(2));
+    assert!(cross_mode.stdout.is_empty());
+    let err_mode: Value = serde_json::from_slice(&cross_mode.stderr)?;
+    assert_eq!(err_mode["error"]["code"], "USAGE");
+    assert_conforms_to_schema("error-envelope.json", &err_mode, "cross-mode-continue")?;
+
+    for (label, args) in [
+        (
+            "completions-sandbox",
+            vec!["--agent", "--sandbox", "completions", "bash"],
+        ),
+        (
+            "completions-budget",
+            vec!["--agent", "--max-pages", "1", "completions", "bash"],
+        ),
+        (
+            "update-sandbox",
+            vec!["--agent", "--sandbox", "update", "--check"],
+        ),
+    ] {
+        let out = docsight().args(&args).output()?;
+        assert_eq!(out.status.code(), Some(2), "{label}");
+        assert!(out.stdout.is_empty(), "{label} wrote stdout");
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["error"]["code"], "USAGE", "{label}");
+        assert_conforms_to_schema("error-envelope.json", &err, label)?;
+    }
     Ok(())
 }
