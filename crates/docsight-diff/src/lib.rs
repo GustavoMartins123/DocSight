@@ -1,7 +1,7 @@
 use docsight_core::{
     Block, BlockContent, Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource,
-    NoteKind, OverlayKind, PngStreamWriter, Rect, ResourceBudget, SpatialSidecarIndex, TableBlock,
-    TrackedChangeKind, write_directory_atomic_with, write_file_atomic,
+    FxHashMap, NoteKind, OverlayKind, PngStreamWriter, Rect, ResourceBudget, SpatialSidecarIndex,
+    TableBlock, TrackedChangeKind, write_directory_atomic_with, write_file_atomic,
 };
 use docsight_ingest::ingest_with_password_and_budget as load_doc_with_budget;
 use docsight_ooxml::inspect_opc_parts_from_source;
@@ -738,7 +738,7 @@ struct CandidatePruningLimits {
     max_candidates_per_item: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum TargetKind {
     Heading,
     Paragraph,
@@ -754,16 +754,22 @@ enum TargetKind {
     TrackedChange,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct CachedText {
+    normalized: String,
     digest: [u8; 32],
-    tokens: Vec<u128>,
+    tokens: Arc<[u128]>,
 }
 
 #[derive(Clone, Default)]
 struct Neighborhood {
     previous: Option<Arc<CachedText>>,
     next: Option<Arc<CachedText>>,
+}
+
+struct DocumentBlockCache {
+    neighborhoods: FxHashMap<docsight_core::ObjectId, Neighborhood>,
+    block_text: FxHashMap<docsight_core::ObjectId, Arc<CachedText>>,
 }
 
 #[derive(Clone)]
@@ -782,7 +788,7 @@ struct AlignItem {
     neighborhood: Neighborhood,
     content_digest: [u8; 32],
     key_digest: [u8; 32],
-    key_tokens: Vec<u128>,
+    key_tokens: Arc<[u128]>,
     normalized_key: String,
     display: String,
 }
@@ -909,21 +915,36 @@ fn sha256_tagged(tag: &[u8], bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn format_digest_label(digest: &[u8; 32]) -> String {
-    let mut output = String::with_capacity(7 + 32);
-    output.push_str("sha256:");
-    for byte in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut output, "{byte:02x}");
+fn hex_prefix_16(prefix: &str, digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(prefix.len() + 32);
+    output.push_str(prefix);
+    for &byte in &digest[..16] {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
 }
 
+fn format_digest_label(digest: &[u8; 32]) -> String {
+    hex_prefix_16("sha256:", digest)
+}
+
 fn normalize_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut output = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        if word.is_ascii() {
+            for byte in word.bytes() {
+                output.push(byte.to_ascii_lowercase() as char);
+            }
+        } else {
+            output.push_str(&word.to_lowercase());
+        }
+    }
+    output
 }
 
 fn token_hash128(token: &str) -> u128 {
@@ -933,15 +954,27 @@ fn token_hash128(token: &str) -> u128 {
     u128::from_be_bytes(bytes)
 }
 
-fn sorted_token_hashes(normalized: &str) -> Vec<u128> {
+fn token_hash128_cached(token: &str, cache: &mut FxHashMap<String, u128>) -> u128 {
+    if let Some(&hash) = cache.get(token) {
+        return hash;
+    }
+    let hash = token_hash128(token);
+    cache.insert(token.to_owned(), hash);
+    hash
+}
+
+fn sorted_token_hashes_cached(
+    normalized: &str,
+    cache: &mut FxHashMap<String, u128>,
+) -> Arc<[u128]> {
     let mut tokens: Vec<u128> = normalized
         .split(' ')
         .filter(|token| !token.is_empty())
-        .map(token_hash128)
+        .map(|token| token_hash128_cached(token, cache))
         .collect();
     tokens.sort_unstable();
     tokens.dedup();
-    tokens
+    Arc::from(tokens)
 }
 
 fn compute_shingles(normalized_text: &str) -> Vec<[u8; 16]> {
@@ -965,11 +998,27 @@ fn compute_shingles(normalized_text: &str) -> Vec<[u8; 16]> {
     shingles
 }
 
-fn cached_text(text: &str) -> CachedText {
-    let normalized = normalize_text(text);
+fn cached_text_from_normalized(
+    normalized: String,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> CachedText {
     let digest = sha256_bytes(normalized.as_bytes());
-    let tokens = sorted_token_hashes(&normalized);
-    CachedText { digest, tokens }
+    let tokens = sorted_token_hashes_cached(&normalized, token_cache);
+    CachedText {
+        normalized,
+        digest,
+        tokens,
+    }
+}
+
+fn cached_text_with_cache(text: &str, token_cache: &mut FxHashMap<String, u128>) -> CachedText {
+    cached_text_from_normalized(normalize_text(text), token_cache)
+}
+
+#[cfg(test)]
+fn cached_text(text: &str) -> CachedText {
+    let mut cache = FxHashMap::default();
+    cached_text_with_cache(text, &mut cache)
 }
 
 fn token_similarity(before: &[u128], after: &[u128]) -> f32 {
@@ -1061,8 +1110,9 @@ fn partition_exact_matches(
     (pairs, exact_groups, handled_before, handled_after)
 }
 
-fn content_groups(items: &[AlignItem]) -> BTreeMap<(TargetKind, [u8; 32]), Vec<usize>> {
-    let mut groups: BTreeMap<(TargetKind, [u8; 32]), Vec<usize>> = BTreeMap::new();
+fn content_groups(items: &[AlignItem]) -> FxHashMap<(TargetKind, [u8; 32]), Vec<usize>> {
+    let mut groups: FxHashMap<(TargetKind, [u8; 32]), Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
     for (index, item) in items.iter().enumerate() {
         groups
             .entry((item.target_kind, item.content_digest))
@@ -1083,22 +1133,63 @@ fn prefix_filter_len(token_count: usize) -> usize {
         .min(token_count)
 }
 
-fn collect_window(
-    postings: &[usize],
-    anchor: usize,
-    radius: usize,
-    out: &mut BTreeMap<usize, CandidateHit>,
-) {
+#[derive(Clone, Copy, Default)]
+struct CandidateHit {
+    exact_digest: bool,
+    hits: usize,
+}
+
+struct CandidateHitTable {
+    stamps: Vec<u32>,
+    hits: Vec<CandidateHit>,
+    touched: Vec<usize>,
+    generation: u32,
+}
+
+impl CandidateHitTable {
+    fn new(len: usize) -> Self {
+        Self {
+            stamps: vec![0; len],
+            hits: vec![CandidateHit::default(); len],
+            touched: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.touched.clear();
+        if self.generation == u32::MAX {
+            self.stamps.fill(0);
+            self.generation = 1;
+        } else {
+            self.generation += 1;
+        }
+    }
+
+    fn record_hit(&mut self, after_index: usize, weight: usize) {
+        if self.stamps[after_index] != self.generation {
+            self.stamps[after_index] = self.generation;
+            self.hits[after_index] = CandidateHit {
+                exact_digest: false,
+                hits: weight,
+            };
+            self.touched.push(after_index);
+        } else {
+            self.hits[after_index].hits = self.hits[after_index].hits.saturating_add(weight);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.touched.len()
+    }
+}
+
+fn collect_window(postings: &[usize], anchor: usize, radius: usize, out: &mut CandidateHitTable) {
     let center = postings.partition_point(|&value| value < anchor);
     let start = center.saturating_sub(radius);
     let end = center.saturating_add(radius).min(postings.len());
     for &after_index in &postings[start..end] {
-        out.entry(after_index)
-            .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
-            .or_insert(CandidateHit {
-                exact_digest: false,
-                hits: 1,
-            });
+        out.record_hit(after_index, 1);
     }
 }
 
@@ -1106,27 +1197,17 @@ fn collect_structural_postings(
     postings: &[usize],
     anchor: usize,
     max_posting_len: Option<usize>,
-    out: &mut BTreeMap<usize, CandidateHit>,
+    out: &mut CandidateHitTable,
 ) -> usize {
     let Some(limit) = max_posting_len else {
         for &after_index in postings {
-            out.entry(after_index)
-                .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
-                .or_insert(CandidateHit {
-                    exact_digest: false,
-                    hits: 1,
-                });
+            out.record_hit(after_index, 1);
         }
         return 0;
     };
     if postings.len() <= limit {
         for &after_index in postings {
-            out.entry(after_index)
-                .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
-                .or_insert(CandidateHit {
-                    exact_digest: false,
-                    hits: 1,
-                });
+            out.record_hit(after_index, 1);
         }
         0
     } else {
@@ -1135,21 +1216,10 @@ fn collect_structural_postings(
         let max_start = postings.len() - limit;
         let start = center.saturating_sub(half).min(max_start);
         for &after_index in &postings[start..start + limit] {
-            out.entry(after_index)
-                .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
-                .or_insert(CandidateHit {
-                    exact_digest: false,
-                    hits: 1,
-                });
+            out.record_hit(after_index, 1);
         }
         postings.len() - limit
     }
-}
-
-#[derive(Clone, Copy)]
-struct CandidateHit {
-    exact_digest: bool,
-    hits: usize,
 }
 
 fn generate_candidates<'a>(
@@ -1160,18 +1230,18 @@ fn generate_candidates<'a>(
     target_type: &str,
     pruning: Option<CandidatePruningLimits>,
 ) -> (Vec<CandidatePair>, Vec<Diagnostic>) {
-    let mut after_tokens: BTreeMap<u128, Vec<usize>> = BTreeMap::new();
-    let mut after_table_shape: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
-    let mut after_table_rows: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut after_table_cols: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut after_source_path: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
-    let mut after_image_digest: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    let mut after_tokens: FxHashMap<u128, Vec<usize>> = FxHashMap::default();
+    let mut after_table_shape: FxHashMap<(u32, u32), Vec<usize>> = FxHashMap::default();
+    let mut after_table_rows: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    let mut after_table_cols: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    let mut after_source_path: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+    let mut after_image_digest: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
 
     for (after_index, item) in after.iter().enumerate() {
         if handled_after[after_index] {
             continue;
         }
-        for &token in &item.key_tokens {
+        for &token in item.key_tokens.iter() {
             after_tokens.entry(token).or_default().push(after_index);
         }
         if let Some((rows, cols)) = item.table_shape {
@@ -1198,10 +1268,10 @@ fn generate_candidates<'a>(
         }
     }
 
-    let mut after_shingles: Option<BTreeMap<[u8; 16], Vec<usize>>> = None;
+    let mut after_shingles: Option<FxHashMap<[u8; 16], Vec<usize>>> = None;
     let mut prune = PruneTracker::default();
     let mut candidates = Vec::new();
-    let mut per_item: BTreeMap<usize, CandidateHit> = BTreeMap::new();
+    let mut per_item = CandidateHitTable::new(after.len());
     let mut ordered_tokens: Vec<(usize, u128)> = Vec::new();
 
     for (before_index, before_item) in before.iter().enumerate() {
@@ -1268,7 +1338,7 @@ fn generate_candidates<'a>(
         }
 
         ordered_tokens.clear();
-        for &token in &before_item.key_tokens {
+        for &token in before_item.key_tokens.iter() {
             let frequency = after_tokens.get(&token).map_or(0, Vec::len);
             ordered_tokens.push((frequency, token));
         }
@@ -1304,20 +1374,14 @@ fn generate_candidates<'a>(
                 );
             } else {
                 for &after_index in postings {
-                    per_item
-                        .entry(after_index)
-                        .and_modify(|hit| hit.hits = hit.hits.saturating_add(1))
-                        .or_insert(CandidateHit {
-                            exact_digest: false,
-                            hits: 1,
-                        });
+                    per_item.record_hit(after_index, 1);
                 }
             }
         }
 
         if hit_dense_token && let Some(limits) = pruning {
             let shingle_index = after_shingles.get_or_insert_with(|| {
-                let mut map: BTreeMap<[u8; 16], Vec<usize>> = BTreeMap::new();
+                let mut map: FxHashMap<[u8; 16], Vec<usize>> = FxHashMap::default();
                 for (after_index, item) in after.iter().enumerate() {
                     if handled_after[after_index] {
                         continue;
@@ -1334,13 +1398,7 @@ fn generate_candidates<'a>(
                 };
                 if postings.len() <= limits.max_inverted_posting_len {
                     for &after_index in postings {
-                        per_item
-                            .entry(after_index)
-                            .and_modify(|hit| hit.hits = hit.hits.saturating_add(2))
-                            .or_insert(CandidateHit {
-                                exact_digest: false,
-                                hits: 2,
-                            });
+                        per_item.record_hit(after_index, 2);
                     }
                 } else {
                     prune.shingle_buckets.insert(shingle);
@@ -1357,12 +1415,14 @@ fn generate_candidates<'a>(
             }
         }
 
-        let selected_indices: Vec<usize> = if let Some(limits) = pruning
+        if let Some(limits) = pruning
             && per_item.len() > limits.max_candidates_per_item
         {
             let mut ranked: Vec<(bool, Reverse<usize>, &str, usize)> = per_item
+                .touched
                 .iter()
-                .map(|(&after_index, &hit)| {
+                .map(|&after_index| {
+                    let hit = per_item.hits[after_index];
                     (
                         !hit.exact_digest,
                         Reverse(hit.hits),
@@ -1375,20 +1435,21 @@ fn generate_candidates<'a>(
             let dropped = ranked.len() - limits.max_candidates_per_item;
             prune.capped_items = prune.capped_items.saturating_add(1);
             prune.pruned_pairs = prune.pruned_pairs.saturating_add(dropped as u64);
-            ranked
-                .into_iter()
-                .take(limits.max_candidates_per_item)
-                .map(|(_, _, _, after_index)| after_index)
-                .collect()
+            for (_, _, _, after_index) in ranked.into_iter().take(limits.max_candidates_per_item) {
+                if let Some(candidate) =
+                    candidate_pair(before_index, after_index, before_item, &after[after_index])
+                {
+                    candidates.push(candidate);
+                }
+            }
         } else {
-            per_item.keys().copied().collect()
-        };
-
-        for after_index in selected_indices {
-            if let Some(candidate) =
-                candidate_pair(before_index, after_index, before_item, &after[after_index])
-            {
-                candidates.push(candidate);
+            per_item.touched.sort_unstable();
+            for &after_index in &per_item.touched {
+                if let Some(candidate) =
+                    candidate_pair(before_index, after_index, before_item, &after[after_index])
+                {
+                    candidates.push(candidate);
+                }
             }
         }
     }
@@ -1867,11 +1928,7 @@ fn lineage_id(target_type: &str, before: &AlignItem, after: &AlignItem) -> Strin
     hasher.update([0]);
     hasher.update(after.object_id.as_bytes());
     let digest = hasher.finalize();
-    let suffix: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("lin_{suffix}")
+    hex_prefix_16("lin_", &digest)
 }
 
 fn ambiguity_id(
@@ -1909,11 +1966,7 @@ fn ambiguity_id(
         hasher.update(after[candidate.after_index].object_id.as_bytes());
     }
     let digest = hasher.finalize();
-    let suffix: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("lin_{suffix}")
+    hex_prefix_16("lin_", &digest)
 }
 
 fn ambiguity_anchor_key(
@@ -2029,10 +2082,6 @@ fn ambiguous_lineage(
                 hasher.update(after[ai].object_id.as_bytes());
             }
             let digest = hasher.finalize();
-            let suffix: String = digest[..16]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
             let candidates = after_indices
                 .iter()
                 .map(|&ai| LineageCandidate {
@@ -2043,7 +2092,7 @@ fn ambiguous_lineage(
                 })
                 .collect();
             LineageRecord {
-                id: format!("lin_{suffix}"),
+                id: hex_prefix_16("lin_", &digest),
                 status: LineageStatus::Ambiguous,
                 target_type: target_type.to_owned(),
                 before_object: Some(anchor_before.object_id.clone()),
@@ -2307,12 +2356,14 @@ fn diff_semantic_with_pruning(
     let mut warnings = Vec::new();
     let before_sha: Arc<str> = Arc::from(before.sha256.as_str());
     let after_sha: Arc<str> = Arc::from(after.sha256.as_str());
-    let before_neighborhoods = document_neighborhoods(before);
-    let after_neighborhoods = document_neighborhoods(after);
+    let mut token_cache: FxHashMap<String, u128> = FxHashMap::default();
+    let before_cache = document_block_cache(before, &mut token_cache);
+    let after_cache = document_block_cache(after, &mut token_cache);
 
     let heading_items = |document: &Document,
                          doc_sha: &Arc<str>,
-                         neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>|
+                         block_cache: &DocumentBlockCache,
+                         token_cache: &mut FxHashMap<String, u128>|
      -> Vec<AlignItem> {
         document
             .headings()
@@ -2321,9 +2372,10 @@ fn diff_semantic_with_pruning(
                 align_item(
                     TargetKind::Heading,
                     doc_sha,
-                    neighborhoods,
+                    block_cache,
                     block,
                     key,
+                    None,
                     None,
                     heading.text.clone(),
                     AlignMetadata {
@@ -2332,13 +2384,14 @@ fn diff_semantic_with_pruning(
                         table_index: None,
                         image_digest: None,
                     },
+                    token_cache,
                 )
             })
             .collect()
     };
     let headings = {
-        let b = heading_items(before, &before_sha, &before_neighborhoods);
-        let a = heading_items(after, &after_sha, &after_neighborhoods);
+        let b = heading_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = heading_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2358,18 +2411,23 @@ fn diff_semantic_with_pruning(
 
     let paragraph_items = |document: &Document,
                            doc_sha: &Arc<str>,
-                           neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>|
+                           block_cache: &DocumentBlockCache,
+                           token_cache: &mut FxHashMap<String, u128>|
      -> Vec<AlignItem> {
         document
             .paragraphs()
             .map(|(block, paragraph)| {
-                let key = normalize_text(&paragraph.text);
+                let cached = block_cache.block_text.get(&block.id);
+                let key = cached
+                    .map(|c| c.normalized.clone())
+                    .unwrap_or_else(|| normalize_text(&paragraph.text));
                 align_item(
                     TargetKind::Paragraph,
                     doc_sha,
-                    neighborhoods,
+                    block_cache,
                     block,
                     key,
+                    cached,
                     None,
                     paragraph.text.clone(),
                     AlignMetadata {
@@ -2378,13 +2436,14 @@ fn diff_semantic_with_pruning(
                         table_index: None,
                         image_digest: None,
                     },
+                    token_cache,
                 )
             })
             .collect()
     };
     let paragraphs = {
-        let b = paragraph_items(before, &before_sha, &before_neighborhoods);
-        let a = paragraph_items(after, &after_sha, &after_neighborhoods);
+        let b = paragraph_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = paragraph_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2407,20 +2466,25 @@ fn diff_semantic_with_pruning(
         let after_tables: Vec<&TableBlock> = after.tables().map(|(_, table)| table).collect();
         let table_items = |document: &Document,
                            doc_sha: &Arc<str>,
-                           neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>|
+                           block_cache: &DocumentBlockCache,
+                           token_cache: &mut FxHashMap<String, u128>|
          -> Vec<AlignItem> {
             document
                 .tables()
                 .enumerate()
                 .map(|(table_index, (block, table))| {
                     let canonical_digest = canonical_table_digest(table);
-                    let token_text = canonical_table_token_text(table);
+                    let cached = block_cache.block_text.get(&block.id);
+                    let token_text = cached
+                        .map(|c| c.normalized.clone())
+                        .unwrap_or_else(|| canonical_table_token_text(table));
                     align_item(
                         TargetKind::Table,
                         doc_sha,
-                        neighborhoods,
+                        block_cache,
                         block,
                         token_text,
+                        cached,
                         Some(canonical_digest),
                         format!("{}x{}", table.rows, table.columns),
                         AlignMetadata {
@@ -2429,12 +2493,13 @@ fn diff_semantic_with_pruning(
                             table_index: Some(table_index),
                             image_digest: None,
                         },
+                        token_cache,
                     )
                 })
                 .collect()
         };
-        let b = table_items(before, &before_sha, &before_neighborhoods);
-        let a = table_items(after, &after_sha, &after_neighborhoods);
+        let b = table_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = table_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2454,7 +2519,8 @@ fn diff_semantic_with_pruning(
 
     let figure_items = |document: &Document,
                         doc_sha: &Arc<str>,
-                        neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>|
+                        block_cache: &DocumentBlockCache,
+                        token_cache: &mut FxHashMap<String, u128>|
      -> Vec<AlignItem> {
         document
             .figures()
@@ -2480,9 +2546,10 @@ fn diff_semantic_with_pruning(
                 align_item(
                     TargetKind::Figure,
                     doc_sha,
-                    neighborhoods,
+                    block_cache,
                     block,
                     key,
+                    None,
                     None,
                     display,
                     AlignMetadata {
@@ -2491,13 +2558,14 @@ fn diff_semantic_with_pruning(
                         table_index: None,
                         image_digest: digest.map(str::to_owned),
                     },
+                    token_cache,
                 )
             })
             .collect()
     };
     let images = {
-        let b = figure_items(before, &before_sha, &before_neighborhoods);
-        let a = figure_items(after, &after_sha, &after_neighborhoods);
+        let b = figure_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = figure_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2516,8 +2584,8 @@ fn diff_semantic_with_pruning(
     };
 
     let list_items = {
-        let b = list_item_align_items(before, &before_sha, &before_neighborhoods);
-        let a = list_item_align_items(after, &after_sha, &after_neighborhoods);
+        let b = list_item_align_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = list_item_align_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2536,8 +2604,8 @@ fn diff_semantic_with_pruning(
     };
 
     let shapes = {
-        let b = shape_align_items(before, &before_sha, &before_neighborhoods);
-        let a = shape_align_items(after, &after_sha, &after_neighborhoods);
+        let b = shape_align_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = shape_align_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2556,8 +2624,8 @@ fn diff_semantic_with_pruning(
     };
 
     let notes = {
-        let b = note_align_items(before, &before_sha, &before_neighborhoods);
-        let a = note_align_items(after, &after_sha, &after_neighborhoods);
+        let b = note_align_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = note_align_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2576,8 +2644,8 @@ fn diff_semantic_with_pruning(
     };
 
     let unknowns = {
-        let b = unknown_align_items(before, &before_sha, &before_neighborhoods);
-        let a = unknown_align_items(after, &after_sha, &after_neighborhoods);
+        let b = unknown_align_items(before, &before_sha, &before_cache, &mut token_cache);
+        let a = unknown_align_items(after, &after_sha, &after_cache, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2596,8 +2664,8 @@ fn diff_semantic_with_pruning(
     };
 
     let overlays = {
-        let b = overlay_align_items(before, &before_sha);
-        let a = overlay_align_items(after, &after_sha);
+        let b = overlay_align_items(before, &before_sha, &mut token_cache);
+        let a = overlay_align_items(after, &after_sha, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2616,8 +2684,8 @@ fn diff_semantic_with_pruning(
     };
 
     let hyperlinks = {
-        let b = hyperlink_align_items(before, &before_sha);
-        let a = hyperlink_align_items(after, &after_sha);
+        let b = hyperlink_align_items(before, &before_sha, &mut token_cache);
+        let a = hyperlink_align_items(after, &after_sha, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2636,8 +2704,8 @@ fn diff_semantic_with_pruning(
     };
 
     let comments = {
-        let b = comment_align_items(before, &before_sha);
-        let a = comment_align_items(after, &after_sha);
+        let b = comment_align_items(before, &before_sha, &mut token_cache);
+        let a = comment_align_items(after, &after_sha, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2656,8 +2724,8 @@ fn diff_semantic_with_pruning(
     };
 
     let tracked_changes = {
-        let b = tracked_change_align_items(before, &before_sha);
-        let a = tracked_change_align_items(after, &after_sha);
+        let b = tracked_change_align_items(before, &before_sha, &mut token_cache);
+        let a = tracked_change_align_items(after, &after_sha, &mut token_cache);
         diff_collection(
             &b,
             &a,
@@ -2792,12 +2860,16 @@ fn quantize_coord(value: f32) -> [u8; 8] {
 fn list_item_align_items(
     document: &Document,
     doc_sha: &Arc<str>,
-    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+    block_cache: &DocumentBlockCache,
+    token_cache: &mut FxHashMap<String, u128>,
 ) -> Vec<AlignItem> {
     document
         .list_items()
         .map(|(block, item)| {
-            let normalized_text = normalize_text(&item.text);
+            let cached = block_cache.block_text.get(&block.id);
+            let normalized_text = cached
+                .map(|c| c.normalized.clone())
+                .unwrap_or_else(|| normalize_text(&item.text));
             let marker = item.marker.as_deref().unwrap_or("");
             let ordered = match item.ordered {
                 Some(true) => "true",
@@ -2806,10 +2878,10 @@ fn list_item_align_items(
             };
             let format = item.format.as_deref().unwrap_or("");
             let pattern = item.pattern.as_deref().unwrap_or("");
-            let key = if normalized_text.is_empty() {
-                normalize_text(marker)
+            let (key, reused_cache) = if normalized_text.is_empty() {
+                (normalize_text(marker), None)
             } else {
-                normalized_text.clone()
+                (normalized_text.clone(), cached)
             };
             let level_bytes = [item.level];
             let digest = sha256_fields(
@@ -2831,9 +2903,10 @@ fn list_item_align_items(
             align_item(
                 TargetKind::ListItem,
                 doc_sha,
-                neighborhoods,
+                block_cache,
                 block,
                 key,
+                reused_cache,
                 Some(digest),
                 display,
                 AlignMetadata {
@@ -2842,6 +2915,7 @@ fn list_item_align_items(
                     table_index: None,
                     image_digest: None,
                 },
+                token_cache,
             )
         })
         .collect()
@@ -2850,7 +2924,8 @@ fn list_item_align_items(
 fn shape_align_items(
     document: &Document,
     doc_sha: &Arc<str>,
-    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+    block_cache: &DocumentBlockCache,
+    token_cache: &mut FxHashMap<String, u128>,
 ) -> Vec<AlignItem> {
     document
         .blocks
@@ -2861,11 +2936,14 @@ fn shape_align_items(
         })
         .map(|(block, shape)| {
             let raw_label = shape.label.as_deref().unwrap_or("");
-            let normalized_label = normalize_text(raw_label);
-            let key = if normalized_label.is_empty() {
-                normalize_text(&shape.shape_type)
+            let cached = block_cache.block_text.get(&block.id);
+            let normalized_label = cached
+                .map(|c| c.normalized.clone())
+                .unwrap_or_else(|| normalize_text(raw_label));
+            let (key, reused_cache) = if normalized_label.is_empty() {
+                (normalize_text(&shape.shape_type), None)
             } else {
-                normalized_label.clone()
+                (normalized_label.clone(), cached)
             };
             let page_bytes = block.page.unwrap_or(0).to_be_bytes();
             let bbox_bytes = block.bbox.map_or([0_u8; 32], |rect| {
@@ -2897,9 +2975,10 @@ fn shape_align_items(
             align_item(
                 TargetKind::Shape,
                 doc_sha,
-                neighborhoods,
+                block_cache,
                 block,
                 key,
+                reused_cache,
                 Some(digest),
                 display,
                 AlignMetadata {
@@ -2908,6 +2987,7 @@ fn shape_align_items(
                     table_index: None,
                     image_digest: None,
                 },
+                token_cache,
             )
         })
         .collect()
@@ -2916,13 +2996,17 @@ fn shape_align_items(
 fn note_align_items(
     document: &Document,
     doc_sha: &Arc<str>,
-    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+    block_cache: &DocumentBlockCache,
+    token_cache: &mut FxHashMap<String, u128>,
 ) -> Vec<AlignItem> {
     document
         .notes()
         .map(|(block, note)| {
             let kind = note_kind_label(note.kind);
-            let normalized_text = normalize_text(&note.text);
+            let cached = block_cache.block_text.get(&block.id);
+            let normalized_text = cached
+                .map(|c| c.normalized.clone())
+                .unwrap_or_else(|| normalize_text(&note.text));
             let digest = sha256_fields(
                 b"note",
                 &[
@@ -2935,9 +3019,10 @@ fn note_align_items(
             align_item(
                 TargetKind::Note,
                 doc_sha,
-                neighborhoods,
+                block_cache,
                 block,
                 normalized_text,
+                cached,
                 Some(digest),
                 display,
                 AlignMetadata {
@@ -2946,6 +3031,7 @@ fn note_align_items(
                     table_index: None,
                     image_digest: None,
                 },
+                token_cache,
             )
         })
         .collect()
@@ -2954,7 +3040,8 @@ fn note_align_items(
 fn unknown_align_items(
     document: &Document,
     doc_sha: &Arc<str>,
-    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+    block_cache: &DocumentBlockCache,
+    token_cache: &mut FxHashMap<String, u128>,
 ) -> Vec<AlignItem> {
     document
         .blocks
@@ -2965,11 +3052,14 @@ fn unknown_align_items(
         })
         .map(|(block, unknown)| {
             let details = unknown.details.as_deref().unwrap_or("");
-            let normalized_details = normalize_text(details);
-            let key = if normalized_details.is_empty() {
-                normalize_text(&unknown.raw_tag)
+            let cached = block_cache.block_text.get(&block.id);
+            let normalized_details = cached
+                .map(|c| c.normalized.clone())
+                .unwrap_or_else(|| normalize_text(details));
+            let (key, reused_cache) = if normalized_details.is_empty() {
+                (normalize_text(&unknown.raw_tag), None)
             } else {
-                normalized_details
+                (normalized_details, cached)
             };
             let digest = sha256_fields(
                 b"unknown",
@@ -2987,9 +3077,10 @@ fn unknown_align_items(
             align_item(
                 TargetKind::Unknown,
                 doc_sha,
-                neighborhoods,
+                block_cache,
                 block,
                 key,
+                reused_cache,
                 Some(digest),
                 display,
                 AlignMetadata {
@@ -2998,12 +3089,17 @@ fn unknown_align_items(
                     table_index: None,
                     image_digest: None,
                 },
+                token_cache,
             )
         })
         .collect()
 }
 
-fn overlay_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+fn overlay_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> Vec<AlignItem> {
     let mut items = Vec::new();
     for page in &document.pages {
         for overlay in &page.overlays {
@@ -3046,31 +3142,39 @@ fn overlay_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem
             } else {
                 format!("{kind} [p.{}]{meta} {}", overlay.page, overlay.text)
             };
-            items.push(align_raw_item(AlignRawItemArgs {
-                target_kind: TargetKind::Overlay,
-                document_sha256: doc_sha,
-                object_id: overlay.id.to_string(),
-                page: Some(overlay.page),
-                bbox: overlay.bbox,
-                source_path: overlay.source.path.clone(),
-                confidence: 1.0,
-                neighborhood: Neighborhood::default(),
-                normalized_key: key,
-                explicit_digest: Some(digest),
-                display,
-                metadata: AlignMetadata {
-                    style_id: None,
-                    table_shape: None,
-                    table_index: None,
-                    image_digest: None,
+            items.push(align_raw_item(
+                AlignRawItemArgs {
+                    target_kind: TargetKind::Overlay,
+                    document_sha256: doc_sha,
+                    object_id: overlay.id.to_string(),
+                    page: Some(overlay.page),
+                    bbox: overlay.bbox,
+                    source_path: overlay.source.path.clone(),
+                    confidence: 1.0,
+                    neighborhood: Neighborhood::default(),
+                    normalized_key: key,
+                    cached_text: None,
+                    explicit_digest: Some(digest),
+                    display,
+                    metadata: AlignMetadata {
+                        style_id: None,
+                        table_shape: None,
+                        table_index: None,
+                        image_digest: None,
+                    },
                 },
-            }));
+                token_cache,
+            ));
         }
     }
     items
 }
 
-fn hyperlink_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+fn hyperlink_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> Vec<AlignItem> {
     document
         .links
         .iter()
@@ -3093,30 +3197,38 @@ fn hyperlink_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignIt
             } else {
                 format!("{} -> {} (anchor: {anchor})", link.text, link.target)
             };
-            align_raw_item(AlignRawItemArgs {
-                target_kind: TargetKind::Hyperlink,
-                document_sha256: doc_sha,
-                object_id: link.id.to_string(),
-                page: link.page,
-                bbox: link.bbox,
-                source_path: link.source.path.clone(),
-                confidence: 1.0,
-                neighborhood: Neighborhood::default(),
-                normalized_key: key,
-                explicit_digest: Some(digest),
-                display,
-                metadata: AlignMetadata {
-                    style_id: None,
-                    table_shape: None,
-                    table_index: None,
-                    image_digest: None,
+            align_raw_item(
+                AlignRawItemArgs {
+                    target_kind: TargetKind::Hyperlink,
+                    document_sha256: doc_sha,
+                    object_id: link.id.to_string(),
+                    page: link.page,
+                    bbox: link.bbox,
+                    source_path: link.source.path.clone(),
+                    confidence: 1.0,
+                    neighborhood: Neighborhood::default(),
+                    normalized_key: key,
+                    cached_text: None,
+                    explicit_digest: Some(digest),
+                    display,
+                    metadata: AlignMetadata {
+                        style_id: None,
+                        table_shape: None,
+                        table_index: None,
+                        image_digest: None,
+                    },
                 },
-            })
+                token_cache,
+            )
         })
         .collect()
 }
 
-fn comment_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+fn comment_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> Vec<AlignItem> {
     document
         .comments
         .iter()
@@ -3149,30 +3261,38 @@ fn comment_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem
             } else {
                 format!("[{}] {}", meta_parts.join(" "), comment.text)
             };
-            align_raw_item(AlignRawItemArgs {
-                target_kind: TargetKind::Comment,
-                document_sha256: doc_sha,
-                object_id: comment.id.to_string(),
-                page: comment.page,
-                bbox: None,
-                source_path: comment.source.path.clone(),
-                confidence: 1.0,
-                neighborhood: Neighborhood::default(),
-                normalized_key: normalized_text,
-                explicit_digest: Some(digest),
-                display,
-                metadata: AlignMetadata {
-                    style_id: None,
-                    table_shape: None,
-                    table_index: None,
-                    image_digest: None,
+            align_raw_item(
+                AlignRawItemArgs {
+                    target_kind: TargetKind::Comment,
+                    document_sha256: doc_sha,
+                    object_id: comment.id.to_string(),
+                    page: comment.page,
+                    bbox: None,
+                    source_path: comment.source.path.clone(),
+                    confidence: 1.0,
+                    neighborhood: Neighborhood::default(),
+                    normalized_key: normalized_text,
+                    cached_text: None,
+                    explicit_digest: Some(digest),
+                    display,
+                    metadata: AlignMetadata {
+                        style_id: None,
+                        table_shape: None,
+                        table_index: None,
+                        image_digest: None,
+                    },
                 },
-            })
+                token_cache,
+            )
         })
         .collect()
 }
 
-fn tracked_change_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<AlignItem> {
+fn tracked_change_align_items(
+    document: &Document,
+    doc_sha: &Arc<str>,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> Vec<AlignItem> {
     document
         .tracked_changes
         .records
@@ -3218,25 +3338,29 @@ fn tracked_change_align_items(document: &Document, doc_sha: &Arc<str>) -> Vec<Al
             } else {
                 format!("{kind} [{}] {}", meta_parts.join(" "), record.text)
             };
-            align_raw_item(AlignRawItemArgs {
-                target_kind: TargetKind::TrackedChange,
-                document_sha256: doc_sha,
-                object_id: record.id.clone(),
-                page,
-                bbox,
-                source_path,
-                confidence: 1.0,
-                neighborhood: Neighborhood::default(),
-                normalized_key: normalized_text,
-                explicit_digest: Some(digest),
-                display,
-                metadata: AlignMetadata {
-                    style_id: None,
-                    table_shape: None,
-                    table_index: None,
-                    image_digest: None,
+            align_raw_item(
+                AlignRawItemArgs {
+                    target_kind: TargetKind::TrackedChange,
+                    document_sha256: doc_sha,
+                    object_id: record.id.clone(),
+                    page,
+                    bbox,
+                    source_path,
+                    confidence: 1.0,
+                    neighborhood: Neighborhood::default(),
+                    normalized_key: normalized_text,
+                    cached_text: None,
+                    explicit_digest: Some(digest),
+                    display,
+                    metadata: AlignMetadata {
+                        style_id: None,
+                        table_shape: None,
+                        table_index: None,
+                        image_digest: None,
+                    },
                 },
-            })
+                token_cache,
+            )
         })
         .collect()
 }
@@ -3285,12 +3409,16 @@ struct AlignRawItemArgs<'a> {
     confidence: f32,
     neighborhood: Neighborhood,
     normalized_key: String,
+    cached_text: Option<&'a Arc<CachedText>>,
     explicit_digest: Option<[u8; 32]>,
     display: String,
     metadata: AlignMetadata,
 }
 
-fn align_raw_item(args: AlignRawItemArgs<'_>) -> AlignItem {
+fn align_raw_item(
+    args: AlignRawItemArgs<'_>,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> AlignItem {
     let (content_digest, key_digest) = match args.explicit_digest {
         Some(digest) => (digest, digest),
         None => (
@@ -3298,10 +3426,15 @@ fn align_raw_item(args: AlignRawItemArgs<'_>) -> AlignItem {
                 target_kind_tag(args.target_kind),
                 args.normalized_key.as_bytes(),
             ),
-            sha256_bytes(args.normalized_key.as_bytes()),
+            args.cached_text
+                .map(|cached| cached.digest)
+                .unwrap_or_else(|| sha256_bytes(args.normalized_key.as_bytes())),
         ),
     };
-    let key_tokens = sorted_token_hashes(&args.normalized_key);
+    let key_tokens = args
+        .cached_text
+        .map(|cached| Arc::clone(&cached.tokens))
+        .unwrap_or_else(|| sorted_token_hashes_cached(&args.normalized_key, token_cache));
     AlignItem {
         target_kind: args.target_kind,
         document_sha256: Arc::clone(args.document_sha256),
@@ -3327,84 +3460,112 @@ fn align_raw_item(args: AlignRawItemArgs<'_>) -> AlignItem {
 fn align_item(
     target_kind: TargetKind,
     document_sha256: &Arc<str>,
-    neighborhoods: &BTreeMap<docsight_core::ObjectId, Neighborhood>,
+    block_cache: &DocumentBlockCache,
     block: &Block,
     normalized_key: String,
+    cached_text: Option<&Arc<CachedText>>,
     explicit_digest: Option<[u8; 32]>,
     display: String,
     metadata: AlignMetadata,
+    token_cache: &mut FxHashMap<String, u128>,
 ) -> AlignItem {
-    align_raw_item(AlignRawItemArgs {
-        target_kind,
-        document_sha256,
-        object_id: block.id.to_string(),
-        page: block.page,
-        bbox: block.bbox,
-        source_path: block.source.path.clone(),
-        confidence: block.confidence,
-        neighborhood: neighborhoods.get(&block.id).cloned().unwrap_or_default(),
-        normalized_key,
-        explicit_digest,
-        display,
-        metadata,
-    })
+    align_raw_item(
+        AlignRawItemArgs {
+            target_kind,
+            document_sha256,
+            object_id: block.id.to_string(),
+            page: block.page,
+            bbox: block.bbox,
+            source_path: block.source.path.clone(),
+            confidence: block.confidence,
+            neighborhood: block_cache
+                .neighborhoods
+                .get(&block.id)
+                .cloned()
+                .unwrap_or_default(),
+            normalized_key,
+            cached_text,
+            explicit_digest,
+            display,
+            metadata,
+        },
+        token_cache,
+    )
 }
 
-fn cached_text_from_block(block: &Block) -> Option<CachedText> {
-    let cached = match &block.content {
-        BlockContent::Paragraph(b) => cached_text(&b.text),
-        BlockContent::Heading(b) => cached_text(&b.text),
-        BlockContent::ListItem(b) => cached_text(&b.text),
-        BlockContent::Table(t) => cached_text(&canonical_table_token_text(t)),
-        BlockContent::Figure(b) => cached_text(
+fn cached_text_from_block(block: &Block, token_cache: &mut FxHashMap<String, u128>) -> CachedText {
+    match &block.content {
+        BlockContent::Paragraph(b) => cached_text_with_cache(&b.text, token_cache),
+        BlockContent::Heading(b) => cached_text_with_cache(&b.text, token_cache),
+        BlockContent::ListItem(b) => cached_text_with_cache(&b.text, token_cache),
+        BlockContent::Table(t) => {
+            cached_text_from_normalized(canonical_table_token_text(t), token_cache)
+        }
+        BlockContent::Figure(b) => cached_text_with_cache(
             b.caption
                 .as_deref()
                 .or(b.alt_text.as_deref())
                 .unwrap_or_default(),
+            token_cache,
         ),
-        BlockContent::Shape(b) => cached_text(b.label.as_deref().unwrap_or_default()),
-        BlockContent::Note(b) => cached_text(&b.text),
-        BlockContent::Unknown(b) => cached_text(b.details.as_deref().unwrap_or_default()),
-    };
-    (!cached.tokens.is_empty()).then_some(cached)
+        BlockContent::Shape(b) => {
+            cached_text_with_cache(b.label.as_deref().unwrap_or_default(), token_cache)
+        }
+        BlockContent::Note(b) => cached_text_with_cache(&b.text, token_cache),
+        BlockContent::Unknown(b) => {
+            cached_text_with_cache(b.details.as_deref().unwrap_or_default(), token_cache)
+        }
+    }
 }
 
-fn document_neighborhoods(document: &Document) -> BTreeMap<docsight_core::ObjectId, Neighborhood> {
-    let text: Vec<Option<Arc<CachedText>>> = document
-        .blocks
-        .iter()
-        .map(|block| cached_text_from_block(block).map(Arc::new))
-        .collect();
-    let mut previous = vec![None; document.blocks.len()];
+fn document_block_cache(
+    document: &Document,
+    token_cache: &mut FxHashMap<String, u128>,
+) -> DocumentBlockCache {
+    let block_count = document.blocks.len();
+    let mut all_text: Vec<Arc<CachedText>> = Vec::with_capacity(block_count);
+    let mut neighbor_text: Vec<Option<Arc<CachedText>>> = Vec::with_capacity(block_count);
+    for block in &document.blocks {
+        let cached = Arc::new(cached_text_from_block(block, token_cache));
+        if cached.tokens.is_empty() {
+            neighbor_text.push(None);
+        } else {
+            neighbor_text.push(Some(Arc::clone(&cached)));
+        }
+        all_text.push(cached);
+    }
+    let mut previous = vec![None; block_count];
     let mut last = None;
-    for (index, value) in text.iter().enumerate() {
+    for (index, value) in neighbor_text.iter().enumerate() {
         previous[index] = last.clone();
         if value.is_some() {
             last = value.clone();
         }
     }
-    let mut next = vec![None; document.blocks.len()];
+    let mut next = vec![None; block_count];
     let mut following = None;
-    for (index, value) in text.iter().enumerate().rev() {
+    for (index, value) in neighbor_text.iter().enumerate().rev() {
         next[index] = following.clone();
         if value.is_some() {
             following = value.clone();
         }
     }
-    document
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            (
-                block.id,
-                Neighborhood {
-                    previous: previous[index].clone(),
-                    next: next[index].clone(),
-                },
-            )
-        })
-        .collect()
+    let mut neighborhoods = FxHashMap::with_capacity_and_hasher(block_count, Default::default());
+    let mut block_text = FxHashMap::with_capacity_and_hasher(block_count, Default::default());
+    for (index, block) in document.blocks.iter().enumerate() {
+        neighborhoods.insert(
+            block.id,
+            Neighborhood {
+                previous: previous[index].take(),
+                next: next[index].take(),
+            },
+        );
+        block_text.insert(block.id, Arc::clone(&all_text[index]));
+    }
+    DocumentBlockCache {
+        neighborhoods,
+        block_text,
+    }
 }
 
 fn diff_evidence(
@@ -5443,12 +5604,12 @@ mod m13_lineage_tests {
         AlignItem, CandidatePruningLimits, ChangeKind, LineageStatus, MatchedPair, Neighborhood,
         PairSignals, TargetKind, align_items, ambiguous_lineage, diff_semantic,
         diff_semantic_with_pruning, moved_exact_pairs, normalize_text, sha256_bytes, sha256_tagged,
-        sorted_token_hashes, text_similarity,
+        sorted_token_hashes_cached, text_similarity,
     };
     use docsight_core::{
-        Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, IrVersion,
-        LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan, TableBlock,
-        TableCell, TrackedChanges,
+        Block, BlockContent, BlockKind, Document, DocumentFormat, DocumentMetadata, FxHashMap,
+        IrVersion, LayoutFlags, ObjectId, Page, ParagraphBlock, Rect, Section, SourceSpan,
+        TableBlock, TableCell, TrackedChanges,
     };
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -5459,7 +5620,7 @@ mod m13_lineage_tests {
 
     fn item_with(object_id: &str, source_path: &str, key: &str) -> AlignItem {
         let normalized = normalize_text(key);
-        let tokens = sorted_token_hashes(&normalized);
+        let tokens = sorted_token_hashes_cached(&normalized, &mut FxHashMap::default());
         AlignItem {
             target_kind: TargetKind::Paragraph,
             document_sha256: Arc::from("a".repeat(64)),

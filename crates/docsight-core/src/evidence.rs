@@ -189,28 +189,52 @@ struct WarningIndex<'a> {
     text_loss_objects: FxHashSet<ObjectId>,
     geometry_warning_objects: FxHashSet<ObjectId>,
     resource_loss_objects: FxHashSet<ObjectId>,
-    resource_reason_codes: FxHashSet<String>,
+    resource_reason_codes: Vec<&'a str>,
+    resource_by_page: FxHashMap<u32, SmallVec<[&'a str; 2]>>,
+    resource_by_object_no_page: FxHashMap<ObjectId, SmallVec<[&'a str; 2]>>,
+    resource_global_no_page: SmallVec<[&'a str; 2]>,
 }
 
 impl<'a> WarningIndex<'a> {
     fn new(doc: &'a Document) -> Self {
+        if doc.warnings.is_empty() {
+            return Self {
+                warnings: Vec::new(),
+                by_object: FxHashMap::default(),
+                by_page: FxHashMap::default(),
+                objectless: Vec::new(),
+                text_loss_objects: FxHashSet::default(),
+                geometry_warning_objects: FxHashSet::default(),
+                resource_loss_objects: FxHashSet::default(),
+                resource_reason_codes: Vec::new(),
+                resource_by_page: FxHashMap::default(),
+                resource_by_object_no_page: FxHashMap::default(),
+                resource_global_no_page: SmallVec::new(),
+            };
+        }
         let mut by_object: FxHashMap<ObjectId, SmallVec<[usize; 2]>> = FxHashMap::default();
         let mut by_page: FxHashMap<u32, SmallVec<[usize; 4]>> = FxHashMap::default();
         let mut objectless = Vec::new();
         let mut text_loss_objects = FxHashSet::default();
         let mut geometry_warning_objects = FxHashSet::default();
         let mut resource_loss_objects = FxHashSet::default();
-        let mut resource_reason_codes = FxHashSet::default();
+        let mut resource_reason_codes = Vec::new();
+        let mut resource_by_page: FxHashMap<u32, SmallVec<[&'a str; 2]>> = FxHashMap::default();
+        let mut resource_by_object_no_page: FxHashMap<ObjectId, SmallVec<[&'a str; 2]>> =
+            FxHashMap::default();
+        let mut resource_global_no_page: SmallVec<[&'a str; 2]> = SmallVec::new();
         for (index, warning) in doc.warnings.iter().enumerate() {
+            let code = warning.code.as_str();
+            let is_resource = RESOURCE_LOSS_CODES.contains(&code);
             if let Some(object) = warning.object {
                 by_object.entry(object).or_default().push(index);
-                if TEXT_LOSS_CODES.contains(&warning.code.as_str()) {
+                if TEXT_LOSS_CODES.contains(&code) {
                     text_loss_objects.insert(object);
                 }
-                if GEOMETRY_WARNING_CODES.contains(&warning.code.as_str()) {
+                if GEOMETRY_WARNING_CODES.contains(&code) {
                     geometry_warning_objects.insert(object);
                 }
-                if RESOURCE_LOSS_CODES.contains(&warning.code.as_str()) {
+                if is_resource {
                     resource_loss_objects.insert(object);
                 }
             } else {
@@ -219,10 +243,22 @@ impl<'a> WarningIndex<'a> {
             if let Some(page) = warning.page {
                 by_page.entry(page).or_default().push(index);
             }
-            if RESOURCE_LOSS_CODES.contains(&warning.code.as_str()) {
-                resource_reason_codes.insert(warning.code.clone());
+            if is_resource {
+                resource_reason_codes.push(code);
+                match (warning.page, warning.object) {
+                    (Some(page), _) => resource_by_page.entry(page).or_default().push(code),
+                    (None, Some(object)) => {
+                        resource_by_object_no_page
+                            .entry(object)
+                            .or_default()
+                            .push(code);
+                    }
+                    (None, None) => resource_global_no_page.push(code),
+                }
             }
         }
+        resource_reason_codes.sort_unstable();
+        resource_reason_codes.dedup();
         Self {
             warnings: doc.warnings.iter().collect(),
             by_object,
@@ -232,10 +268,13 @@ impl<'a> WarningIndex<'a> {
             geometry_warning_objects,
             resource_loss_objects,
             resource_reason_codes,
+            resource_by_page,
+            resource_by_object_no_page,
+            resource_global_no_page,
         }
     }
 
-    fn object_warnings(&self, object: ObjectId) -> impl Iterator<Item = &Diagnostic> + '_ {
+    fn object_warnings(&self, object: ObjectId) -> impl Iterator<Item = &'a Diagnostic> + '_ {
         self.by_object
             .get(&object)
             .into_iter()
@@ -244,13 +283,14 @@ impl<'a> WarningIndex<'a> {
             .map(|index| self.warnings[index])
     }
 
+    #[cfg(test)]
     fn relevant(
         &self,
         block_ids: &FxHashSet<ObjectId>,
         section_ids: &FxHashSet<ObjectId>,
         pages: &[u32],
         scope: WarningScope,
-    ) -> Vec<&Diagnostic> {
+    ) -> Vec<&'a Diagnostic> {
         if matches!(scope, WarningScope::Document) {
             return self.warnings.clone();
         }
@@ -278,6 +318,117 @@ impl<'a> WarningIndex<'a> {
             .filter_map(|index| self.warnings.get(index).copied())
             .collect()
     }
+
+    fn relevant_reason_codes(
+        &self,
+        blocks: &[&Block],
+        section_by_block: &FxHashMap<ObjectId, ObjectId>,
+        scope: WarningScope,
+    ) -> FxHashSet<&'a str> {
+        let mut reasons = FxHashSet::default();
+        if self.warnings.is_empty() {
+            return reasons;
+        }
+        match scope {
+            WarningScope::Document => {
+                for warning in &self.warnings {
+                    reasons.insert(warning.code.as_str());
+                }
+            }
+            WarningScope::Page(page) => {
+                for &index in &self.objectless {
+                    let warning = self.warnings[index];
+                    if warning.page.is_none_or(|p| p == page) {
+                        reasons.insert(warning.code.as_str());
+                    }
+                }
+                if !self.by_object.is_empty() {
+                    let has_sections = !section_by_block.is_empty();
+                    for block in blocks {
+                        if let Some(entries) = self.by_object.get(&block.id) {
+                            for &index in entries {
+                                let warning = self.warnings[index];
+                                if warning.page.is_none_or(|p| p == page) {
+                                    reasons.insert(warning.code.as_str());
+                                }
+                            }
+                        }
+                        if has_sections
+                            && let Some(section_id) = section_by_block.get(&block.id)
+                            && let Some(entries) = self.by_object.get(section_id)
+                        {
+                            for &index in entries {
+                                let warning = self.warnings[index];
+                                if warning.page.is_none_or(|p| p == page) {
+                                    reasons.insert(warning.code.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(entries) = self.by_page.get(&page) {
+                    for &index in entries {
+                        reasons.insert(self.warnings[index].code.as_str());
+                    }
+                }
+            }
+            WarningScope::Object => {
+                let mut pages: SmallVec<[u32; 4]> = blocks
+                    .iter()
+                    .flat_map(|block| block.fragments().map(|(page, _)| page))
+                    .collect();
+                pages.sort_unstable();
+                pages.dedup();
+                for &index in &self.objectless {
+                    let warning = self.warnings[index];
+                    if warning
+                        .page
+                        .is_none_or(|page| pages.binary_search(&page).is_ok())
+                    {
+                        reasons.insert(warning.code.as_str());
+                    }
+                }
+                if !self.by_object.is_empty() {
+                    let has_sections = !section_by_block.is_empty();
+                    for block in blocks {
+                        if let Some(entries) = self.by_object.get(&block.id) {
+                            for &index in entries {
+                                let warning = self.warnings[index];
+                                if warning
+                                    .page
+                                    .is_none_or(|page| pages.binary_search(&page).is_ok())
+                                {
+                                    reasons.insert(warning.code.as_str());
+                                }
+                            }
+                        }
+                        if has_sections
+                            && let Some(section_id) = section_by_block.get(&block.id)
+                            && let Some(entries) = self.by_object.get(section_id)
+                        {
+                            for &index in entries {
+                                let warning = self.warnings[index];
+                                if warning
+                                    .page
+                                    .is_none_or(|page| pages.binary_search(&page).is_ok())
+                                {
+                                    reasons.insert(warning.code.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+                for &page in &pages {
+                    if let Some(entries) = self.by_page.get(&page) {
+                        for &index in entries {
+                            reasons.insert(self.warnings[index].code.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        reasons
+    }
 }
 
 struct FidelityContext<'a> {
@@ -287,25 +438,28 @@ struct FidelityContext<'a> {
 
 impl<'a> FidelityContext<'a> {
     fn new(doc: &'a Document) -> Self {
+        let warnings = WarningIndex::new(doc);
         let mut section_by_block = FxHashMap::default();
-        if let Ok(ranges) = doc.section_block_ranges() {
+        if !warnings.by_object.is_empty()
+            && doc
+                .sections
+                .iter()
+                .any(|section| warnings.by_object.contains_key(&section.id))
+            && let Ok(ranges) = doc.section_block_ranges()
+        {
             for (section, range) in doc.sections.iter().zip(ranges) {
+                if !warnings.by_object.contains_key(&section.id) {
+                    continue;
+                }
                 for block in &doc.blocks[range] {
                     section_by_block.insert(block.id, section.id);
                 }
             }
         }
         Self {
-            warnings: WarningIndex::new(doc),
+            warnings,
             section_by_block,
         }
-    }
-
-    fn section_ids(&self, blocks: &[&Block]) -> FxHashSet<ObjectId> {
-        blocks
-            .iter()
-            .filter_map(|block| self.section_by_block.get(&block.id).copied())
-            .collect()
     }
 }
 
@@ -321,48 +475,71 @@ fn measured_fidelity_with_context(
     scope: WarningScope,
 ) -> FidelityProfile {
     let total = inputs.blocks.len();
-    let block_ids: FxHashSet<ObjectId> = inputs.blocks.iter().map(|block| block.id).collect();
-    let mut pages: SmallVec<[u32; 4]> = match scope {
-        WarningScope::Page(page) => smallvec::smallvec![page],
-        WarningScope::Object | WarningScope::Document => inputs
-            .blocks
-            .iter()
-            .flat_map(|block| block.fragments().map(|(page, _)| page))
-            .collect(),
+    let has_warnings = !context.warnings.warnings.is_empty();
+    let reasons = if has_warnings {
+        context
+            .warnings
+            .relevant_reason_codes(inputs.blocks, &context.section_by_block, scope)
+    } else {
+        FxHashSet::default()
     };
-    pages.sort_unstable();
-    pages.dedup();
-    let section_ids = context.section_ids(inputs.blocks);
-    let relevant_warnings = context
-        .warnings
-        .relevant(&block_ids, &section_ids, &pages, scope);
-    let reasons: FxHashSet<String> = relevant_warnings
-        .iter()
-        .map(|warning| warning.code.clone())
-        .collect();
-    let text_blocks_total = inputs
-        .blocks
-        .iter()
-        .filter(|block| {
-            matches!(
-                block.kind,
-                BlockKind::Paragraph | BlockKind::Heading | BlockKind::ListItem | BlockKind::Note
-            )
-        })
-        .count();
-    let text_blocks_affected = inputs
-        .blocks
-        .iter()
-        .filter(|block| {
-            matches!(
-                block.kind,
-                BlockKind::Paragraph | BlockKind::Heading | BlockKind::ListItem | BlockKind::Note
-            ) && context.warnings.text_loss_objects.contains(&block.id)
-        })
-        .count();
-    let text = if GLOBAL_TEXT_LOSS_CODES
-        .iter()
-        .any(|code| reasons.contains(*code))
+    let has_text_loss_objects = !context.warnings.text_loss_objects.is_empty();
+    let has_geometry_warning_objects = !context.warnings.geometry_warning_objects.is_empty();
+    let has_object_warnings = !context.warnings.by_object.is_empty();
+
+    let mut text_blocks_total = 0_usize;
+    let mut text_blocks_affected = 0_usize;
+    let mut unknown_blocks = 0_usize;
+    let mut confidence_sum = 0.0_f32;
+    let mut placed = 0_usize;
+    let mut geometry_affected = 0_usize;
+    let mut figures_total = 0_usize;
+    let mut placeholder_figures = 0_usize;
+
+    for block in inputs.blocks {
+        match block.kind {
+            BlockKind::Paragraph | BlockKind::Heading | BlockKind::ListItem | BlockKind::Note => {
+                text_blocks_total += 1;
+                if has_text_loss_objects && context.warnings.text_loss_objects.contains(&block.id) {
+                    text_blocks_affected += 1;
+                }
+            }
+            BlockKind::Unknown => {
+                unknown_blocks += 1;
+            }
+            BlockKind::Figure => {
+                figures_total += 1;
+                if has_object_warnings
+                    && context
+                        .warnings
+                        .object_warnings(block.id)
+                        .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
+                {
+                    placeholder_figures += 1;
+                }
+            }
+            BlockKind::Table | BlockKind::Shape => {}
+        }
+        if doc.format == DocumentFormat::Pdf && inputs.single_block_confidence.is_none() {
+            confidence_sum += block.confidence;
+        }
+        if block.page.is_some() && block.bbox.is_some() {
+            placed += 1;
+        }
+        if has_geometry_warning_objects
+            && context
+                .warnings
+                .geometry_warning_objects
+                .contains(&block.id)
+        {
+            geometry_affected += 1;
+        }
+    }
+
+    let text = if !reasons.is_empty()
+        && GLOBAL_TEXT_LOSS_CODES
+            .iter()
+            .any(|code| reasons.contains(code))
     {
         0.0
     } else if text_blocks_total == 0 {
@@ -376,12 +553,7 @@ fn measured_fidelity_with_context(
             if total == 0 {
                 1.0
             } else {
-                let unknown = inputs
-                    .blocks
-                    .iter()
-                    .filter(|block| block.kind == BlockKind::Unknown)
-                    .count();
-                1.0 - UNKNOWN_STRUCTURE_PENALTY * unknown as f32 / total as f32
+                1.0 - UNKNOWN_STRUCTURE_PENALTY * unknown_blocks as f32 / total as f32
             }
         }
         DocumentFormat::Pdf => match inputs.single_block_confidence {
@@ -390,79 +562,54 @@ fn measured_fidelity_with_context(
                 if total == 0 {
                     1.0
                 } else {
-                    let sum: f32 = inputs.blocks.iter().map(|block| block.confidence).sum();
-                    sum / total as f32
+                    confidence_sum / total as f32
                 }
             }
         },
     };
 
-    let placed = inputs
-        .blocks
-        .iter()
-        .filter(|block| block.page.is_some() && block.bbox.is_some())
-        .count();
     let placed_ratio = if total == 0 {
         1.0
     } else {
         placed as f32 / total as f32
     };
-    let geometry_affected = inputs
-        .blocks
-        .iter()
-        .filter(|block| {
-            context
-                .warnings
-                .geometry_warning_objects
-                .contains(&block.id)
-        })
-        .count();
     let geometry_exact_ratio = if total == 0 {
         1.0
     } else {
         1.0 - geometry_affected as f32 / total as f32
     };
-    let geometry = if GLOBAL_GEOMETRY_APPROXIMATION_CODES
-        .iter()
-        .any(|code| reasons.contains(*code))
+    let geometry = if !reasons.is_empty()
+        && GLOBAL_GEOMETRY_APPROXIMATION_CODES
+            .iter()
+            .any(|code| reasons.contains(code))
     {
         0.0
     } else {
         placed_ratio * geometry_exact_ratio
     };
 
-    let figures_total = inputs
-        .blocks
-        .iter()
-        .filter(|block| block.kind == BlockKind::Figure)
-        .count();
-    let placeholder_figures = inputs
-        .blocks
-        .iter()
-        .filter(|block| block.kind == BlockKind::Figure)
-        .filter(|block| {
-            context
-                .warnings
-                .object_warnings(block.id)
-                .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
-        })
-        .count();
     let placeholder_share = if figures_total == 0 {
         0.0
     } else {
         placeholder_figures as f32 / figures_total as f32
     };
-    let visual = if GLOBAL_VISUAL_UNSUPPORTED_CODES
-        .iter()
-        .any(|code| reasons.contains(*code))
+    let visual = if !reasons.is_empty()
+        && GLOBAL_VISUAL_UNSUPPORTED_CODES
+            .iter()
+            .any(|code| reasons.contains(code))
     {
         0.0
     } else {
         inputs.glyph_coverage * (1.0 - placeholder_share)
     };
 
-    let mut ordered_reasons: Vec<String> = reasons.into_iter().collect();
-    ordered_reasons.sort_unstable();
+    let ordered_reasons = if reasons.is_empty() {
+        Vec::new()
+    } else {
+        let mut codes: Vec<&str> = reasons.into_iter().collect();
+        codes.sort_unstable();
+        codes.into_iter().map(str::to_owned).collect()
+    };
     FidelityProfile {
         text,
         structure,
@@ -735,18 +882,18 @@ struct CoverageAccumulator<'a> {
     reason_codes: &'a mut FxHashSet<String>,
 }
 
-struct PageCoverageInput<'a> {
-    doc: &'a Document,
-    context: &'a FidelityContext<'a>,
+struct PageCoverageInput<'doc, 'ctx> {
+    doc: &'doc Document,
+    context: &'ctx FidelityContext<'doc>,
     page: u32,
-    page_blocks: &'a [&'a Block],
+    page_blocks: &'ctx [&'doc Block],
     glyph_coverage: f32,
     include_regions: bool,
     is_global: bool,
 }
 
 fn page_coverage(
-    input: PageCoverageInput<'_>,
+    input: PageCoverageInput<'_, '_>,
     accumulator: &mut CoverageAccumulator<'_>,
 ) -> PageCoverage {
     let PageCoverageInput {
@@ -775,42 +922,50 @@ fn page_coverage(
         },
     );
     for reason in &fidelity.reasons {
-        all_reason_codes.insert(reason.clone());
+        if !all_reason_codes.contains(reason.as_str()) {
+            all_reason_codes.insert(reason.clone());
+        }
     }
 
     let mut regions = Vec::new();
 
-    for code in GLOBAL_GEOMETRY_APPROXIMATION_CODES
-        .iter()
-        .chain(GLOBAL_VISUAL_UNSUPPORTED_CODES.iter())
-        .chain(GLOBAL_TEXT_LOSS_CODES.iter())
-    {
-        if fidelity.reasons.iter().any(|reason| reason == code) {
-            for block in page_blocks {
-                affected_ids.insert(block.id);
-            }
-            if include_regions
-                && !regions
-                    .iter()
-                    .any(|region: &CoverageRegion| region.reason_code == *code)
-            {
-                let (status, description) = global_region_kind(code);
-                regions.push(CoverageRegion {
-                    page,
-                    object_id: None,
-                    bbox: None,
-                    status,
-                    reason_code: (*code).to_owned(),
-                    description: description.to_owned(),
-                });
+    if !fidelity.reasons.is_empty() {
+        for code in GLOBAL_GEOMETRY_APPROXIMATION_CODES
+            .iter()
+            .chain(GLOBAL_VISUAL_UNSUPPORTED_CODES.iter())
+            .chain(GLOBAL_TEXT_LOSS_CODES.iter())
+        {
+            if fidelity.reasons.iter().any(|reason| reason == code) {
+                for block in page_blocks {
+                    affected_ids.insert(block.id);
+                }
+                if include_regions
+                    && !regions
+                        .iter()
+                        .any(|region: &CoverageRegion| region.reason_code == *code)
+                {
+                    let (status, description) = global_region_kind(code);
+                    regions.push(CoverageRegion {
+                        page,
+                        object_id: None,
+                        bbox: None,
+                        status,
+                        reason_code: (*code).to_owned(),
+                        description: description.to_owned(),
+                    });
+                }
             }
         }
     }
 
+    let has_object_warnings = !context.warnings.by_object.is_empty();
+    let is_pdf = doc.format == DocumentFormat::Pdf;
     for block in page_blocks {
         if block.kind == BlockKind::Unknown {
             affected_ids.insert(block.id);
-            all_reason_codes.insert("DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned());
+            if !all_reason_codes.contains("DOCX_BODY_ELEMENT_UNSUPPORTED") {
+                all_reason_codes.insert("DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned());
+            }
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
@@ -824,71 +979,79 @@ fn page_coverage(
                 });
             }
         }
-        if block.kind == BlockKind::Figure
-            && context
+        if has_object_warnings {
+            if block.kind == BlockKind::Figure
+                && context
+                    .warnings
+                    .object_warnings(block.id)
+                    .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
+            {
+                affected_ids.insert(block.id);
+                if !all_reason_codes.contains("DOCX_IMAGE_RASTER_UNAVAILABLE") {
+                    all_reason_codes.insert("DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned());
+                }
+                if include_regions {
+                    regions.push(CoverageRegion {
+                        page,
+                        object_id: Some(block.id),
+                        bbox: region_bbox(block, page, is_global),
+                        status: CoverageStatus::Unsupported,
+                        reason_code: "DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned(),
+                        description: "embedded image bytes are not rasterized; visual evidence is a placeholder box"
+                            .to_owned(),
+                    });
+                }
+            }
+            if context
                 .warnings
                 .object_warnings(block.id)
-                .any(|warning| warning.code == "DOCX_IMAGE_RASTER_UNAVAILABLE")
-        {
-            affected_ids.insert(block.id);
-            all_reason_codes.insert("DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned());
-            if include_regions {
-                regions.push(CoverageRegion {
-                    page,
-                    object_id: Some(block.id),
-                    bbox: region_bbox(block, page, is_global),
-                    status: CoverageStatus::Unsupported,
-                    reason_code: "DOCX_IMAGE_RASTER_UNAVAILABLE".to_owned(),
-                    description: "embedded image bytes are not rasterized; visual evidence is a placeholder box"
-                        .to_owned(),
-                });
+                .any(|warning| TEXT_LOSS_CODES.contains(&warning.code.as_str()))
+            {
+                affected_ids.insert(block.id);
+                if include_regions {
+                    regions.push(CoverageRegion {
+                        page,
+                        object_id: Some(block.id),
+                        bbox: region_bbox(block, page, is_global),
+                        status: CoverageStatus::Approximated,
+                        reason_code: "DOCX_RUN_ELEMENT_UNSUPPORTED".to_owned(),
+                        description:
+                            "paragraph text may be incomplete because run content was not extracted"
+                                .to_owned(),
+                    });
+                }
+            }
+            for warning in context
+                .warnings
+                .object_warnings(block.id)
+                .filter(|warning| GEOMETRY_WARNING_CODES.contains(&warning.code.as_str()))
+            {
+                affected_ids.insert(block.id);
+                if !all_reason_codes.contains(warning.code.as_str()) {
+                    all_reason_codes.insert(warning.code.clone());
+                }
+                if include_regions {
+                    regions.push(CoverageRegion {
+                        page,
+                        object_id: Some(block.id),
+                        bbox: region_bbox(block, page, is_global),
+                        status: CoverageStatus::Approximated,
+                        reason_code: warning.code.clone(),
+                        description: warning.effect.clone(),
+                    });
+                }
             }
         }
-        if context
-            .warnings
-            .object_warnings(block.id)
-            .any(|warning| TEXT_LOSS_CODES.contains(&warning.code.as_str()))
-        {
-            affected_ids.insert(block.id);
-            if include_regions {
-                regions.push(CoverageRegion {
-                    page,
-                    object_id: Some(block.id),
-                    bbox: region_bbox(block, page, is_global),
-                    status: CoverageStatus::Approximated,
-                    reason_code: "DOCX_RUN_ELEMENT_UNSUPPORTED".to_owned(),
-                    description:
-                        "paragraph text may be incomplete because run content was not extracted"
-                            .to_owned(),
-                });
-            }
-        }
-        for warning in context
-            .warnings
-            .object_warnings(block.id)
-            .filter(|warning| GEOMETRY_WARNING_CODES.contains(&warning.code.as_str()))
-        {
-            affected_ids.insert(block.id);
-            all_reason_codes.insert(warning.code.clone());
-            if include_regions {
-                regions.push(CoverageRegion {
-                    page,
-                    object_id: Some(block.id),
-                    bbox: region_bbox(block, page, is_global),
-                    status: CoverageStatus::Approximated,
-                    reason_code: warning.code.clone(),
-                    description: warning.effect.clone(),
-                });
-            }
-        }
-        if doc.format == DocumentFormat::Pdf && block.confidence < 0.95 {
+        if is_pdf && block.confidence < 0.95 {
             affected_ids.insert(block.id);
             let reason = if block.kind == BlockKind::Table {
                 "INFERRED_TABLE"
             } else {
                 "INFERRED_SEMANTICS"
             };
-            all_reason_codes.insert(reason.to_owned());
+            if !all_reason_codes.contains(reason) {
+                all_reason_codes.insert(reason.to_owned());
+            }
             if include_regions {
                 regions.push(CoverageRegion {
                     page,
@@ -905,36 +1068,50 @@ fn page_coverage(
         }
     }
 
-    let text_reasons = metric_reason_codes(&fidelity, TEXT_LOSS_CODES);
+    let text_reasons = if fidelity.reasons.is_empty() {
+        Vec::new()
+    } else {
+        metric_reason_codes(&fidelity, TEXT_LOSS_CODES)
+    };
     let structure_unsupported = !page_blocks.is_empty()
         && page_blocks
             .iter()
             .all(|block| block.kind == BlockKind::Unknown);
-    let geometry_reasons = metric_reason_codes(
-        &fidelity,
-        &[
-            "DOCX_BLOCK_TALLER_THAN_PAGE",
-            "DOCX_WIDOW_CONTROL_RELAXED",
-            "DOCX_SECTION_DEFAULTED",
-            "DOCX_SECTION_GEOMETRY_DEFAULTED",
-            "DOCX_SHAPE_VISUAL_OMITTED",
-        ],
-    );
-    let visual_reasons = metric_reason_codes(
-        &fidelity,
-        &[
-            "PDF_FONT_OUTLINE_MISSING",
-            "DOCX_IMAGE_RASTER_UNAVAILABLE",
-            "DOCX_HEADER_FOOTER_UNRESOLVED",
-            "DOCX_SHAPE_VISUAL_OMITTED",
-        ],
-    );
-    let geometry_unsupported = GLOBAL_GEOMETRY_APPROXIMATION_CODES
-        .iter()
-        .any(|code| fidelity.reasons.iter().any(|reason| reason == code));
-    let visual_unsupported = GLOBAL_VISUAL_UNSUPPORTED_CODES
-        .iter()
-        .any(|code| fidelity.reasons.iter().any(|reason| reason == code));
+    let geometry_reasons = if fidelity.reasons.is_empty() {
+        Vec::new()
+    } else {
+        metric_reason_codes(
+            &fidelity,
+            &[
+                "DOCX_BLOCK_TALLER_THAN_PAGE",
+                "DOCX_WIDOW_CONTROL_RELAXED",
+                "DOCX_SECTION_DEFAULTED",
+                "DOCX_SECTION_GEOMETRY_DEFAULTED",
+                "DOCX_SHAPE_VISUAL_OMITTED",
+            ],
+        )
+    };
+    let visual_reasons = if fidelity.reasons.is_empty() {
+        Vec::new()
+    } else {
+        metric_reason_codes(
+            &fidelity,
+            &[
+                "PDF_FONT_OUTLINE_MISSING",
+                "DOCX_IMAGE_RASTER_UNAVAILABLE",
+                "DOCX_HEADER_FOOTER_UNRESOLVED",
+                "DOCX_SHAPE_VISUAL_OMITTED",
+            ],
+        )
+    };
+    let geometry_unsupported = !fidelity.reasons.is_empty()
+        && GLOBAL_GEOMETRY_APPROXIMATION_CODES
+            .iter()
+            .any(|code| fidelity.reasons.iter().any(|reason| reason == code));
+    let visual_unsupported = !fidelity.reasons.is_empty()
+        && GLOBAL_VISUAL_UNSUPPORTED_CODES
+            .iter()
+            .any(|code| fidelity.reasons.iter().any(|reason| reason == code));
 
     PageCoverage {
         page,
@@ -980,50 +1157,29 @@ fn resource_coverage(
     is_global: bool,
 ) -> CoverageMetric {
     let lost_objects = &context.warnings.resource_loss_objects;
+    let has_lost_objects = !lost_objects.is_empty();
     let mut total = 0usize;
     let mut lost = 0usize;
 
-    for block in page_blocks
-        .iter()
-        .filter(|block| block.kind == BlockKind::Figure)
-    {
-        total += 1;
-        if lost_objects.contains(&block.id) {
-            lost += 1;
+    for block in page_blocks {
+        if block.kind == BlockKind::Figure {
+            total += 1;
+            if has_lost_objects && lost_objects.contains(&block.id) {
+                lost += 1;
+            }
         }
     }
 
     if is_global {
         for resource in &doc.resources {
             total += 1;
-            if lost_objects.contains(&resource.id) || resource.content_sha256.is_none() {
+            if (has_lost_objects && lost_objects.contains(&resource.id))
+                || resource.content_sha256.is_none()
+            {
                 lost += 1;
             }
         }
     }
-
-    let mut reasons: Vec<String> = if is_global {
-        context
-            .warnings
-            .resource_reason_codes
-            .iter()
-            .cloned()
-            .collect()
-    } else {
-        doc.warnings
-            .iter()
-            .filter(|warning| RESOURCE_LOSS_CODES.contains(&warning.code.as_str()))
-            .filter(|warning| match (warning.page, warning.object.as_ref()) {
-                (Some(affected_page), _) => affected_page == page,
-                (None, Some(object)) => page_blocks.iter().any(|block| &block.id == object),
-                (None, None) => true,
-            })
-            .map(|warning| warning.code.clone())
-            .collect::<FxHashSet<_>>()
-            .into_iter()
-            .collect()
-    };
-    reasons.sort_unstable();
 
     if total == 0 {
         return CoverageMetric {
@@ -1032,6 +1188,38 @@ fn resource_coverage(
             reason_codes: Vec::new(),
         };
     }
+
+    let reasons: Vec<String> = if context.warnings.resource_reason_codes.is_empty() {
+        Vec::new()
+    } else if is_global {
+        context
+            .warnings
+            .resource_reason_codes
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let mut codes: SmallVec<[&str; 4]> = SmallVec::new();
+        if let Some(page_codes) = context.warnings.resource_by_page.get(&page) {
+            codes.extend(page_codes.iter().copied());
+        }
+        if !context.warnings.resource_global_no_page.is_empty() {
+            codes.extend(context.warnings.resource_global_no_page.iter().copied());
+        }
+        if !context.warnings.resource_by_object_no_page.is_empty() {
+            for block in page_blocks {
+                if let Some(obj_codes) = context.warnings.resource_by_object_no_page.get(&block.id)
+                {
+                    codes.extend(obj_codes.iter().copied());
+                }
+            }
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        codes.into_iter().map(str::to_owned).collect()
+    };
+
     let score = 1.0 - lost as f32 / total as f32;
     coverage_metric(
         score,
@@ -1067,20 +1255,6 @@ pub fn compute_coverage(
     include_regions: bool,
     glyph_coverage: f32,
 ) -> Result<CoverageReport, DocsightError> {
-    let mut affected_ids = FxHashSet::default();
-    let mut all_reason_codes = FxHashSet::default();
-    let context = FidelityContext::new(doc);
-    let mut blocks_by_page: FxHashMap<u32, Vec<&Block>> = FxHashMap::default();
-    for block in &doc.blocks {
-        let mut occupied: SmallVec<[u32; 4]> = SmallVec::new();
-        for (page, _) in block.fragments() {
-            if !occupied.contains(&page) {
-                occupied.push(page);
-                blocks_by_page.entry(page).or_default().push(block);
-            }
-        }
-    }
-
     if page_filter == Some(0) {
         return Err(DocsightError::InvalidArgument {
             message: "page numbers are 1-based".to_owned(),
@@ -1094,23 +1268,23 @@ pub fn compute_coverage(
         });
     }
 
-    let pages_to_process: Vec<u32> = match page_filter {
-        Some(page) => vec![page],
-        None => doc.pages.iter().map(|page| page.number).collect(),
-    };
+    let mut affected_ids = FxHashSet::default();
+    let mut all_reason_codes = FxHashSet::default();
+    let context = FidelityContext::new(doc);
 
-    let mut page_coverages = Vec::with_capacity(pages_to_process.len());
-    for page in pages_to_process {
-        let page_blocks = blocks_by_page
-            .get(&page)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        page_coverages.push(page_coverage(
+    let page_coverages = if let Some(page) = page_filter {
+        let mut page_blocks: Vec<&Block> = Vec::new();
+        for block in &doc.blocks {
+            if block.occupies_page(page) {
+                page_blocks.push(block);
+            }
+        }
+        vec![page_coverage(
             PageCoverageInput {
                 doc,
                 context: &context,
                 page,
-                page_blocks,
+                page_blocks: &page_blocks,
                 glyph_coverage,
                 include_regions,
                 is_global: false,
@@ -1119,8 +1293,116 @@ pub fn compute_coverage(
                 affected_ids: &mut affected_ids,
                 reason_codes: &mut all_reason_codes,
             },
-        ));
-    }
+        )]
+    } else {
+        let page_count = doc.pages.len();
+        let dense_pages = doc
+            .pages
+            .iter()
+            .enumerate()
+            .all(|(idx, p)| p.number as usize == idx + 1);
+        let page_to_slot = if dense_pages {
+            FxHashMap::default()
+        } else {
+            let mut map = FxHashMap::with_capacity_and_hasher(page_count, Default::default());
+            for (idx, p) in doc.pages.iter().enumerate() {
+                map.insert(p.number, idx);
+            }
+            map
+        };
+        let slot_of = |page: u32| -> Option<usize> {
+            if dense_pages {
+                let idx = page.checked_sub(1)? as usize;
+                (idx < page_count).then_some(idx)
+            } else {
+                page_to_slot.get(&page).copied()
+            }
+        };
+
+        let mut counts = vec![0_usize; page_count];
+        let mut total_entries = 0_usize;
+        for block in &doc.blocks {
+            if block.continuations.is_empty() {
+                if let Some(page) = block.page
+                    && block.bbox.is_some()
+                    && let Some(slot) = slot_of(page)
+                {
+                    counts[slot] += 1;
+                    total_entries += 1;
+                }
+            } else {
+                let mut occupied: SmallVec<[u32; 4]> = SmallVec::new();
+                for (page, _) in block.fragments() {
+                    if !occupied.contains(&page) {
+                        occupied.push(page);
+                        if let Some(slot) = slot_of(page) {
+                            counts[slot] += 1;
+                            total_entries += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(page_count + 1);
+        let mut running = 0_usize;
+        offsets.push(0);
+        for &count in &counts {
+            running += count;
+            offsets.push(running);
+        }
+
+        let flat_blocks: Vec<&Block> = if total_entries == 0 {
+            Vec::new()
+        } else {
+            let mut buf = vec![&doc.blocks[0]; total_entries];
+            let mut cursors = offsets[..page_count].to_vec();
+            for block in &doc.blocks {
+                if block.continuations.is_empty() {
+                    if let Some(page) = block.page
+                        && block.bbox.is_some()
+                        && let Some(slot) = slot_of(page)
+                    {
+                        buf[cursors[slot]] = block;
+                        cursors[slot] += 1;
+                    }
+                } else {
+                    let mut occupied: SmallVec<[u32; 4]> = SmallVec::new();
+                    for (page, _) in block.fragments() {
+                        if !occupied.contains(&page) {
+                            occupied.push(page);
+                            if let Some(slot) = slot_of(page) {
+                                buf[cursors[slot]] = block;
+                                cursors[slot] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        };
+
+        let mut coverages = Vec::with_capacity(page_count);
+        for (slot, page_info) in doc.pages.iter().enumerate() {
+            let page_blocks = &flat_blocks[offsets[slot]..offsets[slot + 1]];
+            coverages.push(page_coverage(
+                PageCoverageInput {
+                    doc,
+                    context: &context,
+                    page: page_info.number,
+                    page_blocks,
+                    glyph_coverage,
+                    include_regions,
+                    is_global: false,
+                },
+                &mut CoverageAccumulator {
+                    affected_ids: &mut affected_ids,
+                    reason_codes: &mut all_reason_codes,
+                },
+            ));
+        }
+        coverages
+    };
 
     let all_blocks: Vec<&Block> = doc.blocks.iter().collect();
     let global = page_coverage(
