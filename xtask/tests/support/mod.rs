@@ -810,3 +810,28 @@ pub fn installed_version(binary: &Path) -> String {
         .map(|(version, _)| version.to_owned())
         .unwrap_or_default()
 }
+
+fn parsed_workspace_version() -> TestResult<(u64, u64, u64)> {
+    let core = workspace_version()
+        .split_once('-')
+        .map_or(workspace_version(), |(core, _)| core);
+    let mut parts = core.split('.');
+    let major = parts.next().ok_or("major version")?.parse::<u64>()?;
+    let minor = parts.next().ok_or("minor version")?.parse::<u64>()?;
+    let patch = parts.next().ok_or("patch version")?.parse::<u64>()?;
+    Ok((major, minor, patch))
+}
+
+pub fn next_patch_version() -> TestResult<String> {
+    let (major, minor, patch) = parsed_workspace_version()?;
+    Ok(format!("{major}.{minor}.{}", patch + 1))
+}
+
+pub fn next_breaking_version() -> TestResult<String> {
+    let (major, minor, _) = parsed_workspace_version()?;
+    if major == 0 {
+        Ok(format!("0.{}.0", minor + 1))
+    } else {
+        Ok(format!("{}.0.0", major + 1))
+    }
+}

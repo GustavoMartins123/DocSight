@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.0 - 2026-12-27
+
+### Added
+
+- Interactive CLI update prompt and built-in update command with verified downloads.
+- Batch execution for running multiple operations in a single session.
+- Environment diagnostics and layout explanations for DOCX documents.
+- SVG page export and visual layout overlays.
+- Expanded spatial search with boolean operators, regular expressions, table cell coordinates, hyperlinks, and captions.
+- Highlighted changed regions in visual comparisons and semantic comparison for lists, shapes, notes, hyperlinks, comments, overlays, and tracked changes.
+- Watermark detection for DOCX and PDF documents.
+- Support for PDF transparency masks, blend modes, gradients, patterns, inline images, and color profiles.
+- Support for PDF 2.0 files, tagged structure, rotated and cropped pages, hybrid scan detection, additional embedded font formats, and custom font directories.
+- Support for DOCX multi-column layouts, floating images, headers and footers, footnotes and endnotes, comments, tracked changes, cross-references, bookmarks, right-to-left text, and large archives.
+- Optional encrypted cache and caching for renders, crops, proofs, and comparisons.
+- Inline cropped image responses and configurable warning output.
+- Optional resource limits for memory, execution time, output size, pages, and image dimensions.
+
+### Changed
+
+- Consolidated distribution into a single executable.
+- Reduced memory usage on large documents through streaming and on-demand loading instead of fixed limits.
+- Updated the document schema and removed deprecated legacy schemas.
+- Improved performance across font loading, rendering, table detection, search, comparison, and repeated sessions.
+
+### Fixed
+
+- Fixed missing diagnostics in tool responses and DOCX table cells.
+- Fixed decryption for modern encrypted PDFs and tightened validation of malformed streams and images.
+- Fixed color handling inside transparent PDF groups and malformed PDF structures.
+- Strengthened archive validation against malformed packages, unsafe paths, and unsafe XML input.
+- Hardened sandbox isolation and safe file output.
+
 ## 0.0.1 - 2026-12-15
 
 - Add the bounded `contact-sheet` command for deterministic, labeled PNG indexes over explicitly selected DOCX or PDF pages, with page-count and pixel limits, fail-closed rendering and agent metadata.

@@ -951,7 +951,8 @@ fn lifecycle_receipts_satisfy_their_contract() -> TestResult {
     let schema = evidence_schema()?;
     let fixture = Fixture::new()?;
     let previous = fixture.package(native_target()?, "dist")?;
-    let candidate = relabel(&previous, "0.0.2")?;
+    let next_patch = next_patch_version()?;
+    let candidate = relabel(&previous, &next_patch)?;
     for commands in [vec!["inspect", "find"], vec!["inspect"]] {
         let mut calls = 0;
         let mut runner = Callback(
