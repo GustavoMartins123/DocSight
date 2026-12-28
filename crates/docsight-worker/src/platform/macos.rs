@@ -113,8 +113,13 @@ pub(super) fn physical_footprint_for_pid(pid: u32) -> Result<u64, DocsightError>
     let raw_pid = i32::try_from(pid)
         .map_err(|_| sandbox_failure("process identifier exceeds platform range"))?;
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    let mut buffer = &mut info as *mut libc::rusage_info_v4 as libc::rusage_info_t;
-    let status = unsafe { libc::proc_pid_rusage(raw_pid, libc::RUSAGE_INFO_V4, &mut buffer) };
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            raw_pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+        )
+    };
     if status != 0 {
         return Err(sandbox_failure(format!(
             "failed to measure the sandboxed worker memory footprint: {}",
@@ -362,6 +367,14 @@ mod tests {
             .find("\n)\n")
             .ok_or_else(|| format!("unterminated profile section {header}"))?;
         Ok(&body[..end])
+    }
+
+    #[test]
+    fn physical_footprint_reports_nonzero_bytes_for_current_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let footprint = super::physical_footprint()?;
+        assert!(footprint > 0);
+        Ok(())
     }
 
     #[test]
