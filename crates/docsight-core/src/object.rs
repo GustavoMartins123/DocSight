@@ -259,22 +259,31 @@ fn find_in_block<'a>(
             container: top_level,
         }));
     }
-    let BlockContent::Table(table) = &block.content else {
-        return Ok(None);
-    };
     let anchor = top_level.unwrap_or(block);
-    for cell in &table.cells {
-        if cell.id.as_str() == id {
-            return Ok(Some(DocumentObject::TableCell {
-                table: anchor,
-                cell,
-            }));
-        }
-        for nested in &cell.blocks {
-            if let Some(found) = find_in_block(nested, Some(anchor), id, depth + 1)? {
-                return Ok(Some(found));
+    match &block.content {
+        BlockContent::Table(table) => {
+            for cell in &table.cells {
+                if cell.id.as_str() == id {
+                    return Ok(Some(DocumentObject::TableCell {
+                        table: anchor,
+                        cell,
+                    }));
+                }
+                for nested in &cell.blocks {
+                    if let Some(found) = find_in_block(nested, Some(anchor), id, depth + 1)? {
+                        return Ok(Some(found));
+                    }
+                }
             }
         }
+        BlockContent::Shape(shape) => {
+            for nested in &shape.blocks {
+                if let Some(found) = find_in_block(nested, Some(anchor), id, depth + 1)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        _ => {}
     }
     Ok(None)
 }
@@ -291,13 +300,21 @@ fn collect_block_ids<'a>(
         });
     }
     ids.push(&block.id);
-    if let BlockContent::Table(table) = &block.content {
-        for cell in &table.cells {
-            ids.push(&cell.id);
-            for nested in &cell.blocks {
+    match &block.content {
+        BlockContent::Table(table) => {
+            for cell in &table.cells {
+                ids.push(&cell.id);
+                for nested in &cell.blocks {
+                    collect_block_ids(nested, ids, depth + 1)?;
+                }
+            }
+        }
+        BlockContent::Shape(shape) => {
+            for nested in &shape.blocks {
                 collect_block_ids(nested, ids, depth + 1)?;
             }
         }
+        _ => {}
     }
     Ok(())
 }

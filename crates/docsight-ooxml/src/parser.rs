@@ -30,9 +30,13 @@ const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relati
 const VML_NS: &str = "urn:schemas-microsoft-com:vml";
 const O_NS: &str = "urn:schemas-microsoft-com:office:office";
 const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const PIC_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 const WP_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const WPS_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 pub const MAX_STYLE_DEPTH: usize = 64;
 pub const MAX_TABLE_DEPTH: usize = 32;
+pub const MAX_TEXTBOX_DEPTH: usize = 8;
 
 const TWIPS_ROUNDING_TOLERANCE: f64 = 0.001;
 const TWIPS_MEASURES: [(&str, &[&str]); 4] = [
@@ -70,6 +74,7 @@ const KNOWN_PARAGRAPH_CHILDREN: &[&str] = &[
     "oMath",
     "oMathPara",
     "customXml",
+    "AlternateContent",
 ];
 
 const KNOWN_RUN_CHILDREN: &[&str] = &[
@@ -81,6 +86,7 @@ const KNOWN_RUN_CHILDREN: &[&str] = &[
     "cr",
     "drawing",
     "pict",
+    "AlternateContent",
     "footnoteReference",
     "endnoteReference",
     "commentReference",
@@ -228,6 +234,31 @@ struct NumberingProperties {
     level: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TableRowStylePatch {
+    is_header: Option<bool>,
+    cant_split: Option<bool>,
+    row_height: Option<RowHeight>,
+}
+
+impl TableRowStylePatch {
+    fn is_empty(&self) -> bool {
+        self.is_header.is_none() && self.cant_split.is_none() && self.row_height.is_none()
+    }
+
+    fn merge(&mut self, source: Self) {
+        if source.is_header.is_some() {
+            self.is_header = source.is_header;
+        }
+        if source.cant_split.is_some() {
+            self.cant_split = source.cant_split;
+        }
+        if source.row_height.is_some() {
+            self.row_height = source.row_height;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct StyleDefinition {
     name: Option<String>,
@@ -239,7 +270,9 @@ struct StyleDefinition {
     layout_flags: StyleLayoutFlags,
     tc_patch: Option<CellFormatPatch>,
     tbl_patch: Option<CellFormatPatch>,
+    tr_patch: TableRowStylePatch,
     tbl_style_prs: BTreeMap<String, CellFormatPatch>,
+    tbl_style_tr_prs: BTreeMap<String, TableRowStylePatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -250,9 +283,11 @@ struct ResolvedStyle {
     layout_flags: StyleLayoutFlags,
     run_format: RunFormat,
     heading_level: Option<u8>,
-    numbering: Option<NumberingProperties>,
+    own_numbering: Option<NumberingProperties>,
     cell_format_chain: Vec<CellFormatPatch>,
+    tr_patch: TableRowStylePatch,
     tbl_style_prs: BTreeMap<String, CellFormatPatch>,
+    tbl_style_tr_prs: BTreeMap<String, TableRowStylePatch>,
 }
 
 #[derive(Default)]
@@ -307,6 +342,8 @@ struct NumberingLevel {
     pattern: Option<String>,
     start: u32,
     restart_level: Option<u8>,
+    p_style: Option<String>,
+    is_lgl: bool,
     format_properties: RunFormat,
     paragraph_format: ParagraphFormat,
 }
@@ -315,6 +352,7 @@ struct NumberingLevel {
 struct NumberingDefinitions {
     numbers: BTreeMap<String, String>,
     levels: BTreeMap<(String, u8), Arc<NumberingLevel>>,
+    style_links: BTreeMap<String, (String, u8)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1465,21 +1503,108 @@ struct DrawingFacts {
     alt_text: Option<String>,
     embed: Option<String>,
     shape_type: Option<String>,
+    is_wsp: bool,
+    has_cust_geom: bool,
+    has_txbx: bool,
+    has_rotation: bool,
+    has_unsupported_effect: bool,
     width: Option<String>,
     height: Option<String>,
+    fill_argb: Option<u32>,
+    no_fill: bool,
+    stroke_argb: Option<u32>,
+    stroke_width_pt: Option<f32>,
+    stroke_no_fill: bool,
+    has_ln: bool,
+    round_adj_ratio: Option<f32>,
     is_anchor: bool,
     horizontal_from: Option<String>,
     vertical_from: Option<String>,
     offset_x_raw: Option<String>,
     offset_y_raw: Option<String>,
     wrap: Option<FloatingWrap>,
+    textbox_blocks: Vec<Block>,
+    textbox_warnings: Vec<Diagnostic>,
 }
 
 impl DrawingFacts {
-    fn observe(&mut self, el: &StartElement) {
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        el: &StartElement,
+        in_sp_pr: bool,
+        in_ln: bool,
+        in_solid_fill: bool,
+        in_av_lst: bool,
+        in_effect_lst: bool,
+        in_color: bool,
+        theme: &Theme,
+    ) -> Result<(), DocsightError> {
+        if in_effect_lst {
+            self.has_unsupported_effect = true;
+            return Ok(());
+        }
+        if in_color {
+            if el.name.local == "alpha" {
+                if let Some(raw) = el.attr_local("val")
+                    && let Ok(val) = raw.trim().parse::<u32>()
+                    && val <= 100_000
+                {
+                    let alpha = ((u64::from(val) * 255 + 50_000) / 100_000) as u32;
+                    let slot = if in_ln {
+                        &mut self.stroke_argb
+                    } else {
+                        &mut self.fill_argb
+                    };
+                    if let Some(argb) = slot.as_mut() {
+                        *argb = (*argb & 0x00FF_FFFF) | (alpha << 24);
+                    } else {
+                        self.has_unsupported_effect = true;
+                    }
+                } else {
+                    self.has_unsupported_effect = true;
+                }
+            } else {
+                self.has_unsupported_effect = true;
+            }
+            return Ok(());
+        }
         match el.name.local.as_str() {
             "anchor" => {
                 self.is_anchor = true;
+            }
+            "wsp" if el.name.namespace.as_deref() == Some(WPS_NS) => {
+                self.is_wsp = true;
+            }
+            "txbx" if el.name.namespace.as_deref() == Some(WPS_NS) => {
+                self.has_txbx = true;
+            }
+            "custGeom" if el.name.namespace.as_deref() == Some(A_NS) => {
+                self.has_cust_geom = true;
+            }
+            "xfrm" if in_sp_pr => {
+                if let Some(rot) = el.attr_local("rot") {
+                    let non_zero = rot
+                        .trim()
+                        .parse::<i64>()
+                        .map(|v| v % 21_600_000 != 0)
+                        .unwrap_or(true);
+                    if non_zero {
+                        self.has_rotation = true;
+                    }
+                }
+                if matches!(
+                    el.attr_local("flipH").map(str::trim),
+                    Some("1") | Some("true") | Some("TRUE")
+                ) || matches!(
+                    el.attr_local("flipV").map(str::trim),
+                    Some("1") | Some("true") | Some("TRUE")
+                ) {
+                    self.has_rotation = true;
+                }
+            }
+            "effectDag" | "gradFill" | "pattFill" | "blipFill" if in_sp_pr && !in_ln => {
+                self.has_unsupported_effect = true;
             }
             "positionH" => {
                 self.horizontal_from = el.attr_local("relativeFrom").map(str::to_owned);
@@ -1505,12 +1630,108 @@ impl DrawingFacts {
             "prstGeom" if self.shape_type.is_none() => {
                 self.shape_type = el.attr_local("prst").map(str::to_owned);
             }
+            "gd" if in_av_lst && self.round_adj_ratio.is_none() => {
+                if el.attr_local("name") == Some("adj")
+                    && let Some(fmla) = el.attr_local("fmla")
+                    && let Some(raw) = fmla.trim().strip_prefix("val ")
+                    && let Ok(val) = raw.trim().parse::<f32>()
+                    && val.is_finite()
+                {
+                    self.round_adj_ratio = Some((val / 100_000.0).clamp(0.0, 0.5));
+                }
+            }
+            "extent" if self.width.is_none() && self.height.is_none() => {
+                self.width = el.attr_local("cx").map(str::to_owned);
+                self.height = el.attr_local("cy").map(str::to_owned);
+            }
+            "ext" if in_sp_pr && self.width.is_none() && self.height.is_none() => {
+                self.width = el.attr_local("cx").map(str::to_owned);
+                self.height = el.attr_local("cy").map(str::to_owned);
+            }
+            "ln" if in_sp_pr => {
+                self.has_ln = true;
+                if let Some(w) = el.attr_local("w") {
+                    let pt = emu_non_negative_to_points(w, "shape stroke width")?;
+                    self.stroke_width_pt = Some(pt);
+                }
+            }
+            "noFill" if in_sp_pr => {
+                if in_ln {
+                    self.stroke_no_fill = true;
+                    self.stroke_argb = None;
+                } else {
+                    self.no_fill = true;
+                    self.fill_argb = None;
+                }
+            }
+            "srgbClr" if in_sp_pr && in_solid_fill => {
+                if let Some(val) = el.attr_local("val") {
+                    let argb = parse_argb(val)?;
+                    if in_ln {
+                        self.stroke_argb = Some(argb);
+                    } else {
+                        self.fill_argb = Some(argb);
+                    }
+                }
+            }
+            "schemeClr" if in_sp_pr && in_solid_fill => {
+                if let Some(slot) = el.attr_local("val")
+                    && let Some(argb) = theme.resolve_color(slot, None, None)
+                {
+                    if in_ln {
+                        self.stroke_argb = Some(argb);
+                    } else {
+                        self.fill_argb = Some(argb);
+                    }
+                } else {
+                    self.has_unsupported_effect = true;
+                }
+            }
+            "sysClr" | "scrgbClr" | "hslClr" | "prstClr" if in_sp_pr && in_solid_fill => {
+                self.has_unsupported_effect = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn observe_header_figure(&mut self, el: &StartElement) {
+        match el.name.local.as_str() {
+            "anchor" => {
+                self.is_anchor = true;
+            }
+            "positionH" => {
+                self.horizontal_from = el.attr_local("relativeFrom").map(str::to_owned);
+            }
+            "positionV" => {
+                self.vertical_from = el.attr_local("relativeFrom").map(str::to_owned);
+            }
+            "wrapNone" => self.wrap = Some(FloatingWrap::None),
+            "wrapSquare" => self.wrap = Some(FloatingWrap::Square),
+            "wrapTight" => self.wrap = Some(FloatingWrap::Tight),
+            "wrapThrough" => self.wrap = Some(FloatingWrap::Through),
+            "wrapTopAndBottom" => self.wrap = Some(FloatingWrap::TopAndBottom),
+            "docPr" if self.alt_text.is_none() => {
+                self.alt_text = el
+                    .attr_local("descr")
+                    .or_else(|| el.attr_local("title"))
+                    .or_else(|| el.attr_local("name"))
+                    .map(str::to_owned);
+            }
+            "blip" if self.embed.is_none() => {
+                self.embed = el.attr(R_NS, "embed").map(str::to_owned);
+            }
             "extent" if self.width.is_none() && self.height.is_none() => {
                 self.width = el.attr_local("cx").map(str::to_owned);
                 self.height = el.attr_local("cy").map(str::to_owned);
             }
             _ => {}
         }
+    }
+
+    fn is_shape(&self) -> bool {
+        self.embed.is_none()
+            && (self.is_wsp || self.shape_type.is_some() || self.has_cust_geom || self.has_txbx)
     }
 
     fn floating_anchor(&self) -> Result<Option<FloatingAnchor>, DocsightError> {
@@ -1535,6 +1756,50 @@ impl DrawingFacts {
     }
 }
 
+fn rewrite_shape_textbox_blocks(
+    blocks: &mut [Block],
+    shape_id: ObjectId,
+    shape_path: &str,
+    source: &DocumentSource,
+    warnings: &mut [Diagnostic],
+) -> Result<(), DocsightError> {
+    let mut id_map = BTreeMap::new();
+    for (index, block) in blocks.iter_mut().enumerate() {
+        let original = block.id;
+        let prefix = match block.kind {
+            BlockKind::Heading => "h",
+            BlockKind::ListItem => "li",
+            BlockKind::Table => "tbl",
+            BlockKind::Figure => "fig",
+            BlockKind::Shape => "shape",
+            BlockKind::Note => "note",
+            BlockKind::Unknown => "unk",
+            BlockKind::Paragraph => "p",
+        };
+        let new_path = format!("{shape_path}/txbx/{prefix}[{}]", index + 1);
+        let new_id = source.object_id(prefix, &new_path)?;
+        block.id = new_id;
+        block.source = SourceSpan::new(new_path.clone());
+        for run in &mut block.inline_runs {
+            run.source = SourceSpan::new(new_path.clone());
+        }
+        id_map.insert(original, new_id);
+    }
+    for warning in warnings {
+        match warning.object {
+            Some(object) => {
+                if let Some(mapped) = id_map.get(&object).copied() {
+                    warning.object = Some(mapped);
+                }
+            }
+            None => {
+                warning.object = Some(shape_id);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finalize_figures(
     drawings: Vec<DrawingFacts>,
     body_ctx: &mut BodyContext<'_>,
@@ -1542,7 +1807,7 @@ fn finalize_figures(
 ) -> Result<Vec<Block>, DocsightError> {
     let mut figures = Vec::with_capacity(drawings.len());
     let doc_prefix = format!("/{}", body_ctx.document_path);
-    for facts in drawings {
+    for mut facts in drawings {
         body_ctx.figure_index = body_ctx
             .figure_index
             .checked_add(1)
@@ -1552,22 +1817,120 @@ fn finalize_figures(
         let mut width_pt = None;
         let mut height_pt = None;
         let floating = facts.floating_anchor()?;
-        let alt_text = facts.alt_text;
+        let alt_text = facts.alt_text.clone();
         let mut resource_id = None;
-        let embedded_image = facts.embed.is_some();
 
-        if !embedded_image && facts.shape_type.as_deref() == Some("line") {
+        if facts.is_shape() {
             let source_path = format!("{doc_prefix}::shape[{figure_index}]");
             let shape_id = body_ctx.source.object_id("shape", &source_path)?;
-            body_ctx.warnings.push(Diagnostic {
-                code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
-                severity: DiagnosticSeverity::Warning,
-                message: format!("DrawingML line {shape_id} is preserved without visual projection"),
-                effect: "the line's floating position, extent, stroke, and pixels are not reproduced; its structural identity remains available as a shape".to_owned(),
-                object: Some(shape_id),
-                page: None,
-                occurrences: None,
-            });
+            let raw_shape_type = if facts.has_cust_geom {
+                "custom".to_owned()
+            } else if let Some(prst) = facts.shape_type.clone() {
+                prst
+            } else if facts.has_txbx {
+                "rect".to_owned()
+            } else {
+                "unknown".to_owned()
+            };
+            let parsed_w = facts
+                .width
+                .as_deref()
+                .map(|cx| emu_non_negative_to_points(cx, "shape width"))
+                .transpose()?;
+            let parsed_h = facts
+                .height
+                .as_deref()
+                .map(|cy| emu_non_negative_to_points(cy, "shape height"))
+                .transpose()?;
+            let supported_primitive = matches!(
+                raw_shape_type.as_str(),
+                "line" | "rect" | "roundRect" | "ellipse"
+            );
+            let valid_geometry = match (raw_shape_type.as_str(), parsed_w, parsed_h) {
+                ("line", Some(w), Some(h)) => (w > 0.0 || h > 0.0) && w >= 0.0 && h >= 0.0,
+                ("rect" | "roundRect" | "ellipse", Some(w), Some(h)) => w > 0.0 && h > 0.0,
+                _ => false,
+            };
+            let projectable = supported_primitive
+                && valid_geometry
+                && !facts.has_cust_geom
+                && !facts.has_rotation
+                && !facts.has_unsupported_effect;
+            rewrite_shape_textbox_blocks(
+                &mut facts.textbox_blocks,
+                shape_id,
+                &source_path,
+                body_ctx.source,
+                &mut facts.textbox_warnings,
+            )?;
+            body_ctx.warnings.extend(facts.textbox_warnings);
+            if !projectable {
+                body_ctx.warnings.push(Diagnostic {
+                    code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "DrawingML shape {shape_id} ({raw_shape_type}) is preserved without visual projection"
+                    ),
+                    effect: "the shape's complex geometry, effects, or transform are not visually projected; its structural identity remains available as a shape".to_owned(),
+                    object: Some(shape_id),
+                    page: None,
+                    occurrences: None,
+                });
+                figures.push(Block {
+                    id: shape_id,
+                    kind: BlockKind::Shape,
+                    page: None,
+                    bbox: None,
+                    z_index: 0,
+                    reading_order: *reading_order,
+                    source: SourceSpan::new(&source_path),
+                    confidence: 1.0,
+                    flags: LayoutFlags::default(),
+                    format: Default::default(),
+                    continuations: Vec::new(),
+                    inline_runs: Vec::new(),
+                    content: BlockContent::Shape(ShapeBlock {
+                        shape_type: raw_shape_type,
+                        label: alt_text,
+                        width_pt: None,
+                        height_pt: None,
+                        fill_argb: None,
+                        stroke_argb: None,
+                        stroke_width_pt: None,
+                        corner_radius_pt: None,
+                        floating: None,
+                        blocks: facts.textbox_blocks,
+                    }),
+                });
+                continue;
+            }
+            let shape_w = parsed_w.unwrap_or(0.0);
+            let shape_h = parsed_h.unwrap_or(0.0);
+            let fill_argb = if raw_shape_type == "line" || facts.no_fill {
+                None
+            } else {
+                facts.fill_argb
+            };
+            let stroke_argb = if facts.stroke_no_fill {
+                None
+            } else if let Some(color) = facts.stroke_argb {
+                Some(color)
+            } else if raw_shape_type == "line" || facts.has_ln {
+                Some(0xFF00_0000)
+            } else {
+                None
+            };
+            let stroke_width_pt = if stroke_argb.is_some() {
+                Some(facts.stroke_width_pt.unwrap_or(0.75))
+            } else {
+                None
+            };
+            let corner_radius_pt = if raw_shape_type == "roundRect" {
+                let ratio = facts.round_adj_ratio.unwrap_or(1.0 / 6.0);
+                Some((shape_w.min(shape_h) * ratio).max(0.0))
+            } else {
+                None
+            };
             figures.push(Block {
                 id: shape_id,
                 kind: BlockKind::Shape,
@@ -1582,8 +1945,16 @@ fn finalize_figures(
                 continuations: Vec::new(),
                 inline_runs: Vec::new(),
                 content: BlockContent::Shape(ShapeBlock {
-                    shape_type: "line".to_owned(),
+                    shape_type: raw_shape_type,
                     label: alt_text,
+                    width_pt: Some(shape_w),
+                    height_pt: Some(shape_h),
+                    fill_argb,
+                    stroke_argb,
+                    stroke_width_pt,
+                    corner_radius_pt,
+                    floating,
+                    blocks: facts.textbox_blocks,
                 }),
             });
             continue;
@@ -1765,6 +2136,15 @@ fn emu_to_points(value: &str, field: &str) -> Result<f32, DocsightError> {
             message: format!("{field} must be positive"),
         });
     }
+    Ok(emu as f32 / 12_700.0)
+}
+
+fn emu_non_negative_to_points(value: &str, field: &str) -> Result<f32, DocsightError> {
+    let emu = value
+        .parse::<u32>()
+        .map_err(|_| DocsightError::MalformedDocument {
+            message: format!("{field} is not a supported non-negative EMU value: {value}"),
+        })?;
     Ok(emu as f32 / 12_700.0)
 }
 
@@ -3094,8 +3474,8 @@ fn stream_run_properties<R: BufRead>(
 #[derive(Default)]
 struct TableProps {
     patch: CellFormatPatch,
-    is_header: bool,
-    cant_split: bool,
+    is_header: Option<bool>,
+    cant_split: Option<bool>,
     row_height: Option<RowHeight>,
     grid_span: Option<u32>,
     v_merge: Option<Option<String>>,
@@ -3173,10 +3553,10 @@ fn stream_cell_format_patch<R: BufRead>(
                     }
                 }
                 "tblHeader" => {
-                    out.is_header |= on_off_value(el.attr(W_NS, "val"));
+                    out.is_header = Some(on_off_value(el.attr(W_NS, "val")));
                 }
                 "cantSplit" => {
-                    out.cant_split |= on_off_value(el.attr(W_NS, "val"));
+                    out.cant_split = Some(on_off_value(el.attr(W_NS, "val")));
                 }
                 "trHeight" => {
                     if let Some(raw) = el.attr(W_NS, "val") {
@@ -3494,6 +3874,18 @@ fn parse_styles_and_defaults<R: BufRead>(
                     }
                     continue;
                 }
+                "trPr" => {
+                    let table_props =
+                        stream_cell_format_patch(reader, is_empty, theme, rounded_measures)?;
+                    if let Some((_, def)) = active_style.as_mut() {
+                        def.tr_patch.merge(TableRowStylePatch {
+                            is_header: table_props.is_header,
+                            cant_split: table_props.cant_split,
+                            row_height: table_props.row_height,
+                        });
+                    }
+                    continue;
+                }
                 "tblStylePr" => {
                     if !is_empty && let Some(cond_type) = el.attr(W_NS, "type") {
                         active_tbl_style_pr = Some(cond_type.to_owned());
@@ -3505,10 +3897,23 @@ fn parse_styles_and_defaults<R: BufRead>(
             && let (Some((_, def)), Some(cond_type)) =
                 (active_style.as_mut(), active_tbl_style_pr.as_deref())
             && el.name.namespace.as_deref() == Some(W_NS)
-            && (el.name.local == "tcPr" || el.name.local == "tblPr")
+            && matches!(el.name.local.as_str(), "tcPr" | "tblPr" | "trPr")
         {
             let table_props = stream_cell_format_patch(reader, is_empty, theme, rounded_measures)?;
-            if !table_props.patch.is_empty() {
+            if el.name.local == "trPr" {
+                let row_patch = TableRowStylePatch {
+                    is_header: table_props.is_header,
+                    cant_split: table_props.cant_split,
+                    row_height: table_props.row_height,
+                };
+                if !row_patch.is_empty() {
+                    let entry = def
+                        .tbl_style_tr_prs
+                        .entry(cond_type.to_owned())
+                        .or_default();
+                    entry.merge(row_patch);
+                }
+            } else if !table_props.patch.is_empty() {
                 let entry = def.tbl_style_prs.entry(cond_type.to_owned()).or_default();
                 merge_cell_patch(entry, &table_props.patch);
             }
@@ -3565,16 +3970,12 @@ fn resolve_single_style(
     }
 
     let mut heading_level = None;
-    let mut numbering = None;
     for (key, def) in &chain {
         if heading_level.is_none() {
             heading_level = def
                 .outline_level
                 .or_else(|| def.name.as_deref().and_then(heading_level_from_label))
                 .or_else(|| heading_level_from_label(key));
-        }
-        if numbering.is_none() && def.numbering.is_some() {
-            numbering = def.numbering.clone();
         }
     }
     if heading_level.is_none() {
@@ -3585,19 +3986,31 @@ fn resolve_single_style(
     let mut layout_flags = StyleLayoutFlags::default();
     let mut run_format = RunFormat::default();
     let mut cell_format_chain = Vec::new();
+    let mut tr_patch = TableRowStylePatch::default();
     let mut tbl_style_prs: BTreeMap<String, CellFormatPatch> = BTreeMap::new();
+    let mut tbl_style_tr_prs: BTreeMap<String, TableRowStylePatch> = BTreeMap::new();
     for (_, def) in chain.iter().rev() {
         merge_paragraph_format(&mut paragraph_format, &def.paragraph_format);
         layout_flags.merge(def.layout_flags);
         merge_run_format(&mut run_format, &def.run_format);
-        if let Some(patch) = def.tc_patch.as_ref().or(def.tbl_patch.as_ref())
+        if let Some(patch) = def.tbl_patch.as_ref()
             && !patch.is_empty()
         {
             cell_format_chain.push(patch.clone());
         }
+        if let Some(patch) = def.tc_patch.as_ref()
+            && !patch.is_empty()
+        {
+            cell_format_chain.push(patch.clone());
+        }
+        tr_patch.merge(def.tr_patch);
         for (cond_type, patch) in &def.tbl_style_prs {
             let entry = tbl_style_prs.entry(cond_type.clone()).or_default();
             merge_cell_patch(entry, patch);
+        }
+        for (cond_type, patch) in &def.tbl_style_tr_prs {
+            let entry = tbl_style_tr_prs.entry(cond_type.clone()).or_default();
+            entry.merge(*patch);
         }
     }
 
@@ -3609,9 +4022,11 @@ fn resolve_single_style(
         layout_flags,
         run_format,
         heading_level,
-        numbering,
+        own_numbering: self_def.and_then(|d| d.numbering.clone()),
         cell_format_chain,
+        tr_patch,
         tbl_style_prs,
+        tbl_style_tr_prs,
     })
 }
 
@@ -3821,11 +4236,13 @@ fn parse_numbering<R: BufRead>(
 
     let mut numbers = BTreeMap::new();
     let mut levels = BTreeMap::new();
+    let mut active_num_ids = Vec::with_capacity(raw_nums.len());
     for raw in raw_nums {
         let Some(abstract_id) = raw.abstract_id else {
             continue;
         };
         numbers.insert(raw.num_id.clone(), abstract_id.clone());
+        active_num_ids.push(raw.num_id.clone());
         if let Some(abstract_levels) = abstract_numbers.get(&abstract_id) {
             for (level, definition) in abstract_levels {
                 levels.insert((raw.num_id.clone(), *level), Arc::clone(definition));
@@ -3845,7 +4262,26 @@ fn parse_numbering<R: BufRead>(
             }
         }
     }
-    Ok(NumberingDefinitions { numbers, levels })
+    let mut style_links = BTreeMap::new();
+    for num_id in active_num_ids {
+        if num_id == "0" {
+            continue;
+        }
+        for level in 0..9_u8 {
+            if let Some(definition) = levels.get(&(num_id.clone(), level))
+                && let Some(p_style) = definition.p_style.as_deref()
+            {
+                style_links
+                    .entry(p_style.to_owned())
+                    .or_insert_with(|| (num_id.clone(), level));
+            }
+        }
+    }
+    Ok(NumberingDefinitions {
+        numbers,
+        levels,
+        style_links,
+    })
 }
 
 fn apply_numbering_lvl_child<R: BufRead>(
@@ -3863,6 +4299,14 @@ fn apply_numbering_lvl_child<R: BufRead>(
         }
         "lvlText" => {
             def.pattern = el.attr(W_NS, "val").map(str::to_owned);
+            Ok(false)
+        }
+        "pStyle" => {
+            def.p_style = el.attr(W_NS, "val").map(str::to_owned);
+            Ok(false)
+        }
+        "isLgl" => {
+            def.is_lgl = on_off_value(el.attr(W_NS, "val"));
             Ok(false)
         }
         "lvlRestart" => {
@@ -4017,19 +4461,19 @@ fn realize_numbering(
                             .get(&(id.to_owned(), level))
                             .copied()
                             .unwrap_or(level_definition.start);
-                        let text = match level_definition.format.as_deref() {
-                            Some("decimal") => number.to_string(),
-                            Some("decimalZero") => format!("{number:02}"),
-                            Some("lowerRoman" | "upperRoman" | "lowerLetter" | "upperLetter") => {
-                                docsight_core::format_ooxml_number(
-                                    number,
-                                    level_definition.format.as_deref(),
-                                )?
-                            }
+                        let effective_format = match level_definition.format.as_deref() {
                             Some("bullet") => continue,
-                            other => {
+                            Some("none") => Some("none"),
+                            Some(_) if definition.is_lgl => Some("decimal"),
+                            other => other,
+                        };
+                        let text = match effective_format {
+                            Some(format) => {
+                                docsight_core::format_ooxml_number(number, Some(format))?
+                            }
+                            None => {
                                 return Err(DocsightError::UnsupportedFeature {
-                                    feature: format!("DOCX numbering format {other:?}"),
+                                    feature: "DOCX numbering format None".to_owned(),
                                 });
                             }
                         };
@@ -4043,10 +4487,65 @@ fn realize_numbering(
                     realize_numbering(&mut cell.blocks, definitions, counters)?;
                 }
             }
+            BlockContent::Shape(shape) => {
+                realize_numbering(&mut shape.blocks, definitions, counters)?;
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn resolve_style_numbering(
+    style_id: Option<&str>,
+    styles: &ResolvedStyles,
+    numbering: &NumberingDefinitions,
+) -> Option<NumberingProperties> {
+    let mut current = style_id;
+    let mut num_id: Option<String> = None;
+    let mut level: Option<u8> = None;
+    for _ in 0..MAX_STYLE_DEPTH {
+        let Some(id) = current else {
+            break;
+        };
+        if let Some(style) = styles.get(id) {
+            if let Some(own) = &style.own_numbering {
+                if num_id.is_none() {
+                    num_id = own.num_id.clone();
+                }
+                if level.is_none() {
+                    level = own.level;
+                }
+            }
+            if num_id.is_none()
+                && let Some((linked_num, linked_level)) = numbering.style_links.get(id)
+            {
+                num_id = Some(linked_num.clone());
+                if level.is_none() {
+                    level = Some(*linked_level);
+                }
+            }
+            if num_id.is_some() && level.is_some() {
+                break;
+            }
+            current = style.based_on.as_deref();
+        } else {
+            if num_id.is_none()
+                && let Some((linked_num, linked_level)) = numbering.style_links.get(id)
+            {
+                num_id = Some(linked_num.clone());
+                if level.is_none() {
+                    level = Some(*linked_level);
+                }
+            }
+            break;
+        }
+    }
+    if num_id.is_none() && level.is_none() {
+        None
+    } else {
+        Some(NumberingProperties { num_id, level })
+    }
 }
 
 fn merge_numbering(
@@ -4056,6 +4555,9 @@ fn merge_numbering(
     let direct = direct.unwrap_or_default();
     let inherited = inherited.unwrap_or_default();
     let num_id = direct.num_id.or(inherited.num_id)?;
+    if num_id == "0" {
+        return None;
+    }
     let level = direct.level.or(inherited.level).unwrap_or(0);
     Some((num_id, level))
 }
@@ -4088,11 +4590,274 @@ struct PendingHyperlink {
     depth: usize,
 }
 
+struct McState {
+    depth: usize,
+    choice_taken: bool,
+}
+
+fn mc_choice_supported<R: BufRead>(reader: &XmlReader<R>, el: &StartElement) -> bool {
+    let Some(requires) = el.attr_local("Requires") else {
+        return true;
+    };
+    for prefix in requires.split_whitespace() {
+        let uri = reader.resolve_prefix(prefix);
+        let supported = matches!(
+            uri,
+            Some(W_NS | WP_NS | A_NS | PIC_NS | R_NS | WPS_NS | VML_NS | O_NS | MC_NS)
+        );
+        if !supported {
+            return false;
+        }
+    }
+    true
+}
+
 struct ActiveDrawing {
     slot: usize,
     depth: usize,
     pos_axis: Option<(u8, usize)>,
     in_pos_offset: Option<(u8, usize)>,
+    sp_pr_depth: usize,
+    ln_depth: usize,
+    solid_fill_depth: usize,
+    av_lst_depth: usize,
+    effect_lst_depth: usize,
+    color_depth: usize,
+}
+
+impl ActiveDrawing {
+    fn new(slot: usize) -> Self {
+        Self {
+            slot,
+            depth: 1,
+            pos_axis: None,
+            in_pos_offset: None,
+            sp_pr_depth: 0,
+            ln_depth: 0,
+            solid_fill_depth: 0,
+            av_lst_depth: 0,
+            effect_lst_depth: 0,
+            color_depth: 0,
+        }
+    }
+
+    fn enter_element(&mut self, el: &StartElement, child_empty: bool) {
+        if child_empty {
+            return;
+        }
+        self.depth += 1;
+        if let Some((_, depth)) = self.pos_axis.as_mut() {
+            *depth += 1;
+        }
+        if let Some((_, depth)) = self.in_pos_offset.as_mut() {
+            *depth += 1;
+        }
+        if self.sp_pr_depth > 0 {
+            self.sp_pr_depth += 1;
+        } else if el.name.local == "spPr" {
+            self.sp_pr_depth = 1;
+        }
+        if self.ln_depth > 0 {
+            self.ln_depth += 1;
+        } else if self.sp_pr_depth > 0 && el.name.local == "ln" {
+            self.ln_depth = 1;
+        }
+        if self.solid_fill_depth > 0 {
+            self.solid_fill_depth += 1;
+        } else if self.sp_pr_depth > 0 && el.name.local == "solidFill" {
+            self.solid_fill_depth = 1;
+        }
+        if self.av_lst_depth > 0 {
+            self.av_lst_depth += 1;
+        } else if self.sp_pr_depth > 0 && el.name.local == "avLst" {
+            self.av_lst_depth = 1;
+        }
+        if self.effect_lst_depth > 0 {
+            self.effect_lst_depth += 1;
+        } else if self.sp_pr_depth > 0 && el.name.local == "effectLst" {
+            self.effect_lst_depth = 1;
+        }
+        if self.color_depth > 0 {
+            self.color_depth += 1;
+        } else if self.sp_pr_depth > 0
+            && self.solid_fill_depth > 0
+            && matches!(el.name.local.as_str(), "srgbClr" | "schemeClr")
+        {
+            self.color_depth = 1;
+        }
+    }
+
+    fn leave_element(&mut self) -> bool {
+        if let Some((_, depth)) = self.in_pos_offset.as_mut() {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                self.in_pos_offset = None;
+            }
+        }
+        if let Some((_, depth)) = self.pos_axis.as_mut() {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                self.pos_axis = None;
+            }
+        }
+        self.sp_pr_depth = self.sp_pr_depth.saturating_sub(1);
+        self.ln_depth = self.ln_depth.saturating_sub(1);
+        self.solid_fill_depth = self.solid_fill_depth.saturating_sub(1);
+        self.av_lst_depth = self.av_lst_depth.saturating_sub(1);
+        self.effect_lst_depth = self.effect_lst_depth.saturating_sub(1);
+        self.color_depth = self.color_depth.saturating_sub(1);
+        self.depth -= 1;
+        self.depth > 0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_textbox_content<R: BufRead>(
+    reader: &mut XmlReader<R>,
+    is_empty: bool,
+    base_path: &str,
+    source: &DocumentSource,
+    styles: &ResolvedStyles,
+    defaults: &ParagraphDefaults,
+    numbering: &NumberingDefinitions,
+    theme: &Theme,
+    textbox_depth: usize,
+    rounded_measures: &mut usize,
+    insertions: &mut usize,
+    deletions: &mut usize,
+) -> Result<(Vec<Block>, Vec<Diagnostic>), DocsightError> {
+    if textbox_depth > MAX_TEXTBOX_DEPTH {
+        return Err(DocsightError::ResourceLimit {
+            resource: "nested textbox depth".to_owned(),
+            limit: MAX_TEXTBOX_DEPTH as u64,
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut warnings = Vec::new();
+    if is_empty {
+        return Ok((blocks, warnings));
+    }
+    let mut para_index = 0_u32;
+    let mut order = 0_u32;
+    let mut depth = 1_usize;
+    loop {
+        let (el, child_empty) = match reader.next_event()? {
+            XmlEvent::Start(el) => (el, false),
+            XmlEvent::Empty(el) => (el, true),
+            XmlEvent::End { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((blocks, warnings));
+                }
+                continue;
+            }
+            XmlEvent::Text(_) => continue,
+            XmlEvent::Eof => {
+                return Err(DocsightError::MalformedDocument {
+                    message: "invalid OOXML: unclosed txbxContent element".to_owned(),
+                });
+            }
+        };
+        *rounded_measures += count_element_rounded_measures(&el);
+        count_tracked_change(&el, insertions, deletions);
+        if depth == 1 && el.has_name(W_NS, "p") {
+            para_index += 1;
+            let p_path = format!("{base_path}/txbx/p[{para_index}]");
+            let streamed = stream_paragraph_with_depth(
+                reader,
+                child_empty,
+                &p_path,
+                source,
+                styles,
+                defaults,
+                numbering,
+                theme,
+                &mut order,
+                None,
+                textbox_depth,
+                rounded_measures,
+                insertions,
+                deletions,
+            )?;
+            let anchor_block = streamed.blocks.first().map(|block| block.id);
+            if !streamed.drawings.is_empty() {
+                warnings.push(Diagnostic {
+                    code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "nested DrawingML object inside textbox paragraph {p_path} is omitted"
+                    ),
+                    effect: "drawings nested inside a shape textbox are not projected into layout or render".to_owned(),
+                    object: anchor_block,
+                    page: None,
+                    occurrences: None,
+                });
+            }
+            if !streamed.note_anchors.is_empty() {
+                warnings.push(Diagnostic {
+                    code: "DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "note or comment anchor inside textbox paragraph {p_path} is not projected"
+                    ),
+                    effect: "footnote, endnote, or comment anchors nested inside a shape textbox are not resolved".to_owned(),
+                    object: anchor_block,
+                    page: None,
+                    occurrences: None,
+                });
+            }
+            if !streamed.revisions.is_empty() {
+                warnings.push(Diagnostic {
+                    code: "DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "tracked change revision record inside textbox paragraph {p_path} is not projected"
+                    ),
+                    effect: "tracked change counts include textbox edits, but per-revision records inside a textbox are not emitted".to_owned(),
+                    object: anchor_block,
+                    page: None,
+                    occurrences: None,
+                });
+            }
+            if !streamed.bookmarks.is_empty() {
+                warnings.push(Diagnostic {
+                    code: "DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "bookmark inside textbox paragraph {p_path} is not projected"
+                    ),
+                    effect: "bookmarks nested inside a shape textbox are not projected into the document bookmark table".to_owned(),
+                    object: anchor_block,
+                    page: None,
+                    occurrences: None,
+                });
+            }
+            blocks.extend(streamed.blocks);
+            warnings.extend(streamed.warnings);
+            continue;
+        }
+        if depth == 1 {
+            warnings.push(Diagnostic {
+                code: "DOCX_BODY_ELEMENT_UNSUPPORTED".to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "unsupported element {} inside DrawingML textbox at {base_path}",
+                    el.name.local
+                ),
+                effect: "non-paragraph elements inside a shape textbox are not projected into layout or render".to_owned(),
+                object: None,
+                page: None,
+                occurrences: None,
+            });
+            if !child_empty {
+                stream_unknown_children(reader, rounded_measures, insertions, deletions, None)?;
+            }
+            continue;
+        }
+        if !child_empty {
+            depth += 1;
+        }
+    }
 }
 
 struct ActiveRevision {
@@ -4142,7 +4907,42 @@ fn stream_paragraph<R: BufRead>(
     numbering: &NumberingDefinitions,
     theme: &Theme,
     reading_order: &mut u32,
+    body_ctx: Option<&mut BodyContext<'_>>,
+    rounded_measures: &mut usize,
+    insertions: &mut usize,
+    deletions: &mut usize,
+) -> Result<StreamedParagraph, DocsightError> {
+    stream_paragraph_with_depth(
+        reader,
+        is_empty,
+        base_path,
+        source,
+        styles,
+        defaults,
+        numbering,
+        theme,
+        reading_order,
+        body_ctx,
+        0,
+        rounded_measures,
+        insertions,
+        deletions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_paragraph_with_depth<R: BufRead>(
+    reader: &mut XmlReader<R>,
+    is_empty: bool,
+    base_path: &str,
+    source: &DocumentSource,
+    styles: &ResolvedStyles,
+    defaults: &ParagraphDefaults,
+    numbering: &NumberingDefinitions,
+    theme: &Theme,
+    reading_order: &mut u32,
     mut body_ctx: Option<&mut BodyContext<'_>>,
+    textbox_depth: usize,
     rounded_measures: &mut usize,
     insertions: &mut usize,
     deletions: &mut usize,
@@ -4172,6 +4972,7 @@ fn stream_paragraph<R: BufRead>(
     let mut run_index = 0_usize;
     let mut field_index = 0_usize;
     let mut tag_stack: Vec<String> = Vec::new();
+    let mut mc_stack: Vec<McState> = Vec::new();
 
     if !is_empty {
         loop {
@@ -4295,21 +5096,10 @@ fn stream_paragraph<R: BufRead>(
                     {
                         hyperlink_slots[slot] = Some((target, link.text));
                     }
-                    active_drawings.retain_mut(|d| {
-                        if let Some((_, depth)) = d.in_pos_offset.as_mut() {
-                            *depth = depth.saturating_sub(1);
-                            if *depth == 0 {
-                                d.in_pos_offset = None;
-                            }
-                        }
-                        if let Some((_, depth)) = d.pos_axis.as_mut() {
-                            *depth = depth.saturating_sub(1);
-                            if *depth == 0 {
-                                d.pos_axis = None;
-                            }
-                        }
-                        d.depth -= 1;
-                        d.depth > 0
+                    active_drawings.retain_mut(ActiveDrawing::leave_element);
+                    mc_stack.retain_mut(|mc| {
+                        mc.depth = mc.depth.saturating_sub(1);
+                        mc.depth > 0
                     });
                     for field in &mut placeholder_fields {
                         if field.in_first_run && name.has_name(W_NS, "r") {
@@ -4427,10 +5217,71 @@ fn stream_paragraph<R: BufRead>(
                 }
             }
 
+            let mut started_mc = false;
+            if el.has_name(MC_NS, "AlternateContent") {
+                if !child_empty {
+                    started_mc = true;
+                }
+            } else if el.has_name(MC_NS, "Choice")
+                && let Some(state) = mc_stack.last_mut()
+                && state.depth == 1
+            {
+                if !state.choice_taken && mc_choice_supported(reader, &el) {
+                    state.choice_taken = true;
+                } else {
+                    if !child_empty {
+                        skip_element(reader)?;
+                    }
+                    continue;
+                }
+            } else if el.has_name(MC_NS, "Fallback")
+                && let Some(state) = mc_stack.last()
+                && state.depth == 1
+                && state.choice_taken
+            {
+                if !child_empty {
+                    skip_element(reader)?;
+                }
+                continue;
+            }
+            if el.has_name(W_NS, "txbxContent") && !active_drawings.is_empty() {
+                if let Some(active) = active_drawings.last() {
+                    let slot_idx = active.slot;
+                    drawings[slot_idx].has_txbx = true;
+                    let (tb_blocks, tb_warnings) = stream_textbox_content(
+                        reader,
+                        child_empty,
+                        base_path,
+                        source,
+                        styles,
+                        defaults,
+                        numbering,
+                        theme,
+                        textbox_depth + 1,
+                        rounded_measures,
+                        insertions,
+                        deletions,
+                    )?;
+                    drawings[slot_idx].textbox_blocks.extend(tb_blocks);
+                    drawings[slot_idx].textbox_warnings.extend(tb_warnings);
+                } else if !child_empty {
+                    skip_element(reader)?;
+                }
+                continue;
+            }
             let mut started_drawing = false;
             let mut started_hyperlink = false;
             for active in &mut active_drawings {
-                drawings[active.slot].observe(&el);
+                drawings[active.slot].observe(
+                    &el,
+                    active.sp_pr_depth > 0,
+                    active.ln_depth > 0,
+                    active.solid_fill_depth > 0,
+                    active.av_lst_depth > 0,
+                    active.effect_lst_depth > 0,
+                    active.color_depth > 0,
+                    theme,
+                )?;
                 if el.name.local == "positionH" && !child_empty {
                     active.pos_axis = Some((0, 0));
                 } else if el.name.local == "positionV" && !child_empty {
@@ -4444,7 +5295,7 @@ fn stream_paragraph<R: BufRead>(
             }
             if el.has_name(W_NS, "drawing") || el.has_name(W_NS, "pict") {
                 let mut facts = DrawingFacts::default();
-                facts.observe(&el);
+                facts.observe(&el, false, false, false, false, false, false, theme)?;
                 drawings.push(facts);
                 if !child_empty {
                     started_drawing = true;
@@ -4499,22 +5350,11 @@ fn stream_paragraph<R: BufRead>(
 
             if !child_empty {
                 for active in &mut active_drawings {
-                    active.depth += 1;
-                    if let Some((_, depth)) = active.pos_axis.as_mut() {
-                        *depth += 1;
-                    }
-                    if let Some((_, depth)) = active.in_pos_offset.as_mut() {
-                        *depth += 1;
-                    }
+                    active.enter_element(&el, child_empty);
                 }
             }
             if started_drawing {
-                active_drawings.push(ActiveDrawing {
-                    slot: drawings.len() - 1,
-                    depth: 1,
-                    pos_axis: None,
-                    in_pos_offset: None,
-                });
+                active_drawings.push(ActiveDrawing::new(drawings.len() - 1));
             }
 
             let is_del = el.has_name(W_NS, "del") || el.has_name(W_NS, "moveFrom");
@@ -4854,6 +5694,15 @@ fn stream_paragraph<R: BufRead>(
                         link.depth += 1;
                     }
                 }
+                for mc in &mut mc_stack {
+                    mc.depth += 1;
+                }
+                if started_mc {
+                    mc_stack.push(McState {
+                        depth: 1,
+                        choice_taken: false,
+                    });
+                }
                 tag_stack.push(el.name.local);
             }
         }
@@ -4922,10 +5771,7 @@ fn stream_paragraph<R: BufRead>(
         Some(level) => Some(level),
         None => styles.heading_level(style_id.as_deref()),
     };
-    let inherited_numbering = style_id
-        .as_deref()
-        .and_then(|id| styles.get(id))
-        .and_then(|s| s.numbering.clone());
+    let inherited_numbering = resolve_style_numbering(style_id.as_deref(), styles, numbering);
     let list_reference = merge_numbering(props.numbering, inherited_numbering);
     let mut local_warnings = Vec::new();
     let list = resolve_list_marker(list_reference, numbering, &mut local_warnings);
@@ -5150,11 +5996,8 @@ fn stream_table_at<R: BufRead>(
     let mut active_merges: BTreeMap<u32, usize> = BTreeMap::new();
     let mut rows = 0_u32;
     let mut columns = 0_u32;
-    let mut header_rows = 0_u32;
-    let mut seen_non_header_row = false;
     let mut column_widths_pt: Option<Vec<f32>> = None;
-    let mut row_heights_pt: Vec<Option<RowHeight>> = Vec::new();
-    let mut cant_split_rows: Vec<u32> = Vec::new();
+    let mut row_direct_props: Vec<TableRowStylePatch> = Vec::new();
     let mut table_patch = CellFormatPatch::default();
     let mut table_style_id: Option<String> = None;
     let mut table_look = TableLook::default();
@@ -5249,9 +6092,7 @@ fn stream_table_at<R: BufRead>(
                 let mut column = 0_u32;
                 let mut next_merges = BTreeMap::new();
                 let mut extended = BTreeSet::new();
-                let mut row_is_header = false;
-                let mut row_cant_split = false;
-                let mut row_height: Option<RowHeight> = None;
+                let mut row_direct = TableRowStylePatch::default();
                 if !child_empty {
                     let mut tr_sdt_stack: Vec<usize> = Vec::new();
                     let mut tr_custom_xml_stack: Vec<usize> = Vec::new();
@@ -5327,11 +6168,11 @@ fn stream_table_at<R: BufRead>(
                                 context.theme,
                                 rounded_measures,
                             )?;
-                            row_is_header |= tr_props.is_header;
-                            row_cant_split |= tr_props.cant_split;
-                            if tr_props.row_height.is_some() {
-                                row_height = tr_props.row_height;
-                            }
+                            row_direct.merge(TableRowStylePatch {
+                                is_header: tr_props.is_header,
+                                cant_split: tr_props.cant_split,
+                                row_height: tr_props.row_height,
+                            });
                         } else if row_el.has_name(W_NS, "tc") {
                             let mut cell_patch = CellFormatPatch::default();
                             let mut column_span = 1_u32;
@@ -5427,7 +6268,9 @@ fn stream_table_at<R: BufRead>(
                                             rounded_measures,
                                         )?;
                                         cell_patch = tc_props.patch;
-                                        row_is_header |= tc_props.is_header;
+                                        if let Some(is_header) = tc_props.is_header {
+                                            row_direct.is_header = Some(is_header);
+                                        }
                                         if let Some(span) = tc_props.grid_span {
                                             column_span = span;
                                         }
@@ -5716,15 +6559,7 @@ fn stream_table_at<R: BufRead>(
                         }
                     }
                 }
-                if !seen_non_header_row && row_is_header {
-                    header_rows = header_rows.checked_add(1).ok_or_else(table_size_error)?;
-                } else {
-                    seen_non_header_row = true;
-                }
-                if row_cant_split {
-                    cant_split_rows.push(row);
-                }
-                row_heights_pt.push(row_height);
+                row_direct_props.push(row_direct);
                 columns = columns.max(column);
                 active_merges = next_merges;
             } else if !child_empty {
@@ -5742,6 +6577,46 @@ fn stream_table_at<R: BufRead>(
     let resolved_style = table_style_id
         .as_deref()
         .and_then(|id| context.styles.get(id));
+    let mut header_rows = 0_u32;
+    let mut seen_non_header_row = false;
+    let mut cant_split_rows = Vec::new();
+    let mut row_heights_pt = Vec::with_capacity(row_direct_props.len());
+    for (row_index, direct) in row_direct_props.into_iter().enumerate() {
+        let row = u32::try_from(row_index).map_err(|_| table_size_error())?;
+        let mut effective = TableRowStylePatch::default();
+        if let Some(style) = resolved_style {
+            effective.merge(style.tr_patch);
+            let is_first_row = table_look.first_row && row == 0;
+            let is_last_row = table_look.last_row && rows > 0 && row + 1 >= rows;
+            if table_look.h_band && !is_first_row && !is_last_row {
+                let data_row = row.saturating_sub(u32::from(table_look.first_row));
+                let band_key = if data_row.is_multiple_of(2) {
+                    "band1Horz"
+                } else {
+                    "band2Horz"
+                };
+                if let Some(patch) = style.tbl_style_tr_prs.get(band_key) {
+                    effective.merge(*patch);
+                }
+            }
+            if is_first_row && let Some(patch) = style.tbl_style_tr_prs.get("firstRow") {
+                effective.merge(*patch);
+            }
+            if is_last_row && let Some(patch) = style.tbl_style_tr_prs.get("lastRow") {
+                effective.merge(*patch);
+            }
+        }
+        effective.merge(direct);
+        if !seen_non_header_row && effective.is_header == Some(true) {
+            header_rows = header_rows.checked_add(1).ok_or_else(table_size_error)?;
+        } else {
+            seen_non_header_row = true;
+        }
+        if effective.cant_split == Some(true) {
+            cant_split_rows.push(row);
+        }
+        row_heights_pt.push(effective.row_height);
+    }
     let style_patches = resolved_style
         .map(|s| s.cell_format_chain.as_slice())
         .unwrap_or(&[]);
@@ -6384,6 +7259,7 @@ fn stream_header_paragraph<R: BufRead>(
     hstate: &mut HeaderFieldState,
     rounded_measures: &mut usize,
 ) -> Result<Block, DocsightError> {
+    let block_id = source.object_id("hdrp", &path)?;
     let mut props = ParagraphProps::default();
     let mut tokens: Vec<(u64, RunFormat, String)> = Vec::new();
     let mut paragraph_text = String::new();
@@ -6404,6 +7280,7 @@ fn stream_header_paragraph<R: BufRead>(
     let mut dml_watermarks: Vec<DmlWatermarkCandidate> = Vec::new();
     let mut active_dml_watermarks: Vec<ActiveDmlWatermark> = Vec::new();
     let mut pict_depth = 0_usize;
+    let mut mc_stack: Vec<McState> = Vec::new();
 
     if !is_empty {
         loop {
@@ -6484,21 +7361,10 @@ fn stream_header_paragraph<R: BufRead>(
                             tokens.push((pos, fmt, buf));
                         }
                     }
-                    active_drawings.retain_mut(|d| {
-                        if let Some((_, depth)) = d.in_pos_offset.as_mut() {
-                            *depth = depth.saturating_sub(1);
-                            if *depth == 0 {
-                                d.in_pos_offset = None;
-                            }
-                        }
-                        if let Some((_, depth)) = d.pos_axis.as_mut() {
-                            *depth = depth.saturating_sub(1);
-                            if *depth == 0 {
-                                d.pos_axis = None;
-                            }
-                        }
-                        d.depth -= 1;
-                        d.depth > 0
+                    active_drawings.retain_mut(ActiveDrawing::leave_element);
+                    mc_stack.retain_mut(|mc| {
+                        mc.depth = mc.depth.saturating_sub(1);
+                        mc.depth > 0
                     });
                     active_vml_watermarks.retain_mut(|wm| {
                         wm.depth = wm.depth.saturating_sub(1);
@@ -6543,13 +7409,58 @@ fn stream_header_paragraph<R: BufRead>(
                 continue;
             }
 
+            let mut started_mc = false;
+            if el.has_name(MC_NS, "AlternateContent") {
+                if !child_empty {
+                    started_mc = true;
+                }
+            } else if el.has_name(MC_NS, "Choice")
+                && let Some(state) = mc_stack.last_mut()
+                && state.depth == 1
+            {
+                if !state.choice_taken && mc_choice_supported(reader, &el) {
+                    state.choice_taken = true;
+                } else {
+                    if !child_empty {
+                        skip_element(reader)?;
+                    }
+                    continue;
+                }
+            } else if el.has_name(MC_NS, "Fallback")
+                && let Some(state) = mc_stack.last()
+                && state.depth == 1
+                && state.choice_taken
+            {
+                if !child_empty {
+                    skip_element(reader)?;
+                }
+                continue;
+            }
+            if el.has_name(W_NS, "txbxContent") && !active_drawings.is_empty() {
+                warnings.push(Diagnostic {
+                    code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "DrawingML textbox inside header/footer paragraph {path} is not projected"
+                    ),
+                    effect: "textbox content inside header/footer drawings is omitted from header text and layout".to_owned(),
+                    object: Some(block_id),
+                    page: None,
+                    occurrences: None,
+                });
+                if !child_empty {
+                    skip_element(reader)?;
+                }
+                continue;
+            }
+
             let mut started_link = false;
             let mut started_drawing = false;
             let mut started_pict = false;
             let mut started_vml_wm = false;
             let mut started_dml_wm = false;
             for active in &mut active_drawings {
-                drawings[active.slot].observe(&el);
+                drawings[active.slot].observe_header_figure(&el);
                 if el.name.local == "positionH" && !child_empty {
                     active.pos_axis = Some((0, 0));
                 } else if el.name.local == "positionV" && !child_empty {
@@ -6669,7 +7580,7 @@ fn stream_header_paragraph<R: BufRead>(
             }
             if el.has_name(W_NS, "drawing") || el.has_name(W_NS, "pict") {
                 let mut facts = DrawingFacts::default();
-                facts.observe(&el);
+                facts.observe_header_figure(&el);
                 drawings.push(facts);
                 if !child_empty {
                     started_drawing = true;
@@ -6766,21 +7677,10 @@ fn stream_header_paragraph<R: BufRead>(
 
             if !child_empty {
                 for active in &mut active_drawings {
-                    active.depth += 1;
-                    if let Some((_, depth)) = active.pos_axis.as_mut() {
-                        *depth += 1;
-                    }
-                    if let Some((_, depth)) = active.in_pos_offset.as_mut() {
-                        *depth += 1;
-                    }
+                    active.enter_element(&el, child_empty);
                 }
                 if started_drawing {
-                    active_drawings.push(ActiveDrawing {
-                        slot: drawings.len() - 1,
-                        depth: 1,
-                        pos_axis: None,
-                        in_pos_offset: None,
-                    });
+                    active_drawings.push(ActiveDrawing::new(drawings.len() - 1));
                 }
                 if pict_depth > 0 || started_pict {
                     pict_depth += 1;
@@ -6807,6 +7707,15 @@ fn stream_header_paragraph<R: BufRead>(
                         in_a_t: None,
                     });
                 }
+                for mc in &mut mc_stack {
+                    mc.depth += 1;
+                }
+                if started_mc {
+                    mc_stack.push(McState {
+                        depth: 1,
+                        choice_taken: false,
+                    });
+                }
                 p_depth += 1;
                 if active_run_depth > 0 && !started_run {
                     active_run_depth += 1;
@@ -6831,7 +7740,6 @@ fn stream_header_paragraph<R: BufRead>(
 
     hstate.paragraph_texts.push(paragraph_text);
 
-    let block_id = source.object_id("hdrp", &path)?;
     for (index, (target, text)) in header_links.into_iter().enumerate() {
         let link_path = format!("{path}/link[{}]", index + 1);
         links.push(Hyperlink {

@@ -256,10 +256,26 @@ pub struct FigureBlock {
     pub floating: Option<FloatingAnchor>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShapeBlock {
     pub shape_type: String,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_argb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_argb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radius_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<FloatingAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -521,24 +537,61 @@ impl Block {
                 .clone()
                 .or_else(|| block.alt_text.clone())
                 .unwrap_or_default(),
-            BlockContent::Shape(block) => block.label.clone().unwrap_or_default(),
+            BlockContent::Shape(block) => {
+                if !block.blocks.is_empty() {
+                    let text = block
+                        .blocks
+                        .iter()
+                        .map(Block::text)
+                        .filter(|value| !value.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        return text;
+                    }
+                }
+                block.label.clone().unwrap_or_default()
+            }
             BlockContent::Note(block) => block.text.clone(),
             BlockContent::Unknown(block) => block.details.clone().unwrap_or_default(),
         }
     }
 
     pub fn visit_text(&self, mut visit: impl FnMut(&str)) {
+        self.visit_text_dyn(&mut visit);
+    }
+
+    fn visit_text_dyn(&self, visit: &mut dyn FnMut(&str)) {
         match &self.content {
             BlockContent::Paragraph(block) => visit(&block.text),
             BlockContent::Heading(block) => visit(&block.text),
             BlockContent::ListItem(block) => visit(&block.text),
-            BlockContent::Table(block) => visit_table_text(block, &mut visit),
+            BlockContent::Table(block) => visit_table_text(block, visit),
             BlockContent::Figure(block) => {
                 if let Some(text) = block.caption.as_deref().or(block.alt_text.as_deref()) {
                     visit(text);
                 }
             }
             BlockContent::Shape(block) => {
+                if !block.blocks.is_empty() {
+                    let mut wrote = false;
+                    for child in &block.blocks {
+                        let mut child_has_text = false;
+                        child.visit_text_dyn(&mut |chunk| {
+                            if !chunk.is_empty() {
+                                if !child_has_text && wrote {
+                                    visit("\n");
+                                }
+                                child_has_text = true;
+                                wrote = true;
+                                visit(chunk);
+                            }
+                        });
+                    }
+                    if wrote {
+                        return;
+                    }
+                }
                 if let Some(label) = block.label.as_deref() {
                     visit(label);
                 }
@@ -1225,7 +1278,7 @@ fn table_text(table: &TableBlock) -> String {
         .join("\n")
 }
 
-fn visit_table_text(table: &TableBlock, visit: &mut impl FnMut(&str)) {
+fn visit_table_text(table: &TableBlock, visit: &mut (impl FnMut(&str) + ?Sized)) {
     let rows = table.rows;
     if rows == 0 {
         return;
@@ -1472,6 +1525,7 @@ mod text_helper_tests {
             BlockContent::Shape(ShapeBlock {
                 shape_type: "rect".to_owned(),
                 label: Some("box".to_owned()),
+                ..Default::default()
             }),
             BlockContent::Note(NoteBlock {
                 kind: NoteKind::Footnote,

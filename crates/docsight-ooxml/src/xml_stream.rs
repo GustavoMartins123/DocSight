@@ -100,6 +100,7 @@ pub(crate) struct XmlReader<R> {
     at_prolog_start: bool,
     open_tags: Vec<OpenTag>,
     ns_stack: Vec<(String, Option<Arc<str>>)>,
+    last_empty_ns: Vec<(String, Option<Arc<str>>)>,
     xml_ns: Arc<str>,
     xmlns_ns: Arc<str>,
 }
@@ -120,6 +121,7 @@ impl<R: BufRead> XmlReader<R> {
             at_prolog_start: true,
             open_tags: Vec::new(),
             ns_stack: Vec::new(),
+            last_empty_ns: Vec::new(),
             xml_ns: Arc::from(XML_NS),
             xmlns_ns: Arc::from(XMLNS_NS),
         }
@@ -127,6 +129,26 @@ impl<R: BufRead> XmlReader<R> {
 
     pub(crate) fn into_inner(self) -> R {
         self.reader
+    }
+
+    pub(crate) fn resolve_prefix(&self, prefix: &str) -> Option<&str> {
+        if prefix == "xml" {
+            return Some(XML_NS);
+        }
+        if prefix == "xmlns" {
+            return Some(XMLNS_NS);
+        }
+        for (bound_prefix, uri) in self.last_empty_ns.iter().rev() {
+            if bound_prefix == prefix {
+                return uri.as_deref();
+            }
+        }
+        for (bound_prefix, uri) in self.ns_stack.iter().rev() {
+            if bound_prefix == prefix {
+                return uri.as_deref();
+            }
+        }
+        None
     }
 
     pub(crate) fn next_event(&mut self) -> Result<XmlEvent, DocsightError> {
@@ -192,6 +214,7 @@ impl<R: BufRead> XmlReader<R> {
     }
 
     fn read_next(&mut self, emit_data: bool) -> Result<XmlEvent, DocsightError> {
+        self.last_empty_ns.clear();
         if !self.bom_checked {
             self.bom_checked = true;
             let _ = self.ensure_available(3)?;
@@ -956,6 +979,10 @@ impl<R: BufRead> XmlReader<R> {
             self.saw_root = true;
         }
         if self_closing {
+            if emit_data && self.ns_stack.len() > ns_frame_len {
+                self.last_empty_ns
+                    .extend_from_slice(&self.ns_stack[ns_frame_len..]);
+            }
             self.ns_stack.truncate(ns_frame_len);
             if self.open_tags.is_empty() {
                 self.root_closed = true;

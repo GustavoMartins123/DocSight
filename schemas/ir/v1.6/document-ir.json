@@ -972,6 +972,37 @@
         },
         "label": {
           "$ref": "#/$defs/nullableString"
+        },
+        "width_pt": {
+          "$ref": "#/$defs/nullableNumber"
+        },
+        "height_pt": {
+          "$ref": "#/$defs/nullableNumber"
+        },
+        "fill_argb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "stroke_argb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "stroke_width_pt": {
+          "type": "number"
+        },
+        "corner_radius_pt": {
+          "type": "number"
+        },
+        "floating": {
+          "$ref": "#/$defs/floatingAnchor"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/block"
+          }
         }
       }
     },

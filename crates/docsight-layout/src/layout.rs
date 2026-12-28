@@ -39,6 +39,25 @@ pub struct FillLayout {
     pub color_argb: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShapeGeometryKind {
+    Line,
+    Rect,
+    RoundRect,
+    Ellipse,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeLayout {
+    pub kind: ShapeGeometryKind,
+    pub rect: Rect,
+    pub line_points: Option<(f32, f32, f32, f32)>,
+    pub fill_argb: Option<u32>,
+    pub stroke_argb: Option<u32>,
+    pub stroke_width_pt: f32,
+    pub corner_radius_pt: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaidOutPage {
     pub number: u32,
@@ -48,6 +67,7 @@ pub struct LaidOutPage {
     pub borders: Vec<BorderLayout>,
     pub images: Vec<ImageLayout>,
     pub fills: Vec<FillLayout>,
+    pub shapes: Vec<ShapeLayout>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -324,6 +344,7 @@ impl LayoutSession {
                     bbox: None,
                     continuations: Vec::new(),
                     projected_table: None,
+                    projected_shape_blocks: None,
                     reading_order: u32::try_from(index + 1).map_err(|_| {
                         DocsightError::ResourceLimit {
                             resource: "DOCX layout blocks".to_owned(),
@@ -364,6 +385,11 @@ impl LayoutSession {
                     && let docsight_core::BlockContent::Table(current) = &mut block.content
                 {
                     *current = projected;
+                }
+                if let Some(projected_children) = target.projected_shape_blocks
+                    && let docsight_core::BlockContent::Shape(shape) = &mut block.content
+                {
+                    shape.blocks = projected_children;
                 }
                 updated_blocks.push(block);
             } else if placed_footnotes.contains(&index) {
@@ -522,6 +548,7 @@ impl LayoutSession {
             borders: Vec::new(),
             images: Vec::new(),
             fills: Vec::new(),
+            shapes: Vec::new(),
         };
         let frag_refs = self.plan.page_fragments[page_index].clone();
         let mut pending_table_commits: Vec<(usize, usize)> = Vec::new();
@@ -568,7 +595,7 @@ impl LayoutSession {
                                     })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
-                        let buckets = bucket_table_fragments(&table, &slices, false)?;
+                        let buckets = bucket_table_fragments(&table, block.id, &slices, false)?;
                         let projected = if target.is_some() {
                             let mut cloned = table.table.clone();
                             crate::tables::clear_placements(&mut cloned);
@@ -577,7 +604,7 @@ impl LayoutSession {
                             None
                         };
                         ActiveBlockState::Table(Box::new(ActiveTableState {
-                            metrics: table,
+                            metrics: *table,
                             buckets,
                             projected,
                             remaining_fragments: (0..fragment_count).collect(),
@@ -615,7 +642,7 @@ impl LayoutSession {
                                 })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let buckets = bucket_table_fragments(&table, &slices, false)?;
+                    let buckets = bucket_table_fragments(&table, block.id, &slices, false)?;
                     let projected = if target.is_some() {
                         let mut cloned = table.table.clone();
                         crate::tables::clear_placements(&mut cloned);
@@ -624,7 +651,7 @@ impl LayoutSession {
                         None
                     };
                     ActiveBlockState::Table(Box::new(ActiveTableState {
-                        metrics: table,
+                        metrics: *table,
                         buckets,
                         projected,
                         remaining_fragments: (0..fragment_count).collect(),
@@ -638,6 +665,8 @@ impl LayoutSession {
             let x_offset = geometry.column_offset_x(fragment.column);
             let col_width = geometry.column_width(fragment.column);
             let mut fills = Vec::new();
+            let mut shapes = Vec::new();
+            let mut projected_shape_children: Option<Vec<Block>> = None;
             let mut text_start_char_opt = None;
             let (height, mut runs, mut borders, mut images) = match active_ref {
                 Some(ActiveBlockState::Single(measured)) => match measured.as_ref() {
@@ -659,29 +688,74 @@ impl LayoutSession {
                         )
                     }
                     Measured::Atomic { .. } => {
-                        let emitted =
-                            emit_atomic(block, geometry, fragment.top, &self.doc.resources)?;
-                        if let (Some(t), docsight_core::BlockContent::Figure(figure)) =
-                            (target.as_deref_mut(), &block.content)
-                            && let Some(anchor) = &figure.floating
-                        {
-                            t.ordered_warnings.push((
-                                block_index,
-                                fragment_index,
-                                Diagnostic {
-                                    code: "DOCX_FLOATING_WRAP_APPROXIMATED".to_owned(),
-                                    severity: DiagnosticSeverity::Warning,
-                                    message: format!(
-                                        "floating figure {} with {:?} wrap is positioned at its anchor offset without text reflow",
-                                        block.id, anchor.wrap
-                                    ),
-                                    effect: "the image is drawn at its anchor offset; surrounding body text does not wrap around it".to_owned(),
-                                    object: Some(block.id),
-                                    page: Some(fragment.page),
-                                    occurrences: None,
-                                },
-                            ));
+                        let emitted = emit_atomic(
+                            block,
+                            geometry,
+                            fragment.top,
+                            &self.doc.styles,
+                            &self.doc.resources,
+                            &self.fonts,
+                            &self.doc.font_table,
+                        )?;
+                        if let Some(t) = target.as_deref_mut() {
+                            match &block.content {
+                                docsight_core::BlockContent::Figure(figure)
+                                    if figure.floating.is_some() =>
+                                {
+                                    if let Some(anchor) = &figure.floating {
+                                        t.ordered_warnings.push((
+                                            block_index,
+                                            fragment_index,
+                                            Diagnostic {
+                                                code: "DOCX_FLOATING_WRAP_APPROXIMATED".to_owned(),
+                                                severity: DiagnosticSeverity::Warning,
+                                                message: format!(
+                                                    "floating figure {} with {:?} wrap is positioned at its anchor offset without text reflow",
+                                                    block.id, anchor.wrap
+                                                ),
+                                                effect: "the image is drawn at its anchor offset; surrounding body text does not wrap around it".to_owned(),
+                                                object: Some(block.id),
+                                                page: Some(fragment.page),
+                                                occurrences: None,
+                                            },
+                                        ));
+                                    }
+                                }
+                                docsight_core::BlockContent::Shape(shape)
+                                    if shape.floating.is_some() =>
+                                {
+                                    if let Some(anchor) = &shape.floating {
+                                        t.ordered_warnings.push((
+                                            block_index,
+                                            fragment_index,
+                                            Diagnostic {
+                                                code: "DOCX_FLOATING_WRAP_APPROXIMATED".to_owned(),
+                                                severity: DiagnosticSeverity::Warning,
+                                                message: format!(
+                                                    "floating shape {} with {:?} wrap is positioned at its anchor offset without text reflow",
+                                                    block.id, anchor.wrap
+                                                ),
+                                                effect: "the shape is drawn at its anchor offset; surrounding body text does not wrap around it".to_owned(),
+                                                object: Some(block.id),
+                                                page: Some(fragment.page),
+                                                occurrences: None,
+                                            },
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            for mut warning in emitted.warnings {
+                                if warning.page.is_none() {
+                                    warning.page = Some(fragment.page);
+                                }
+                                t.ordered_warnings
+                                    .push((block_index, fragment_index, warning));
+                            }
                         }
+                        fills.extend(emitted.fills);
+                        shapes.extend(emitted.shapes);
+                        projected_shape_children = emitted.projected_shape_blocks;
                         (
                             emitted.height,
                             emitted.runs,
@@ -702,6 +776,15 @@ impl LayoutSession {
                     {
                         for warning in &state.metrics.warnings {
                             t.ordered_warnings.push((block_index, 0, warning.clone()));
+                        }
+                    }
+                    if let Some(t) = target.as_deref_mut() {
+                        for mut warning in state.buckets.warnings[fragment_index].clone() {
+                            if warning.page.is_none() {
+                                warning.page = Some(fragment.page);
+                            }
+                            t.ordered_warnings
+                                .push((block_index, fragment_index, warning));
                         }
                     }
                     let (start, end) =
@@ -737,8 +820,12 @@ impl LayoutSession {
                     }
                     let (mut runs, mut borders, mut images) = (Vec::new(), Vec::new(), Vec::new());
                     if repeat_h > 0.0 {
-                        let mut hdr =
-                            bucket_table_fragments(&state.metrics, &[(0.0, repeat_h)], true)?;
+                        let mut hdr = bucket_table_fragments(
+                            &state.metrics,
+                            block.id,
+                            &[(0.0, repeat_h)],
+                            true,
+                        )?;
                         for mut run in std::mem::take(&mut hdr.runs[0]) {
                             crate::tables::translate_run(&mut run, 0.0, fragment.top);
                             runs.push(run);
@@ -754,6 +841,19 @@ impl LayoutSession {
                         for mut image in std::mem::take(&mut hdr.images[0]) {
                             image.rect = crate::tables::translate(image.rect, 0.0, fragment.top)?;
                             images.push(image);
+                        }
+                        for mut shape in std::mem::take(&mut hdr.shapes[0]) {
+                            translate_shape(&mut shape, 0.0, fragment.top)?;
+                            shapes.push(shape);
+                        }
+                        if let Some(t) = target.as_deref_mut() {
+                            for mut warning in std::mem::take(&mut hdr.warnings[0]) {
+                                if warning.page.is_none() {
+                                    warning.page = Some(fragment.page);
+                                }
+                                t.ordered_warnings
+                                    .push((block_index, fragment_index, warning));
+                            }
                         }
                     }
                     if need_cache {
@@ -777,6 +877,11 @@ impl LayoutSession {
                             cloned.rect = crate::tables::translate(cloned.rect, 0.0, delta)?;
                             images.push(cloned);
                         }
+                        for shape in &state.buckets.shapes[fragment_index] {
+                            let mut cloned = shape.clone();
+                            translate_shape(&mut cloned, 0.0, delta)?;
+                            shapes.push(cloned);
+                        }
                         pending_table_commits.push((block_index, fragment_index));
                     } else {
                         for mut run in std::mem::take(&mut state.buckets.runs[fragment_index]) {
@@ -796,6 +901,10 @@ impl LayoutSession {
                             image.rect = crate::tables::translate(image.rect, 0.0, delta)?;
                             images.push(image);
                         }
+                        for mut shape in std::mem::take(&mut state.buckets.shapes[fragment_index]) {
+                            translate_shape(&mut shape, 0.0, delta)?;
+                            shapes.push(shape);
+                        }
                         if let (Some(t), Some(projected)) =
                             (target.as_deref_mut(), state.projected.take())
                             && let Some(bt) = t.block_targets[block_index].as_mut()
@@ -807,6 +916,16 @@ impl LayoutSession {
                         laid_page
                             .images
                             .extend(state.metrics.fixed_floating_images.iter().cloned());
+                    }
+                    if fragment_index == 0 && !state.metrics.fixed_floating_shapes.is_empty() {
+                        laid_page
+                            .shapes
+                            .extend(state.metrics.fixed_floating_shapes.iter().cloned());
+                    }
+                    if fragment_index == 0 && !state.metrics.fixed_floating_runs.is_empty() {
+                        laid_page
+                            .runs
+                            .extend(state.metrics.fixed_floating_runs.iter().cloned());
                     }
                     (repeat_h + (end - start), runs, borders, images)
                 }
@@ -823,6 +942,11 @@ impl LayoutSession {
                     .as_ref()
                     .and_then(|anchor| anchor.horizontal_from.as_deref())
                     .is_some_and(|from| from == "page" || from == "margin"),
+                docsight_core::BlockContent::Shape(shape) => shape
+                    .floating
+                    .as_ref()
+                    .and_then(|anchor| anchor.horizontal_from.as_deref())
+                    .is_some_and(|from| from == "page" || from == "margin"),
                 _ => false,
             };
             let effective_x_offset = if floating_fixed_x { 0.0 } else { x_offset };
@@ -834,6 +958,10 @@ impl LayoutSession {
                         message: format!("figure {} has no image placement", block.id),
                     })?;
                 crate::tables::translate(image.rect, effective_x_offset, 0.0)?
+            } else if matches!(block.content, docsight_core::BlockContent::Shape(_))
+                && let Some(shape) = shapes.first()
+            {
+                crate::tables::translate(shape.rect, effective_x_offset, 0.0)?
             } else {
                 Rect::new(
                     geometry.margin_left + x_offset,
@@ -907,8 +1035,30 @@ impl LayoutSession {
                     t.doc_page.continued_block_ids.push(block.id);
                 }
             }
+            if let Some(mut children) = projected_shape_children {
+                for child in &mut children {
+                    child.page = Some(fragment.page);
+                    if let Some(child_bbox) = child.bbox {
+                        child.bbox = Some(crate::tables::translate(
+                            child_bbox,
+                            effective_x_offset,
+                            0.0,
+                        )?);
+                    }
+                }
+                if let Some(t) = target.as_deref_mut()
+                    && let Some(bt) = t.block_targets[block_index].as_mut()
+                {
+                    bt.projected_shape_blocks = Some(children);
+                }
+            }
+            let run_x_offset = if matches!(block.content, docsight_core::BlockContent::Shape(_)) {
+                effective_x_offset
+            } else {
+                x_offset
+            };
             for run in &mut runs {
-                crate::tables::translate_run(run, x_offset, 0.0);
+                crate::tables::translate_run(run, run_x_offset, 0.0);
             }
             for border in &mut borders {
                 border.rect = crate::tables::translate(border.rect, x_offset, 0.0)?;
@@ -919,10 +1069,14 @@ impl LayoutSession {
             for fill in &mut fills {
                 fill.rect = crate::tables::translate(fill.rect, x_offset, 0.0)?;
             }
+            for shape in &mut shapes {
+                translate_shape(shape, effective_x_offset, 0.0)?;
+            }
             laid_page.runs.extend(runs);
             laid_page.borders.extend(borders);
             laid_page.images.extend(images);
             laid_page.fills.extend(fills);
+            laid_page.shapes.extend(shapes);
         }
 
         if !record.footnote_indices.is_empty() {
@@ -988,6 +1142,7 @@ impl LayoutSession {
         }
 
         let section_pages = self.section_page_counts[record.section];
+        let mut header_warnings = Vec::new();
         project_headers_footers_for_page(
             &self.doc.sha256,
             &self.doc.sections,
@@ -1001,7 +1156,13 @@ impl LayoutSession {
             target.as_deref_mut().map(|t| &mut *t.doc_page),
             &mut laid_page,
             &mut self.header_cache,
+            &mut header_warnings,
         )?;
+        if let Some(t) = target.as_deref_mut() {
+            for warning in header_warnings {
+                t.ordered_warnings.push((usize::MAX, page_index, warning));
+            }
+        }
 
         let mut local_fonts = 0_usize;
         for run in &mut laid_page.runs {
@@ -1031,6 +1192,7 @@ impl LayoutSession {
                     state.buckets.borders[fragment_index] = Vec::new();
                     state.buckets.fills[fragment_index] = Vec::new();
                     state.buckets.images[fragment_index] = Vec::new();
+                    state.buckets.shapes[fragment_index] = Vec::new();
                 }
                 if state.remaining_fragments.is_empty() {
                     if let (Some(t), Some(projected)) =
@@ -1052,6 +1214,7 @@ struct BlockEmitTarget {
     bbox: Option<Rect>,
     continuations: Vec<BlockContinuation>,
     projected_table: Option<docsight_core::TableBlock>,
+    projected_shape_blocks: Option<Vec<Block>>,
     reading_order: u32,
 }
 
@@ -1182,10 +1345,16 @@ fn collect_alt_fonts_in_blocks(
                 }
             }
         }
-        if let docsight_core::BlockContent::Table(table) = &block.content {
-            for cell in &table.cells {
-                collect_alt_fonts_in_blocks(&cell.blocks, font_table, fonts, alt_used);
+        match &block.content {
+            docsight_core::BlockContent::Table(table) => {
+                for cell in &table.cells {
+                    collect_alt_fonts_in_blocks(&cell.blocks, font_table, fonts, alt_used);
+                }
             }
+            docsight_core::BlockContent::Shape(shape) => {
+                collect_alt_fonts_in_blocks(&shape.blocks, font_table, fonts, alt_used);
+            }
+            _ => {}
         }
     }
 }
@@ -1274,10 +1443,28 @@ struct TableFragmentBuckets {
     borders: Vec<Vec<BorderLayout>>,
     fills: Vec<Vec<FillLayout>>,
     images: Vec<Vec<ImageLayout>>,
+    shapes: Vec<Vec<ShapeLayout>>,
+    warnings: Vec<Vec<Diagnostic>>,
+}
+
+pub(crate) fn translate_shape(
+    shape: &mut ShapeLayout,
+    x: f32,
+    y: f32,
+) -> Result<(), DocsightError> {
+    shape.rect = crate::tables::translate(shape.rect, x, y)?;
+    if let Some((x0, y0, x1, y1)) = shape.line_points.as_mut() {
+        *x0 += x;
+        *y0 += y;
+        *x1 += x;
+        *y1 += y;
+    }
+    Ok(())
 }
 
 fn bucket_table_fragments(
     table: &crate::tables::TableMetrics,
+    table_id: ObjectId,
     slices: &[(f32, f32)],
     clip_runs: bool,
 ) -> Result<TableFragmentBuckets, DocsightError> {
@@ -1286,6 +1473,8 @@ fn bucket_table_fragments(
     let mut borders_by_frag = vec![Vec::new(); count];
     let mut fills_by_frag = vec![Vec::new(); count];
     let mut images_by_frag = vec![Vec::new(); count];
+    let mut shapes_by_frag = vec![Vec::new(); count];
+    let mut warnings_by_frag = vec![Vec::new(); count];
 
     for run in &table.emitted.runs {
         if clip_runs {
@@ -1350,12 +1539,122 @@ fn bucket_table_fragments(
             images_by_frag[idx].push(image.clone());
         }
     }
+    for shape in &table.emitted.shapes {
+        let mut idx = slices.partition_point(|&(_, end)| end + 0.001 < shape.rect.y0);
+        while let Some(&(start, end)) = slices.get(idx) {
+            if start - 0.001 > shape.rect.y1 {
+                break;
+            }
+            let (clipped_opt, was_clipped) = clip_shape_vertical(shape, start, end)?;
+            if was_clipped {
+                warnings_by_frag[idx].push(Diagnostic {
+                    code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "shape inside table {table_id} spans a page or slice boundary and cannot be split faithfully"
+                    ),
+                    effect: "non-rectangular or cross-slice shape geometry is clipped or omitted across the split boundary".to_owned(),
+                    object: Some(table_id),
+                    page: None,
+                    occurrences: None,
+                });
+            }
+            if let Some(clipped) = clipped_opt {
+                shapes_by_frag[idx].push(clipped);
+            }
+            idx += 1;
+        }
+    }
     Ok(TableFragmentBuckets {
         runs: runs_by_frag,
         borders: borders_by_frag,
         fills: fills_by_frag,
         images: images_by_frag,
+        shapes: shapes_by_frag,
+        warnings: warnings_by_frag,
     })
+}
+
+pub(crate) fn clip_shape_vertical(
+    shape: &ShapeLayout,
+    clip_top: f32,
+    clip_bottom: f32,
+) -> Result<(Option<ShapeLayout>, bool), DocsightError> {
+    if clip_bottom < clip_top {
+        return Ok((None, false));
+    }
+    const EPS: f32 = 0.001;
+    if shape.kind == ShapeGeometryKind::Line
+        && let Some((x0, y0, x1, y1)) = shape.line_points
+    {
+        let dy = y1 - y0;
+        if dy.abs() <= EPS {
+            if y0 < clip_top - EPS || y0 > clip_bottom + EPS {
+                return Ok((None, false));
+            }
+            let clamped_y = y0.clamp(clip_top, clip_bottom);
+            let ry0 = shape.rect.y0.clamp(clip_top, clip_bottom);
+            let ry1 = shape.rect.y1.clamp(clip_top, clip_bottom).max(ry0 + 0.01);
+            return Ok((
+                Some(ShapeLayout {
+                    rect: Rect::new(shape.rect.x0, ry0, shape.rect.x1, ry1)?,
+                    line_points: Some((x0, clamped_y, x1, clamped_y)),
+                    ..shape.clone()
+                }),
+                false,
+            ));
+        }
+        let t_a = (clip_top - y0) / dy;
+        let t_b = (clip_bottom - y0) / dy;
+        let t_lo = t_a.min(t_b).max(0.0);
+        let t_hi = t_a.max(t_b).min(1.0);
+        if t_hi <= t_lo + 1e-6 {
+            return Ok((None, false));
+        }
+        let was_clipped = t_lo > 1e-6 || t_hi < 1.0 - 1e-6;
+        let cx0 = x0 + (x1 - x0) * t_lo;
+        let cy0 = (y0 + dy * t_lo).clamp(clip_top, clip_bottom);
+        let cx1 = x0 + (x1 - x0) * t_hi;
+        let cy1 = (y0 + dy * t_hi).clamp(clip_top, clip_bottom);
+        let min_box = shape.stroke_width_pt.max(0.5);
+        let rx0 = cx0.min(cx1);
+        let rx1 = cx0.max(cx1).max(rx0 + min_box);
+        let ry0 = cy0.min(cy1);
+        let ry1 = cy0.max(cy1).max(ry0 + 0.01);
+        return Ok((
+            Some(ShapeLayout {
+                rect: Rect::new(rx0, ry0, rx1, ry1)?,
+                line_points: Some((cx0, cy0, cx1, cy1)),
+                ..shape.clone()
+            }),
+            was_clipped,
+        ));
+    }
+    if shape.rect.y1 <= clip_top + EPS || shape.rect.y0 >= clip_bottom - EPS {
+        return Ok((None, false));
+    }
+    let trimmed = shape.rect.y0 < clip_top - EPS || shape.rect.y1 > clip_bottom + EPS;
+    if !trimmed {
+        return Ok((Some(shape.clone()), false));
+    }
+    if matches!(
+        shape.kind,
+        ShapeGeometryKind::RoundRect | ShapeGeometryKind::Ellipse
+    ) {
+        return Ok((None, true));
+    }
+    let y0 = shape.rect.y0.max(clip_top);
+    let y1 = shape.rect.y1.min(clip_bottom);
+    if y1 <= y0 + EPS {
+        return Ok((None, true));
+    }
+    Ok((
+        Some(ShapeLayout {
+            rect: Rect::new(shape.rect.x0, y0, shape.rect.x1, y1)?,
+            ..shape.clone()
+        }),
+        true,
+    ))
 }
 
 fn page_position(page: u32) -> Result<usize, DocsightError> {
@@ -1383,12 +1682,20 @@ fn index_block_refs<'a>(
 ) {
     map.entry(block.source.path.as_str())
         .or_insert((block, owner));
-    if let docsight_core::BlockContent::Table(table) = &block.content {
-        for cell in &table.cells {
-            for child in &cell.blocks {
+    match &block.content {
+        docsight_core::BlockContent::Table(table) => {
+            for cell in &table.cells {
+                for child in &cell.blocks {
+                    index_block_refs(child, owner, map);
+                }
+            }
+        }
+        docsight_core::BlockContent::Shape(shape) => {
+            for child in &shape.blocks {
                 index_block_refs(child, owner, map);
             }
         }
+        _ => {}
     }
 }
 

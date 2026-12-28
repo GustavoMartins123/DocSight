@@ -7,7 +7,7 @@ use docsight_core::{
     Document, DocumentFormat, DocumentSource, EvidenceRecord, FileByteSource, ObjectId, Rect,
     ResourceKind, SliceSource, anonymous_temp_file, compute_evidence, write_file_atomic,
 };
-use docsight_layout::LaidOutPage;
+use docsight_layout::{LaidOutPage, ShapeGeometryKind, ShapeLayout};
 use docsight_pdf::{
     PdfTraceClip, PdfTraceDisplayOperation, PdfTraceFillRule, PdfTraceLineCap, PdfTraceLineJoin,
     PdfTracePage, PdfTracePathSegment, PdfTraceResourceKind,
@@ -1399,6 +1399,34 @@ impl<'a> TraceMaterial<'a> {
                             color_argb: border.color_argb,
                         });
                     }
+                    for shape in &page.shapes {
+                        let path = shape_trace_path(shape);
+                        if let Some(color_argb) = shape.fill_argb
+                            && shape.kind != ShapeGeometryKind::Line
+                        {
+                            operations.push(TraceDisplayOperation::Fill {
+                                path: path.clone(),
+                                color_argb,
+                                fill_rule: PdfTraceFillRule::Nonzero,
+                                clips: Vec::new(),
+                            });
+                        }
+                        if let Some(color_argb) = shape.stroke_argb
+                            && shape.stroke_width_pt > 0.0
+                        {
+                            operations.push(TraceDisplayOperation::Stroke {
+                                path,
+                                color_argb,
+                                width_pt: shape.stroke_width_pt,
+                                line_cap: PdfTraceLineCap::Butt,
+                                line_join: PdfTraceLineJoin::Miter,
+                                miter_limit: 10.0,
+                                dash_pattern_pt: Vec::new(),
+                                dash_phase_pt: 0.0,
+                                clips: Vec::new(),
+                            });
+                        }
+                    }
                     for run in &page.runs {
                         let text_sha256 = sha256_hex(run.text.as_bytes());
                         glyph_runs.push(TraceGlyphRun {
@@ -1484,6 +1512,137 @@ impl<'a> TraceMaterial<'a> {
         match self {
             Self::Docx { document, .. } => trace_pagination(document, page),
             Self::Pdf { .. } => Vec::new(),
+        }
+    }
+}
+
+fn shape_trace_path(shape: &ShapeLayout) -> Vec<PdfTracePathSegment> {
+    let pt = |x, y| docsight_pdf::PdfTracePoint { x, y };
+    const KAPPA: f32 = 0.552_284_8;
+    match shape.kind {
+        ShapeGeometryKind::Line => {
+            let (x0, y0, x1, y1) = shape.line_points.unwrap_or((
+                shape.rect.x0,
+                shape.rect.y0,
+                shape.rect.x1,
+                shape.rect.y1,
+            ));
+            vec![
+                PdfTracePathSegment::Move { point: pt(x0, y0) },
+                PdfTracePathSegment::Line { point: pt(x1, y1) },
+            ]
+        }
+        ShapeGeometryKind::Rect => vec![
+            PdfTracePathSegment::Move {
+                point: pt(shape.rect.x0, shape.rect.y0),
+            },
+            PdfTracePathSegment::Line {
+                point: pt(shape.rect.x1, shape.rect.y0),
+            },
+            PdfTracePathSegment::Line {
+                point: pt(shape.rect.x1, shape.rect.y1),
+            },
+            PdfTracePathSegment::Line {
+                point: pt(shape.rect.x0, shape.rect.y1),
+            },
+            PdfTracePathSegment::Close,
+        ],
+        ShapeGeometryKind::RoundRect => {
+            let r = shape.corner_radius_pt.clamp(
+                0.0,
+                (shape.rect.width() * 0.5).min(shape.rect.height() * 0.5),
+            );
+            if r <= 0.001 {
+                return vec![
+                    PdfTracePathSegment::Move {
+                        point: pt(shape.rect.x0, shape.rect.y0),
+                    },
+                    PdfTracePathSegment::Line {
+                        point: pt(shape.rect.x1, shape.rect.y0),
+                    },
+                    PdfTracePathSegment::Line {
+                        point: pt(shape.rect.x1, shape.rect.y1),
+                    },
+                    PdfTracePathSegment::Line {
+                        point: pt(shape.rect.x0, shape.rect.y1),
+                    },
+                    PdfTracePathSegment::Close,
+                ];
+            }
+            let c = r * KAPPA;
+            let (x0, y0, x1, y1) = (shape.rect.x0, shape.rect.y0, shape.rect.x1, shape.rect.y1);
+            vec![
+                PdfTracePathSegment::Move {
+                    point: pt(x0 + r, y0),
+                },
+                PdfTracePathSegment::Line {
+                    point: pt(x1 - r, y0),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(x1 - r + c, y0),
+                    control_2: pt(x1, y0 + r - c),
+                    end: pt(x1, y0 + r),
+                },
+                PdfTracePathSegment::Line {
+                    point: pt(x1, y1 - r),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(x1, y1 - r + c),
+                    control_2: pt(x1 - r + c, y1),
+                    end: pt(x1 - r, y1),
+                },
+                PdfTracePathSegment::Line {
+                    point: pt(x0 + r, y1),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(x0 + r - c, y1),
+                    control_2: pt(x0, y1 - r + c),
+                    end: pt(x0, y1 - r),
+                },
+                PdfTracePathSegment::Line {
+                    point: pt(x0, y0 + r),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(x0, y0 + r - c),
+                    control_2: pt(x0 + r - c, y0),
+                    end: pt(x0 + r, y0),
+                },
+                PdfTracePathSegment::Close,
+            ]
+        }
+        ShapeGeometryKind::Ellipse => {
+            let rx = shape.rect.width() * 0.5;
+            let ry = shape.rect.height() * 0.5;
+            let cx = shape.rect.x0 + rx;
+            let cy = shape.rect.y0 + ry;
+            let kx = rx * KAPPA;
+            let ky = ry * KAPPA;
+            vec![
+                PdfTracePathSegment::Move {
+                    point: pt(cx + rx, cy),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(cx + rx, cy + ky),
+                    control_2: pt(cx + kx, cy + ry),
+                    end: pt(cx, cy + ry),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(cx - kx, cy + ry),
+                    control_2: pt(cx - rx, cy + ky),
+                    end: pt(cx - rx, cy),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(cx - rx, cy - ky),
+                    control_2: pt(cx - kx, cy - ry),
+                    end: pt(cx, cy - ry),
+                },
+                PdfTracePathSegment::Cubic {
+                    control_1: pt(cx + kx, cy - ry),
+                    control_2: pt(cx + rx, cy - ky),
+                    end: pt(cx + rx, cy),
+                },
+                PdfTracePathSegment::Close,
+            ]
         }
     }
 }

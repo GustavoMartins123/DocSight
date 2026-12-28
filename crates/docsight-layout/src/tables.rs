@@ -39,6 +39,8 @@ pub(crate) struct TableMetrics {
     pub block_lines: std::collections::BTreeMap<docsight_core::ObjectId, Vec<(usize, Rect)>>,
     pub warnings: Vec<Diagnostic>,
     pub fixed_floating_images: Vec<crate::layout::ImageLayout>,
+    pub fixed_floating_shapes: Vec<crate::layout::ShapeLayout>,
+    pub fixed_floating_runs: Vec<TextRunLayout>,
 }
 
 impl TableMetrics {
@@ -244,7 +246,16 @@ fn measure_summary_with_spans(
                             } else {
                                 cell_geometry.clone()
                             };
-                            emit_atomic(child, &atomic_geometry, 0.0, resources)?.height
+                            emit_atomic(
+                                child,
+                                &atomic_geometry,
+                                0.0,
+                                styles,
+                                resources,
+                                fonts,
+                                font_table,
+                            )?
+                            .height
                         }
                     }
                 }
@@ -378,6 +389,8 @@ pub(crate) fn measure(
     let mut cell_content = Vec::with_capacity(source.cells.len());
     let mut table_warnings: Vec<Diagnostic> = Vec::new();
     let mut fixed_floating_images: Vec<crate::layout::ImageLayout> = Vec::new();
+    let mut fixed_floating_shapes: Vec<crate::layout::ShapeLayout> = Vec::new();
+    let mut fixed_floating_runs: Vec<TextRunLayout> = Vec::new();
     for cell in &mut table.cells {
         let start = usize::try_from(cell.column)
             .map_err(|_| failure("cell column exceeds platform bounds"))?;
@@ -418,6 +431,9 @@ pub(crate) fn measure(
             borders: Vec::new(),
             images: Vec::new(),
             fills: Vec::new(),
+            shapes: Vec::new(),
+            projected_shape_blocks: None,
+            warnings: Vec::new(),
         };
         if cell.blocks.is_empty() && !cell.text.is_empty() {
             return Err(failure("DOCX table text has no structural paragraphs"));
@@ -455,9 +471,13 @@ pub(crate) fn measure(
                         borders: Vec::new(),
                         images: Vec::new(),
                         fills: Vec::new(),
+                        shapes: Vec::new(),
+                        projected_shape_blocks: None,
+                        warnings: Vec::new(),
                     }
                 }
                 Measured::Table(nested) => {
+                    let nested = *nested;
                     for (cell_index, offset, bbox) in &nested.text_lines {
                         child_lines.push((
                             nested.cell_offsets[*cell_index] + offset,
@@ -481,18 +501,28 @@ pub(crate) fn measure(
                     }
                     table_warnings.extend(nested.warnings);
                     fixed_floating_images.extend(nested.fixed_floating_images);
+                    fixed_floating_shapes.extend(nested.fixed_floating_shapes);
+                    fixed_floating_runs.extend(nested.fixed_floating_runs);
                     nested.emitted
                 }
                 Measured::Atomic { .. } => {
-                    let is_margin_float = matches!(
-                        &child.content,
-                        BlockContent::Figure(figure)
-                            if figure
+                    let is_margin_float = match &child.content {
+                        BlockContent::Figure(figure) => {
+                            figure
                                 .floating
                                 .as_ref()
                                 .and_then(|anchor| anchor.horizontal_from.as_deref())
                                 == Some("margin")
-                    );
+                        }
+                        BlockContent::Shape(shape) => {
+                            shape
+                                .floating
+                                .as_ref()
+                                .and_then(|anchor| anchor.horizontal_from.as_deref())
+                                == Some("margin")
+                        }
+                        _ => false,
+                    };
                     let atomic_geometry = if is_margin_float {
                         SectionGeometry {
                             margin_left: geometry.margin_left,
@@ -501,7 +531,16 @@ pub(crate) fn measure(
                     } else {
                         cell_geometry.clone()
                     };
-                    let mut emitted = emit_atomic(child, &atomic_geometry, 0.0, resources)?;
+                    let mut emitted = emit_atomic(
+                        child,
+                        &atomic_geometry,
+                        0.0,
+                        styles,
+                        resources,
+                        fonts,
+                        font_table,
+                    )?;
+                    table_warnings.append(&mut emitted.warnings);
                     if let BlockContent::Figure(figure) = &child.content
                         && let Some(anchor) = &figure.floating
                     {
@@ -520,6 +559,40 @@ pub(crate) fn measure(
                         floating_bbox_override = emitted.images.first().map(|image| image.rect);
                         if matches!(anchor.horizontal_from.as_deref(), Some("page" | "margin")) {
                             fixed_floating_images.append(&mut emitted.images);
+                        }
+                    } else if let BlockContent::Shape(shape) = &mut child.content {
+                        let is_fixed_shape = shape
+                            .floating
+                            .as_ref()
+                            .and_then(|anchor| anchor.horizontal_from.as_deref())
+                            .is_some_and(|from| from == "page" || from == "margin");
+                        if let Some(mut projected_children) = emitted.projected_shape_blocks.take()
+                        {
+                            if !is_fixed_shape {
+                                for child_block in &mut projected_children {
+                                    translate_block(child_block, 0.0, content.height)?;
+                                }
+                            }
+                            shape.blocks = projected_children;
+                        }
+                        if let Some(anchor) = &shape.floating {
+                            table_warnings.push(Diagnostic {
+                                code: "DOCX_FLOATING_WRAP_APPROXIMATED".to_owned(),
+                                severity: DiagnosticSeverity::Warning,
+                                message: format!(
+                                    "floating shape {} with {:?} wrap is positioned at its anchor offset without text reflow",
+                                    child.id, anchor.wrap
+                                ),
+                                effect: "the shape is drawn at its anchor offset; surrounding body text does not wrap around it".to_owned(),
+                                object: Some(child.id),
+                                page: None,
+                                occurrences: None,
+                            });
+                            floating_bbox_override = emitted.shapes.first().map(|s| s.rect);
+                            if is_fixed_shape {
+                                fixed_floating_shapes.append(&mut emitted.shapes);
+                                fixed_floating_runs.append(&mut emitted.runs);
+                            }
                         }
                     }
                     emitted
@@ -560,6 +633,10 @@ pub(crate) fn measure(
             for mut fill in emitted.fills {
                 fill.rect = translate(fill.rect, 0.0, content.height)?;
                 content.fills.push(fill);
+            }
+            for mut shape in emitted.shapes {
+                crate::layout::translate_shape(&mut shape, 0.0, content.height)?;
+                content.shapes.push(shape);
             }
             content.height += emitted.height;
         }
@@ -618,6 +695,9 @@ pub(crate) fn measure(
         borders: Vec::new(),
         images: Vec::new(),
         fills: Vec::new(),
+        shapes: Vec::new(),
+        projected_shape_blocks: None,
+        warnings: Vec::new(),
     };
     let mut text_lines = Vec::new();
     let mut cell_offsets = vec![0_usize; table.cells.len()];
@@ -689,7 +769,9 @@ pub(crate) fn measure(
         };
         let dy = boundaries[row] + cell.format.padding_pt[0] + v_offset;
         let clip_bottom = boundaries[end];
+        let mut emitted_row_clip_warning = false;
         if row_is_exact && content_plus_pad > available_span + 0.001 {
+            emitted_row_clip_warning = true;
             table_warnings.push(Diagnostic {
                 code: "DOCX_ROW_CONTENT_CLIPPED".to_owned(),
                 severity: DiagnosticSeverity::Warning,
@@ -720,6 +802,25 @@ pub(crate) fn measure(
         for mut run in content.runs {
             translate_run(&mut run, x, dy);
             if row_is_exact {
+                let clipped = run.bbox.y0 >= clip_bottom - 0.001 || run.bbox.y1 > clip_bottom;
+                if clipped && !emitted_row_clip_warning {
+                    emitted_row_clip_warning = true;
+                    table_warnings.push(Diagnostic {
+                        code: "DOCX_ROW_CONTENT_CLIPPED".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: format!(
+                            "table {} cell ({}, {}) content extends beyond exact row height ({available_span:.2} pt)",
+                            block.id,
+                            cell.row + 1,
+                            cell.column + 1
+                        ),
+                        effect: "content extending below the exact row bottom was clipped to the row bounds"
+                            .to_owned(),
+                        object: Some(cell.id),
+                        page: None,
+                        occurrences: None,
+                    });
+                }
                 if run.bbox.y0 >= clip_bottom - 0.001 {
                     continue;
                 }
@@ -759,6 +860,37 @@ pub(crate) fn measure(
             }
             emitted.fills.push(fill);
         }
+        for mut shape in content.shapes {
+            crate::layout::translate_shape(&mut shape, x, dy)?;
+            if row_is_exact {
+                let clip_top = shape.rect.y0.min(clip_bottom);
+                let (clipped_opt, was_clipped) =
+                    crate::layout::clip_shape_vertical(&shape, clip_top, clip_bottom)?;
+                if (was_clipped || clipped_opt.is_none()) && !emitted_row_clip_warning {
+                    emitted_row_clip_warning = true;
+                    table_warnings.push(Diagnostic {
+                        code: "DOCX_ROW_CONTENT_CLIPPED".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: format!(
+                            "table {} cell ({}, {}) shape extends beyond exact row height ({available_span:.2} pt)",
+                            block.id,
+                            cell.row + 1,
+                            cell.column + 1
+                        ),
+                        effect: "shape geometry extending below the exact row bottom was clipped or omitted"
+                            .to_owned(),
+                        object: Some(cell.id),
+                        page: None,
+                        occurrences: None,
+                    });
+                }
+                if let Some(clipped) = clipped_opt {
+                    emitted.shapes.push(clipped);
+                }
+            } else {
+                emitted.shapes.push(shape);
+            }
+        }
     }
     Ok(TableMetrics {
         height,
@@ -770,6 +902,8 @@ pub(crate) fn measure(
         block_lines,
         warnings: table_warnings,
         fixed_floating_images,
+        fixed_floating_shapes,
+        fixed_floating_runs,
     })
 }
 
@@ -849,20 +983,32 @@ fn translate_cells(table: &mut TableBlock, x: f32, y: f32) -> Result<(), Docsigh
 }
 
 fn translate_block(block: &mut Block, x: f32, y: f32) -> Result<(), DocsightError> {
-    let fixed_floating = matches!(
-        &block.content,
-        BlockContent::Figure(figure)
-            if figure
-                .floating
-                .as_ref()
-                .and_then(|anchor| anchor.horizontal_from.as_deref())
-                .is_some_and(|from| from == "page" || from == "margin")
-    );
+    let fixed_floating = match &block.content {
+        BlockContent::Figure(figure) => figure
+            .floating
+            .as_ref()
+            .and_then(|anchor| anchor.horizontal_from.as_deref())
+            .is_some_and(|from| from == "page" || from == "margin"),
+        BlockContent::Shape(shape) => shape
+            .floating
+            .as_ref()
+            .and_then(|anchor| anchor.horizontal_from.as_deref())
+            .is_some_and(|from| from == "page" || from == "margin"),
+        _ => false,
+    };
     if !fixed_floating && let Some(rect) = block.bbox {
         block.bbox = Some(translate(rect, x, y)?);
     }
-    if let BlockContent::Table(table) = &mut block.content {
-        translate_cells(table, x, y)?;
+    match &mut block.content {
+        BlockContent::Table(table) => {
+            translate_cells(table, x, y)?;
+        }
+        BlockContent::Shape(shape) if !fixed_floating => {
+            for child in &mut shape.blocks {
+                translate_block(child, x, y)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1113,12 +1259,17 @@ mod fragment_tests {
                 borders: Vec::new(),
                 images: Vec::new(),
                 fills: Vec::new(),
+                shapes: Vec::new(),
+                projected_shape_blocks: None,
+                warnings: Vec::new(),
             },
             text_lines: Vec::new(),
             cell_offsets: vec![0],
             block_lines: std::collections::BTreeMap::from([(id, vec![(0, paragraph_box)])]),
             warnings: Vec::new(),
             fixed_floating_images: Vec::new(),
+            fixed_floating_shapes: Vec::new(),
+            fixed_floating_runs: Vec::new(),
         };
         let mut placed = table.clone();
         clear_placements(&mut placed);
@@ -1187,12 +1338,17 @@ mod fragment_tests {
                 borders: Vec::new(),
                 images: Vec::new(),
                 fills: Vec::new(),
+                shapes: Vec::new(),
+                projected_shape_blocks: None,
+                warnings: Vec::new(),
             },
             text_lines: Vec::new(),
             cell_offsets: Vec::new(),
             block_lines: std::collections::BTreeMap::new(),
             warnings: Vec::new(),
             fixed_floating_images: Vec::new(),
+            fixed_floating_shapes: Vec::new(),
+            fixed_floating_runs: Vec::new(),
         };
         for (start, limit) in [
             (0.0, 15.0),

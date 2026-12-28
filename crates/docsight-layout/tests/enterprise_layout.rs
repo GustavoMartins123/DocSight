@@ -1613,3 +1613,280 @@ fn bidi_logical_widths_header_alt_font_margin_float_comment_and_widow_rewind() -
     }
     Ok(())
 }
+
+#[test]
+fn multi_row_repeating_table_header_does_not_orphan_or_duplicate() -> TestResult {
+    let lead = para(
+        1,
+        "Lead line one\nLead line two\nLead line three\nLead line four\nLead line five",
+        ParagraphFormat {
+            line_height_pt: Some(15.0),
+            exact_line_height: true,
+            space_after_pt: Some(0.0),
+            ..Default::default()
+        },
+        false,
+    )?;
+    let mut cells = vec![cell(0, 0, "Header A", None)?, cell(1, 0, "Header B", None)?];
+    for row in 2..7_u32 {
+        cells.push(cell(row, 0, &format!("Body {}", row - 1), None)?);
+    }
+    let table_block = Block {
+        id: ObjectId::new("tbl", DIGEST, "/word/document.xml::body/tbl[multi_hdr]")?,
+        kind: BlockKind::Table,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 2,
+        source: SourceSpan::new("/word/document.xml::body/tbl[multi_hdr]"),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: ParagraphFormat::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Table(TableBlock {
+            rows: 7,
+            columns: 1,
+            header_rows: 2,
+            cells,
+            column_widths_pt: Some(vec![200.0]),
+            row_heights_pt: vec![
+                Some(RowHeight {
+                    height_pt: 24.0,
+                    exact: true,
+                });
+                7
+            ],
+            cant_split_rows: vec![0, 1, 2, 3, 4, 5, 6],
+            detector: None,
+        }),
+    };
+    let laid = layout_docx(make_doc(
+        vec![lead, table_block],
+        section(250.0, 1, None, None),
+        Vec::new(),
+        Vec::new(),
+    ))?;
+    assert!(canonical_violations(&laid.document).is_empty());
+    assert!(laid.pages.len() >= 3);
+    assert!(
+        !laid.pages[0]
+            .runs
+            .iter()
+            .any(|run| run.text == "Header A" || run.text == "Header B"),
+        "multi-row header must not orphan or split onto page 1"
+    );
+    for page in &laid.pages[1..] {
+        let count_a = page.runs.iter().filter(|r| r.text == "Header A").count();
+        let count_b = page.runs.iter().filter(|r| r.text == "Header B").count();
+        assert_eq!(count_a, 1, "page {} Header A count", page.number);
+        assert_eq!(count_b, 1, "page {} Header B count", page.number);
+        let max_y = page
+            .runs
+            .iter()
+            .map(|run| run.bbox.y1)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_y <= page.height_pt - 72.0 + 0.5,
+            "page {} overflowed bottom margin: {max_y}",
+            page.number
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shape_layout_rejects_non_finite_paint_and_clips_exact_table_row_and_keeps_margin_float()
+-> TestResult {
+    let invalid_shape = Block {
+        id: ObjectId::new("shape", DIGEST, "/word/document.xml::body/shape[1]")?,
+        kind: BlockKind::Shape,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 1,
+        source: SourceSpan::new("/word/document.xml::body/shape[1]"),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: ParagraphFormat::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Shape(docsight_core::ShapeBlock {
+            shape_type: "roundRect".to_owned(),
+            label: None,
+            width_pt: Some(60.0),
+            height_pt: Some(30.0),
+            fill_argb: Some(0xFFDD_EEFF),
+            stroke_argb: Some(0xFF00_0000),
+            stroke_width_pt: Some(f32::INFINITY),
+            corner_radius_pt: Some(4.0),
+            floating: None,
+            blocks: Vec::new(),
+        }),
+    };
+    assert!(
+        layout_docx(make_doc(
+            vec![invalid_shape],
+            section(400.0, 1, None, None),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .is_err()
+    );
+
+    let tall_shape = Block {
+        id: ObjectId::new(
+            "shape",
+            DIGEST,
+            "/word/document.xml::body/tbl[1]/r0c0/shape[1]",
+        )?,
+        kind: BlockKind::Shape,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 1,
+        source: SourceSpan::new("/word/document.xml::body/tbl[1]/r0c0/shape[1]"),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: ParagraphFormat::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Shape(docsight_core::ShapeBlock {
+            shape_type: "rect".to_owned(),
+            label: None,
+            width_pt: Some(40.0),
+            height_pt: Some(80.0),
+            fill_argb: Some(0xFFCC_DDFF),
+            stroke_argb: Some(0xFF11_2233),
+            stroke_width_pt: Some(1.0),
+            corner_radius_pt: None,
+            floating: None,
+            blocks: Vec::new(),
+        }),
+    };
+    let float_child = para(1, "Floating Box Text", ParagraphFormat::default(), false)?;
+    let margin_float_shape = Block {
+        id: ObjectId::new(
+            "shape",
+            DIGEST,
+            "/word/document.xml::body/tbl[1]/r0c1/shape[1]",
+        )?,
+        kind: BlockKind::Shape,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 2,
+        source: SourceSpan::new("/word/document.xml::body/tbl[1]/r0c1/shape[1]"),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: ParagraphFormat::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Shape(docsight_core::ShapeBlock {
+            shape_type: "ellipse".to_owned(),
+            label: None,
+            width_pt: Some(120.0),
+            height_pt: Some(40.0),
+            fill_argb: Some(0xFFEE_99AA),
+            stroke_argb: None,
+            stroke_width_pt: None,
+            corner_radius_pt: None,
+            floating: Some(docsight_core::FloatingAnchor {
+                offset_x_pt: 10.0,
+                offset_y_pt: 5.0,
+                wrap: docsight_core::FloatingWrap::None,
+                horizontal_from: Some("page".to_owned()),
+                vertical_from: Some("page".to_owned()),
+            }),
+            blocks: vec![float_child],
+        }),
+    };
+    let table_block = Block {
+        id: ObjectId::new("tbl", DIGEST, "/word/document.xml::body/tbl[1]")?,
+        kind: BlockKind::Table,
+        page: None,
+        bbox: None,
+        z_index: 0,
+        reading_order: 1,
+        source: SourceSpan::new("/word/document.xml::body/tbl[1]"),
+        confidence: 1.0,
+        flags: LayoutFlags::default(),
+        format: ParagraphFormat::default(),
+        continuations: Vec::new(),
+        inline_runs: Vec::new(),
+        content: BlockContent::Table(TableBlock {
+            rows: 1,
+            columns: 2,
+            header_rows: 0,
+            cells: vec![
+                TableCell {
+                    id: ObjectId::new("cell", DIGEST, "/word/document.xml::body/tbl[1]/r0c0")?,
+                    row: 0,
+                    column: 0,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: None,
+                    page: None,
+                    continuations: Vec::new(),
+                    format: CellFormat::default(),
+                    text: String::new(),
+                    blocks: vec![tall_shape],
+                    source: SourceSpan::new("/word/document.xml::body/tbl[1]/r0c0"),
+                },
+                TableCell {
+                    id: ObjectId::new("cell", DIGEST, "/word/document.xml::body/tbl[1]/r0c1")?,
+                    row: 0,
+                    column: 1,
+                    row_span: 1,
+                    column_span: 1,
+                    bbox: None,
+                    page: None,
+                    continuations: Vec::new(),
+                    format: CellFormat::default(),
+                    text: String::new(),
+                    blocks: vec![margin_float_shape],
+                    source: SourceSpan::new("/word/document.xml::body/tbl[1]/r0c1"),
+                },
+            ],
+            column_widths_pt: Some(vec![120.0, 120.0]),
+            row_heights_pt: vec![Some(RowHeight {
+                height_pt: 25.0,
+                exact: true,
+            })],
+            cant_split_rows: Vec::new(),
+            detector: None,
+        }),
+    };
+    let laid = layout_docx(make_doc(
+        vec![table_block],
+        section(400.0, 1, None, None),
+        Vec::new(),
+        Vec::new(),
+    ))?;
+    assert_eq!(laid.pages[0].shapes.len(), 2);
+    let rect_shape = laid.pages[0]
+        .shapes
+        .iter()
+        .find(|s| s.kind == docsight_layout::ShapeGeometryKind::Rect)
+        .ok_or("clipped table shape missing")?;
+    assert!(rect_shape.rect.height() <= 25.0 + 0.01);
+    let float_shape = laid.pages[0]
+        .shapes
+        .iter()
+        .find(|s| s.kind == docsight_layout::ShapeGeometryKind::Ellipse)
+        .ok_or("floating page shape missing")?;
+    assert!((float_shape.rect.x0 - 10.0).abs() < 0.01);
+    assert!((float_shape.rect.y0 - 5.0).abs() < 0.01);
+    let float_run = laid.pages[0]
+        .runs
+        .iter()
+        .find(|r| r.text.contains("Floating Box Text"))
+        .ok_or("floating textbox run missing")?;
+    assert!(
+        float_run.bbox.x0 >= float_shape.rect.x0 && float_run.bbox.x1 <= float_shape.rect.x1 + 0.5
+    );
+    assert!(
+        float_run.bbox.y0 >= float_shape.rect.y0 && float_run.bbox.y1 <= float_shape.rect.y1 + 0.5
+    );
+    Ok(())
+}

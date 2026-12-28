@@ -114,9 +114,123 @@ fn preserves_zero_height_drawingml_lines_as_shapes() -> Result<(), Box<dyn std::
     };
     assert_eq!(content.shape_type, "line");
     assert_eq!(content.label.as_deref(), Some("Horizontal line"));
-    assert!(parsed.warnings.iter().any(|warning| {
-        warning.code == "DOCX_SHAPE_VISUAL_OMITTED" && warning.object.as_ref() == Some(&shape.id)
+    assert!(content.width_pt.is_some_and(|w| (w - 452.8).abs() < 0.1));
+    assert_eq!(content.height_pt, Some(0.0));
+    assert_eq!(content.stroke_argb, Some(0xff00_0000));
+    assert_eq!(content.stroke_width_pt, Some(0.75));
+    assert!(
+        !parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "DOCX_SHAPE_VISUAL_OMITTED")
+    );
+    Ok(())
+}
+
+#[test]
+fn projects_drawingml_basic_shapes_and_textboxes_and_omits_complex_shapes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="1524000" cy="762000"/><wp:docPr id="1" name="Callout Box"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1524000" cy="762000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="D9E8FB"/></a:solidFill><a:ln w="19050"><a:solidFill><a:srgbClr val="1B4F72"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Summary inside box</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="2" name="Star Badge"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="star5"><a:avLst/></a:prstGeom></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="3" name="Rotated Rect"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    let shapes: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Shape)
+        .collect();
+    assert_eq!(shapes.len(), 3);
+
+    let BlockContent::Shape(callout) = &shapes[0].content else {
+        return Err("first shape content mismatch".into());
+    };
+    assert_eq!(callout.shape_type, "roundRect");
+    assert_eq!(callout.width_pt, Some(120.0));
+    assert_eq!(callout.height_pt, Some(60.0));
+    assert_eq!(callout.fill_argb, Some(0xffd9_e8fb));
+    assert_eq!(callout.stroke_argb, Some(0xff1b_4f72));
+    assert_eq!(callout.stroke_width_pt, Some(1.5));
+    assert_eq!(callout.corner_radius_pt, Some(15.0));
+    assert_eq!(callout.blocks.len(), 1);
+    assert_eq!(shapes[0].text(), "Summary inside box");
+    assert!(!parsed.warnings.iter().any(|warning| {
+        warning.code == "DOCX_SHAPE_VISUAL_OMITTED" && warning.object == Some(shapes[0].id)
     }));
+
+    let BlockContent::Shape(star) = &shapes[1].content else {
+        return Err("second shape content mismatch".into());
+    };
+    assert_eq!(star.shape_type, "star5");
+    assert_eq!(star.width_pt, None);
+    assert!(parsed.warnings.iter().any(|warning| {
+        warning.code == "DOCX_SHAPE_VISUAL_OMITTED" && warning.object == Some(shapes[1].id)
+    }));
+
+    let BlockContent::Shape(rotated) = &shapes[2].content else {
+        return Err("third shape content mismatch".into());
+    };
+    assert_eq!(rotated.shape_type, "rect");
+    assert_eq!(rotated.width_pt, None);
+    assert!(parsed.warnings.iter().any(|warning| {
+        warning.code == "DOCX_SHAPE_VISUAL_OMITTED" && warning.object == Some(shapes[2].id)
+    }));
+    Ok(())
+}
+
+#[test]
+fn drawingml_mce_fallback_empty_effect_alpha_flip_and_textbox_diagnostics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wpg"><w:t>Ignored Group Choice</w:t></mc:Choice><mc:Fallback><w:t>Preserved Fallback Text</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps_local" xmlns:wps_local="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"/><mc:Fallback><w:t>Should Be Skipped After Empty Choice</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Alpha Rect"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm rot="00"><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"><a:alpha val="50000"/></a:srgbClr></a:solidFill><a:ln w="0"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:ln><a:effectLst/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box Text</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested Table</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="2" name="Flipped Rect"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm flipH="1"><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let source = DocumentSource::from_bytes(package(&document, None, None)?)?;
+    let parsed = parse_docx(&source)?;
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::Paragraph && b.text().contains("Preserved Fallback Text"))
+    );
+    assert!(
+        !parsed
+            .blocks
+            .iter()
+            .any(|b| b.text().contains("Ignored Group Choice"))
+    );
+    assert!(
+        !parsed
+            .blocks
+            .iter()
+            .any(|b| b.text().contains("Should Be Skipped After Empty Choice"))
+    );
+    let shapes: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Shape)
+        .collect();
+    assert_eq!(shapes.len(), 2);
+    let BlockContent::Shape(alpha_rect) = &shapes[0].content else {
+        return Err("first shape mismatch".into());
+    };
+    assert_eq!(alpha_rect.width_pt, Some(72.0));
+    assert_eq!(alpha_rect.fill_argb, Some(0x8011_2233));
+    assert_eq!(alpha_rect.stroke_width_pt, Some(0.0));
+    assert!(parsed.warnings.iter().any(|w| {
+        w.code == "DOCX_BODY_ELEMENT_UNSUPPORTED"
+            && w.message.contains("tbl")
+            && w.object == Some(shapes[0].id)
+    }));
+    let BlockContent::Shape(flipped) = &shapes[1].content else {
+        return Err("second shape mismatch".into());
+    };
+    assert_eq!(flipped.width_pt, None);
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.code == "DOCX_SHAPE_VISUAL_OMITTED" && w.object == Some(shapes[1].id))
+    );
     Ok(())
 }
 

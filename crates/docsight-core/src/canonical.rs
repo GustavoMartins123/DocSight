@@ -421,21 +421,29 @@ fn scan_block(
         pages,
         violations,
     );
-    if let BlockContent::Table(table) = &block.content {
-        for cell in &table.cells {
-            record_id(cell.id, seen_ids, duplicates);
-            collect_fragment_violations(
-                cell.id,
-                (cell.page, cell.bbox),
-                &cell.continuations,
-                (cell.text.chars().count(), true),
-                pages,
-                violations,
-            );
-            for child in &cell.blocks {
+    match &block.content {
+        BlockContent::Table(table) => {
+            for cell in &table.cells {
+                record_id(cell.id, seen_ids, duplicates);
+                collect_fragment_violations(
+                    cell.id,
+                    (cell.page, cell.bbox),
+                    &cell.continuations,
+                    (cell.text.chars().count(), true),
+                    pages,
+                    violations,
+                );
+                for child in &cell.blocks {
+                    scan_block(child, pages, seen_ids, duplicates, violations);
+                }
+            }
+        }
+        BlockContent::Shape(shape) => {
+            for child in &shape.blocks {
                 scan_block(child, pages, seen_ids, duplicates, violations);
             }
         }
+        _ => {}
     }
 }
 

@@ -215,3 +215,108 @@ fn multipage_contact_sheet_encodes_only_final_sheet_png() -> Result<(), Box<dyn 
     assert_eq!(sheet.png(), via_source.png());
     Ok(())
 }
+
+fn minimal_docx_bytes(document_xml: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("[Content_Types].xml", options)?;
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#)?;
+    writer.start_file("word/document.xml", options)?;
+    writer.write_all(document_xml.as_bytes())?;
+    Ok(writer.finish()?.into_inner())
+}
+
+#[test]
+fn renders_docx_drawingml_basic_shapes_and_textbox_to_png_svg_and_trace()
+-> Result<(), Box<dyn std::error::Error>> {
+    let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="0"/><wp:docPr id="1" name="Divider"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="0"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="25400"><a:solidFill><a:srgbClr val="CC0000"/></a:solidFill></a:ln></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="762000"/><wp:docPr id="2" name="Note Box"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="762000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="E8F4FA"/></a:solidFill><a:ln w="19050"><a:solidFill><a:srgbClr val="1A5276"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Alpha textbox note</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="609600"/><wp:docPr id="3" name="Status Oval"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="609600"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="2ECC71"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="145A32"/></a:solidFill></a:ln></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="6000" w:h="6000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr></w:body></w:document>"#;
+    let source = DocumentSource::from_bytes(minimal_docx_bytes(document_xml)?)?;
+    let prepared = PreparedDocument::open(&source, None)?;
+    let request = RenderRequest {
+        target: RenderTarget::Page { page: 1 },
+        dpi: 72,
+    };
+
+    let png_render = docsight_render::render_prepared(
+        &prepared,
+        &request,
+        docsight_render::RenderOutputMode::PngAndPixels,
+    )?;
+    let decoded = docsight_core::decode_png(png_render.png())?;
+    let has_red_line = decoded
+        .rgba
+        .chunks_exact(4)
+        .any(|px| px[0] > 180 && px[1] < 40 && px[2] < 40);
+    let has_blue_fill = decoded
+        .rgba
+        .chunks_exact(4)
+        .any(|px| px[0] == 0xe8 && px[1] == 0xf4 && px[2] == 0xfa);
+    let has_green_ellipse = decoded
+        .rgba
+        .chunks_exact(4)
+        .any(|px| px[0] == 0x2e && px[1] == 0xcc && px[2] == 0x71);
+    assert!(has_red_line, "expected red line pixels in DOCX raster");
+    assert!(
+        has_blue_fill,
+        "expected roundRect fill pixels in DOCX raster"
+    );
+    assert!(
+        has_green_ellipse,
+        "expected green ellipse pixels in DOCX raster"
+    );
+
+    let (_, _, svg_bytes) = docsight_render::render_prepared_svg_to_writer(
+        &prepared,
+        &request,
+        docsight_render::RenderOverlayOptions::default(),
+        Vec::new(),
+    )?;
+    let svg = String::from_utf8(svg_bytes)?;
+    assert!(svg.contains("<line "), "expected <line> in SVG: {svg}");
+    assert!(svg.contains("rx="), "expected rounded <rect> in SVG: {svg}");
+    assert!(
+        svg.contains("<ellipse "),
+        "expected <ellipse> in SVG: {svg}"
+    );
+    assert!(
+        svg.contains("Alpha textbox note"),
+        "expected textbox text in SVG: {svg}"
+    );
+
+    let trace = docsight_render::trace::record_trace_prepared(
+        &prepared,
+        &request,
+        docsight_render::trace::ArtifactLimits::default(),
+    )?;
+    assert!(
+        trace
+            .manifest
+            .display_list
+            .operations
+            .iter()
+            .any(|op| matches!(
+                op,
+                docsight_render::trace::TraceDisplayOperation::Stroke { .. }
+            ))
+    );
+    assert!(
+        trace
+            .manifest
+            .display_list
+            .operations
+            .iter()
+            .any(|op| matches!(
+                op,
+                docsight_render::trace::TraceDisplayOperation::Fill { .. }
+            ))
+    );
+    let verified = docsight_render::trace::verify_trace_prepared(
+        &trace,
+        &prepared,
+        docsight_render::trace::ArtifactLimits::default(),
+    )?;
+    assert!(verified.valid);
+    Ok(())
+}

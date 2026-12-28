@@ -1,9 +1,10 @@
 use crate::font::WrappedLine;
 use crate::geometry::SectionGeometry;
-use crate::layout::{BorderLayout, ImageLayout, TextRunLayout};
+use crate::layout::{BorderLayout, ImageLayout, ShapeGeometryKind, ShapeLayout, TextRunLayout};
 use docsight_core::{
-    Block, BlockContent, DocsightError, FontDeclaration, InlineRun, NoteKind, ParagraphFormat,
-    Rect, Resource, Style, TabAlignment, TabStop, TextAlignment,
+    Block, BlockContent, Diagnostic, DiagnosticSeverity, DocsightError, FontDeclaration, InlineRun,
+    NoteKind, ObjectId, ParagraphFormat, Rect, Resource, Style, TabAlignment, TabStop,
+    TextAlignment,
 };
 use docsight_fonts::{DEFAULT_FAMILY, FontBook};
 use std::ops::Range;
@@ -330,7 +331,9 @@ pub(crate) fn measure_block_summary(
                 })
             }
         }
-        BlockContent::Shape(_) => Ok(BlockSummary::Atomic { height: 1.0 }),
+        BlockContent::Shape(shape) => Ok(BlockSummary::Atomic {
+            height: shape_atomic_height(shape)?,
+        }),
         BlockContent::Unknown(_) => Ok(BlockSummary::Atomic { height: 24.0 }),
     }
 }
@@ -1291,8 +1294,8 @@ fn emit_plain_line(
 
 #[derive(Clone, Debug)]
 pub(crate) enum Measured {
-    Text(TextMetrics),
-    Table(crate::tables::TableMetrics),
+    Text(Box<TextMetrics>),
+    Table(Box<crate::tables::TableMetrics>),
     Atomic { height: f32 },
 }
 
@@ -1303,6 +1306,9 @@ pub(crate) struct EmittedBlock {
     pub borders: Vec<BorderLayout>,
     pub images: Vec<ImageLayout>,
     pub fills: Vec<crate::layout::FillLayout>,
+    pub shapes: Vec<ShapeLayout>,
+    pub projected_shape_blocks: Option<Vec<Block>>,
+    pub warnings: Vec<Diagnostic>,
 }
 
 pub(crate) fn measure_block(
@@ -1316,9 +1322,9 @@ pub(crate) fn measure_block(
     let content_width = geometry.content_width();
     let margin_left = geometry.margin_left;
     if !block.inline_runs.is_empty() {
-        return Ok(Measured::Text(rich_text(
+        return Ok(Measured::Text(Box::new(rich_text(
             block, geometry, styles, fonts, font_table,
-        )?));
+        )?)));
     }
     match &block.content {
         BlockContent::Paragraph(paragraph) => {
@@ -1329,7 +1335,7 @@ pub(crate) fn measure_block(
                 space_before: 0.0,
                 space_after: 4.0,
             };
-            Ok(Measured::Text(formatted_text(
+            Ok(Measured::Text(Box::new(formatted_text(
                 &paragraph.text,
                 &block.format,
                 TextStyle {
@@ -1345,7 +1351,7 @@ pub(crate) fn measure_block(
                 margin_left,
                 content_width,
                 fonts,
-            )?))
+            )?)))
         }
         BlockContent::Heading(heading) => {
             let (default_font_size, default_line_height, space_before, space_after) =
@@ -1362,7 +1368,7 @@ pub(crate) fn measure_block(
                 .and_then(|value| value.font_size_pt)
                 .map(|size| (size * 1.25).max(size + 2.0))
                 .unwrap_or(default_line_height);
-            Ok(Measured::Text(formatted_text(
+            Ok(Measured::Text(Box::new(formatted_text(
                 &heading.text,
                 &block.format,
                 TextStyle {
@@ -1382,7 +1388,7 @@ pub(crate) fn measure_block(
                 margin_left,
                 content_width,
                 fonts,
-            )?))
+            )?)))
         }
         BlockContent::ListItem(item) => {
             let style = find_style(styles, item.style_id.as_deref());
@@ -1425,7 +1431,7 @@ pub(crate) fn measure_block(
             for line in &mut lines {
                 line.height = line_height;
             }
-            Ok(Measured::Text(TextMetrics {
+            Ok(Measured::Text(Box::new(TextMetrics {
                 font_size,
                 bold,
                 italic,
@@ -1436,7 +1442,7 @@ pub(crate) fn measure_block(
                 space_after: block.format.space_after_pt.unwrap_or(3.0).max(0.0),
                 lines,
                 marker,
-            }))
+            })))
         }
         BlockContent::Note(note) => {
             let prefix = match note.kind {
@@ -1463,7 +1469,7 @@ pub(crate) fn measure_block(
             for line in &mut lines {
                 line.height = 12.0;
             }
-            Ok(Measured::Text(TextMetrics {
+            Ok(Measured::Text(Box::new(TextMetrics {
                 font_size,
                 bold: false,
                 italic: false,
@@ -1474,11 +1480,11 @@ pub(crate) fn measure_block(
                 space_after: 3.0,
                 lines,
                 marker: None,
-            }))
+            })))
         }
-        BlockContent::Table(_) => Ok(Measured::Table(crate::tables::measure(
+        BlockContent::Table(_) => Ok(Measured::Table(Box::new(crate::tables::measure(
             block, geometry, styles, resources, fonts, font_table,
-        )?)),
+        )?))),
         BlockContent::Figure(figure) => {
             if figure.floating.is_some() {
                 let _ = figure_dimensions(figure)?;
@@ -1489,7 +1495,9 @@ pub(crate) fn measure_block(
                 })
             }
         }
-        BlockContent::Shape(_) => Ok(Measured::Atomic { height: 1.0 }),
+        BlockContent::Shape(shape) => Ok(Measured::Atomic {
+            height: shape_atomic_height(shape)?,
+        }),
         BlockContent::Unknown(_) => Ok(Measured::Atomic { height: 24.0 }),
     }
 }
@@ -1961,11 +1969,15 @@ fn rich_text(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_atomic(
     block: &Block,
     geometry: &SectionGeometry,
     base_y: f32,
+    styles: &[Style],
     resources: &[Resource],
+    fonts: &FontBook,
+    font_table: &[FontDeclaration],
 ) -> Result<EmittedBlock, DocsightError> {
     let margin_left = geometry.margin_left;
     let block_id = block.id;
@@ -2017,25 +2029,27 @@ pub(crate) fn emit_atomic(
                         object_id: block_id,
                     }],
                     fills: Vec::new(),
+                    shapes: Vec::new(),
+                    projected_shape_blocks: None,
+                    warnings: Vec::new(),
                 });
             }
             Err(DocsightError::MalformedDocument {
                 message: format!("figure {block_id} has no resolved image resource"),
             })
         }
-        BlockContent::Shape(_) => Ok(EmittedBlock {
-            height: 1.0,
-            runs: Vec::new(),
-            borders: Vec::new(),
-            images: Vec::new(),
-            fills: Vec::new(),
-        }),
+        BlockContent::Shape(shape) => emit_shape(
+            block_id, shape, geometry, base_y, styles, resources, fonts, font_table,
+        ),
         BlockContent::Unknown(_) => Ok(EmittedBlock {
             height: 24.0,
             runs: Vec::new(),
             borders: Vec::new(),
             images: Vec::new(),
             fills: Vec::new(),
+            shapes: Vec::new(),
+            projected_shape_blocks: None,
+            warnings: Vec::new(),
         }),
         BlockContent::Paragraph(_)
         | BlockContent::Heading(_)
@@ -2045,6 +2059,272 @@ pub(crate) fn emit_atomic(
             message: format!("text block {block_id} was routed to atomic emission"),
         }),
     }
+}
+
+fn shape_geometry_kind(shape_type: &str) -> Option<ShapeGeometryKind> {
+    match shape_type {
+        "line" => Some(ShapeGeometryKind::Line),
+        "rect" => Some(ShapeGeometryKind::Rect),
+        "roundRect" => Some(ShapeGeometryKind::RoundRect),
+        "ellipse" => Some(ShapeGeometryKind::Ellipse),
+        _ => None,
+    }
+}
+
+fn shape_atomic_height(shape: &docsight_core::ShapeBlock) -> Result<f32, DocsightError> {
+    let Some(kind) = shape_geometry_kind(&shape.shape_type) else {
+        return Ok(1.0);
+    };
+    let (Some(width), Some(height)) = (shape.width_pt, shape.height_pt) else {
+        return Ok(1.0);
+    };
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(DocsightError::MalformedDocument {
+            message: "DOCX shape dimensions must be finite and non-negative".to_owned(),
+        });
+    }
+    if let Some(stroke_w) = shape.stroke_width_pt
+        && (!stroke_w.is_finite() || stroke_w < 0.0)
+    {
+        return Err(DocsightError::MalformedDocument {
+            message: "DOCX shape stroke width must be finite and non-negative".to_owned(),
+        });
+    }
+    if let Some(radius) = shape.corner_radius_pt
+        && (!radius.is_finite() || radius < 0.0)
+    {
+        return Err(DocsightError::MalformedDocument {
+            message: "DOCX shape corner radius must be finite and non-negative".to_owned(),
+        });
+    }
+    if shape.floating.is_some() {
+        return Ok(0.0);
+    }
+    let stroke = shape.stroke_width_pt.unwrap_or(0.75).max(0.5);
+    let effective_h = match kind {
+        ShapeGeometryKind::Line => height.max(stroke),
+        _ => height.max(0.5),
+    };
+    Ok(effective_h + 8.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_shape(
+    block_id: ObjectId,
+    shape: &docsight_core::ShapeBlock,
+    geometry: &SectionGeometry,
+    base_y: f32,
+    styles: &[Style],
+    resources: &[Resource],
+    fonts: &FontBook,
+    font_table: &[FontDeclaration],
+) -> Result<EmittedBlock, DocsightError> {
+    let Some(kind) = shape_geometry_kind(&shape.shape_type) else {
+        return Ok(EmittedBlock {
+            height: 1.0,
+            runs: Vec::new(),
+            borders: Vec::new(),
+            images: Vec::new(),
+            fills: Vec::new(),
+            shapes: Vec::new(),
+            projected_shape_blocks: None,
+            warnings: Vec::new(),
+        });
+    };
+    let (Some(width), Some(height)) = (shape.width_pt, shape.height_pt) else {
+        return Ok(EmittedBlock {
+            height: 1.0,
+            runs: Vec::new(),
+            borders: Vec::new(),
+            images: Vec::new(),
+            fills: Vec::new(),
+            shapes: Vec::new(),
+            projected_shape_blocks: None,
+            warnings: Vec::new(),
+        });
+    };
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(DocsightError::MalformedDocument {
+            message: "DOCX shape dimensions must be finite and non-negative".to_owned(),
+        });
+    }
+    let stroke_width_pt = match shape.stroke_width_pt {
+        Some(w) if w.is_finite() && w >= 0.0 => w,
+        Some(_) => {
+            return Err(DocsightError::MalformedDocument {
+                message: "DOCX shape stroke width must be finite and non-negative".to_owned(),
+            });
+        }
+        None => 0.75,
+    };
+    let corner_radius_pt = match shape.corner_radius_pt {
+        Some(r) if r.is_finite() && r >= 0.0 => r,
+        Some(_) => {
+            return Err(DocsightError::MalformedDocument {
+                message: "DOCX shape corner radius must be finite and non-negative".to_owned(),
+            });
+        }
+        None => 0.0,
+    };
+    let min_box = stroke_width_pt.max(0.5);
+    let (total_height, x0, y0) = if let Some(anchor) = &shape.floating {
+        let anchor_x = match anchor.horizontal_from.as_deref() {
+            Some("page") => 0.0,
+            _ => geometry.margin_left,
+        };
+        let anchor_y = match anchor.vertical_from.as_deref() {
+            Some("page") => 0.0,
+            Some("margin") => geometry.margin_top,
+            _ => base_y,
+        };
+        (
+            0.0,
+            anchor_x + anchor.offset_x_pt,
+            anchor_y + anchor.offset_y_pt,
+        )
+    } else {
+        let effective_h = match kind {
+            ShapeGeometryKind::Line => height.max(min_box),
+            _ => height.max(0.5),
+        };
+        (effective_h + 8.0, geometry.margin_left, base_y + 4.0)
+    };
+    let (rect, line_points) = match kind {
+        ShapeGeometryKind::Line => {
+            let x1 = x0 + width;
+            let y1 = y0 + height;
+            let half = (stroke_width_pt * 0.5).max(0.5);
+            let rx0 = x0.min(x1);
+            let ry0 = y0.min(y1);
+            let rx1 = if (x1 - x0).abs() < min_box {
+                rx0 + min_box
+            } else {
+                x0.max(x1)
+            };
+            let ry1 = if (y1 - y0).abs() < min_box {
+                ry0 + min_box
+            } else {
+                y0.max(y1)
+            };
+            let box_rect = Rect::new(
+                rx0,
+                if (y1 - y0).abs() < min_box {
+                    (y0 - half).max(0.0)
+                } else {
+                    ry0
+                },
+                rx1,
+                if (y1 - y0).abs() < min_box {
+                    (y0 - half).max(0.0) + min_box
+                } else {
+                    ry1
+                },
+            )?;
+            (box_rect, Some((x0, y0, x1, y1)))
+        }
+        _ => (Rect::new(x0, y0, x0 + width, y0 + height)?, None),
+    };
+    let mut runs = Vec::new();
+    let mut warnings = Vec::new();
+    let mut projected_children = None;
+    if !shape.blocks.is_empty() && kind != ShapeGeometryKind::Line {
+        let pad_x = 4.0_f32.min(rect.width() * 0.2);
+        let pad_y = 3.0_f32.min(rect.height() * 0.2);
+        let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+        let inner_geom = SectionGeometry {
+            page_width: rect.x0 + pad_x + inner_w,
+            margin_left: rect.x0 + pad_x,
+            margin_right: 0.0,
+            columns: 1,
+            column_gap: 0.0,
+            column_widths: None,
+            column_spacings: None,
+            ..geometry.clone()
+        };
+        let mut cursor_y = rect.y0 + pad_y;
+        let clip_bottom = rect.y1 - pad_y;
+        let mut clipped_textbox = false;
+        let mut children = shape.blocks.clone();
+        for child in &mut children {
+            let measured = measure_block(child, &inner_geom, styles, resources, fonts, font_table)?;
+            if let Measured::Text(text_metrics) = measured {
+                let child_h = text_metrics.full_height();
+                let emitted_runs = text_metrics.emit(
+                    &(0..text_metrics.line_count()),
+                    cursor_y,
+                    fonts,
+                    font_table,
+                )?;
+                for mut run in emitted_runs {
+                    if run.bbox.y0 >= clip_bottom - 0.001 {
+                        clipped_textbox = true;
+                        continue;
+                    }
+                    if run.bbox.y1 > clip_bottom {
+                        clipped_textbox = true;
+                        run.bbox.y1 = clip_bottom.max(run.bbox.y0 + 0.01);
+                    }
+                    runs.push(run);
+                }
+                if rect.height() >= 0.01 {
+                    let cy0 = cursor_y.clamp(rect.y0, (rect.y1 - 0.01).max(rect.y0));
+                    let cy1 = (cy0 + child_h.max(0.5)).min(rect.y1).max(cy0 + 0.01);
+                    child.bbox = Some(Rect::new(
+                        rect.x0 + pad_x,
+                        cy0,
+                        (rect.x0 + pad_x + inner_w).max(rect.x0 + pad_x + 0.01),
+                        cy1,
+                    )?);
+                }
+                cursor_y += child_h;
+            } else {
+                warnings.push(Diagnostic {
+                    code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "non-text child block {} inside DrawingML shape {} is not visually projected",
+                        child.id, block_id
+                    ),
+                    effect: "only textual paragraphs, headings, and list items inside a shape textbox are visually projected".to_owned(),
+                    object: Some(block_id),
+                    page: None,
+                    occurrences: None,
+                });
+            }
+        }
+        if clipped_textbox {
+            warnings.push(Diagnostic {
+                code: "DOCX_SHAPE_VISUAL_OMITTED".to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "DrawingML shape textbox {block_id} content exceeds shape bounds and is clipped"
+                ),
+                effect: "textbox lines extending past the shape height are clipped to the shape interior".to_owned(),
+                object: Some(block_id),
+                page: None,
+                occurrences: None,
+            });
+        }
+        projected_children = Some(children);
+    }
+    Ok(EmittedBlock {
+        height: total_height,
+        runs,
+        borders: Vec::new(),
+        images: Vec::new(),
+        fills: Vec::new(),
+        shapes: vec![ShapeLayout {
+            kind,
+            rect,
+            line_points,
+            fill_argb: shape.fill_argb,
+            stroke_argb: shape.stroke_argb,
+            stroke_width_pt,
+            corner_radius_pt,
+        }],
+        projected_shape_blocks: projected_children,
+        warnings,
+    })
 }
 
 fn find_style<'a>(styles: &'a [Style], style_id: Option<&str>) -> Option<&'a Style> {

@@ -975,3 +975,312 @@ fn table_cell_note_and_comment_anchors_record_cell_paths() -> TestResult {
     assert_eq!(doc.comments[0].anchor_path.as_deref(), expected);
     Ok(())
 }
+
+#[test]
+fn table_style_row_policies_and_val_zero_overrides() -> TestResult {
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}">
+          <w:style w:type="table" w:styleId="PolicyGrid">
+            <w:tblPr>
+              <w:tblBorders>
+                <w:top w:val="single" w:sz="8" w:color="222222"/>
+                <w:bottom w:val="single" w:sz="8" w:color="222222"/>
+              </w:tblBorders>
+            </w:tblPr>
+            <w:trPr>
+              <w:cantSplit/>
+              <w:trHeight w:val="400" w:hRule="exact"/>
+            </w:trPr>
+            <w:tcPr>
+              <w:vAlign w:val="center"/>
+            </w:tcPr>
+            <w:tblStylePr w:type="firstRow">
+              <w:trPr><w:tblHeader/></w:trPr>
+              <w:tcPr><w:vAlign w:val="bottom"/></w:tcPr>
+            </w:tblStylePr>
+          </w:style>
+        </w:styles>"#
+    );
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:tbl>
+            <w:tblPr>
+              <w:tblStyle w:val="PolicyGrid"/>
+              <w:tblLook w:firstRow="1"/>
+            </w:tblPr>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:trPr><w:cantSplit w:val="0"/></w:trPr>
+              <w:tc><w:tcPr><w:vAlign w:val="top"/></w:tcPr><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+          <w:tbl>
+            <w:tblPr>
+              <w:tblStyle w:val="PolicyGrid"/>
+              <w:tblLook w:firstRow="1"/>
+            </w:tblPr>
+            <w:tr>
+              <w:trPr><w:tblHeader w:val="0"/></w:trPr>
+              <w:tc><w:p><w:r><w:t>NoHeader</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+          <w:sectPr/>
+        </w:body></w:document>"#
+    );
+    let source = build_zip(&[
+        (
+            "[Content_Types].xml",
+            content_types(&[
+                (
+                    "/word/document.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                ),
+                (
+                    "/word/styles.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                ),
+            ])
+            .into_bytes(),
+        ),
+        (
+            "_rels/.rels",
+            rels_xml(&[("rMain", REL_MAIN, "word/document.xml", None)]).into_bytes(),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            rels_xml(&[("rStyles", REL_STYLES, "styles.xml", None)]).into_bytes(),
+        ),
+        ("word/styles.xml", styles.into_bytes()),
+        ("word/document.xml", document.into_bytes()),
+    ])?;
+
+    let doc = parse_docx(&source)?;
+    let tables: Vec<_> = doc.tables().map(|(_, t)| t).collect();
+    assert_eq!(tables.len(), 2);
+
+    let first = tables[0];
+    assert_eq!(first.header_rows, 1);
+    assert_eq!(first.cant_split_rows, vec![0, 2]);
+    assert_eq!(first.row_heights_pt.len(), 3);
+    for height in &first.row_heights_pt {
+        let spec = height.ok_or("missing inherited row height")?;
+        assert!((spec.height_pt - 20.0).abs() < 0.01);
+        assert!(spec.exact);
+    }
+    assert_eq!(
+        first.cells[0].format.vertical_alignment,
+        Some(VerticalAlignment::Bottom)
+    );
+    assert!(first.cells[0].format.borders[0].is_some());
+    assert_eq!(
+        first.cells[1].format.vertical_alignment,
+        Some(VerticalAlignment::Top)
+    );
+    assert_eq!(
+        first.cells[2].format.vertical_alignment,
+        Some(VerticalAlignment::Center)
+    );
+    assert!(first.cells[2].format.borders[2].is_some());
+
+    let second = tables[1];
+    assert_eq!(second.header_rows, 0);
+    Ok(())
+}
+
+#[test]
+fn multilevel_numbering_pstyle_is_lgl_suppression_and_standard_formats() -> TestResult {
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}">
+          <w:style w:type="paragraph" w:styleId="ClauseL1"/>
+          <w:style w:type="paragraph" w:styleId="ClauseL1Child">
+            <w:basedOn w:val="ClauseL1"/>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="ClauseL1Plain">
+            <w:basedOn w:val="ClauseL1"/>
+            <w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="ClauseL2"/>
+        </w:styles>"#
+    );
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{W_NS}">
+          <w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0">
+              <w:start w:val="1"/>
+              <w:numFmt w:val="upperRoman"/>
+              <w:pStyle w:val="ClauseL1"/>
+              <w:lvlText w:val="%1."/>
+            </w:lvl>
+            <w:lvl w:ilvl="1">
+              <w:start w:val="1"/>
+              <w:numFmt w:val="lowerLetter"/>
+              <w:isLgl/>
+              <w:pStyle w:val="ClauseL2"/>
+              <w:lvlText w:val="%1.%2"/>
+            </w:lvl>
+          </w:abstractNum>
+          <w:abstractNum w:abstractNumId="2">
+            <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="ordinal"/><w:lvlText w:val="%1"/></w:lvl>
+            <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="cardinalText"/><w:lvlText w:val="%2"/></w:lvl>
+            <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="ordinalText"/><w:lvlText w:val="%3"/></w:lvl>
+            <w:lvl w:ilvl="3"><w:start w:val="10"/><w:numFmt w:val="hex"/><w:lvlText w:val="0x%4"/></w:lvl>
+            <w:lvl w:ilvl="4"><w:start w:val="1"/><w:numFmt w:val="chicago"/><w:lvlText w:val="%5"/></w:lvl>
+            <w:lvl w:ilvl="5"><w:start w:val="1"/><w:numFmt w:val="decimalEnclosedCircle"/><w:lvlText w:val="%6"/></w:lvl>
+            <w:lvl w:ilvl="6"><w:start w:val="1"/><w:numFmt w:val="decimalEnclosedParen"/><w:lvlText w:val="%7"/></w:lvl>
+            <w:lvl w:ilvl="7"><w:start w:val="1"/><w:numFmt w:val="decimalEnclosedFullstop"/><w:lvlText w:val="%8"/></w:lvl>
+          </w:abstractNum>
+          <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+          <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>
+        </w:numbering>"#
+    );
+    let document = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL1"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL2"/></w:pPr><w:r><w:t>Beta</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL2"/></w:pPr><w:r><w:t>Gamma</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL1Child"/></w:pPr><w:r><w:t>Delta</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL1"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>DirectSuppressed</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ClauseL1Plain"/></w:pPr><w:r><w:t>StyleSuppressed</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F0</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F1</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F2</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="3"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F3</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="4"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F4</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="5"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F5</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="6"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F6</w:t></w:r></w:p>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="7"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>F7</w:t></w:r></w:p>
+          <w:sectPr/>
+        </w:body></w:document>"#
+    );
+    let source = build_zip(&[
+        (
+            "[Content_Types].xml",
+            content_types(&[
+                (
+                    "/word/document.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                ),
+                (
+                    "/word/styles.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                ),
+                (
+                    "/word/numbering.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+                ),
+            ])
+            .into_bytes(),
+        ),
+        (
+            "_rels/.rels",
+            rels_xml(&[("rMain", REL_MAIN, "word/document.xml", None)]).into_bytes(),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            rels_xml(&[
+                ("rStyles", REL_STYLES, "styles.xml", None),
+                ("rNum", REL_NUMBERING, "numbering.xml", None),
+            ])
+            .into_bytes(),
+        ),
+        ("word/styles.xml", styles.into_bytes()),
+        ("word/numbering.xml", numbering.into_bytes()),
+        ("word/document.xml", document.into_bytes()),
+    ])?;
+
+    let doc = parse_docx(&source)?;
+    assert!(
+        !doc.warnings
+            .iter()
+            .any(|w| w.code == "DOCX_NUMBERING_UNRESOLVED"),
+        "unexpected unresolved numbering warning: {:?}",
+        doc.warnings
+    );
+
+    let markers: Vec<Option<String>> = doc
+        .blocks
+        .iter()
+        .map(|block| match &block.content {
+            BlockContent::ListItem(item) => item.marker.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        markers,
+        vec![
+            Some("I.".to_owned()),
+            Some("1.1".to_owned()),
+            Some("1.2".to_owned()),
+            Some("II.".to_owned()),
+            None,
+            None,
+            Some("1st".to_owned()),
+            Some("one".to_owned()),
+            Some("first".to_owned()),
+            Some("0xA".to_owned()),
+            Some("*".to_owned()),
+            Some("\u{2460}".to_owned()),
+            Some("\u{2474}".to_owned()),
+            Some("\u{2488}".to_owned()),
+        ]
+    );
+    assert!(matches!(
+        doc.blocks[4].content,
+        BlockContent::Paragraph(ref p) if p.text == "DirectSuppressed"
+    ));
+    assert!(matches!(
+        doc.blocks[5].content,
+        BlockContent::Paragraph(ref p) if p.text == "StyleSuppressed"
+    ));
+
+    let unsupported_num = format!(
+        r#"<w:numbering xmlns:w="{W_NS}">
+          <w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="japaneseCounting"/><w:lvlText w:val="%1."/></w:lvl>
+          </w:abstractNum>
+          <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+        </w:numbering>"#
+    );
+    let unsupported_doc = format!(
+        r#"<w:document xmlns:w="{W_NS}"><w:body>
+          <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Fail</w:t></w:r></w:p>
+          <w:sectPr/>
+        </w:body></w:document>"#
+    );
+    let unsupported_src = build_zip(&[
+        (
+            "[Content_Types].xml",
+            content_types(&[
+                (
+                    "/word/document.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                ),
+                (
+                    "/word/numbering.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+                ),
+            ])
+            .into_bytes(),
+        ),
+        (
+            "_rels/.rels",
+            rels_xml(&[("rMain", REL_MAIN, "word/document.xml", None)]).into_bytes(),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            rels_xml(&[("rNum", REL_NUMBERING, "numbering.xml", None)]).into_bytes(),
+        ),
+        ("word/numbering.xml", unsupported_num.into_bytes()),
+        ("word/document.xml", unsupported_doc.into_bytes()),
+    ])?;
+    assert!(matches!(
+        parse_docx(&unsupported_src),
+        Err(DocsightError::UnsupportedFeature { .. })
+    ));
+    Ok(())
+}

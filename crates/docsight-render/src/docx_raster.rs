@@ -1,7 +1,7 @@
 use crate::{RenderMetadata, RenderOutputMode, RenderedImage};
 use docsight_core::{ByteLru, DecodedImage, Diagnostic, DocsightError, PngStreamWriter, Rect};
 use docsight_fonts::RasterFont;
-use docsight_layout::LaidOutPage;
+use docsight_layout::{LaidOutPage, ShapeGeometryKind, ShapeLayout};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -199,6 +199,27 @@ impl<'a> DocxBandRasterizer<'a> {
                 blue: (border.color_argb & 0xff) as u8,
             };
             self.canvas.stroke_rect(border.rect, color);
+        }
+        for shape in &self.page.shapes {
+            let pad = (shape.stroke_width_pt * 0.5).max(1.0);
+            let (bx0, by0, bx1, by1) = match shape.line_points {
+                Some((x0, y0, x1, y1)) => (
+                    x0.min(x1) - pad,
+                    y0.min(y1) - pad,
+                    x0.max(x1) + pad,
+                    y0.max(y1) + pad,
+                ),
+                None => (
+                    shape.rect.x0 - pad,
+                    shape.rect.y0 - pad,
+                    shape.rect.x1 + pad,
+                    shape.rect.y1 + pad,
+                ),
+            };
+            if !self.canvas.bounds_visible(bx0, by0, bx1, by1) {
+                continue;
+            }
+            self.canvas.draw_shape(shape);
         }
         for run in &self.page.runs {
             let pad = run.font_size.max(0.0);
@@ -587,6 +608,267 @@ impl Canvas {
         }
     }
 
+    fn blend_pixel(&mut self, px: i32, py: i32, argb: u32) {
+        if px < 0 || px >= self.width as i32 || py < self.band_y0 || py >= self.band_y1() {
+            return;
+        }
+        let alpha = ((argb >> 24) & 0xff) as u16;
+        if alpha == 0 {
+            return;
+        }
+        let red = ((argb >> 16) & 0xff) as u16;
+        let green = ((argb >> 8) & 0xff) as u16;
+        let blue = (argb & 0xff) as u16;
+        let index = ((py - self.band_y0) as usize * self.width as usize + px as usize) * 3;
+        if let Some(slot) = self.pixels.get_mut(index..index + 3) {
+            if alpha == 255 {
+                slot[0] = red as u8;
+                slot[1] = green as u8;
+                slot[2] = blue as u8;
+            } else {
+                let inv = 255_u16 - alpha;
+                slot[0] = div_255_round(red * alpha + u16::from(slot[0]) * inv);
+                slot[1] = div_255_round(green * alpha + u16::from(slot[1]) * inv);
+                slot[2] = div_255_round(blue * alpha + u16::from(slot[2]) * inv);
+            }
+        }
+    }
+
+    fn draw_shape(&mut self, shape: &ShapeLayout) {
+        match shape.kind {
+            ShapeGeometryKind::Line => self.draw_line_shape(shape),
+            ShapeGeometryKind::Rect => self.draw_rect_shape(shape),
+            ShapeGeometryKind::RoundRect => self.draw_round_rect_shape(shape),
+            ShapeGeometryKind::Ellipse => self.draw_ellipse_shape(shape),
+        }
+    }
+
+    fn draw_line_shape(&mut self, shape: &ShapeLayout) {
+        let Some(stroke) = shape.stroke_argb else {
+            return;
+        };
+        if shape.stroke_width_pt <= 0.0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = shape.line_points.unwrap_or((
+            shape.rect.x0,
+            shape.rect.y0,
+            shape.rect.x1,
+            shape.rect.y1,
+        ));
+        let ax = (x0 - self.offset_x) * self.scale;
+        let ay = (y0 - self.offset_y) * self.scale;
+        let bx = (x1 - self.offset_x) * self.scale;
+        let by = (y1 - self.offset_y) * self.scale;
+        let half_w = ((shape.stroke_width_pt * self.scale) * 0.5).max(0.5);
+        let px0 = ((ax.min(bx) - half_w).floor() as i32).max(0);
+        let py0 = ((ay.min(by) - half_w).floor() as i32).max(self.band_y0);
+        let px1 = ((ax.max(bx) + half_w).ceil() as i32).min(self.width as i32);
+        let py1 = ((ay.max(by) + half_w).ceil() as i32).min(self.band_y1());
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let half_w_sq = half_w * half_w;
+        for py in py0..py1 {
+            let cy = py as f32 + 0.5;
+            for px in px0..px1 {
+                let cx = px as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((cx - ax) * dx + (cy - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let proj_x = ax + t * dx;
+                let proj_y = ay + t * dy;
+                let dist_sq = (cx - proj_x) * (cx - proj_x) + (cy - proj_y) * (cy - proj_y);
+                if dist_sq <= half_w_sq {
+                    self.blend_pixel(px, py, stroke);
+                }
+            }
+        }
+    }
+
+    fn draw_rect_shape(&mut self, shape: &ShapeLayout) {
+        let rx0 = (shape.rect.x0 - self.offset_x) * self.scale;
+        let ry0 = (shape.rect.y0 - self.offset_y) * self.scale;
+        let rx1 = (shape.rect.x1 - self.offset_x) * self.scale;
+        let ry1 = (shape.rect.y1 - self.offset_y) * self.scale;
+        if let Some(fill) = shape.fill_argb {
+            let px0 = (rx0.floor() as i32).max(0);
+            let py0 = (ry0.floor() as i32).max(self.band_y0);
+            let px1 = (rx1.ceil() as i32).min(self.width as i32);
+            let py1 = (ry1.ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let cy = py as f32 + 0.5;
+                if cy < ry0 || cy > ry1 {
+                    continue;
+                }
+                for px in px0..px1 {
+                    let cx = px as f32 + 0.5;
+                    if cx >= rx0 && cx <= rx1 {
+                        self.blend_pixel(px, py, fill);
+                    }
+                }
+            }
+        }
+        if let Some(stroke) = shape.stroke_argb
+            && shape.stroke_width_pt > 0.0
+        {
+            let half = ((shape.stroke_width_pt * self.scale) * 0.5).max(0.5);
+            let ox0 = rx0 - half;
+            let oy0 = ry0 - half;
+            let ox1 = rx1 + half;
+            let oy1 = ry1 + half;
+            let ix0 = rx0 + half;
+            let iy0 = ry0 + half;
+            let ix1 = rx1 - half;
+            let iy1 = ry1 - half;
+            let px0 = (ox0.floor() as i32).max(0);
+            let py0 = (oy0.floor() as i32).max(self.band_y0);
+            let px1 = (ox1.ceil() as i32).min(self.width as i32);
+            let py1 = (oy1.ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let cy = py as f32 + 0.5;
+                if cy < oy0 || cy > oy1 {
+                    continue;
+                }
+                for px in px0..px1 {
+                    let cx = px as f32 + 0.5;
+                    if cx < ox0 || cx > ox1 {
+                        continue;
+                    }
+                    let inside_inner =
+                        ix0 < ix1 && iy0 < iy1 && cx > ix0 && cx < ix1 && cy > iy0 && cy < iy1;
+                    if !inside_inner {
+                        self.blend_pixel(px, py, stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_round_rect_shape(&mut self, shape: &ShapeLayout) {
+        let rx0 = (shape.rect.x0 - self.offset_x) * self.scale;
+        let ry0 = (shape.rect.y0 - self.offset_y) * self.scale;
+        let rx1 = (shape.rect.x1 - self.offset_x) * self.scale;
+        let ry1 = (shape.rect.y1 - self.offset_y) * self.scale;
+        let cx = (rx0 + rx1) * 0.5;
+        let cy = (ry0 + ry1) * 0.5;
+        let hx = (rx1 - rx0) * 0.5;
+        let hy = (ry1 - ry0) * 0.5;
+        if hx <= 0.0 || hy <= 0.0 {
+            return;
+        }
+        let radius = (shape.corner_radius_pt * self.scale).clamp(0.0, hx.min(hy));
+        if let Some(fill) = shape.fill_argb {
+            let px0 = (rx0.floor() as i32).max(0);
+            let py0 = (ry0.floor() as i32).max(self.band_y0);
+            let px1 = (rx1.ceil() as i32).min(self.width as i32);
+            let py1 = (ry1.ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let y = py as f32 + 0.5;
+                for px in px0..px1 {
+                    let x = px as f32 + 0.5;
+                    if sd_round_rect(x, y, cx, cy, hx, hy, radius) <= 0.0 {
+                        self.blend_pixel(px, py, fill);
+                    }
+                }
+            }
+        }
+        if let Some(stroke) = shape.stroke_argb
+            && shape.stroke_width_pt > 0.0
+        {
+            let half = ((shape.stroke_width_pt * self.scale) * 0.5).max(0.5);
+            let px0 = ((rx0 - half).floor() as i32).max(0);
+            let py0 = ((ry0 - half).floor() as i32).max(self.band_y0);
+            let px1 = ((rx1 + half).ceil() as i32).min(self.width as i32);
+            let py1 = ((ry1 + half).ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let y = py as f32 + 0.5;
+                for px in px0..px1 {
+                    let x = px as f32 + 0.5;
+                    if sd_round_rect(x, y, cx, cy, hx, hy, radius).abs() <= half {
+                        self.blend_pixel(px, py, stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_ellipse_shape(&mut self, shape: &ShapeLayout) {
+        let rx0 = (shape.rect.x0 - self.offset_x) * self.scale;
+        let ry0 = (shape.rect.y0 - self.offset_y) * self.scale;
+        let rx1 = (shape.rect.x1 - self.offset_x) * self.scale;
+        let ry1 = (shape.rect.y1 - self.offset_y) * self.scale;
+        let cx = (rx0 + rx1) * 0.5;
+        let cy = (ry0 + ry1) * 0.5;
+        let rx = (rx1 - rx0) * 0.5;
+        let ry = (ry1 - ry0) * 0.5;
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        if let Some(fill) = shape.fill_argb {
+            let px0 = (rx0.floor() as i32).max(0);
+            let py0 = (ry0.floor() as i32).max(self.band_y0);
+            let px1 = (rx1.ceil() as i32).min(self.width as i32);
+            let py1 = (ry1.ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let ny = (py as f32 + 0.5 - cy) / ry;
+                let ny2 = ny * ny;
+                if ny2 > 1.0 {
+                    continue;
+                }
+                for px in px0..px1 {
+                    let nx = (px as f32 + 0.5 - cx) / rx;
+                    if nx * nx + ny2 <= 1.0 {
+                        self.blend_pixel(px, py, fill);
+                    }
+                }
+            }
+        }
+        if let Some(stroke) = shape.stroke_argb
+            && shape.stroke_width_pt > 0.0
+        {
+            let half = ((shape.stroke_width_pt * self.scale) * 0.5).max(0.5);
+            let orx = rx + half;
+            let ory = ry + half;
+            let irx = (rx - half).max(0.0);
+            let iry = (ry - half).max(0.0);
+            let px0 = ((rx0 - half).floor() as i32).max(0);
+            let py0 = ((ry0 - half).floor() as i32).max(self.band_y0);
+            let px1 = ((rx1 + half).ceil() as i32).min(self.width as i32);
+            let py1 = ((ry1 + half).ceil() as i32).min(self.band_y1());
+            for py in py0..py1 {
+                let y = py as f32 + 0.5 - cy;
+                let ony = y / ory;
+                let ony2 = ony * ony;
+                if ony2 > 1.0 {
+                    continue;
+                }
+                for px in px0..px1 {
+                    let x = px as f32 + 0.5 - cx;
+                    let onx = x / orx;
+                    if onx * onx + ony2 > 1.0 {
+                        continue;
+                    }
+                    let inside_inner = if irx > 0.0 && iry > 0.0 {
+                        let inx = x / irx;
+                        let iny = y / iry;
+                        inx * inx + iny * iny < 1.0
+                    } else {
+                        false
+                    };
+                    if !inside_inner {
+                        self.blend_pixel(px, py, stroke);
+                    }
+                }
+            }
+        }
+    }
+
     fn stroke_rect(&mut self, rect: Rect, color: Color) {
         self.fill_rect(rect.x0, rect.y0, rect.x1, rect.y0 + 1.0, color);
         self.fill_rect(rect.x0, rect.y1 - 1.0, rect.x1, rect.y1, color);
@@ -655,6 +937,14 @@ impl Canvas {
             }
         }
     }
+}
+
+fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, radius: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - radius);
+    let qy = (py - cy).abs() - (hy - radius);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
 }
 
 fn div_255_round(value: u16) -> u8 {
@@ -989,6 +1279,7 @@ mod tests {
             borders: Vec::new(),
             images: Vec::new(),
             fills: Vec::new(),
+            shapes: Vec::new(),
         };
         let image = rasterize_docx_page(
             &page,
@@ -1051,6 +1342,7 @@ mod tests {
             borders: Vec::new(),
             images: Vec::new(),
             fills: Vec::new(),
+            shapes: Vec::new(),
         };
         let fonts = docsight_fonts::FontBook::bundled()?;
         let empty = ByteLru::new(0);
@@ -1170,6 +1462,91 @@ mod tests {
         let mut stitched = top_band.pixels;
         stitched.extend_from_slice(&bot_band.pixels);
         assert_eq!(stitched, full_band.pixels);
+        Ok(())
+    }
+
+    #[test]
+    fn banded_docx_shapes_raster_matches_single_band_pixels_and_png() -> Result<(), DocsightError> {
+        let page = LaidOutPage {
+            number: 1,
+            width_pt: 160.0,
+            height_pt: 220.0,
+            runs: Vec::new(),
+            borders: Vec::new(),
+            images: Vec::new(),
+            fills: Vec::new(),
+            shapes: vec![
+                ShapeLayout {
+                    kind: ShapeGeometryKind::Line,
+                    rect: Rect::new(10.0, 18.0, 150.0, 22.0)?,
+                    line_points: Some((10.0, 20.0, 150.0, 20.0)),
+                    fill_argb: None,
+                    stroke_argb: Some(0xff11_2233),
+                    stroke_width_pt: 2.0,
+                    corner_radius_pt: 0.0,
+                },
+                ShapeLayout {
+                    kind: ShapeGeometryKind::Rect,
+                    rect: Rect::new(15.0, 30.0, 145.0, 78.0)?,
+                    line_points: None,
+                    fill_argb: Some(0x8022_66aa),
+                    stroke_argb: Some(0xff11_3355),
+                    stroke_width_pt: 1.5,
+                    corner_radius_pt: 0.0,
+                },
+                ShapeLayout {
+                    kind: ShapeGeometryKind::RoundRect,
+                    rect: Rect::new(20.0, 90.0, 140.0, 142.0)?,
+                    line_points: None,
+                    fill_argb: Some(0xffe0_f0ff),
+                    stroke_argb: Some(0xff22_4488),
+                    stroke_width_pt: 2.0,
+                    corner_radius_pt: 12.0,
+                },
+                ShapeLayout {
+                    kind: ShapeGeometryKind::Ellipse,
+                    rect: Rect::new(30.0, 152.0, 130.0, 204.0)?,
+                    line_points: None,
+                    fill_argb: Some(0xffaa_eecc),
+                    stroke_argb: Some(0xff22_6644),
+                    stroke_width_pt: 1.5,
+                    corner_radius_pt: 0.0,
+                },
+            ],
+        };
+        let fonts = docsight_fonts::FontBook::bundled()?;
+        let empty = ByteLru::new(0);
+        let bypassed = BTreeMap::new();
+        let full = rasterize_docx_page(
+            &page,
+            144,
+            None,
+            Vec::new(),
+            &empty,
+            &bypassed,
+            &fonts,
+            RenderOutputMode::PngAndPixels,
+            docsight_core::DEFAULT_MAX_RASTER_PIXELS,
+        )?;
+        assert!(full.pixels.iter().any(|&channel| channel != 255));
+        let mut banded = DocxBandRasterizer::new(
+            &page,
+            144,
+            None,
+            &empty,
+            &bypassed,
+            &fonts,
+            docsight_core::DEFAULT_MAX_RASTER_PIXELS,
+            53,
+        )?;
+        let mut stitched = Vec::with_capacity(full.pixels.len());
+        let mut y0 = 0_u32;
+        while y0 < banded.height() {
+            let h = 53_u32.min(banded.height() - y0);
+            stitched.extend_from_slice(banded.render_band(y0, h)?);
+            y0 += h;
+        }
+        assert_eq!(stitched, full.pixels);
         Ok(())
     }
 }

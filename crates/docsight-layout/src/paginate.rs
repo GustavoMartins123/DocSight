@@ -929,7 +929,10 @@ impl Paginator<'_> {
         let mut start = 0.0_f32;
         let mut fragments = Vec::new();
         while start < table.height - 0.001 {
-            let is_continuation = start > 0.001
+            let has_body_after_header =
+                table.header_height > 0.0 && table.header_height < table.height - 0.001;
+            let is_continuation = start >= table.header_height - 0.001
+                && start > 0.001
                 && table.header_height > 0.0
                 && self.content_height() > table.header_height + 0.001;
             let repeat_h = if is_continuation {
@@ -947,7 +950,11 @@ impl Paginator<'_> {
             if table.height <= limit + 0.001 {
                 end = Some(table.height);
             }
-            if end.is_none() && self.has_content {
+            let header_orphaned_on_used_page = self.has_content
+                && has_body_after_header
+                && start < table.header_height - 0.001
+                && end.is_some_and(|e| e <= table.header_height + 0.001);
+            if (end.is_none() || header_orphaned_on_used_page) && self.has_content {
                 self.continue_on_new_page(range.section)?;
                 continue;
             }

@@ -6,6 +6,7 @@ use crate::{
 use docsight_core::{
     DecodedImage, Diagnostic, DiagnosticSeverity, DocsightError, PngStreamWriter, Rect,
 };
+use docsight_layout::{ShapeGeometryKind, ShapeLayout};
 use docsight_pdf::{
     PdfTraceClip, PdfTraceDisplayOperation, PdfTraceFillRule, PdfTraceLineCap, PdfTraceLineJoin,
     PdfTracePathSegment,
@@ -188,6 +189,106 @@ fn write_svg_header<W: Write>(writer: &mut W, target: Rect) -> io::Result<()> {
     writer.write_all(b"\" height=\"")?;
     write_fmt_pt(writer, target.height())?;
     writer.write_all(b"\" fill=\"#ffffff\"/>\n")
+}
+
+fn write_shape_element<W: Write>(writer: &mut W, shape: &ShapeLayout) -> io::Result<()> {
+    let has_fill = shape.fill_argb.is_some() && shape.kind != ShapeGeometryKind::Line;
+    let has_stroke = shape.stroke_argb.is_some() && shape.stroke_width_pt > 0.0;
+    if !has_fill && !has_stroke {
+        return Ok(());
+    }
+    match shape.kind {
+        ShapeGeometryKind::Line => {
+            let Some(stroke) = shape.stroke_argb else {
+                return Ok(());
+            };
+            let (x0, y0, x1, y1) = shape.line_points.unwrap_or((
+                shape.rect.x0,
+                shape.rect.y0,
+                shape.rect.x1,
+                shape.rect.y1,
+            ));
+            writer.write_all(b"<line x1=\"")?;
+            write_fmt_pt(writer, x0)?;
+            writer.write_all(b"\" y1=\"")?;
+            write_fmt_pt(writer, y0)?;
+            writer.write_all(b"\" x2=\"")?;
+            write_fmt_pt(writer, x1)?;
+            writer.write_all(b"\" y2=\"")?;
+            write_fmt_pt(writer, y1)?;
+            writer.write_all(b"\" stroke=\"")?;
+            write_hex_color(writer, stroke)?;
+            writer.write_all(b"\"")?;
+            write_opacity_attr(writer, "stroke-opacity", stroke)?;
+            writer.write_all(b" stroke-width=\"")?;
+            write_fmt_pt(writer, shape.stroke_width_pt)?;
+            writer.write_all(b"\"/>\n")
+        }
+        ShapeGeometryKind::Rect | ShapeGeometryKind::RoundRect => {
+            writer.write_all(b"<rect x=\"")?;
+            write_fmt_pt(writer, shape.rect.x0)?;
+            writer.write_all(b"\" y=\"")?;
+            write_fmt_pt(writer, shape.rect.y0)?;
+            writer.write_all(b"\" width=\"")?;
+            write_fmt_pt(writer, shape.rect.width())?;
+            writer.write_all(b"\" height=\"")?;
+            write_fmt_pt(writer, shape.rect.height())?;
+            writer.write_all(b"\"")?;
+            if shape.kind == ShapeGeometryKind::RoundRect && shape.corner_radius_pt > 0.0 {
+                let r = shape
+                    .corner_radius_pt
+                    .min(shape.rect.width() * 0.5)
+                    .min(shape.rect.height() * 0.5);
+                writer.write_all(b" rx=\"")?;
+                write_fmt_pt(writer, r)?;
+                writer.write_all(b"\" ry=\"")?;
+                write_fmt_pt(writer, r)?;
+                writer.write_all(b"\"")?;
+            }
+            write_shape_paint_attrs(writer, shape)?;
+            writer.write_all(b"/>\n")
+        }
+        ShapeGeometryKind::Ellipse => {
+            let rx = shape.rect.width() * 0.5;
+            let ry = shape.rect.height() * 0.5;
+            let cx = shape.rect.x0 + rx;
+            let cy = shape.rect.y0 + ry;
+            writer.write_all(b"<ellipse cx=\"")?;
+            write_fmt_pt(writer, cx)?;
+            writer.write_all(b"\" cy=\"")?;
+            write_fmt_pt(writer, cy)?;
+            writer.write_all(b"\" rx=\"")?;
+            write_fmt_pt(writer, rx)?;
+            writer.write_all(b"\" ry=\"")?;
+            write_fmt_pt(writer, ry)?;
+            writer.write_all(b"\"")?;
+            write_shape_paint_attrs(writer, shape)?;
+            writer.write_all(b"/>\n")
+        }
+    }
+}
+
+fn write_shape_paint_attrs<W: Write>(writer: &mut W, shape: &ShapeLayout) -> io::Result<()> {
+    if let Some(fill) = shape.fill_argb {
+        writer.write_all(b" fill=\"")?;
+        write_hex_color(writer, fill)?;
+        writer.write_all(b"\"")?;
+        write_opacity_attr(writer, "fill-opacity", fill)?;
+    } else {
+        writer.write_all(b" fill=\"none\"")?;
+    }
+    if let Some(stroke) = shape.stroke_argb
+        && shape.stroke_width_pt > 0.0
+    {
+        writer.write_all(b" stroke=\"")?;
+        write_hex_color(writer, stroke)?;
+        writer.write_all(b"\"")?;
+        write_opacity_attr(writer, "stroke-opacity", stroke)?;
+        writer.write_all(b" stroke-width=\"")?;
+        write_fmt_pt(writer, shape.stroke_width_pt)?;
+        writer.write_all(b"\"")?;
+    }
+    Ok(())
 }
 
 fn write_rect_element<W: Write>(writer: &mut W, rect: Rect, argb: u32) -> io::Result<()> {
@@ -537,6 +638,9 @@ fn render_docx_svg<W: Write>(
     }
     for border in &page.borders {
         write_rect_element(writer, border.rect, border.color_argb).map_err(svg_io_error)?;
+    }
+    for shape in &page.shapes {
+        write_shape_element(writer, shape).map_err(svg_io_error)?;
     }
     for run in &page.runs {
         if let Some(highlight) = run.highlight_argb {

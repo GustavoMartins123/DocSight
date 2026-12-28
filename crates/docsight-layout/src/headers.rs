@@ -101,6 +101,7 @@ pub(crate) fn project_headers_footers_for_page(
     mut doc_page: Option<&mut Page>,
     laid_page: &mut LaidOutPage,
     cache: &mut HeaderFooterCache,
+    warnings: &mut Vec<docsight_core::Diagnostic>,
 ) -> Result<(), DocsightError> {
     let section = &sections[record.section];
     let context = HeaderFooterContext {
@@ -141,6 +142,7 @@ pub(crate) fn project_headers_footers_for_page(
             total_pages,
             section_pages,
             cache,
+            warnings,
         )?;
     }
     Ok(())
@@ -239,7 +241,16 @@ fn entry_height(
         )?;
         let block_height = match summary {
             crate::measure::BlockSummary::Atomic { .. } => {
-                emit_atomic(&owned, &geometry, total_height, resources)?.height
+                emit_atomic(
+                    &owned,
+                    &geometry,
+                    total_height,
+                    styles,
+                    resources,
+                    fonts,
+                    font_table,
+                )?
+                .height
             }
             other => other.full_height(),
         };
@@ -313,6 +324,9 @@ fn entry_layout(
         borders: Vec::new(),
         images: Vec::new(),
         fills: Vec::new(),
+        shapes: Vec::new(),
+        projected_shape_blocks: None,
+        warnings: Vec::new(),
     };
     let geometry = SectionGeometry {
         columns: 1,
@@ -345,9 +359,13 @@ fn entry_layout(
                 borders: Vec::new(),
                 images: Vec::new(),
                 fills: Vec::new(),
+                shapes: Vec::new(),
+                projected_shape_blocks: None,
+                warnings: Vec::new(),
             },
             Measured::Table(table) => {
                 let mut emitted = table.emitted;
+                emitted.warnings.extend(table.warnings);
                 for run in &mut emitted.runs {
                     crate::tables::translate_run(run, 0.0, output.height);
                 }
@@ -360,17 +378,28 @@ fn entry_layout(
                 for image in &mut emitted.images {
                     image.rect = crate::tables::translate(image.rect, 0.0, output.height)?;
                 }
+                for shape in &mut emitted.shapes {
+                    crate::layout::translate_shape(shape, 0.0, output.height)?;
+                }
                 emitted
             }
-            Measured::Atomic { .. } => {
-                emit_atomic(target_block, &geometry, output.height, resources)?
-            }
+            Measured::Atomic { .. } => emit_atomic(
+                target_block,
+                &geometry,
+                output.height,
+                styles,
+                resources,
+                fonts,
+                font_table,
+            )?,
         };
         output.height += emitted.height;
         output.runs.extend(emitted.runs);
         output.borders.extend(emitted.borders);
         output.images.extend(emitted.images);
         output.fills.extend(emitted.fills);
+        output.shapes.extend(emitted.shapes);
+        output.warnings.extend(emitted.warnings);
     }
     let output = Arc::new(output);
     if !has_dynamic {
@@ -390,6 +419,11 @@ fn replace_fields(block: &mut docsight_core::Block, replace: &impl Fn(&str) -> S
                 for child in &mut cell.blocks {
                     replace_fields(child, replace);
                 }
+            }
+        }
+        docsight_core::BlockContent::Shape(shape) => {
+            for child in &mut shape.blocks {
+                replace_fields(child, replace);
             }
         }
         _ => {}
@@ -455,6 +489,7 @@ fn project_entry(
     total_pages: u32,
     section_pages: u32,
     cache: &mut HeaderFooterCache,
+    warnings: &mut Vec<docsight_core::Diagnostic>,
 ) -> Result<(), DocsightError> {
     let measured = entry_layout(
         entry,
@@ -508,6 +543,18 @@ fn project_entry(
         let mut fill = fill.clone();
         fill.rect = crate::tables::translate(fill.rect, 0.0, top)?;
         laid_page.fills.push(fill);
+    }
+    for shape in &measured.shapes {
+        let mut shape = shape.clone();
+        crate::layout::translate_shape(&mut shape, 0.0, top)?;
+        laid_page.shapes.push(shape);
+    }
+    for warning in &measured.warnings {
+        let mut warning = warning.clone();
+        if warning.page.is_none() {
+            warning.page = Some(record.number);
+        }
+        warnings.push(warning);
     }
     if let Some(doc_page) = doc_page {
         doc_page.overlays.push(Overlay {
