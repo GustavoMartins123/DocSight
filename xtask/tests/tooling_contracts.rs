@@ -1058,9 +1058,7 @@ fn release_profile_configures_optimization_abort_and_hot_dev_packages() -> TestR
     for package in [
         "sha2",
         "rustybuzz",
-        "fontdue",
         "\"ttf-parser:0.25.1\"",
-        "\"ttf-parser:0.21.1\"",
         "zip",
         "flate2",
         "zlib-rs",

@@ -16,13 +16,13 @@
       "maximum_layout_or_normalize_time_ms": 500,
       "maximum_render_time_ms": 1000,
       "maximum_wall_time_ms": 2500,
-      "maximum_peak_memory_bytes": 67108864,
+      "maximum_peak_memory_bytes": 33554432,
       "maximum_output_size_bytes": 5242880,
       "minimum_objects_per_second": 10.0,
       "minimum_pages_per_second": 1.0,
-      "maximum_alloc_count": 625000,
-      "maximum_total_allocated_bytes": 86000000,
-      "maximum_peak_live_bytes": 26000000
+      "maximum_alloc_count": 480000,
+      "maximum_total_allocated_bytes": 48000000,
+      "maximum_peak_live_bytes": 6000000
     },
     {
       "name": "docx_medium",
@@ -32,13 +32,13 @@
       "maximum_layout_or_normalize_time_ms": 1500,
       "maximum_render_time_ms": 2500,
       "maximum_wall_time_ms": 6000,
-      "maximum_peak_memory_bytes": 134217728,
+      "maximum_peak_memory_bytes": 67108864,
       "maximum_output_size_bytes": 20971520,
       "minimum_objects_per_second": 25.0,
       "minimum_pages_per_second": 1.0,
-      "maximum_alloc_count": 750000,
-      "maximum_total_allocated_bytes": 195000000,
-      "maximum_peak_live_bytes": 63000000
+      "maximum_alloc_count": 460000,
+      "maximum_total_allocated_bytes": 100000000,
+      "maximum_peak_live_bytes": 12000000
     },
     {
       "name": "docx_5000_blocks",
@@ -48,13 +48,13 @@
       "maximum_layout_or_normalize_time_ms": 5000,
       "maximum_render_time_ms": 10000,
       "maximum_wall_time_ms": 22000,
-      "maximum_peak_memory_bytes": 536870912,
+      "maximum_peak_memory_bytes": 134217728,
       "maximum_output_size_bytes": 104857600,
       "minimum_objects_per_second": 100.0,
       "minimum_pages_per_second": 1.0,
-      "maximum_alloc_count": 3050000,
-      "maximum_total_allocated_bytes": 640000000,
-      "maximum_peak_live_bytes": 62000000
+      "maximum_alloc_count": 2500000,
+      "maximum_total_allocated_bytes": 500000000,
+      "maximum_peak_live_bytes": 42000000
     },
     {
       "name": "pdf_1_page",

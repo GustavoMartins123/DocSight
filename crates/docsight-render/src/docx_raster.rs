@@ -687,7 +687,7 @@ fn raster_limit_with(limit: u64) -> DocsightError {
 }
 
 pub fn raster_font_fingerprint() -> String {
-    "rustybuzz-0.20.1/fontdue-0.9.3/outline-v1".to_owned()
+    "rustybuzz-0.20.1/outline-v1".to_owned()
 }
 
 pub fn glyph_coverage(text: &str) -> Result<f32, DocsightError> {

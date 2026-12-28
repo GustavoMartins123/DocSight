@@ -48,7 +48,6 @@ windows-sys = "0.61.2"
 zip = { version = "6.0.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 rustybuzz = "=0.20.1"
-fontdue = { version = "=0.9.3", default-features = false, features = ["std"] }
 hayro-ccitt = { version = "=0.4.0", default-features = false }
 hayro-jbig2 = { version = "=0.3.1", default-features = false, features = ["std"] }
 hayro-jpeg2000 = { version = "=0.4.1", default-features = false, features = ["std"] }
@@ -77,13 +76,7 @@ opt-level = 3
 [profile.dev.package.rustybuzz]
 opt-level = 3
 
-[profile.dev.package.fontdue]
-opt-level = 3
-
 [profile.dev.package."ttf-parser:0.25.1"]
-opt-level = 3
-
-[profile.dev.package."ttf-parser:0.21.1"]
 opt-level = 3
 
 [profile.dev.package.zip]

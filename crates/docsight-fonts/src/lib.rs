@@ -1,3 +1,5 @@
+mod raster;
+
 use docsight_core::{
     ByteLru, ByteSource, DocsightError, EvictionParticipant, FileByteSource, MemoryCoordinator,
     ResourceBudget, SlruCache, SlruHandle,
@@ -33,6 +35,8 @@ struct FontCacheBudget {
     font_cache_bytes: Option<usize>,
     shaping_cache_bytes: Option<usize>,
     glyph_cache_bytes: Option<usize>,
+    max_raster_pixels: Option<u64>,
+    max_memory_bytes: Option<u64>,
 }
 
 impl FontCacheBudget {
@@ -43,6 +47,8 @@ impl FontCacheBudget {
             font_cache_bytes: budget.font_cache_bytes,
             shaping_cache_bytes: budget.shaping_cache_bytes,
             glyph_cache_bytes: budget.glyph_cache_bytes,
+            max_raster_pixels: budget.max_raster_pixels,
+            max_memory_bytes: budget.max_memory_bytes,
         }
     }
 
@@ -53,7 +59,16 @@ impl FontCacheBudget {
             font_cache_bytes: None,
             shaping_cache_bytes: None,
             glyph_cache_bytes: None,
+            max_raster_pixels: None,
+            max_memory_bytes: None,
         }
+    }
+
+    fn has_bundled_overrides(&self) -> bool {
+        self.shaping_cache_bytes.is_some()
+            || self.glyph_cache_bytes.is_some()
+            || self.max_raster_pixels.is_some()
+            || self.max_memory_bytes.is_some()
     }
 
     fn effective() -> Result<Self, DocsightError> {
@@ -100,7 +115,6 @@ impl AsRef<[u8]> for FontBytes {
 struct LoadedFontData {
     bytes: FontBytes,
     covered_ranges: OnceLock<Vec<(u32, u32)>>,
-    rasterizer: OnceLock<Arc<fontdue::Font>>,
 }
 
 impl LoadedFontData {
@@ -108,7 +122,6 @@ impl LoadedFontData {
         Self {
             bytes,
             covered_ranges: OnceLock::new(),
-            rasterizer: OnceLock::new(),
         }
     }
 
@@ -124,18 +137,6 @@ impl LoadedFontData {
             .get()
             .map(Vec::as_slice)
             .ok_or_else(|| font_error("font coverage cache could not be initialized"))
-    }
-
-    fn rasterizer(&self) -> Result<Arc<fontdue::Font>, DocsightError> {
-        if let Some(font) = self.rasterizer.get() {
-            return Ok(Arc::clone(font));
-        }
-        let parsed = Arc::new(
-            fontdue::Font::from_bytes(self.bytes.clone(), fontdue::FontSettings::default())
-                .map_err(font_error)?,
-        );
-        let _ = self.rasterizer.set(Arc::clone(&parsed));
-        Ok(self.rasterizer.get().map(Arc::clone).unwrap_or(parsed))
     }
 }
 
@@ -226,6 +227,8 @@ struct FontFaceInner {
     descent: f32,
     line_gap: f32,
     underline_metrics: Option<(f32, f32)>,
+    max_raster_pixels: Option<u64>,
+    max_memory_bytes: Option<u64>,
     shaping_cache: Mutex<ByteLru<ShapingKey, CachedShapedText>>,
     bitmap_cache: Mutex<ByteLru<BitmapKey, Arc<CachedGlyphBitmap>>>,
 }
@@ -256,9 +259,126 @@ impl PartialEq for FontFace {
     }
 }
 
+struct BundledFaceDescriptor {
+    family: &'static str,
+    family_lower: &'static str,
+    bold: bool,
+    italic: bool,
+}
+
+const BUNDLED_DESCRIPTORS: [BundledFaceDescriptor; 16] = [
+    BundledFaceDescriptor {
+        family: "DejaVu Sans",
+        family_lower: "dejavu sans",
+        bold: false,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "DejaVu Sans",
+        family_lower: "dejavu sans",
+        bold: true,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "DejaVu Sans",
+        family_lower: "dejavu sans",
+        bold: false,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "DejaVu Sans",
+        family_lower: "dejavu sans",
+        bold: true,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Sans",
+        family_lower: "liberation sans",
+        bold: false,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Sans",
+        family_lower: "liberation sans",
+        bold: true,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Sans",
+        family_lower: "liberation sans",
+        bold: false,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Sans",
+        family_lower: "liberation sans",
+        bold: true,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Serif",
+        family_lower: "liberation serif",
+        bold: false,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Serif",
+        family_lower: "liberation serif",
+        bold: true,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Serif",
+        family_lower: "liberation serif",
+        bold: false,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Serif",
+        family_lower: "liberation serif",
+        bold: true,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Mono",
+        family_lower: "liberation mono",
+        bold: false,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Mono",
+        family_lower: "liberation mono",
+        bold: true,
+        italic: false,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Mono",
+        family_lower: "liberation mono",
+        bold: false,
+        italic: true,
+    },
+    BundledFaceDescriptor {
+        family: "Liberation Mono",
+        family_lower: "liberation mono",
+        bold: true,
+        italic: true,
+    },
+];
+
+fn bundled_descriptor_index(family_lower: &str, bold: bool, italic: bool) -> Option<usize> {
+    BUNDLED_DESCRIPTORS.iter().position(|descriptor| {
+        descriptor.family_lower == family_lower
+            && descriptor.bold == bold
+            && descriptor.italic == italic
+    })
+}
+
 #[derive(Clone)]
 struct FontBookInner {
-    faces: BTreeMap<(String, bool, bool), FontFace>,
+    bundled_slots: Box<[OnceLock<FontFace>]>,
+    bundled_budget: FontCacheBudget,
+    has_bundled: bool,
+    external_faces: BTreeMap<(String, bool, bool), FontFace>,
     normalized: bool,
     external_files: BTreeMap<String, String>,
     external_keys: BTreeSet<(String, bool, bool)>,
@@ -270,7 +390,16 @@ impl std::fmt::Debug for FontBookInner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FontBookInner")
-            .field("faces", &self.faces)
+            .field("has_bundled", &self.has_bundled)
+            .field(
+                "materialized_bundled",
+                &self
+                    .bundled_slots
+                    .iter()
+                    .filter(|slot| slot.get().is_some())
+                    .count(),
+            )
+            .field("external_faces", &self.external_faces)
             .field("normalized", &self.normalized)
             .field("external_files", &self.external_files)
             .field("external_keys", &self.external_keys)
@@ -284,7 +413,8 @@ impl std::fmt::Debug for FontBookInner {
 
 impl PartialEq for FontBookInner {
     fn eq(&self, other: &Self) -> bool {
-        self.faces == other.faces
+        self.has_bundled == other.has_bundled
+            && self.external_faces == other.external_faces
             && self.normalized == other.normalized
             && self.external_files == other.external_files
             && self.external_keys == other.external_keys
@@ -292,9 +422,31 @@ impl PartialEq for FontBookInner {
 }
 
 impl FontBookInner {
+    fn resolve_bundled(&self, index: usize) -> Result<FontFace, DocsightError> {
+        let slot = self
+            .bundled_slots
+            .get(index)
+            .ok_or_else(|| font_error("bundled font slot index out of range"))?;
+        if let Some(face) = slot.get() {
+            return Ok(face.clone());
+        }
+        let parsed = FontFace::parse_static_with_digest_and_budget(
+            BUNDLED[index],
+            BUNDLED_SHA256[index],
+            self.bundled_budget,
+        )?;
+        let _ = slot.set(parsed.clone());
+        Ok(slot.get().cloned().unwrap_or(parsed))
+    }
+
     fn cached_bytes(&self) -> usize {
         let mut total = self.external_cache.resident_bytes();
-        for face in self.faces.values() {
+        for face in self
+            .bundled_slots
+            .iter()
+            .filter_map(OnceLock::get)
+            .chain(self.external_faces.values())
+        {
             if let Ok(cache) = face.inner.shaping_cache.lock() {
                 total = total.saturating_add(cache.current_bytes());
             }
@@ -307,7 +459,12 @@ impl FontBookInner {
 
     fn trim_caches_to_fraction(&self, retain_fraction: f64) -> usize {
         let mut freed = self.external_cache.trim_to_fraction(retain_fraction);
-        for face in self.faces.values() {
+        for face in self
+            .bundled_slots
+            .iter()
+            .filter_map(OnceLock::get)
+            .chain(self.external_faces.values())
+        {
             if let Ok(mut cache) = face.inner.shaping_cache.lock() {
                 freed = freed.saturating_add(cache.trim_to_fraction(retain_fraction));
             }
@@ -985,6 +1142,8 @@ impl FontFace {
                 descent: metrics.descent,
                 line_gap: metrics.line_gap,
                 underline_metrics: metrics.underline_metrics,
+                max_raster_pixels: budget.max_raster_pixels,
+                max_memory_bytes: budget.max_memory_bytes,
                 shaping_cache: Mutex::new(ByteLru::new(
                     budget.shaping_cache_bytes.unwrap_or(usize::MAX),
                 )),
@@ -1027,6 +1186,8 @@ impl FontFace {
                 descent: metrics.descent,
                 line_gap: metrics.line_gap,
                 underline_metrics: metrics.underline_metrics,
+                max_raster_pixels: budget.max_raster_pixels,
+                max_memory_bytes: budget.max_memory_bytes,
                 shaping_cache: Mutex::new(ByteLru::new(
                     budget.shaping_cache_bytes.unwrap_or(usize::MAX),
                 )),
@@ -1082,6 +1243,8 @@ impl FontFace {
                 descent: metrics.descent,
                 line_gap: metrics.line_gap,
                 underline_metrics: metrics.underline_metrics,
+                max_raster_pixels: budget.max_raster_pixels,
+                max_memory_bytes: budget.max_memory_bytes,
                 shaping_cache: Mutex::new(ByteLru::new(
                     budget.shaping_cache_bytes.unwrap_or(usize::MAX),
                 )),
@@ -1262,30 +1425,20 @@ impl FontFace {
 
     pub fn rasterizer(&self) -> Result<RasterFont, DocsightError> {
         let data = self.acquire_data()?;
-        let font = data.rasterizer()?;
         Ok(RasterFont {
-            font,
+            bytes: data.bytes.clone(),
             inner: Arc::clone(&self.inner),
         })
     }
 
     #[cfg(test)]
     fn shares_rasterizer(&self, other: &Self) -> bool {
-        match (&self.inner.storage, &other.inner.storage) {
-            (FontStorage::Static(left), FontStorage::Static(right))
-            | (FontStorage::Owned(left), FontStorage::Owned(right)) => {
-                match (left.rasterizer.get(), right.rasterizer.get()) {
-                    (Some(l), Some(r)) => Arc::ptr_eq(l, r),
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
 pub struct RasterFont {
-    font: Arc<fontdue::Font>,
+    bytes: FontBytes,
     inner: Arc<FontFaceInner>,
 }
 
@@ -1312,26 +1465,14 @@ impl RasterFont {
         if let Some(cached) = lock_cache(&self.inner.bitmap_cache)?.get(&key).cloned() {
             return Ok(cached);
         }
-        let metrics = self.font.metrics_indexed(id, pixels_per_em);
-        let pixels = metrics.width.checked_mul(metrics.height).ok_or_else(|| {
-            DocsightError::ResourceLimit {
-                resource: "glyph raster pixels".to_owned(),
-                limit: usize::MAX as u64,
-            }
-        })?;
-        let (metrics, coverage) = self.font.rasterize_indexed(id, pixels_per_em);
-        if coverage.len() != pixels {
-            return Err(font_error(
-                "glyph raster buffer disagrees with its dimensions",
-            ));
-        }
-        let bitmap = Arc::new(CachedGlyphBitmap {
-            width: metrics.width,
-            height: metrics.height,
-            left: metrics.xmin,
-            bottom: metrics.ymin,
-            coverage: Arc::from(coverage),
-        });
+        let bitmap = Arc::new(raster::rasterize_glyph(
+            self.bytes.as_slice(),
+            id,
+            pixels_per_em,
+            self.inner.units_per_em,
+            self.inner.max_raster_pixels,
+            self.inner.max_memory_bytes,
+        )?);
         let entry_bytes = bitmap_entry_bytes(&bitmap);
         lock_cache(&self.inner.bitmap_cache)?.insert(key, Arc::clone(&bitmap), entry_bytes);
         Ok(bitmap)
@@ -1347,29 +1488,42 @@ impl FontBook {
         normalized: bool,
         cache_budget: FontCacheBudget,
     ) -> Result<Self, DocsightError> {
-        let mut inner = FontBookInner {
-            faces: BTreeMap::new(),
-            normalized,
-            external_files: BTreeMap::new(),
-            external_keys: BTreeSet::new(),
-            external_cache: SlruCache::new(cache_budget.font_cache_bytes.unwrap_or(usize::MAX)),
-            fingerprint: OnceLock::new(),
-        };
         let bundled_budget = FontCacheBudget {
             max_font_bytes: None,
             max_font_files: None,
             font_cache_bytes: cache_budget.font_cache_bytes,
             shaping_cache_bytes: cache_budget.shaping_cache_bytes,
             glyph_cache_bytes: cache_budget.glyph_cache_bytes,
+            max_raster_pixels: cache_budget.max_raster_pixels,
+            max_memory_bytes: cache_budget.max_memory_bytes,
         };
-        for (&bytes, digest) in BUNDLED.iter().zip(BUNDLED_SHA256) {
-            let face =
-                FontFace::parse_static_with_digest_and_budget(bytes, digest, bundled_budget)?;
-            insert_face(&mut inner, face, None)?;
-        }
+        let bundled_slots = (0..BUNDLED.len())
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let inner = FontBookInner {
+            bundled_slots,
+            bundled_budget,
+            has_bundled: true,
+            external_faces: BTreeMap::new(),
+            normalized,
+            external_files: BTreeMap::new(),
+            external_keys: BTreeSet::new(),
+            external_cache: SlruCache::new(cache_budget.font_cache_bytes.unwrap_or(usize::MAX)),
+            fingerprint: OnceLock::new(),
+        };
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    #[cfg(test)]
+    fn materialized_bundled_face_count(&self) -> usize {
+        self.inner
+            .bundled_slots
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count()
     }
 
     pub fn bundled_shared() -> Result<Arc<Self>, DocsightError> {
@@ -1390,7 +1544,7 @@ impl FontBook {
         if let Some(directory) = configured_font_dir() {
             return Self::normalized_with_dir_and_limits(&directory, budget).map(Arc::new);
         }
-        if budget.shaping_cache_bytes.is_some() || budget.glyph_cache_bytes.is_some() {
+        if budget.has_bundled_overrides() {
             return Self::build_bundled_with_budget(true, budget).map(Arc::new);
         }
         if let Some(book) = NORMALIZED_BOOK.get() {
@@ -1411,7 +1565,7 @@ impl FontBook {
         if let Some(directory) = configured_font_dir() {
             return Self::normalized_with_dir_and_limits(&directory, cache_budget);
         }
-        if cache_budget.shaping_cache_bytes.is_none() && cache_budget.glyph_cache_bytes.is_none() {
+        if !cache_budget.has_bundled_overrides() {
             if let Some(book) = NORMALIZED_BOOK.get() {
                 return Ok(Self::clone(book.as_ref()));
             }
@@ -1559,9 +1713,9 @@ impl FontBook {
     }
 
     pub fn has_exact_family(&self, family: &str, bold: bool, italic: bool) -> bool {
-        self.inner
-            .faces
-            .contains_key(&(family.to_lowercase(), bold, italic))
+        let key = (family.to_lowercase(), bold, italic);
+        self.inner.external_faces.contains_key(&key)
+            || (self.inner.has_bundled && bundled_descriptor_index(&key.0, bold, italic).is_some())
     }
 
     pub fn resolve(
@@ -1577,19 +1731,23 @@ impl FontBook {
             } else {
                 (normalized_family(family).to_lowercase(), bold, italic)
             };
-        let mut face = self
-            .inner
-            .faces
-            .get(&selected_key)
-            .cloned()
-            .ok_or_else(|| DocsightError::FontUnavailable {
+        let mut face = if let Some(face) = self.inner.external_faces.get(&selected_key) {
+            face.clone()
+        } else if self.inner.has_bundled
+            && let Some(index) =
+                bundled_descriptor_index(&selected_key.0, selected_key.1, selected_key.2)
+        {
+            self.inner.resolve_bundled(index)?
+        } else {
+            return Err(DocsightError::FontUnavailable {
                 font: docsight_core::FontRequirement {
                     family: family.to_owned(),
                     bold,
                     italic,
                 },
                 location: None,
-            })?;
+            });
+        };
         if self.inner.normalized && family.eq_ignore_ascii_case("Symbol") {
             face.unicode_symbol_encoding = true;
         }
@@ -1600,15 +1758,29 @@ impl FontBook {
         if let Some(cached) = self.inner.fingerprint.get() {
             return cached.clone();
         }
+        let mut ordered: BTreeMap<(&str, bool, bool), &str> = BTreeMap::new();
+        if self.inner.has_bundled {
+            for (descriptor, sha256_hex) in
+                BUNDLED_DESCRIPTORS.iter().zip(BUNDLED_SHA256_HEX.iter())
+            {
+                ordered.insert(
+                    (descriptor.family_lower, descriptor.bold, descriptor.italic),
+                    *sha256_hex,
+                );
+            }
+        }
+        for (key, face) in &self.inner.external_faces {
+            ordered.insert((key.0.as_str(), key.1, key.2), face.sha256.as_str());
+        }
         let mut digest = Sha256::new();
-        digest.update(b"docsight-fonts/rustybuzz-0.20.1/fontdue-0.9.3/v1");
+        digest.update(b"docsight-fonts/rustybuzz-0.20.1/outline-v1");
         if self.inner.normalized {
             digest.update(NORMALIZED_PROFILE.as_bytes());
         }
-        for (key, face) in &self.inner.faces {
-            digest.update(key.0.as_bytes());
-            digest.update([u8::from(key.1), u8::from(key.2)]);
-            digest.update(face.sha256.as_bytes());
+        for ((family_lower, bold, italic), sha256) in ordered {
+            digest.update(family_lower.as_bytes());
+            digest.update([u8::from(bold), u8::from(italic)]);
+            digest.update(sha256.as_bytes());
         }
         if !self.inner.external_files.is_empty() {
             digest.update(b"docsight-fonts/external-dir/v1");
@@ -1624,8 +1796,41 @@ impl FontBook {
     }
 
     pub fn inventory_faces(&self) -> Result<Vec<FontFaceInfo>, DocsightError> {
-        let mut faces = Vec::with_capacity(self.inner.faces.len());
-        for (key, face) in &self.inner.faces {
+        let bundled_count = if self.inner.has_bundled {
+            BUNDLED_DESCRIPTORS.len()
+        } else {
+            0
+        };
+        let mut faces = Vec::with_capacity(bundled_count + self.inner.external_faces.len());
+        if self.inner.has_bundled {
+            for (index, descriptor) in BUNDLED_DESCRIPTORS.iter().enumerate() {
+                let face = self.inner.resolve_bundled(index)?;
+                let key = (
+                    descriptor.family_lower.to_owned(),
+                    descriptor.bold,
+                    descriptor.italic,
+                );
+                let source = if self.inner.external_keys.contains(&key) {
+                    FontSourceKind::FontDir
+                } else {
+                    FontSourceKind::Bundled
+                };
+                let data = face.acquire_data()?;
+                let ranges = data.covered_ranges()?;
+                faces.push(FontFaceInfo {
+                    family: face.family.clone(),
+                    style: font_style_name(face.bold, face.italic),
+                    bold: face.bold,
+                    italic: face.italic,
+                    source,
+                    sha256: face.sha256.clone(),
+                    script_tags: script_tags_from_ranges(ranges),
+                    covered_range_count: ranges.len(),
+                    covered_codepoint_count: count_covered_codepoints(ranges),
+                });
+            }
+        }
+        for (key, face) in &self.inner.external_faces {
             let source = if self.inner.external_keys.contains(key) {
                 FontSourceKind::FontDir
             } else {
@@ -1687,10 +1892,20 @@ impl FontBook {
                     false,
                 )
             };
-        match self.inner.faces.get(&selected_key) {
-            Some(face) => {
+        let resolved_meta = if let Some(face) = self.inner.external_faces.get(&selected_key) {
+            Some((face.family.as_str(), face.sha256.as_str()))
+        } else if self.inner.has_bundled
+            && let Some(index) =
+                bundled_descriptor_index(&selected_key.0, selected_key.1, selected_key.2)
+        {
+            Some((BUNDLED_DESCRIPTORS[index].family, BUNDLED_SHA256_HEX[index]))
+        } else {
+            None
+        };
+        match resolved_meta {
+            Some((resolved_family, resolved_sha256)) => {
                 let exact_match = !used_alt
-                    && face.family.eq_ignore_ascii_case(family)
+                    && resolved_family.eq_ignore_ascii_case(family)
                     && !(self.inner.normalized && family.eq_ignore_ascii_case("Symbol"));
                 let (status, reason) = if exact_match {
                     (FontResolutionStatus::Exact, None)
@@ -1699,7 +1914,7 @@ impl FontBook {
                         FontResolutionStatus::Substitute,
                         Some(format!(
                             "font table altName resolved '{}' to '{}'",
-                            family, face.family
+                            family, resolved_family
                         )),
                     )
                 } else if self.inner.normalized && family.eq_ignore_ascii_case("Symbol") {
@@ -1707,7 +1922,7 @@ impl FontBook {
                         FontResolutionStatus::Substitute,
                         Some(format!(
                             "Symbol encoding mapped to '{}' under {}",
-                            face.family, NORMALIZED_PROFILE
+                            resolved_family, NORMALIZED_PROFILE
                         )),
                     )
                 } else {
@@ -1715,7 +1930,7 @@ impl FontBook {
                         FontResolutionStatus::Substitute,
                         Some(format!(
                             "{} maps '{}' to '{}'",
-                            NORMALIZED_PROFILE, family, face.family
+                            NORMALIZED_PROFILE, family, resolved_family
                         )),
                     )
                 };
@@ -1723,8 +1938,8 @@ impl FontBook {
                     requested: family.to_owned(),
                     bold,
                     italic,
-                    resolved: Some(face.family.clone()),
-                    resolved_sha256: Some(face.sha256.clone()),
+                    resolved: Some(resolved_family.to_owned()),
+                    resolved_sha256: Some(resolved_sha256.to_owned()),
                     status,
                     reason,
                 }
@@ -1936,7 +2151,16 @@ fn insert_face(
 ) -> Result<(), DocsightError> {
     let key = (face.family.to_lowercase(), face.bold, face.italic);
     let sha256 = face.sha256.clone();
-    if let Some(previous) = inner.faces.get(&key) {
+    if inner.has_bundled
+        && let Some(index) = bundled_descriptor_index(&key.0, key.1, key.2)
+    {
+        if BUNDLED_SHA256_HEX[index] != sha256 {
+            return Err(font_error(format!(
+                "font {} has ambiguous files for the same weight and slant",
+                face.family
+            )));
+        }
+    } else if let Some(previous) = inner.external_faces.get(&key) {
         if previous.sha256 != sha256 {
             return Err(font_error(format!(
                 "font {} has ambiguous files for the same weight and slant",
@@ -1944,7 +2168,7 @@ fn insert_face(
             )));
         }
     } else {
-        inner.faces.insert(key.clone(), face);
+        inner.external_faces.insert(key.clone(), face);
     }
     if let Some(file_name) = external_name {
         inner.external_files.insert(file_name, sha256);
@@ -2034,7 +2258,10 @@ mod tests {
     fn empty_book() -> FontBook {
         FontBook {
             inner: Arc::new(FontBookInner {
-                faces: BTreeMap::new(),
+                bundled_slots: Box::new([]),
+                bundled_budget: FontCacheBudget::bundled_default(),
+                has_bundled: false,
+                external_faces: BTreeMap::new(),
                 normalized: false,
                 external_files: BTreeMap::new(),
                 external_keys: BTreeSet::new(),
@@ -2131,7 +2358,7 @@ mod tests {
         assert!(Arc::ptr_eq(&norm_first, &norm_second));
         assert!(FontBook::bundled()?.shares_storage(&FontBook::bundled()?));
         assert!(FontBook::normalized()?.shares_storage(&FontBook::normalized()?));
-        for (&bytes, precomputed) in BUNDLED.iter().zip(BUNDLED_SHA256) {
+        for (index, (&bytes, precomputed)) in BUNDLED.iter().zip(BUNDLED_SHA256).enumerate() {
             let fresh: [u8; 32] = Sha256::digest(bytes).into();
             assert_eq!(precomputed, fresh);
             let face = FontFace::parse_static_with_digest_and_budget(
@@ -2141,7 +2368,22 @@ mod tests {
             )?;
             assert!(face.is_static());
             assert_eq!(face.sha256, format_sha256_hex(&fresh));
+            assert_eq!(face.sha256, BUNDLED_SHA256_HEX[index]);
+            let desc = &BUNDLED_DESCRIPTORS[index];
+            assert_eq!(face.family, desc.family);
+            assert_eq!(face.family.to_lowercase(), desc.family_lower);
+            assert_eq!(face.bold, desc.bold);
+            assert_eq!(face.italic, desc.italic);
         }
+        let fresh_book = FontBook::build_bundled(true)?;
+        assert_eq!(fresh_book.materialized_bundled_face_count(), 0);
+        let _ = fresh_book.fingerprint();
+        let status = fresh_book.resolve_with_status("Calibri", false, false, None);
+        assert_eq!(status.resolved.as_deref(), Some(NORMALIZED_SANS));
+        assert_eq!(fresh_book.materialized_bundled_face_count(), 0);
+        let resolved = fresh_book.resolve("Calibri", false, false)?;
+        assert_eq!(resolved.family, NORMALIZED_SANS);
+        assert_eq!(fresh_book.materialized_bundled_face_count(), 1);
         Ok(())
     }
 

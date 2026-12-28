@@ -184,7 +184,7 @@
         "object_id": "h_11ff36836ef204cec23ee89837654132",
         "page": 1,
         "reading_order": 1,
-        "render_fingerprint": "063316b2ed4e387a19d04035c9bc2f7b46b82471617e72dd6eb71005b6058bf9",
+        "render_fingerprint": "ac00980daea8fb9ec33afa3408f8ac9f486c483d1ad7a0fe0ec8f065b72fee36",
         "source_path": "/word/document.xml::body/p[1]",
         "text_fragment": "Application Architecture Guide",
         "z_index": 0
@@ -328,10 +328,10 @@
       "height_px": 792,
       "page": 1,
       "pagination_decision_count": 15,
-      "raster_sha256": "f89fc86a8b099e0c5a4a204ade3017fde90ee3b06586c383b1fb3b83acf37d43",
+      "raster_sha256": "efd73fa2c8b1f236c2835cdf3722ebff01ef19566ffb1c6203705b08043e68e8",
       "resource_count": 2,
       "table_sizing_decision_count": 0,
-      "trace_sha256": "ec7e26e487e134ad11799c399a06d99db137587783042199670983cc4a6a795c",
+      "trace_sha256": "042959d2c700c360b259280b9c86a959094f3372de5f745204fa059c6a3f3e35",
       "warnings": [
         "DOCX_LAYOUT_PAGINATED",
         "DOCX_FONT_NORMALIZED"
@@ -365,9 +365,9 @@
       "verification": {
         "display_list_sha256": "08595116a7ff2348a0d4998f68728e1ad8fa19a674c03a8f4f5d5ffb959d5c55",
         "document_sha256": "89aa6f7d4892688948d929eef3975729421dbd0cfdf9091e84b08d73bca0b8ff",
-        "raster_sha256": "f89fc86a8b099e0c5a4a204ade3017fde90ee3b06586c383b1fb3b83acf37d43",
+        "raster_sha256": "efd73fa2c8b1f236c2835cdf3722ebff01ef19566ffb1c6203705b08043e68e8",
         "schema": "docsight.trace/v2",
-        "trace_sha256": "ec7e26e487e134ad11799c399a06d99db137587783042199670983cc4a6a795c",
+        "trace_sha256": "042959d2c700c360b259280b9c86a959094f3372de5f745204fa059c6a3f3e35",
         "valid": true
       },
       "warnings": [

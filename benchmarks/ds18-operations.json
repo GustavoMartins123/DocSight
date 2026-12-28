@@ -142,7 +142,7 @@
       "mode": "cold",
       "max_wall_ms": 1000.0,
       "max_stdout_bytes": 2053,
-      "max_peak_memory_bytes": 89128960
+      "max_peak_memory_bytes": 33554432
     },
     {
       "name": "evidence_table",
@@ -150,7 +150,7 @@
       "mode": "warm",
       "max_wall_ms": 1000.0,
       "max_stdout_bytes": 2053,
-      "max_peak_memory_bytes": 90177536
+      "max_peak_memory_bytes": 33554432
     },
     {
       "name": "peek_headings",
@@ -342,7 +342,7 @@
       "mode": "cold",
       "max_wall_ms": 1000.0,
       "max_stdout_bytes": null,
-      "max_peak_memory_bytes": 88080384
+      "max_peak_memory_bytes": 33554432
     },
     {
       "name": "render_pdf",
