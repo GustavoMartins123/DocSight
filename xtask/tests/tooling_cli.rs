@@ -195,6 +195,6 @@ fn configuration_emits_valid_literal_matrix_without_inline_scripting() -> TestRe
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3);
     assert!(lines[0].starts_with("matrix={"));
-    assert_eq!(lines[2], "provenance=pending-attestation-support");
+    assert_eq!(lines[2], "provenance=required");
     Ok(())
 }

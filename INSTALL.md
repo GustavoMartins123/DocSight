@@ -57,11 +57,12 @@ not authenticate the publisher.
 
 ## Verify the publisher
 
-The release pipeline can attach three proofs of origin, each enabled only once
-the maintainer has the corresponding credentials. Today's candidates carry none
-of them (RELEASE.md lists what is pending), so these commands fail on them. Do
-not disable system security checks to run an archive whose publisher you cannot
-verify.
+The release pipeline can attach three proofs of origin. Build provenance
+attestations are required and verified for every candidate produced by the
+release workflow; macOS notarization and Windows Authenticode signing remain
+pending credentials (RELEASE.md lists what is pending), so the platform
+signing commands below fail until certificates are configured. Do not disable
+system security checks to run an archive whose publisher you cannot verify.
 
 Build provenance, on every platform, with the GitHub CLI signed in to an
 account that can read the repository:

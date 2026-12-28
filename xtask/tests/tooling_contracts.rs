@@ -799,6 +799,10 @@ fn provenance_receipts_satisfy_their_contract() -> TestResult {
     let schema = evidence_schema()?;
     let fixture = Fixture::new()?;
     let archive = fixture.package(native_target()?, "dist")?;
+    let mut policy: Policy = serde_json::from_value(read_json(&fixture.root.join(POLICY_PATH))?)?;
+    policy.provenance.status = ProvenanceStatus::PendingAttestationSupport;
+    fs::remove_file(fixture.root.join(POLICY_PATH))?;
+    save(&fixture.root.join(POLICY_PATH), &policy)?;
     let pending = verify_provenance_with(
         &archive,
         &fixture.root,
@@ -810,7 +814,6 @@ fn provenance_receipts_satisfy_their_contract() -> TestResult {
         "provenance-report",
         &serde_json::to_value(&pending)?,
     )?;
-    let mut policy: Policy = serde_json::from_value(read_json(&fixture.root.join(POLICY_PATH))?)?;
     policy.provenance.status = ProvenanceStatus::Required;
     fs::remove_file(fixture.root.join(POLICY_PATH))?;
     save(&fixture.root.join(POLICY_PATH), &policy)?;

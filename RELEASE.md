@@ -131,11 +131,11 @@ anything there.
 
 ### Current status and required credentials
 
-Today every signing entry is `pending-credential` and provenance is
-`pending-attestation-support`. No certificate is present, the repository is
-private, and GitHub artifact attestations require a public repository or
-GitHub Enterprise Cloud. Candidates are therefore unsigned, and readiness
-reports it. To enable each proof:
+Today provenance is `required` (the repository is public, so the release
+workflow issues and verifies GitHub artifact attestations for every archive),
+while macOS and Windows signing entries remain `pending-credential`. No
+signing certificate is present yet, so binaries are unsigned and readiness
+reports it. To enable each remaining proof:
 
 1. macOS: enrol in the Apple Developer Program, create a Developer ID
    Application certificate and an App Store Connect API key for the notary
@@ -147,8 +147,8 @@ reports it. To enable each proof:
    `signtool` reaches the key. Add that step before packaging, then commit the
    Windows entry as `required` with the certificate subject exactly as
    `Get-AuthenticodeSignature` reports it.
-3. Provenance: make the repository public or move it to GitHub Enterprise
-   Cloud, then commit `provenance.status` as `required`.
+3. Provenance: enabled via `provenance.status = "required"` on the public
+   repository.
 
 | Secret | Used by | Content |
 | --- | --- | --- |

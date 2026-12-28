@@ -2,7 +2,7 @@
   "schema": "docsight.distribution-policy/v1",
   "provenance": {
     "mechanism": "github-artifact-attestation",
-    "status": "pending-attestation-support",
+    "status": "required",
     "repository": "GustavoMartins123/DocSight",
     "signer_workflow": ".github/workflows/release.yml"
   },

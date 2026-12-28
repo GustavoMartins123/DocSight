@@ -20,12 +20,16 @@ const LINUX: &str = "x86_64-unknown-linux-gnu";
 
 type Mutation = Box<dyn Fn(&mut Value)>;
 
-fn require_provenance(fixture: &Fixture) -> TestResult {
+fn set_provenance(fixture: &Fixture, status: ProvenanceStatus) -> TestResult {
     let path = fixture.root.join(POLICY_PATH);
     let mut policy: Policy = serde_json::from_slice(&fs::read(&path)?)?;
-    policy.provenance.status = ProvenanceStatus::Required;
+    policy.provenance.status = status;
     fs::remove_file(&path)?;
     save(&path, &policy)
+}
+
+fn require_provenance(fixture: &Fixture) -> TestResult {
+    set_provenance(fixture, ProvenanceStatus::Required)
 }
 
 struct Gh {
@@ -76,6 +80,7 @@ fn run_gh(
 #[test]
 fn pending_provenance_is_recorded_without_contacting_github() -> TestResult {
     let fixture = Fixture::new()?;
+    set_provenance(&fixture, ProvenanceStatus::PendingAttestationSupport)?;
     let archive = fixture.package(LINUX, "dist")?;
     let receipt = verify_provenance_with(
         &archive,
@@ -274,6 +279,7 @@ fn provenance_fails_closed_when_any_binding_differs() -> TestResult {
 #[test]
 fn provenance_receipts_must_match_the_candidate_and_the_policy() -> TestResult {
     let fixture = Fixture::new()?;
+    set_provenance(&fixture, ProvenanceStatus::PendingAttestationSupport)?;
     let archive = fixture.package(LINUX, "dist")?;
     let digest = sha256_file(&archive)?;
     let manifest = verify_archive(&archive)?;

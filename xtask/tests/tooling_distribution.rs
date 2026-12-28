@@ -183,10 +183,7 @@ fn verify_windows(
 #[test]
 fn repository_policy_keeps_unavailable_credentials_pending() -> TestResult {
     let loaded = load_policy(&workspace_root())?;
-    assert_eq!(
-        loaded.policy.provenance.status,
-        ProvenanceStatus::PendingAttestationSupport
-    );
+    assert_eq!(loaded.policy.provenance.status, ProvenanceStatus::Required);
     for (entry, target) in loaded.policy.signing.iter().zip(TARGETS) {
         assert_eq!(entry.target, target);
         assert_eq!(entry.publisher, None);
@@ -592,7 +589,7 @@ fn release_assembly_requires_signature_receipts_that_satisfy_the_policy() -> Tes
     let fixture = Fixture::new()?;
     release_set(&fixture, "dist")?;
     let summary = collect(&fixture.root.join("dist"), &fixture.root)?;
-    assert_eq!(summary["provenance"], "pending-attestation-support");
+    assert_eq!(summary["provenance"], "required");
     assert_eq!(summary["signatures"][MAC], "pending-credential");
     assert_eq!(summary["signatures"][LINUX], "not-applicable");
 
