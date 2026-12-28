@@ -290,13 +290,27 @@ mod platform {
             let code = unsafe { kill(-self.pid, 9) };
             if code != 0 {
                 let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(3) {
+                if error.raw_os_error() == Some(3) {
+                    return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if error.raw_os_error() == Some(1) {
                     child.kill()?;
+                    let _status = child.wait()?;
+                    let retry = unsafe { kill(-self.pid, 9) };
+                    if retry == 0 || std::io::Error::last_os_error().raw_os_error() == Some(3) {
+                        return Ok(());
+                    }
                     return Err(ToolError::new(
                         "PROCESS_GROUP",
                         "Cannot terminate process group",
                     ));
                 }
+                child.kill()?;
+                return Err(ToolError::new(
+                    "PROCESS_GROUP",
+                    "Cannot terminate process group",
+                ));
             }
             Ok(())
         }
