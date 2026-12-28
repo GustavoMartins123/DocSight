@@ -5932,6 +5932,20 @@ struct ReplayArgs<'a> {
     max_document_bytes: Option<u64>,
 }
 
+#[derive(Serialize)]
+struct ReplayResult {
+    trace_path: String,
+    trace_schema: String,
+    target: TraceTarget,
+    decision_coverage: TraceDecisionCoverage,
+    resource_count: usize,
+    glyph_run_count: usize,
+    table_sizing_decision_count: usize,
+    pagination_decision_count: usize,
+    display_operation_count: usize,
+    verification: docsight_render::trace::ReplayVerification,
+}
+
 fn replay(args: ReplayArgs<'_>) -> Result<(), DocsightError> {
     if !args.verify {
         return Err(DocsightError::InvalidArgument {
@@ -5944,19 +5958,6 @@ fn replay(args: ReplayArgs<'_>) -> Result<(), DocsightError> {
     let trace = read_trace_with_limits(args.trace, limits)?;
     let source = trace.document_source()?;
     let verification = verify_trace_with_password(&trace, args.password, limits)?;
-    #[derive(Serialize)]
-    struct ReplayResult {
-        trace_path: String,
-        trace_schema: String,
-        target: TraceTarget,
-        decision_coverage: TraceDecisionCoverage,
-        resource_count: usize,
-        glyph_run_count: usize,
-        table_sizing_decision_count: usize,
-        pagination_decision_count: usize,
-        display_operation_count: usize,
-        verification: docsight_render::trace::ReplayVerification,
-    }
     let trace_path = args
         .trace
         .to_str()

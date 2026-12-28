@@ -4,11 +4,23 @@ use docsight_agent::{
     format_warnings_json,
 };
 use docsight_core::{
-    Diagnostic, DocsightError, Document, DocumentFormat, DocumentSource, ResourceBudget,
+    Diagnostic, DiagnosticSeverity, DocsightError, Document, DocumentFormat, DocumentSource,
+    ObjectId, ResourceBudget, compute_coverage, compute_evidence,
 };
 use docsight_diff::{DiffOptions, diff_documents_with_passwords_and_budget};
-use docsight_render::{PreparedDocument, RenderRequest, RenderTarget, render_prepared_to_writer};
-use docsight_search::{FindMode, FindObjectKind, FindRequest, PageRange, SemanticKind};
+use docsight_render::{
+    CONTACT_SHEET_DEFAULT_DPI, ContactSheetRequest, HitQuery, PreparedDocument, RenderRequest,
+    RenderTarget, contact_sheet_prepared_to_writer, glyph_coverage_prepared,
+    render_prepared_to_writer,
+    trace::{
+        ArtifactLimits, create_proof_bundle_prepared, read_proof_bundle_with_limits,
+        read_trace_with_limits, reproduction_fingerprint,
+        verify_proof_bundle_with_password_and_budget, verify_trace_with_password,
+    },
+};
+use docsight_search::{
+    FindMode, FindObjectKind, FindRequest, PageRange, SemanticKind, execute_spatial_query,
+};
 use docsight_tables::{
     write_table_csv, write_table_html, write_table_json, write_table_markdown, write_table_tsv,
 };
@@ -29,6 +41,7 @@ struct BatchContext {
     max_document_bytes: Option<u64>,
     budget: ResourceBudget,
     default_warning_mode: WarningMode,
+    written_outputs: BTreeSet<PathBuf>,
 }
 
 impl BatchContext {
@@ -110,6 +123,20 @@ impl BatchContext {
         }
     }
 
+    fn open_prepared<'a>(
+        &mut self,
+        key: Option<&SessionCacheKey>,
+        source: &'a Arc<DocumentSource>,
+    ) -> Result<PreparedDocument<'a>, DocsightError> {
+        if source.format() == DocumentFormat::Docx
+            && let (Some(cache), Some(key)) = (self.cache.as_mut(), key)
+        {
+            let layout = cache.get_or_load_docx_layout(key, source)?;
+            return PreparedDocument::from_laid_out_docx_with_budget(source, layout, &self.budget);
+        }
+        PreparedDocument::open_with_password_and_budget(source, &self.password, &self.budget)
+    }
+
     fn render_prepared_to_file(
         &mut self,
         key: Option<&SessionCacheKey>,
@@ -125,23 +152,10 @@ impl BatchContext {
         ),
         DocsightError,
     > {
+        let prepared = self.open_prepared(key, source)?;
         let temp = crate::create_stage_tempfile(out)?;
         let writer = crate::HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, temp));
-        let (metadata, warnings, writer) = if source.format() == DocumentFormat::Docx
-            && let (Some(cache), Some(key)) = (self.cache.as_mut(), key)
-        {
-            let layout = cache.get_or_load_docx_layout(key, source)?;
-            let prepared =
-                PreparedDocument::from_laid_out_docx_with_budget(source, layout, &self.budget)?;
-            render_prepared_to_writer(&prepared, request, writer)?
-        } else {
-            let prepared = PreparedDocument::open_with_password_and_budget(
-                source,
-                &self.password,
-                &self.budget,
-            )?;
-            render_prepared_to_writer(&prepared, request, writer)?
-        };
+        let (metadata, warnings, writer) = render_prepared_to_writer(&prepared, request, writer)?;
         let (buf, sha256, bytes) = writer.finish().map_err(|source| DocsightError::Io {
             path: out.to_path_buf(),
             source,
@@ -152,6 +166,24 @@ impl BatchContext {
         })?;
         crate::commit_staged_file(out, temp)?;
         Ok((metadata, warnings, sha256, bytes))
+    }
+
+    fn validate_and_reserve_artifact_output(
+        &mut self,
+        source: &Path,
+        out: &Path,
+    ) -> Result<(), DocsightError> {
+        if std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV).is_some() {
+            return Ok(());
+        }
+        docsight_core::validate_artifact_paths(&[source], &[out])?;
+        let key = canonical_output_key(out);
+        if !self.written_outputs.insert(key) {
+            return Err(DocsightError::InvalidArgument {
+                message: format!("artifact outputs must be distinct: {}", out.display()),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +239,7 @@ pub(crate) fn run_batch(cli: &crate::Cli) -> Result<(), DocsightError> {
         max_document_bytes: budget.max_document_bytes,
         budget,
         default_warning_mode: cli.warning_mode.into(),
+        written_outputs: BTreeSet::new(),
     };
 
     let stdin = io::stdin();
@@ -324,14 +357,27 @@ fn execute_operation(
         "outline" => op_outline(args, ctx, &limits),
         "tables" => op_tables(args, ctx, &limits),
         "table" => op_table(args, ctx),
+        "page" => op_page(args, ctx, &limits),
         "images" => op_images(args, ctx, &limits),
         "links" => op_links(args, ctx, &limits),
         "find" => op_find(args, ctx, &limits),
+        "query" => op_query(args, ctx, &limits),
+        "hit" => op_hit(args, ctx),
+        "coverage" => op_coverage(args, ctx),
+        "evidence" => op_evidence(args, ctx),
+        "explain" => op_explain(args, ctx),
         "overview" => op_overview(args, ctx, &limits),
         "focus" => op_focus(args, ctx, &limits),
         "peek" => op_peek(args, ctx, &limits),
+        "context" => op_context(args, ctx, &limits),
         "resolve" => op_resolve(args, ctx, &limits),
         "render" => op_render(args, ctx),
+        "crop" => op_crop(args, ctx),
+        "contact-sheet" => op_contact_sheet(args, ctx),
+        "bundle" => op_bundle(args, ctx),
+        "verify" => op_verify(args, ctx),
+        "replay" => op_replay(args, ctx),
+        "fingerprint" => op_fingerprint(args, ctx),
         "diff" => op_diff(args, ctx),
         other => Err(DocsightError::InvalidArgument {
             message: format!("unsupported batch command '{other}'"),
@@ -775,6 +821,7 @@ fn op_resolve(
 fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
     let path = required_path(args, "path")?;
     let out = required_path(args, "out")?;
+    ctx.validate_and_reserve_artifact_output(&path, &out)?;
     let page = optional_u32(args, "page")?;
     let bbox = match args.get("bbox").and_then(Value::as_str) {
         Some(raw) => Some(
@@ -783,18 +830,7 @@ fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, Docsight
         None => None,
     };
     let object = args.get("object").and_then(Value::as_str);
-    let dpi = match optional_u32(args, "dpi")? {
-        Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => u16::try_from(value)
-            .map_err(|_| DocsightError::InvalidArgument {
-                message: "dpi is out of range".to_owned(),
-            })?,
-        Some(_) => {
-            return Err(DocsightError::InvalidArgument {
-                message: "dpi must be between 36 and 65535".to_owned(),
-            });
-        }
-        None => 144,
-    };
+    let dpi = parse_dpi(args, "dpi", 144)?;
     let target = match (object, page, bbox) {
         (Some(id), None, None) => RenderTarget::Object { id: id.to_owned() },
         (None, Some(p), Some(rect)) => RenderTarget::Region {
@@ -813,6 +849,7 @@ fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, Docsight
     let request = RenderRequest { target, dpi };
     let (metadata, warnings, output_sha256, output_bytes) =
         ctx.render_prepared_to_file(key.as_ref(), &source, &request, &out)?;
+    let output_path = utf8_path(&out, "output")?;
     let value = json!({
         "page": metadata.page,
         "dpi": metadata.dpi,
@@ -820,11 +857,556 @@ fn op_render(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, Docsight
         "width_px": metadata.width_px,
         "height_px": metadata.height_px,
         "media_type": "image/png",
-        "output_path": out.display().to_string(),
+        "output_path": output_path,
         "output_sha256": output_sha256,
         "output_bytes": output_bytes
     });
     Ok(OpSuccess { value, warnings })
+}
+
+fn op_page(
+    args: &Value,
+    ctx: &mut BatchContext,
+    limits: &QueryLimits,
+) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let page = optional_u32(args, "page")?.ok_or_else(|| DocsightError::InvalidArgument {
+        message: "missing required integer argument 'page'".to_owned(),
+    })?;
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let (spans, overlays) = crate::page_spans_and_overlays(&document, page)?;
+    let target_page = document
+        .page(page)
+        .ok_or_else(|| DocsightError::ObjectNotFound {
+            object: format!("page {page}"),
+        })?;
+    let page_fidelity = docsight_core::page_fidelity(&document, Some(page));
+    let number = target_page.number;
+    let width_pt = target_page.width_pt;
+    let height_pt = target_page.height_pt;
+    #[derive(Clone, Serialize)]
+    enum PageItem {
+        Span(crate::PageSpanRecord),
+        Overlay(crate::PageOverlayRecord),
+    }
+    let items: Vec<PageItem> = spans
+        .into_iter()
+        .map(PageItem::Span)
+        .chain(overlays.into_iter().map(PageItem::Overlay))
+        .collect();
+    let scope = crate::continuation_scope("page", &page.to_string());
+    let value = apply_op_collection(&items, limits, &scope, &source, |bounded| {
+        let mut bounded_spans = Vec::new();
+        let mut bounded_overlays = Vec::new();
+        for item in bounded {
+            match item {
+                PageItem::Span(span) => bounded_spans.push(span),
+                PageItem::Overlay(overlay) => bounded_overlays.push(overlay),
+            }
+        }
+        serde_json::to_value(crate::PageResult {
+            number,
+            width_pt,
+            height_pt,
+            spans: bounded_spans,
+            overlays: bounded_overlays,
+            page_fidelity: page_fidelity.clone(),
+        })
+        .map_err(crate::output_serialization_error)
+    })?;
+    Ok(OpSuccess {
+        value,
+        warnings: document.warnings.clone(),
+    })
+}
+
+fn op_context(
+    args: &Value,
+    ctx: &mut BatchContext,
+    limits: &QueryLimits,
+) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let object = args.get("object").and_then(Value::as_str);
+    let find = args.get("find").and_then(Value::as_str);
+    let kind = parse_optional_semantic_kind(args.get("kind").and_then(Value::as_str))?;
+    let includes = parse_context_includes(args.get("include"))?;
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let (result, warnings) = crate::evaluate_context(
+        &document,
+        &source,
+        object,
+        find,
+        kind,
+        &includes,
+        &ctx.password,
+        &ctx.budget,
+    )?;
+    let base_val = serde_json::to_value(&result).map_err(crate::output_serialization_error)?;
+    let scope_input = serde_json::to_string(&json!({
+        "object": object,
+        "find": find,
+        "kind": kind,
+        "include": includes
+    }))
+    .map_err(crate::output_serialization_error)?;
+    let scope = crate::continuation_scope("context", &scope_input);
+    let value = apply_op_collection(&result.candidates, limits, &scope, &source, |slice| {
+        let mut obj = base_val.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "candidates".to_owned(),
+                serde_json::to_value(slice).map_err(crate::output_serialization_error)?,
+            );
+        }
+        Ok(obj)
+    })?;
+    Ok(OpSuccess { value, warnings })
+}
+
+fn op_query(
+    args: &Value,
+    ctx: &mut BatchContext,
+    limits: &QueryLimits,
+) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let expression = required_str(args, "expression")?;
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let execution = execute_spatial_query(&document, expression)?;
+    let mut warnings = document.warnings.clone();
+    warnings.extend(execution.warnings);
+    let result = execution.result;
+    let base_val = serde_json::to_value(&result).map_err(crate::output_serialization_error)?;
+    let scope = crate::continuation_scope("query", expression);
+    let value = apply_op_collection(&result.matches, limits, &scope, &source, |slice| {
+        let mut obj = base_val.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "matches".to_owned(),
+                serde_json::to_value(slice).map_err(crate::output_serialization_error)?,
+            );
+        }
+        Ok(obj)
+    })?;
+    Ok(OpSuccess { value, warnings })
+}
+
+fn op_hit(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let page = optional_u32(args, "page")?.ok_or_else(|| DocsightError::InvalidArgument {
+        message: "missing required integer argument 'page'".to_owned(),
+    })?;
+    if page == 0 {
+        return Err(DocsightError::InvalidArgument {
+            message: "page numbers are 1-based".to_owned(),
+        });
+    }
+    let point = args.get("point").and_then(Value::as_str);
+    let bbox = args.get("bbox").and_then(Value::as_str);
+    let query = match (point, bbox) {
+        (Some(pt), None) => {
+            let (x, y) = crate::parse_point(pt)?;
+            HitQuery::Point(x, y)
+        }
+        (None, Some(bb)) => {
+            let rect = crate::parse_bbox(bb)
+                .map_err(|message| DocsightError::InvalidArgument { message })?;
+            HitQuery::BBox(rect)
+        }
+        (Some(_), Some(_)) => {
+            return Err(DocsightError::InvalidArgument {
+                message: "cannot provide both 'point' and 'bbox'".to_owned(),
+            });
+        }
+        (None, None) => {
+            return Err(DocsightError::InvalidArgument {
+                message: "hit requires either 'point' or 'bbox'".to_owned(),
+            });
+        }
+    };
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let result = docsight_render::hit_test(&document, page, &query)?;
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings: document.warnings.clone(),
+    })
+}
+
+fn op_coverage(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let page = optional_u32(args, "page")?;
+    if page == Some(0) {
+        return Err(DocsightError::InvalidArgument {
+            message: "page numbers are 1-based".to_owned(),
+        });
+    }
+    let regions = optional_bool(args, "regions")?.unwrap_or(false);
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let glyph_coverage = glyph_coverage_prepared(&prepared)?;
+    let report = compute_coverage(&document, &source, page, regions, glyph_coverage)?;
+    Ok(OpSuccess {
+        value: serde_json::to_value(report).map_err(crate::output_serialization_error)?,
+        warnings: document.warnings.clone(),
+    })
+}
+
+fn op_evidence(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let object = required_str(args, "object")?;
+    let render_dpi = parse_dpi(args, "render_dpi", crate::DEFAULT_EVIDENCE_RENDER_DPI)?;
+    let (key, source) = ctx.open_source(&path)?;
+    let document = ctx.load_document(key.as_ref(), &source)?;
+    let object_id = ObjectId::from_raw(object).map_err(|_| DocsightError::ObjectNotFound {
+        object: object.to_owned(),
+    })?;
+    let mut warnings = document.warnings.clone();
+    let request = RenderRequest {
+        target: RenderTarget::Object {
+            id: object.to_owned(),
+        },
+        dpi: render_dpi,
+    };
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let render_fingerprint =
+        match render_prepared_to_writer(&prepared, &request, crate::HashingWriter::new(io::sink()))
+        {
+            Ok((_, rendered_warnings, hasher)) => {
+                warnings.extend(rendered_warnings);
+                hasher.finish().ok().map(|(_, hex, _)| hex)
+            }
+            Err(error) => {
+                let error_code = error.diagnostic().code;
+                warnings.push(Diagnostic {
+                    code: "RENDER_FINGERPRINT_UNAVAILABLE".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "render fingerprint was not computed for {object} ({error_code}): {error}"
+                    ),
+                    effect: "visual provenance for this object is missing".to_owned(),
+                    object: Some(object_id),
+                    page: None,
+                    occurrences: None,
+                });
+                None
+            }
+        };
+    let glyph_coverage = glyph_coverage_prepared(&prepared)?;
+    let record = compute_evidence(
+        &document,
+        &source,
+        &object_id,
+        render_fingerprint,
+        glyph_coverage,
+    )?;
+    Ok(OpSuccess {
+        value: serde_json::to_value(record).map_err(crate::output_serialization_error)?,
+        warnings: docsight_agent::consolidate_warnings(&warnings),
+    })
+}
+
+fn op_explain(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let object = required_str(args, "object")?;
+    let layout = optional_bool(args, "layout")?.unwrap_or(false);
+    let (key, source) = ctx.open_source(&path)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let (result, warnings) = crate::explain::build_explain_result(&prepared, object, layout)?;
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings,
+    })
+}
+
+fn op_crop(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let out = required_path(args, "out")?;
+    ctx.validate_and_reserve_artifact_output(&path, &out)?;
+    let page = optional_u32(args, "page")?;
+    let bbox = match args.get("bbox").and_then(Value::as_str) {
+        Some(raw) => Some(
+            crate::parse_bbox(raw).map_err(|message| DocsightError::InvalidArgument { message })?,
+        ),
+        None => None,
+    };
+    let object = args.get("object").and_then(Value::as_str);
+    let dpi = parse_dpi(args, "dpi", 144)?;
+    let target = crate::resolve_crop_target(page, bbox, object)?;
+    let (key, source) = ctx.open_source(&path)?;
+    let request = RenderRequest { target, dpi };
+    let (metadata, warnings, output_sha256, output_bytes) =
+        ctx.render_prepared_to_file(key.as_ref(), &source, &request, &out)?;
+    let output_path = utf8_path(&out, "output")?;
+    let value = json!({
+        "page": metadata.page,
+        "dpi": metadata.dpi,
+        "bbox": metadata.bbox,
+        "width_px": metadata.width_px,
+        "height_px": metadata.height_px,
+        "media_type": "image/png",
+        "output_path": output_path,
+        "output_sha256": output_sha256,
+        "output_bytes": output_bytes
+    });
+    Ok(OpSuccess { value, warnings })
+}
+
+fn op_contact_sheet(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let out = required_path(args, "out")?;
+    ctx.validate_and_reserve_artifact_output(&path, &out)?;
+    let pages_raw = required_str(args, "pages")?;
+    let pages = crate::parse_contact_sheet_pages(pages_raw, ctx.budget.max_contact_sheet_pages)
+        .map_err(|message| DocsightError::InvalidArgument { message })?;
+    let dpi = parse_dpi(args, "dpi", CONTACT_SHEET_DEFAULT_DPI)?;
+    let output_path = utf8_path(&out, "output")?;
+    let (key, source) = ctx.open_source(&path)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let sheet_temp = crate::create_stage_tempfile(&out)?;
+    let sheet_writer =
+        crate::HashingWriter::new(io::BufWriter::with_capacity(64 * 1024, sheet_temp));
+    let (metadata, warnings, sheet_writer) = contact_sheet_prepared_to_writer(
+        &prepared,
+        &ContactSheetRequest { pages, dpi },
+        ctx.budget.max_contact_sheet_pages,
+        sheet_writer,
+    )?;
+    let (sheet_buf, output_sha256, output_bytes) =
+        sheet_writer.finish().map_err(|source| DocsightError::Io {
+            path: out.clone(),
+            source,
+        })?;
+    let sheet_temp = sheet_buf.into_inner().map_err(|err| DocsightError::Io {
+        path: out.clone(),
+        source: err.into_error(),
+    })?;
+    crate::commit_staged_file(&out, sheet_temp)?;
+    let result = crate::ContactSheetResult {
+        pages: metadata.pages,
+        labels: metadata.labels,
+        limits: metadata.limits,
+        dpi: metadata.dpi,
+        columns: metadata.columns,
+        rows: metadata.rows,
+        width_px: metadata.width_px,
+        height_px: metadata.height_px,
+        thumbnail_max_width_px: metadata.thumbnail_max_width_px,
+        thumbnail_max_height_px: metadata.thumbnail_max_height_px,
+        media_type: metadata.media_type,
+        output_path,
+        output_sha256,
+        output_bytes,
+    };
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings,
+    })
+}
+
+fn op_bundle(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let out = required_path(args, "out")?;
+    ctx.validate_and_reserve_artifact_output(&path, &out)?;
+    let page = optional_u32(args, "page")?;
+    let bbox = match args.get("bbox").and_then(Value::as_str) {
+        Some(raw) => Some(
+            crate::parse_bbox(raw).map_err(|message| DocsightError::InvalidArgument { message })?,
+        ),
+        None => None,
+    };
+    let object = args.get("object").and_then(Value::as_str);
+    let dpi = parse_dpi(args, "dpi", 144)?;
+    let include_crop = optional_bool(args, "include_crop")?.unwrap_or(false);
+    let target = crate::resolve_bundle_target(page, bbox, object)?;
+    let output_path = utf8_path(&out, "bundle")?;
+    let (key, source) = ctx.open_source(&path)?;
+    let prepared = ctx.open_prepared(key.as_ref(), &source)?;
+    let request = RenderRequest { target, dpi };
+    let artifact_limits = ArtifactLimits {
+        max_document_bytes: ctx.max_document_bytes,
+    };
+    let proof = create_proof_bundle_prepared(&prepared, &request, include_crop, artifact_limits)?;
+    let mut bundle_temp = crate::create_stage_tempfile(&out)?;
+    let temp_path = bundle_temp.path().to_path_buf();
+    let written =
+        proof.write_to_file_with_limits(bundle_temp.as_file_mut(), &temp_path, artifact_limits)?;
+    crate::commit_staged_file(&out, bundle_temp)?;
+    let result = crate::BundleResult {
+        output_path,
+        output_sha256: written.sha256,
+        output_bytes: written.bytes,
+        target: proof.manifest.trace.target,
+        evidence_count: proof.manifest.evidence.len(),
+        crop_included: proof.manifest.crop.is_some(),
+        trace_display_list_sha256: proof.manifest.trace.display_list.sha256,
+        trace_raster_sha256: proof.manifest.trace.raster.sha256,
+    };
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings: proof.manifest.trace.warnings,
+    })
+}
+
+fn op_verify(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let bundle_path = required_path(args, "bundle")?;
+    let artifact_limits = ArtifactLimits {
+        max_document_bytes: ctx.max_document_bytes,
+    };
+    let bundle = read_proof_bundle_with_limits(&bundle_path, artifact_limits)?;
+    let verification = verify_proof_bundle_with_password_and_budget(
+        &bundle,
+        &ctx.password,
+        artifact_limits,
+        &ctx.budget,
+    )?;
+    let result = crate::VerifyResult {
+        bundle_name: crate::proof_bundle_name(&bundle_path)?,
+        verification,
+    };
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings: bundle.manifest.trace.warnings,
+    })
+}
+
+fn op_replay(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let trace_path = required_path(args, "trace")?;
+    let verify = optional_bool(args, "verify")?.unwrap_or(false);
+    if !verify {
+        return Err(DocsightError::InvalidArgument {
+            message: "replay requires 'verify': true".to_owned(),
+        });
+    }
+    let trace_label = utf8_path(&trace_path, "trace")?;
+    let artifact_limits = ArtifactLimits {
+        max_document_bytes: ctx.max_document_bytes,
+    };
+    let trace = read_trace_with_limits(&trace_path, artifact_limits)?;
+    let verification = verify_trace_with_password(&trace, &ctx.password, artifact_limits)?;
+    let result = crate::ReplayResult {
+        trace_path: trace_label,
+        trace_schema: trace.manifest.schema,
+        target: trace.manifest.target,
+        decision_coverage: trace.manifest.decision_coverage,
+        resource_count: trace.manifest.resources.len(),
+        glyph_run_count: trace.manifest.glyph_runs.len(),
+        table_sizing_decision_count: trace.manifest.table_sizing.len(),
+        pagination_decision_count: trace.manifest.pagination.len(),
+        display_operation_count: trace.manifest.display_list.operations.len(),
+        verification,
+    };
+    Ok(OpSuccess {
+        value: serde_json::to_value(result).map_err(crate::output_serialization_error)?,
+        warnings: trace.manifest.warnings,
+    })
+}
+
+fn op_fingerprint(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
+    let path = required_path(args, "path")?;
+    let (_, source) = ctx.open_source_semantic(&path)?;
+    let fp = reproduction_fingerprint(&source)?;
+    let record = crate::FingerprintRecord {
+        file_sha256: source.sha256().to_owned(),
+        engine: fp.engine,
+        ooxml_engine: fp.ooxml_engine,
+        pdf_engine: fp.pdf_engine,
+        raster_engine: fp.raster_engine,
+        fonts: fp.fonts,
+        layout_profile: fp.layout_profile,
+        result_fingerprint: fp.result_fingerprint,
+    };
+    Ok(OpSuccess {
+        value: serde_json::to_value(record).map_err(crate::output_serialization_error)?,
+        warnings: Vec::new(),
+    })
+}
+
+fn canonical_output_key(path: &Path) -> PathBuf {
+    path.parent()
+        .and_then(|parent| {
+            let base = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            base.canonicalize().ok()
+        })
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn utf8_path(path: &Path, label: &str) -> Result<String, DocsightError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| DocsightError::InvalidArgument {
+            message: format!("{label} path must be valid UTF-8 for agent output"),
+        })
+}
+
+fn parse_dpi(args: &Value, key: &str, default: u16) -> Result<u16, DocsightError> {
+    match optional_u32(args, key)? {
+        Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => {
+            u16::try_from(value).map_err(|_| DocsightError::InvalidArgument {
+                message: format!("{key} is out of range"),
+            })
+        }
+        Some(_) => Err(DocsightError::InvalidArgument {
+            message: format!("{key} must be between 36 and 65535"),
+        }),
+        None => Ok(default),
+    }
+}
+
+fn parse_context_includes(
+    raw: Option<&Value>,
+) -> Result<Vec<crate::ContextInclude>, DocsightError> {
+    match raw {
+        Some(Value::Array(items)) => {
+            let mut includes = Vec::with_capacity(items.len());
+            for item in items {
+                let label = item
+                    .as_str()
+                    .ok_or_else(|| DocsightError::InvalidArgument {
+                        message: "include items must be strings".to_owned(),
+                    })?;
+                let class = match label {
+                    "content" => crate::ContextInclude::Content,
+                    "neighbors" => crate::ContextInclude::Neighbors,
+                    "geometry" => crate::ContextInclude::Geometry,
+                    "fidelity" => crate::ContextInclude::Fidelity,
+                    "provenance" => crate::ContextInclude::Provenance,
+                    "heading" => crate::ContextInclude::Heading,
+                    "related" => crate::ContextInclude::Related,
+                    other => {
+                        return Err(DocsightError::InvalidArgument {
+                            message: format!(
+                                "unknown include class '{other}'; valid are content, neighbors, geometry, fidelity, provenance, heading, related"
+                            ),
+                        });
+                    }
+                };
+                includes.push(class);
+            }
+            Ok(includes)
+        }
+        Some(_) => Err(DocsightError::InvalidArgument {
+            message: "include must be an array of strings".to_owned(),
+        }),
+        None => Ok(vec![
+            crate::ContextInclude::Content,
+            crate::ContextInclude::Neighbors,
+            crate::ContextInclude::Geometry,
+            crate::ContextInclude::Fidelity,
+            crate::ContextInclude::Provenance,
+            crate::ContextInclude::Heading,
+            crate::ContextInclude::Related,
+        ]),
+    }
 }
 
 fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightError> {
@@ -839,18 +1421,7 @@ fn op_diff(args: &Value, ctx: &mut BatchContext) -> Result<OpSuccess, DocsightEr
             message: "visual_heatmap and emit_blink_gif require visual to be true".to_owned(),
         });
     }
-    let dpi = match optional_u32(args, "dpi")? {
-        Some(value) if (36..=u32::from(u16::MAX)).contains(&value) => u16::try_from(value)
-            .map_err(|_| DocsightError::InvalidArgument {
-                message: "dpi is out of range".to_owned(),
-            })?,
-        Some(_) => {
-            return Err(DocsightError::InvalidArgument {
-                message: "dpi must be between 36 and 65535".to_owned(),
-            });
-        }
-        None => 144,
-    };
+    let dpi = parse_dpi(args, "dpi", 144)?;
     let threshold = match optional_u32(args, "threshold")? {
         Some(value) => u8::try_from(value).map_err(|_| DocsightError::InvalidArgument {
             message: "threshold must be between 0 and 255".to_owned(),
@@ -1229,7 +1800,7 @@ fn prepare_sandbox_batch_streaming(
 
             let mut source_paths: Vec<PathBuf> = Vec::new();
             if let Some(args) = args {
-                for key in ["path", "before", "after"] {
+                for key in ["path", "before", "after", "bundle", "trace"] {
                     if let Some(raw) = args.get(key).and_then(Value::as_str) {
                         let path = Path::new(raw);
                         if path.is_file()
@@ -1241,8 +1812,10 @@ fn prepare_sandbox_batch_streaming(
                 }
             }
 
-            if command == Some("render")
-                && let Some(args) = args
+            if matches!(
+                command,
+                Some("render" | "crop" | "contact-sheet" | "bundle")
+            ) && let Some(args) = args
                 && let Some(raw_out) = args.get("out").and_then(Value::as_str)
             {
                 if raw_out.is_empty() || raw_out.contains('\0') {
@@ -1262,19 +1835,7 @@ fn prepare_sandbox_batch_streaming(
                     slots.push(BatchSlot::ParentError(error_line(id, &error)));
                     continue;
                 }
-                let canonical_key = candidate_out
-                    .parent()
-                    .and_then(|parent| {
-                        let base = if parent.as_os_str().is_empty() {
-                            Path::new(".")
-                        } else {
-                            parent
-                        };
-                        base.canonicalize().ok()
-                    })
-                    .zip(candidate_out.file_name())
-                    .map(|(parent, name)| parent.join(name))
-                    .unwrap_or_else(|| candidate_out.clone());
+                let canonical_key = canonical_output_key(&candidate_out);
                 if accepted_output_paths.contains(&canonical_key) {
                     let error = DocsightError::InvalidArgument {
                         message: format!(
