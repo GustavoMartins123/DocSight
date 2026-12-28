@@ -104,7 +104,7 @@ Rules that keep results trustworthy:
 | Portable evidence | `bundle`, `verify`, `replay` | Create and verify proof bundles or deterministic render traces offline. |
 | Comparison | `diff` | Compare package, semantic and visual changes with lineage. |
 | Caching | `cache` | Report, verify, prune or clear the opt-in document IR cache. |
-| Interactive setup | `completions` | Generate a completion script for Bash, Elvish, Fish, PowerShell or Zsh. |
+| Interactive setup | `completions`, `update` | Generate a shell completion script or check for and install verified CLI updates. |
 | Agent integration | `batch`, `mcp` | Run local NDJSON operation batches against a shared session cache, or run the isolated MCP server on stdio (`--policy <file>` mandatory). |
 
 Use `docsight <command> --help` for human-readable flags. Use the machine contract for integrations; command names, schemas, units, ordering and exit codes are public contracts.

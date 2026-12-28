@@ -4,6 +4,7 @@ mod cache;
 mod doctor;
 mod explain;
 pub(crate) mod mcp;
+mod updater;
 
 use artifacts::validate_command_artifacts;
 use cache::{CacheAction, CacheSettings, DocumentLoader, Reporting};
@@ -256,6 +257,9 @@ struct Cli {
     )]
     font_dir: Option<PathBuf>,
 
+    #[arg(long, global = true, help = "Disable interactive startup update check")]
+    no_update_check: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -377,6 +381,13 @@ enum Command {
     },
     #[command(about = SUMMARY_COMPLETIONS)]
     Completions { shell: Shell },
+    #[command(about = SUMMARY_UPDATE)]
+    Update {
+        #[arg(long, help = "Check for a newer release without installing it")]
+        check: bool,
+        #[arg(long, help = "Install without asking for confirmation")]
+        yes: bool,
+    },
     #[command(about = SUMMARY_INSPECT)]
     Inspect {
         path: PathBuf,
@@ -1499,6 +1510,23 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
+    if std::env::var_os(docsight_worker::SANDBOX_CHILD_ENV).is_none()
+        && std::env::args_os().len() == 1
+        && !agent_mode
+        && !ndjson_mode
+    {
+        match updater::maybe_prompt_on_bare_startup() {
+            Ok(updater::BareStartupAction::Updated) => return ExitCode::SUCCESS,
+            Ok(updater::BareStartupAction::Continue) => {}
+            Err(error) => {
+                let exit_code = error.exit_code();
+                if emit_error(&error, sandbox_json_errors, machine_error_mode).is_ok() {
+                    return ExitCode::from(exit_code);
+                }
+                return ExitCode::from(40);
+            }
+        }
+    }
     let mut cli = match parse_cli() {
         Ok(Ok(cli)) => cli,
         Ok(Err(error)) if machine_error_mode => {
@@ -1563,11 +1591,35 @@ fn main() -> ExitCode {
             ExitCode::from(40)
         };
     }
+    if cli.sandbox && matches!(cli.command, Command::Update { .. }) {
+        let error = DocsightError::InvalidArgument {
+            message: "update is an interactive human utility and cannot be combined with --agent, --ndjson, --sandbox or machine-output limits"
+                .to_owned(),
+        };
+        return if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::from(40)
+        };
+    }
     if cli.sandbox && matches!(cli.command, Command::Batch) {
         return batch::run_sandboxed(&cli);
     }
     if cli.sandbox {
         return run_sandboxed(&cli);
+    }
+    if should_check_startup_updates(&cli) {
+        match updater::maybe_prompt_on_startup() {
+            Ok(updater::StartupAction::Continue) => {}
+            Ok(updater::StartupAction::ReexecUpdated(exit_code)) => return exit_code,
+            Err(error) => {
+                let exit_code = error.exit_code();
+                if emit_error(&error, cli.structured_errors(), cli.agent_error_envelope()).is_ok() {
+                    return ExitCode::from(exit_code);
+                }
+                return ExitCode::from(40);
+            }
+        }
     }
     match execute(&cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1579,6 +1631,67 @@ fn main() -> ExitCode {
             ExitCode::from(exit_code)
         }
     }
+}
+
+fn command_requests_json(command: &Command) -> bool {
+    match command {
+        Command::Capabilities { json }
+        | Command::Inspect { json, .. }
+        | Command::Outline { json, .. }
+        | Command::Text { json, .. }
+        | Command::Tables { json, .. }
+        | Command::Page { json, .. }
+        | Command::Images { json, .. }
+        | Command::Links { json, .. }
+        | Command::Diff { json, .. }
+        | Command::Fingerprint { json, .. }
+        | Command::Evidence { json, .. }
+        | Command::Bundle { json, .. }
+        | Command::Replay { json, .. }
+        | Command::Verify { json, .. }
+        | Command::Coverage { json, .. }
+        | Command::Hit { json, .. }
+        | Command::Query { json, .. }
+        | Command::Find { json, .. }
+        | Command::Overview { json, .. }
+        | Command::Focus { json, .. }
+        | Command::Peek { json, .. }
+        | Command::Context { json, .. }
+        | Command::Explain { json, .. }
+        | Command::Resolve { json, .. } => *json,
+        Command::Cache { action } => action.action().1,
+        Command::Doctor { action, json } => match action {
+            Some(DoctorCommand::Fonts { json: sub_json, .. }) => *json || *sub_json,
+            None => *json,
+        },
+        Command::Table { format, .. } => matches!(format, TableFormat::Json),
+        Command::Completions { .. }
+        | Command::Update { .. }
+        | Command::Render { .. }
+        | Command::ContactSheet { .. }
+        | Command::Crop { .. }
+        | Command::Batch
+        | Command::Mcp { .. } => false,
+    }
+}
+
+fn should_check_startup_updates(cli: &Cli) -> bool {
+    !cli.is_agent_json(command_requests_json(&cli.command))
+        && !cli.ndjson
+        && !cli.json_errors
+        && !cli.quiet
+        && !cli.sandbox
+        && !cli.no_update_check
+        && std::env::var_os(docsight_worker::SANDBOX_CHILD_ENV).is_none()
+        && std::env::var_os(docsight_core::SANDBOX_ARTIFACT_STAGE_ENV).is_none()
+        && !matches!(
+            cli.command,
+            Command::Update { .. }
+                | Command::Completions { .. }
+                | Command::Mcp { .. }
+                | Command::Batch
+                | Command::Capabilities { .. }
+        )
 }
 
 #[inline(never)]
@@ -1932,6 +2045,7 @@ fn cached_document_path(command: &Command) -> Option<&Path> {
         | Command::Resolve { path, .. } => Some(path),
         Command::Capabilities { .. }
         | Command::Completions { .. }
+        | Command::Update { .. }
         | Command::Render { .. }
         | Command::ContactSheet { .. }
         | Command::Crop { .. }
@@ -2100,6 +2214,7 @@ fn validate_password_flags(cli: &Cli) -> Result<(), DocsightError> {
             cli.command,
             Command::Capabilities { .. }
                 | Command::Completions { .. }
+                | Command::Update { .. }
                 | Command::Fingerprint { .. }
                 | Command::Cache { .. }
         ) || matches!(
@@ -2671,6 +2786,17 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
                 .to_owned(),
         });
     }
+    if matches!(cli.command, Command::Update { .. })
+        && (cli.is_agent_json(false)
+            || cli.ndjson
+            || cli.sandbox
+            || cli.has_resource_budget_flags())
+    {
+        return Err(DocsightError::InvalidArgument {
+            message: "update is an interactive human utility and cannot be combined with --agent, --ndjson, --sandbox or machine-output limits"
+                .to_owned(),
+        });
+    }
     let is_diff = matches!(cli.command, Command::Diff { .. });
     let is_mcp = matches!(cli.command, Command::Mcp { .. });
     if is_mcp
@@ -2739,6 +2865,7 @@ fn execute(cli: &Cli) -> Result<(), DocsightError> {
             )
         }
         Command::Completions { shell } => completions(*shell),
+        Command::Update { check, yes } => updater::run_update_command(*check, *yes),
         Command::Inspect { path, json } => inspect(
             path,
             &loader,
@@ -3324,6 +3451,7 @@ const SUMMARY_CAPABILITIES: &str = "discover the machine contract and command su
 const SUMMARY_BATCH: &str = "execute NDJSON inspection operations against a shared session cache";
 const SUMMARY_MCP: &str = "run Model Context Protocol (MCP) server on stdio";
 const SUMMARY_COMPLETIONS: &str = "generate a shell completion script for interactive use";
+const SUMMARY_UPDATE: &str = "check for and install DocSight CLI updates";
 const SUMMARY_INSPECT: &str = "summarize format, counts, capabilities and fidelity";
 const SUMMARY_OUTLINE: &str = "return headings in reading order";
 const SUMMARY_TEXT: &str = "return text blocks and deterministic continuation";
@@ -3486,6 +3614,17 @@ fn capabilities(json: bool, ndjson: bool) -> Result<(), DocsightError> {
                 name: "completions",
                 summary: SUMMARY_COMPLETIONS,
                 invocation: "completions <bash|elvish|fish|powershell|zsh>",
+                formats: NO_DOCUMENT_FORMATS,
+                ndjson: false,
+                ndjson_events: &[],
+                bounded: false,
+                result_schema: None,
+                result_root: None,
+            },
+            CommandCapability {
+                name: "update",
+                summary: SUMMARY_UPDATE,
+                invocation: "update [--check] [--yes]",
                 formats: NO_DOCUMENT_FORMATS,
                 ndjson: false,
                 ndjson_events: &[],
