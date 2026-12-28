@@ -3588,12 +3588,8 @@ fn build_capabilities() -> AgentCapabilitiesResult {
             transport: "file",
             file_format: "one byte string line with an optional LF or CRLF terminator",
             maximum_password_bytes: MAX_PDF_PASSWORD_BYTES,
-            supported_algorithms: &["rc4-40", "rc4-128", "aes-128", "aes-256-partial"],
-            limitations: &[
-                "AES-256 encrypted object streams are not supported",
-                "AES-256 per-object Crypt overrides are not supported",
-                "AES-256 password normalization is not implemented",
-            ],
+            supported_algorithms: &["rc4-40", "rc4-128", "aes-128", "aes-256"],
+            limitations: &[],
             encrypted_document_exit_code: docsight_core::DocsightError::EncryptedDocument
                 .exit_code(),
             secret_in_argv: false,

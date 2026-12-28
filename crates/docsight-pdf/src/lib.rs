@@ -592,11 +592,27 @@ impl PdfDocument {
             cursor: RefCell::new(Some(cursor)),
             object_streams: RefCell::new(ByteLru::new(object_stream_cache_bytes)),
             decryptor: None,
+            encrypt_ref: None,
             max_objects,
             max_decoded_stream_bytes: budget.max_memory_bytes,
         };
         if let Some(entry) = store.xref.trailer.get("Encrypt").cloned() {
-            let dictionary = store.resolve_dict(&entry)?;
+            let encrypt_ref = match entry {
+                Value::Ref(reference) => Some(reference),
+                _ => None,
+            };
+            let mut dictionary = store.resolve_dict(&entry)?;
+            if let Some(cf_value) = dictionary.get("CF").cloned()
+                && !matches!(cf_value, Value::Null)
+            {
+                let mut cf_dict = store.resolve_dict(&cf_value)?;
+                for value in cf_dict.values_mut() {
+                    if matches!(value, Value::Ref(_)) {
+                        *value = Value::Dict(store.resolve_dict(value)?);
+                    }
+                }
+                dictionary.insert("CF".to_owned(), Value::Dict(cf_dict));
+            }
             let first_id = match store.xref.trailer.get("ID") {
                 Some(Value::Array(values)) => match values.first() {
                     Some(Value::String(bytes)) => bytes.clone(),
@@ -604,6 +620,7 @@ impl PdfDocument {
                 },
                 _ => Vec::new(),
             };
+            store.encrypt_ref = encrypt_ref;
             store.decryptor = Some(Decryptor::from_encrypt_dictionary(
                 &dictionary,
                 &first_id,
@@ -1426,8 +1443,19 @@ impl PdfDocument {
             }
             Some(_) => return Err(malformed("DecodeParms must be a dictionary or an array")),
         };
-        let name = names.last().cloned().unwrap_or_default();
-        let parm = parm_list.last().cloned().unwrap_or(Value::Null);
+        if names.iter().skip(1).any(|name| name == "Crypt") {
+            return Err(malformed(
+                "Crypt filter must be the first filter in a stream",
+            ));
+        }
+        let (name, parm) = if names.len() == 1 && names[0] == "Crypt" {
+            (String::new(), Value::Null)
+        } else {
+            (
+                names.last().cloned().unwrap_or_default(),
+                parm_list.last().cloned().unwrap_or(Value::Null),
+            )
+        };
         Ok((name, parm))
     }
 
@@ -4725,6 +4753,7 @@ pub(crate) struct ObjectStore {
     cursor: RefCell<Option<WindowCursor>>,
     object_streams: RefCell<ByteLru<u32, Rc<ObjectStreamIndex>>>,
     decryptor: Option<Decryptor>,
+    encrypt_ref: Option<ObjectRef>,
     max_objects: usize,
     max_decoded_stream_bytes: Option<u64>,
 }
@@ -4735,10 +4764,31 @@ impl ObjectStore {
         stream: &'a StreamValue,
     ) -> Result<Box<dyn Read + 'a>, DocsightError> {
         let base: Box<dyn Read + 'a> = Box::new(stream.data.open_reader(&self.source)?);
+        let crypt_override = filters::stream_crypt_filter_name(&stream.dict)?;
         if let Some(reference) = stream.decrypt_ref
             && let Some(decryptor) = &self.decryptor
         {
-            decryptor.decrypt_stream_reader(reference, base)
+            let cipher = if let Some(filter_name) = crypt_override {
+                decryptor.resolve_crypt_filter(&filter_name)?
+            } else if matches!(stream.dict.get("Type"), Some(Value::Name(name)) if name == "Metadata")
+                && !decryptor.encrypt_metadata()
+            {
+                crypt::Cipher::None
+            } else if matches!(stream.dict.get("Type"), Some(Value::Name(name)) if name == "EmbeddedFile")
+            {
+                decryptor.embedded_file_cipher()
+            } else {
+                decryptor.stream_cipher()
+            };
+            decryptor.decrypt_stream_reader_with_cipher(cipher, reference, base)
+        } else if let Some(filter_name) = crypt_override {
+            if filter_name == "Identity" {
+                Ok(base)
+            } else {
+                Err(malformed(
+                    "named Crypt filter requires an encrypted document",
+                ))
+            }
         } else {
             Ok(base)
         }
@@ -4813,7 +4863,9 @@ impl ObjectStore {
         match entry {
             XrefEntry::Offset(offset) => {
                 let mut value = self.parse_indirect_object(offset, reference)?;
-                if let Some(decryptor) = &self.decryptor {
+                if self.encrypt_ref != Some(reference)
+                    && let Some(decryptor) = &self.decryptor
+                {
                     decrypt_value(decryptor, reference, &mut value, 0)?;
                 }
                 Ok(value)
@@ -6114,6 +6166,7 @@ mod image_tests {
             cursor: RefCell::new(None),
             object_streams: RefCell::new(ByteLru::new(usize::MAX)),
             decryptor: None,
+            encrypt_ref: None,
             max_objects: usize::MAX,
             max_decoded_stream_bytes: None,
         };
@@ -6141,6 +6194,7 @@ mod image_tests {
             cursor: RefCell::new(None),
             object_streams: RefCell::new(ByteLru::new(usize::MAX)),
             decryptor: None,
+            encrypt_ref: None,
             max_objects: usize::MAX,
             max_decoded_stream_bytes: Some(docsight_core::MAX_INSPECT_BYTES),
         };

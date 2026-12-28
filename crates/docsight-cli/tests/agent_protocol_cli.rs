@@ -492,12 +492,11 @@ fn capabilities_command_is_machine_discoverable() -> Result<(), Box<dyn std::err
     );
     assert_eq!(
         value["result"]["pdf_password"]["supported_algorithms"],
-        serde_json::json!(["rc4-40", "rc4-128", "aes-128", "aes-256-partial"])
+        serde_json::json!(["rc4-40", "rc4-128", "aes-128", "aes-256"])
     );
-    assert!(
-        !value["result"]["pdf_password"]["limitations"]
-            .as_array()
-            .is_some_and(|limitations| limitations.is_empty())
+    assert_eq!(
+        value["result"]["pdf_password"]["limitations"],
+        serde_json::json!([])
     );
     assert_eq!(
         value["result"]["pdf_password"]["encrypted_document_exit_code"],

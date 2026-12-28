@@ -681,12 +681,12 @@
     {
       "file": "capabilities-envelope.json",
       "id": "https://docsight.dev/schemas/v2/capabilities-envelope.json",
-      "sha256": "c34e9029ac586a8744ebd391924245bd455afd48689e7478291dfe36460c6123"
+      "sha256": "14f18f4f21deee15ae4c8aab515e3694908d1ce0d2f90083186513b39b877e88"
     },
     {
       "file": "capabilities-result.json",
       "id": "https://docsight.dev/schemas/v2/capabilities-result.json",
-      "sha256": "c76b0e498c89b88ed38034df09470f1aed1444752984b42f5c996d0e38de66ce"
+      "sha256": "1d1977fff531b34123e5d7cfb90fe00e53d4dea4cb88c7fa06d202804f27888f"
     },
     {
       "file": "contact-sheet-result.json",

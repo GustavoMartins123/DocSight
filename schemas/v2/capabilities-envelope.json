@@ -193,12 +193,11 @@
                 "rc4-40",
                 "rc4-128",
                 "aes-128",
-                "aes-256-partial"
+                "aes-256"
               ]
             },
             "limitations": {
               "type": "array",
-              "minItems": 1,
               "items": {
                 "type": "string",
                 "minLength": 1

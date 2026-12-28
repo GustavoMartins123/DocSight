@@ -47,6 +47,98 @@ pub(crate) fn unwrap_stream_io_error(error: io::Error, context: &str) -> Docsigh
     }
 }
 
+pub(crate) fn stream_crypt_filter_name(
+    dict: &BTreeMap<String, Value>,
+) -> Result<Option<String>, DocsightError> {
+    let filter = match dict.get("Filter") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Ref(_)) => {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+            });
+        }
+        Some(value) => value,
+    };
+    let names = match filter {
+        Value::Name(name) => vec![name.as_str()],
+        Value::Array(values) => values
+            .iter()
+            .map(|value| match value {
+                Value::Name(name) => Ok(name.as_str()),
+                Value::Ref(_) => Err(DocsightError::UnsupportedFeature {
+                    feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+                }),
+                _ => Err(malformed("stream Filter array must contain names")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(malformed("stream Filter must be a name or an array")),
+    };
+    if names.iter().skip(1).any(|name| *name == "Crypt") {
+        return Err(malformed(
+            "Crypt filter must be the first filter in a stream",
+        ));
+    }
+    if names.first().copied() != Some("Crypt") {
+        return Ok(None);
+    }
+    let first_parm = match dict.get("DecodeParms") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Ref(_)) => {
+            return Err(DocsightError::UnsupportedFeature {
+                feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+            });
+        }
+        Some(Value::Dict(dict)) if names.len() == 1 => Value::Dict(dict.clone()),
+        Some(Value::Dict(_)) => {
+            return Err(malformed(
+                "DecodeParms must be an array when Filter is an array",
+            ));
+        }
+        Some(Value::Array(values)) if values.len() == names.len() => {
+            values.first().cloned().unwrap_or(Value::Null)
+        }
+        Some(Value::Array(_)) => {
+            return Err(malformed("DecodeParms length must match Filter length"));
+        }
+        Some(_) => return Err(malformed("DecodeParms must be a dictionary or an array")),
+    };
+    crypt_decode_parms_name(&first_parm).map(Some)
+}
+
+fn crypt_decode_parms_name(parm: &Value) -> Result<String, DocsightError> {
+    match parm {
+        Value::Null => Ok("Identity".to_owned()),
+        Value::Ref(_) => Err(DocsightError::UnsupportedFeature {
+            feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+        }),
+        Value::Dict(dict) => {
+            match dict.get("Type") {
+                None | Some(Value::Null) => {}
+                Some(Value::Name(name)) if name == "CryptFilterDecodeParms" => {}
+                Some(Value::Ref(_)) => {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+                    });
+                }
+                Some(_) => {
+                    return Err(malformed(
+                        "Crypt DecodeParms Type must be CryptFilterDecodeParms",
+                    ));
+                }
+            }
+            match dict.get("Name") {
+                None | Some(Value::Null) => Ok("Identity".to_owned()),
+                Some(Value::Name(name)) => Ok(name.clone()),
+                Some(Value::Ref(_)) => Err(DocsightError::UnsupportedFeature {
+                    feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
+                }),
+                Some(_) => Err(malformed("Crypt DecodeParms Name must be a name")),
+            }
+        }
+        _ => Err(malformed("DecodeParms must be a dictionary")),
+    }
+}
+
 pub(crate) fn open_decoded_stream_reader<'a>(
     dict: &BTreeMap<String, Value>,
     raw_reader: Box<dyn Read + 'a>,
@@ -138,11 +230,23 @@ pub(crate) fn open_decoded_stream_reader<'a>(
         _ => return Err(malformed("DecodeParms must be a dictionary or an array")),
     };
     let mut reader: Box<dyn Read + 'a> = raw_reader;
-    for (name, parm) in names.iter().zip(parm_list) {
+    for (index, (name, parm)) in names.iter().zip(parm_list).enumerate() {
         if matches!(parm, Value::Ref(_)) {
             return Err(DocsightError::UnsupportedFeature {
                 feature: "PDF stream Filter or DecodeParms given indirectly".to_owned(),
             });
+        }
+        if name == "Crypt" {
+            if index != 0 {
+                return Err(malformed(
+                    "Crypt filter must be the first filter in a stream",
+                ));
+            }
+            let _ = crypt_decode_parms_name(&parm)?;
+            if let Some(limit) = max_output_bytes {
+                reader = Box::new(BoundedReader::new(reader, limit));
+            }
+            continue;
         }
         reader = match name.as_str() {
             "FlateDecode" | "Fl" => Box::new(FlateReader {

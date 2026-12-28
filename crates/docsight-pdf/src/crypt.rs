@@ -9,6 +9,8 @@ use rc4::{Rc4, StreamCipher};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use unicode_bidi::{BidiClass, bidi_class};
+use unicode_normalization::UnicodeNormalization;
 
 const PADDING: [u8; 32] = [
     0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
@@ -17,12 +19,19 @@ const PADDING: [u8; 32] = [
 
 const MAX_KEY_BYTES: usize = 32;
 const MAX_HARDENED_ROUNDS: usize = 287;
+const MAX_AES256_PASSWORD_BYTES: usize = 127;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Cipher {
+pub(crate) enum Cipher {
     Rc4,
     Aes,
     None,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CfEntry {
+    Cipher(Cipher),
+    Unsupported(String),
 }
 
 struct ObjectKey {
@@ -54,6 +63,10 @@ pub(crate) struct Decryptor {
     key_len: usize,
     stream_cipher: Cipher,
     string_cipher: Cipher,
+    embedded_file_cipher: Cipher,
+    encrypt_metadata: bool,
+    crypt_filters: BTreeMap<String, CfEntry>,
+    version: i64,
     revision: u8,
 }
 
@@ -89,10 +102,31 @@ impl Decryptor {
         let revision = u8::try_from(revision)
             .map_err(|_| malformed("encryption revision is outside the supported range"))?;
 
-        if version == 5 || revision >= 5 {
+        if version == 5 {
+            if revision < 5 {
+                return Err(malformed(
+                    "AES-256 version 5 encryption requires revision 5 or 6",
+                ));
+            }
+            if revision > 6 {
+                return Err(DocsightError::UnsupportedFeature {
+                    feature: format!("PDF encryption revision {revision}"),
+                });
+            }
+            if let Some(length_bits) = integer(dictionary, "Length")?
+                && length_bits != 256
+            {
+                return Err(malformed("AES-256 encryption length must be 256 bits"));
+            }
+            let filters = crypt_filters_v5(dictionary)?;
+            let prepared_password = if revision == 6 {
+                prepare_aes256_password(password)?
+            } else {
+                password[..password.len().min(MAX_AES256_PASSWORD_BYTES)].to_vec()
+            };
             let key = aes256_key(
                 dictionary,
-                password,
+                &prepared_password,
                 &owner,
                 &user,
                 permissions,
@@ -103,28 +137,56 @@ impl Decryptor {
             return Ok(Self {
                 key: key.bytes,
                 key_len: key.len,
-                stream_cipher: Cipher::Aes,
-                string_cipher: Cipher::Aes,
+                stream_cipher: filters.stream_cipher,
+                string_cipher: filters.string_cipher,
+                embedded_file_cipher: filters.embedded_file_cipher,
+                encrypt_metadata,
+                crypt_filters: filters.cf_map,
+                version,
                 revision,
             });
         }
+        if revision >= 5 {
+            return Err(malformed("encryption revision 5 or 6 requires version 5"));
+        }
 
         let length_bits = integer(dictionary, "Length")?.unwrap_or(40);
+        if length_bits % 8 != 0 {
+            return Err(malformed(
+                "encryption key length must be a multiple of 8 bits",
+            ));
+        }
         let key_bytes = usize::try_from(length_bits / 8)
             .map_err(|_| malformed("encryption key length is outside the supported range"))?;
         if !(5..=16).contains(&key_bytes) {
             return Err(malformed("encryption key length must be 40 to 128 bits"));
         }
 
-        let (stream_cipher, string_cipher, effective_bytes) = match version {
-            1 | 2 => (Cipher::Rc4, Cipher::Rc4, key_bytes),
-            4 => crypt_filters(dictionary, key_bytes)?,
-            other => {
-                return Err(DocsightError::UnsupportedFeature {
-                    feature: format!("PDF encryption version {other}"),
-                });
-            }
-        };
+        let (stream_cipher, string_cipher, embedded_file_cipher, effective_bytes, cf_map) =
+            match version {
+                1 | 2 => (
+                    Cipher::Rc4,
+                    Cipher::Rc4,
+                    Cipher::Rc4,
+                    key_bytes,
+                    BTreeMap::new(),
+                ),
+                4 => {
+                    let filters = crypt_filters_v4(dictionary, key_bytes)?;
+                    (
+                        filters.stream_cipher,
+                        filters.string_cipher,
+                        filters.embedded_file_cipher,
+                        filters.effective_bytes,
+                        filters.cf_map,
+                    )
+                }
+                other => {
+                    return Err(DocsightError::UnsupportedFeature {
+                        feature: format!("PDF encryption version {other}"),
+                    });
+                }
+            };
 
         let key = legacy_key(
             password,
@@ -150,16 +212,45 @@ impl Decryptor {
             key_len: key.len,
             stream_cipher,
             string_cipher,
+            embedded_file_cipher,
+            encrypt_metadata,
+            crypt_filters: cf_map,
+            version,
             revision,
         })
     }
 
-    pub fn decrypt_stream_reader<'a, R: Read + 'a>(
+    pub fn encrypt_metadata(&self) -> bool {
+        self.encrypt_metadata
+    }
+
+    pub fn stream_cipher(&self) -> Cipher {
+        self.stream_cipher
+    }
+
+    pub fn embedded_file_cipher(&self) -> Cipher {
+        self.embedded_file_cipher
+    }
+
+    pub fn resolve_crypt_filter(&self, name: &str) -> Result<Cipher, DocsightError> {
+        if name == "Identity" {
+            return Ok(Cipher::None);
+        }
+        if self.version < 4 {
+            return Err(malformed(
+                "named Crypt filter requires encryption version 4 or 5",
+            ));
+        }
+        resolve_cf_entry(&self.crypt_filters, name)
+    }
+
+    pub fn decrypt_stream_reader_with_cipher<'a, R: Read + 'a>(
         &self,
+        cipher: Cipher,
         reference: ObjectRef,
         reader: R,
     ) -> Result<Box<dyn Read + 'a>, DocsightError> {
-        match self.stream_cipher {
+        match cipher {
             Cipher::None => Ok(Box::new(reader)),
             Cipher::Rc4 => {
                 let key = self.object_key(Cipher::Rc4, reference)?;
@@ -234,21 +325,79 @@ impl Decryptor {
     }
 }
 
-fn crypt_filters(
+struct V4CryptFilters {
+    stream_cipher: Cipher,
+    string_cipher: Cipher,
+    embedded_file_cipher: Cipher,
+    effective_bytes: usize,
+    cf_map: BTreeMap<String, CfEntry>,
+}
+
+struct V5CryptFilters {
+    stream_cipher: Cipher,
+    string_cipher: Cipher,
+    embedded_file_cipher: Cipher,
+    cf_map: BTreeMap<String, CfEntry>,
+}
+
+fn resolve_cf_entry(
+    cf_map: &BTreeMap<String, CfEntry>,
+    name: &str,
+) -> Result<Cipher, DocsightError> {
+    if name == "Identity" {
+        return Ok(Cipher::None);
+    }
+    match cf_map.get(name) {
+        Some(CfEntry::Cipher(cipher)) => Ok(*cipher),
+        Some(CfEntry::Unsupported(method)) => Err(DocsightError::UnsupportedFeature {
+            feature: format!("PDF crypt filter method {method}"),
+        }),
+        None => Err(malformed("crypt filter name is not declared in CF")),
+    }
+}
+
+fn crypt_filter_name(
+    dictionary: &BTreeMap<String, Value>,
+    key: &str,
+    default: &str,
+) -> Result<String, DocsightError> {
+    match dictionary.get(key) {
+        Some(Value::Name(name)) => Ok(name.clone()),
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        _ => Err(malformed(format!("{key} must be a name"))),
+    }
+}
+
+fn crypt_filters_v4(
     dictionary: &BTreeMap<String, Value>,
     key_bytes: usize,
-) -> Result<(Cipher, Cipher, usize), DocsightError> {
-    let filters = match dictionary.get("CF") {
-        Some(Value::Dict(filters)) => filters.clone(),
-        None => BTreeMap::new(),
+) -> Result<V4CryptFilters, DocsightError> {
+    let raw_filters = match dictionary.get("CF") {
+        Some(Value::Dict(filters)) => filters,
+        None | Some(Value::Null) => {
+            let stream_name = crypt_filter_name(dictionary, "StmF", "Identity")?;
+            let string_name = crypt_filter_name(dictionary, "StrF", "Identity")?;
+            let eff_name = crypt_filter_name(dictionary, "EFF", &stream_name)?;
+            let cf_map = BTreeMap::new();
+            let stream_cipher = resolve_cf_entry(&cf_map, &stream_name)?;
+            let string_cipher = resolve_cf_entry(&cf_map, &string_name)?;
+            let embedded_file_cipher = resolve_cf_entry(&cf_map, &eff_name)?;
+            return Ok(V4CryptFilters {
+                stream_cipher,
+                string_cipher,
+                embedded_file_cipher,
+                effective_bytes: key_bytes,
+                cf_map,
+            });
+        }
         _ => return Err(malformed("CF must be a dictionary of crypt filters")),
     };
-    let named = |name: &str| -> Result<(Cipher, usize), DocsightError> {
-        if name == "Identity" {
-            return Ok((Cipher::None, key_bytes));
-        }
-        let Some(Value::Dict(filter)) = filters.get(name) else {
-            return Err(malformed("crypt filter name is not declared in CF"));
+
+    let mut cf_map = BTreeMap::new();
+    let mut lengths = BTreeMap::new();
+    for (name, value) in raw_filters {
+        let Value::Dict(filter) = value else {
+            return Err(malformed("CF entry must be a dictionary"));
         };
         let method = match filter.get("CFM") {
             Some(Value::Name(method)) => method.as_str(),
@@ -260,43 +409,202 @@ fn crypt_filters(
                 .map_err(|_| malformed("crypt filter length is outside the supported range"))?,
             None => key_bytes,
         };
-        match method {
+        let (entry, resolved_length) = match method {
             "V2" => {
                 if !(5..=16).contains(&length) {
                     return Err(malformed("crypt filter V2 length must be 5 to 16 bytes"));
                 }
-                Ok((Cipher::Rc4, length))
+                (CfEntry::Cipher(Cipher::Rc4), length)
             }
             "AESV2" => {
                 if explicit_length.is_some() && length != 16 {
                     return Err(malformed("crypt filter AESV2 length must be 16 bytes"));
                 }
-                Ok((Cipher::Aes, 16))
+                (CfEntry::Cipher(Cipher::Aes), 16)
             }
             "None" => {
                 if explicit_length.is_some() && !(5..=16).contains(&length) {
                     return Err(malformed("crypt filter None length must be 5 to 16 bytes"));
                 }
-                Ok((Cipher::None, length))
+                (CfEntry::Cipher(Cipher::None), length)
             }
-            other => Err(DocsightError::UnsupportedFeature {
-                feature: format!("PDF crypt filter method {other}"),
-            }),
+            other => (CfEntry::Unsupported(other.to_owned()), length),
+        };
+        cf_map.insert(name.clone(), entry);
+        lengths.insert(name.clone(), resolved_length);
+    }
+
+    let stream_name = crypt_filter_name(dictionary, "StmF", "Identity")?;
+    let string_name = crypt_filter_name(dictionary, "StrF", "Identity")?;
+    let eff_name = crypt_filter_name(dictionary, "EFF", &stream_name)?;
+
+    let stream_cipher = resolve_cf_entry(&cf_map, &stream_name)?;
+    let string_cipher = resolve_cf_entry(&cf_map, &string_name)?;
+    let embedded_file_cipher = resolve_cf_entry(&cf_map, &eff_name)?;
+    let effective_bytes = lengths
+        .get(&stream_name)
+        .or_else(|| lengths.get(&string_name))
+        .or_else(|| lengths.get(&eff_name))
+        .copied()
+        .unwrap_or(key_bytes);
+
+    Ok(V4CryptFilters {
+        stream_cipher,
+        string_cipher,
+        embedded_file_cipher,
+        effective_bytes,
+        cf_map,
+    })
+}
+
+fn crypt_filters_v5(dictionary: &BTreeMap<String, Value>) -> Result<V5CryptFilters, DocsightError> {
+    let mut cf_map = BTreeMap::new();
+    match dictionary.get("CF") {
+        Some(Value::Dict(raw_filters)) => {
+            for (name, value) in raw_filters {
+                let Value::Dict(filter) = value else {
+                    return Err(malformed("CF entry must be a dictionary"));
+                };
+                let method = match filter.get("CFM") {
+                    Some(Value::Name(method)) => method.as_str(),
+                    _ => return Err(malformed("crypt filter has no CFM method")),
+                };
+                let explicit_length = integer(filter, "Length")?;
+                let entry = match method {
+                    "AESV3" => {
+                        if let Some(value) = explicit_length
+                            && value != 32
+                        {
+                            return Err(malformed("crypt filter AESV3 length must be 32 bytes"));
+                        }
+                        CfEntry::Cipher(Cipher::Aes)
+                    }
+                    "None" => {
+                        if let Some(value) = explicit_length
+                            && value != 32
+                        {
+                            return Err(malformed("crypt filter None length must be 32 bytes"));
+                        }
+                        CfEntry::Cipher(Cipher::None)
+                    }
+                    "V2" | "AESV2" => {
+                        return Err(malformed(
+                            "V4 crypt filter method is not valid for version 5 encryption",
+                        ));
+                    }
+                    other => CfEntry::Unsupported(other.to_owned()),
+                };
+                cf_map.insert(name.clone(), entry);
+            }
         }
-    };
-    let stream_name = match dictionary.get("StmF") {
-        Some(Value::Name(name)) => name.clone(),
-        None => "Identity".to_owned(),
-        _ => return Err(malformed("StmF must be a name")),
-    };
-    let string_name = match dictionary.get("StrF") {
-        Some(Value::Name(name)) => name.clone(),
-        None => "Identity".to_owned(),
-        _ => return Err(malformed("StrF must be a name")),
-    };
-    let (stream_cipher, stream_length) = named(&stream_name)?;
-    let (string_cipher, _) = named(&string_name)?;
-    Ok((stream_cipher, string_cipher, stream_length))
+        None | Some(Value::Null) => {}
+        _ => return Err(malformed("CF must be a dictionary of crypt filters")),
+    }
+
+    let stream_name = crypt_filter_name(dictionary, "StmF", "Identity")?;
+    let string_name = crypt_filter_name(dictionary, "StrF", "Identity")?;
+    let eff_name = crypt_filter_name(dictionary, "EFF", &stream_name)?;
+
+    let stream_cipher = resolve_cf_entry(&cf_map, &stream_name)?;
+    let string_cipher = resolve_cf_entry(&cf_map, &string_name)?;
+    let embedded_file_cipher = resolve_cf_entry(&cf_map, &eff_name)?;
+
+    Ok(V5CryptFilters {
+        stream_cipher,
+        string_cipher,
+        embedded_file_cipher,
+        cf_map,
+    })
+}
+
+fn prepare_aes256_password(password: &[u8]) -> Result<Vec<u8>, DocsightError> {
+    let text = std::str::from_utf8(password).map_err(|_| DocsightError::EncryptedDocument)?;
+    let mut mapped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_saslprep_mapped_to_nothing(ch) {
+            continue;
+        }
+        if is_saslprep_non_ascii_space(ch) {
+            mapped.push(' ');
+        } else {
+            mapped.push(ch);
+        }
+    }
+    let normalized: String = mapped.nfkc().collect();
+    let mut has_randal = false;
+    let mut has_l = false;
+    let mut first_is_randal = false;
+    let mut last_is_randal = false;
+    for (index, ch) in normalized.chars().enumerate() {
+        if is_saslprep_prohibited(ch) {
+            return Err(DocsightError::EncryptedDocument);
+        }
+        let class = bidi_class(ch);
+        let is_randal = matches!(class, BidiClass::R | BidiClass::AL);
+        let is_l = matches!(class, BidiClass::L);
+        if index == 0 {
+            first_is_randal = is_randal;
+        }
+        last_is_randal = is_randal;
+        has_randal |= is_randal;
+        has_l |= is_l;
+    }
+    if has_randal && (has_l || !first_is_randal || !last_is_randal) {
+        return Err(DocsightError::EncryptedDocument);
+    }
+    let mut bytes = normalized.into_bytes();
+    bytes.truncate(MAX_AES256_PASSWORD_BYTES);
+    Ok(bytes)
+}
+
+fn is_saslprep_mapped_to_nothing(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{1806}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_saslprep_non_ascii_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+fn is_saslprep_prohibited(ch: char) -> bool {
+    let code = u32::from(ch);
+    is_saslprep_non_ascii_space(ch)
+        || matches!(
+            ch,
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{0340}'..='\u{0341}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{180E}'
+                | '\u{200C}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2063}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{2FF0}'..='\u{2FFB}'
+                | '\u{E000}'..='\u{F8FF}'
+                | '\u{FDD0}'..='\u{FDEF}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFD}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+                | '\u{F0000}'..='\u{FFFFD}'
+                | '\u{100000}'..='\u{10FFFD}'
+        )
+        || (code & 0xFFFE) == 0xFFFE
 }
 
 fn legacy_key(
@@ -893,6 +1201,10 @@ mod tests {
             key_len: 16,
             stream_cipher: Cipher::Aes,
             string_cipher: Cipher::Rc4,
+            embedded_file_cipher: Cipher::Aes,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::new(),
+            version: 4,
             revision: 4,
         };
         let mut expected_rc4 = Md5::new();
@@ -920,6 +1232,10 @@ mod tests {
             key_len: 32,
             stream_cipher: Cipher::Aes,
             string_cipher: Cipher::Aes,
+            embedded_file_cipher: Cipher::Aes,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::new(),
+            version: 5,
             revision: 6,
         };
         assert_eq!(
@@ -931,7 +1247,7 @@ mod tests {
 
     #[test]
     fn v4_crypt_filter_accepts_byte_lengths_and_rejects_bit_lengths() {
-        use super::{Cipher, crypt_filters};
+        use super::{Cipher, crypt_filters_v4};
         use crate::syntax::Value;
         use docsight_core::DocsightError;
         use std::collections::BTreeMap;
@@ -952,19 +1268,27 @@ mod tests {
         };
 
         assert_eq!(
-            crypt_filters(&make_dict("V2", Some(5)), 16).ok(),
+            crypt_filters_v4(&make_dict("V2", Some(5)), 16)
+                .ok()
+                .map(|f| (f.stream_cipher, f.string_cipher, f.effective_bytes)),
             Some((Cipher::Rc4, Cipher::Rc4, 5))
         );
         assert_eq!(
-            crypt_filters(&make_dict("V2", Some(16)), 16).ok(),
+            crypt_filters_v4(&make_dict("V2", Some(16)), 16)
+                .ok()
+                .map(|f| (f.stream_cipher, f.string_cipher, f.effective_bytes)),
             Some((Cipher::Rc4, Cipher::Rc4, 16))
         );
         assert_eq!(
-            crypt_filters(&make_dict("AESV2", Some(16)), 16).ok(),
+            crypt_filters_v4(&make_dict("AESV2", Some(16)), 16)
+                .ok()
+                .map(|f| (f.stream_cipher, f.string_cipher, f.effective_bytes)),
             Some((Cipher::Aes, Cipher::Aes, 16))
         );
         assert_eq!(
-            crypt_filters(&make_dict("AESV2", None), 5).ok(),
+            crypt_filters_v4(&make_dict("AESV2", None), 5)
+                .ok()
+                .map(|f| (f.stream_cipher, f.string_cipher, f.effective_bytes)),
             Some((Cipher::Aes, Cipher::Aes, 16))
         );
         for invalid in [
@@ -982,12 +1306,124 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    crypt_filters(&make_dict(invalid.0, invalid.1), 16),
+                    crypt_filters_v4(&make_dict(invalid.0, invalid.1), 16),
                     Err(DocsightError::MalformedDocument { .. })
                 ),
                 "expected MalformedDocument for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn v5_crypt_filters_validate_aesv3_and_eff_defaults() {
+        use super::{Cipher, crypt_filters_v5};
+        use crate::syntax::Value;
+        use docsight_core::DocsightError;
+        use std::collections::BTreeMap;
+
+        let make_dict = |method: &str, length: Option<i64>, eff: Option<&str>| {
+            let mut filter = BTreeMap::new();
+            filter.insert("CFM".to_owned(), Value::Name(method.to_owned()));
+            if let Some(length) = length {
+                filter.insert("Length".to_owned(), Value::Int(length));
+            }
+            let mut cf = BTreeMap::new();
+            cf.insert("StdCF".to_owned(), Value::Dict(filter));
+            let mut dict = BTreeMap::new();
+            dict.insert("CF".to_owned(), Value::Dict(cf));
+            dict.insert("StmF".to_owned(), Value::Name("StdCF".to_owned()));
+            dict.insert("StrF".to_owned(), Value::Name("StdCF".to_owned()));
+            if let Some(eff_name) = eff {
+                dict.insert("EFF".to_owned(), Value::Name(eff_name.to_owned()));
+            }
+            dict
+        };
+
+        let parsed = crypt_filters_v5(&make_dict("AESV3", Some(32), None));
+        assert!(parsed.is_ok());
+        if let Ok(filters) = parsed {
+            assert_eq!(filters.stream_cipher, Cipher::Aes);
+            assert_eq!(filters.string_cipher, Cipher::Aes);
+            assert_eq!(filters.embedded_file_cipher, Cipher::Aes);
+        }
+
+        let eff_identity = crypt_filters_v5(&make_dict("AESV3", None, Some("Identity")));
+        assert!(eff_identity.is_ok());
+        if let Ok(filters) = eff_identity {
+            assert_eq!(filters.stream_cipher, Cipher::Aes);
+            assert_eq!(filters.embedded_file_cipher, Cipher::None);
+        }
+
+        for invalid in [
+            ("AESV3", Some(256)),
+            ("AESV3", Some(16)),
+            ("AESV3", Some(0)),
+            ("AESV2", Some(16)),
+            ("V2", Some(16)),
+            ("None", Some(16)),
+        ] {
+            assert!(
+                matches!(
+                    crypt_filters_v5(&make_dict(invalid.0, invalid.1, None)),
+                    Err(DocsightError::MalformedDocument { .. })
+                ),
+                "expected MalformedDocument for {invalid:?}"
+            );
+        }
+
+        assert!(matches!(
+            crypt_filters_v5(&make_dict("FutureCFM", None, None)),
+            Err(DocsightError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn saslprep_normalizes_and_rejects_prohibited_or_invalid_bidi_passwords()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::prepare_aes256_password;
+        use docsight_core::DocsightError;
+
+        assert_eq!(prepare_aes256_password(b"")?, b"");
+        assert_eq!(prepare_aes256_password(b"user")?, b"user");
+        assert_eq!(prepare_aes256_password(b"USER")?, b"USER");
+        assert_eq!(prepare_aes256_password("I\u{00AD}X".as_bytes())?, b"IX");
+        assert_eq!(prepare_aes256_password("a\u{200B}b".as_bytes())?, b"ab");
+        assert_eq!(prepare_aes256_password("a\u{00A0}b".as_bytes())?, b"a b");
+        assert_eq!(prepare_aes256_password("a\u{1680}b".as_bytes())?, b"a b");
+        assert_eq!(prepare_aes256_password("\u{00AA}".as_bytes())?, b"a");
+        assert_eq!(prepare_aes256_password("\u{2168}".as_bytes())?, b"IX");
+        assert_eq!(
+            prepare_aes256_password("cafe\u{0301}".as_bytes())?,
+            "caf\u{00E9}".as_bytes()
+        );
+        assert_eq!(
+            prepare_aes256_password("\u{0627}1\u{0628}".as_bytes())?,
+            "\u{0627}1\u{0628}".as_bytes()
+        );
+
+        let long_ascii = vec![b'x'; 200];
+        assert_eq!(prepare_aes256_password(&long_ascii)?.len(), 127);
+
+        for rejected in [
+            b"\xFF\xFE".as_slice(),
+            "\u{0007}".as_bytes(),
+            "\u{007F}".as_bytes(),
+            "\u{E000}".as_bytes(),
+            "\u{FDD0}".as_bytes(),
+            "\u{FFFD}".as_bytes(),
+            "\u{202E}abc".as_bytes(),
+            "\u{0627}1".as_bytes(),
+            "\u{0627}a\u{0628}".as_bytes(),
+        ] {
+            assert!(
+                matches!(
+                    prepare_aes256_password(rejected),
+                    Err(DocsightError::EncryptedDocument)
+                ),
+                "expected EncryptedDocument for {rejected:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1024,6 +1460,10 @@ mod tests {
             key_len: 16,
             stream_cipher: Cipher::Rc4,
             string_cipher: Cipher::Rc4,
+            embedded_file_cipher: Cipher::Rc4,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::new(),
+            version: 2,
             revision: 3,
         };
         let mut rc4_ct = plaintext.clone();
@@ -1032,7 +1472,7 @@ mod tests {
         rc4.apply_keystream(&mut rc4_ct);
         let mut rc4_out = Vec::new();
         rc4_dec
-            .decrypt_stream_reader(reference, SingleByteReader(&rc4_ct))?
+            .decrypt_stream_reader_with_cipher(Cipher::Rc4, reference, SingleByteReader(&rc4_ct))?
             .read_to_end(&mut rc4_out)?;
         assert_eq!(rc4_out, plaintext);
 
@@ -1041,6 +1481,10 @@ mod tests {
             key_len: 16,
             stream_cipher: Cipher::Aes,
             string_cipher: Cipher::Aes,
+            embedded_file_cipher: Cipher::Aes,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::new(),
+            version: 4,
             revision: 4,
         };
         let aes128_key = aes128_dec.object_key(Cipher::Aes, reference)?;
@@ -1053,7 +1497,11 @@ mod tests {
         aes128_ct.extend_from_slice(&aes128_blocks);
         let mut aes128_out = Vec::new();
         aes128_dec
-            .decrypt_stream_reader(reference, SingleByteReader(&aes128_ct))?
+            .decrypt_stream_reader_with_cipher(
+                Cipher::Aes,
+                reference,
+                SingleByteReader(&aes128_ct),
+            )?
             .read_to_end(&mut aes128_out)?;
         assert_eq!(aes128_out, plaintext);
 
@@ -1063,6 +1511,10 @@ mod tests {
             key_len: 32,
             stream_cipher: Cipher::Aes,
             string_cipher: Cipher::Aes,
+            embedded_file_cipher: Cipher::Aes,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::new(),
+            version: 5,
             revision: 6,
         };
         let cipher256 = aes::Aes256::new_from_slice(&base_32)?;
@@ -1080,7 +1532,11 @@ mod tests {
         }
         let mut aes256_out = Vec::new();
         aes256_dec
-            .decrypt_stream_reader(reference, SingleByteReader(&aes256_ct))?
+            .decrypt_stream_reader_with_cipher(
+                Cipher::Aes,
+                reference,
+                SingleByteReader(&aes256_ct),
+            )?
             .read_to_end(&mut aes256_out)?;
         assert_eq!(aes256_out, plaintext);
 
@@ -1092,7 +1548,11 @@ mod tests {
         let mut bad_out = Vec::new();
         assert!(
             aes128_dec
-                .decrypt_stream_reader(reference, SingleByteReader(&bad_ct))?
+                .decrypt_stream_reader_with_cipher(
+                    Cipher::Aes,
+                    reference,
+                    SingleByteReader(&bad_ct)
+                )?
                 .read_to_end(&mut bad_out)
                 .is_err()
         );
