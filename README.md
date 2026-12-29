@@ -1,6 +1,6 @@
 # DocSight
 
-> **Status:** alpha / active development — 0.1.0 is an alpha release; no stable release yet.
+> **Status:** alpha / active development — 0.1.1 is an alpha release; no stable release yet.
 
 DocSight is a local, headless evidence layer for inspecting DOCX and PDF files from a terminal. It gives agents synchronized structural, textual and visual views without Word, LibreOffice, COM automation, a remote service or network access.
 
@@ -167,7 +167,7 @@ DocSight does not edit documents, perform OCR, answer natural-language questions
 checks and the V1 evidence gate. [Beta procedures](BETA.md) cover local opt-in
 observations, consent and reproducing a failure before fixing it. Neither a
 passing automation unit test nor an empty issue register is release acceptance.
-The engine is at version 0.1.0. The 2026-09-23 architecture and real-use audit reopened v1-blocking artifact safety, MCP boundary, continuation, contract-alignment and DOCX visual-fidelity work; those registry entries remain open, so 0.1.0 is an alpha with declared limitations, not a v1 release.
+The engine is at version 0.1.1. The 2026-09-23 architecture and real-use audit reopened v1-blocking artifact safety, MCP boundary, continuation, contract-alignment and DOCX visual-fidelity work; those registry entries remain open, so 0.1.1 is an alpha with declared limitations, not a v1 release.
 
 ## License
 

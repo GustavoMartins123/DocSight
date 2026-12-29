@@ -10,7 +10,7 @@
       "returned_items": 0,
       "selected_profile": "rich",
       "stdout_bytes": 91800,
-      "stdout_sha256": "4614d19b9a0f50ee2ec9f6c895873846a3b4e03525cd911e5fafdbdb5d4bd25b",
+      "stdout_sha256": "4442eae5fa17d3e1ea02a16affe543b00437fc89f0bddaeb8a96bf72b3bf0e23",
       "total_items": 0,
       "truncated": false
     },
@@ -24,7 +24,7 @@
       "returned_items": 0,
       "selected_profile": "balanced",
       "stdout_bytes": 3309,
-      "stdout_sha256": "4533a79b39db8baa5c30fa4881b38cbc7aafca68cc272cc44aeb0dc63dea35c0",
+      "stdout_sha256": "a027b323ed766d6f48041885fd3b3fe80f78c0be642024d57ded1869dc211ff2",
       "total_items": 0,
       "truncated": false
     },
@@ -43,7 +43,7 @@
       "returned_items": 0,
       "selected_profile": "compact",
       "stdout_bytes": 1895,
-      "stdout_sha256": "75c8d6635273fb9a8b59e442e98f2845a29312deb029fc124cae0b8cfa40bc16",
+      "stdout_sha256": "b3e4eafab6718f8e96fe024dc78a8cf999e9244148dffddd311ec4ae6507f7a5",
       "total_items": 0,
       "truncated": false
     },
@@ -55,7 +55,7 @@
       "returned_items": 8,
       "selected_profile": "compact",
       "stdout_bytes": 4045,
-      "stdout_sha256": "fc808f775bdc36b2d49dd8467a70bd2fd956764ef72bd40b567e1dd3e142ea1a",
+      "stdout_sha256": "5bdfcba5e46a96d1f5ae7a40ef0aec4181b181edb259761ea38830990c9be74b",
       "total_items": 27,
       "truncated": true
     },
@@ -68,7 +68,7 @@
       "returned_items": 6,
       "selected_profile": "compact",
       "stdout_bytes": 2965,
-      "stdout_sha256": "f7b4612f8aa6450fa69d960d8fecefd6e20d998dacc6b1d2be87a89e3cdae9dd",
+      "stdout_sha256": "69b515e0acc16ad83ae4b5390e0405c27e9ee14e06e447a3ee76c2bc90e1bec1",
       "total_items": 7,
       "truncated": true
     }

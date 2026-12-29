@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.1 - 2026-12-29
+
+### Added
+
+- Additional MCP tools for spatial queries, object and layout explanations, coordinate hit-testing, coverage inspection, contact sheets, and environment diagnostics.
+- Full command parity for batch execution across direct and sandbox modes.
+- Live execution-environment probes and integrity summaries in `doctor`.
+- Full PDF AES-256 (V5/R5 and R6) decryption support.
+- Support for PDF function-based shading (Type 1) and shading patterns (Pattern Type 2).
+- Support for 1-, 2-, 4-, and 16-bit and Adam7 interlaced PNG decoding.
+- Expanded DOCX numbering with style-linked numbering, legal decimal inheritance, suppression overrides, and additional number formats, style-cascaded table row policies and overrides (repeating headers, split prevention, and exact row heights, with extended clipping for runs and shapes), and DrawingML basic shapes and textboxes (including floating anchors) with fill, stroke, and text-box geometry.
+- Deterministic filtered scaling for embedded raster figures during rendering.
+- Required GitHub build provenance attestations for release archives.
+- Graduated text, pixel, and streaming multipage quality metrics for document evaluation.
+
+### Changed
+
+- Replaced third-party glyph rasterization with an on-demand analytical outline rasterizer and lazy bundled font loading to reduce startup time and memory usage.
+- Improved performance and reduced allocations across PDF parsing, vector rasterization, coverage indexing, semantic diffing, and single-pass streaming sandbox cache handoffs, removing hardcoded glyph cache caps.
+- Improved semantic diff structural lineage precision using heading path, section, and table context.
+- Aligned agent capabilities, v2 protocol schemas, and product documentation with the current command and DOCX feature surface.
+
+### Fixed
+
+- Fixed a concurrent cache overwrite race in font shaping and glyph bitmap caching.
+- Guarded decoded PDF image allocations against configured resource budgets and available host memory.
+- Fixed macOS sandbox path traversal across root symlinks, process memory measurement, and process-group cleanup.
+- Fixed sandbox path grants for batch operations and capability and schema reporting mismatches.
+
 ## 0.1.0 - 2026-12-27
 
 ### Added
