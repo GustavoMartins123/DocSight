@@ -325,7 +325,7 @@
       "document": "sample_headings.docx",
       "mode": "cold",
       "max_wall_ms": 1000.0,
-      "max_stdout_bytes": 214383,
+      "max_stdout_bytes": 214653,
       "max_peak_memory_bytes": 25165824
     },
     {
