@@ -590,7 +590,11 @@ impl<'a> ShapingSession<'a> {
             }
         };
         let entry_bytes = shaping_entry_bytes(&key, &shaped);
-        lock_cache(&self.font.inner.shaping_cache)?.insert(key, shaped.clone(), entry_bytes);
+        let mut cache = lock_cache(&self.font.inner.shaping_cache)?;
+        if let Some(existing) = cache.get(&key).cloned() {
+            return Ok(existing);
+        }
+        cache.insert(key, shaped.clone(), entry_bytes);
         Ok(shaped)
     }
 }
@@ -1328,7 +1332,11 @@ impl FontFace {
             .ok_or_else(|| font_error("validated font could not be reopened"))?;
         let shaped = self.shape_with_face(&face, text, size, rtl)?;
         let entry_bytes = shaping_entry_bytes(&key, &shaped);
-        lock_cache(&self.inner.shaping_cache)?.insert(key, shaped.clone(), entry_bytes);
+        let mut cache = lock_cache(&self.inner.shaping_cache)?;
+        if let Some(existing) = cache.get(&key).cloned() {
+            return Ok(existing);
+        }
+        cache.insert(key, shaped.clone(), entry_bytes);
         Ok(shaped)
     }
 
@@ -1474,7 +1482,11 @@ impl RasterFont {
             self.inner.max_memory_bytes,
         )?);
         let entry_bytes = bitmap_entry_bytes(&bitmap);
-        lock_cache(&self.inner.bitmap_cache)?.insert(key, Arc::clone(&bitmap), entry_bytes);
+        let mut cache = lock_cache(&self.inner.bitmap_cache)?;
+        if let Some(existing) = cache.get(&key).cloned() {
+            return Ok(existing);
+        }
+        cache.insert(key, Arc::clone(&bitmap), entry_bytes);
         Ok(bitmap)
     }
 }
@@ -2438,6 +2450,81 @@ mod tests {
         let bmp_b = raster_b.rasterize_cached(glyph_id, 24.0)?;
         assert!(Arc::ptr_eq(&bmp_a, &bmp_b));
         assert_eq!(bmp_a.coverage, bmp_b.coverage);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_shaping_and_bitmap_cache_inserts_share_canonical_arc() -> Result<(), DocsightError>
+    {
+        let book = FontBook::build_bundled(false)?;
+        let face = book.resolve(DEFAULT_FAMILY, false, false)?;
+        let thread_count = 4;
+        let shape_barrier = std::sync::Barrier::new(thread_count);
+        let shaped_results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(thread_count);
+            for index in 0..thread_count {
+                let face_ref = &face;
+                let barrier_ref = &shape_barrier;
+                handles.push(
+                    scope.spawn(move || -> Result<CachedShapedText, DocsightError> {
+                        let session = face_ref.shaping_session()?;
+                        barrier_ref.wait();
+                        if index % 2 == 0 {
+                            session.shape_cached("concurrent Café", 12.0)
+                        } else {
+                            face_ref.shape_cached("concurrent Café", 12.0)
+                        }
+                    }),
+                );
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| font_error("shaping worker thread panicked"))?
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let canonical_shaped = &shaped_results[0];
+        for entry in &shaped_results[1..] {
+            assert!(Arc::ptr_eq(&canonical_shaped.glyphs, &entry.glyphs));
+            assert_eq!(canonical_shaped, entry);
+        }
+        let after_shaped = face.shape_cached("concurrent Café", 12.0)?;
+        assert!(Arc::ptr_eq(&canonical_shaped.glyphs, &after_shaped.glyphs));
+
+        let glyph_id = canonical_shaped.glyphs[0].id;
+        let raster_barrier = std::sync::Barrier::new(thread_count);
+        let bitmap_results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(thread_count);
+            for _ in 0..thread_count {
+                let face_ref = &face;
+                let barrier_ref = &raster_barrier;
+                handles.push(scope.spawn(
+                    move || -> Result<Arc<CachedGlyphBitmap>, DocsightError> {
+                        let rasterizer = face_ref.rasterizer()?;
+                        barrier_ref.wait();
+                        rasterizer.rasterize_cached(glyph_id, 24.0)
+                    },
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| font_error("rasterizer worker thread panicked"))?
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let canonical_bitmap = &bitmap_results[0];
+        for entry in &bitmap_results[1..] {
+            assert!(Arc::ptr_eq(canonical_bitmap, entry));
+            assert_eq!(canonical_bitmap.coverage, entry.coverage);
+        }
+        let after_bitmap = face.rasterize_cached(glyph_id, 24.0)?;
+        assert!(Arc::ptr_eq(canonical_bitmap, &after_bitmap));
         Ok(())
     }
 
